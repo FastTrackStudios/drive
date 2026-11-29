@@ -949,44 +949,45 @@ impl Store {
     }
 
     /// Every location holding this content.
-    /// How many locations of a space hold each `(sampled, size)` content:
-    /// one query per few hundred contents instead of one per file. A
-    /// content no location holds is not in the map.
+    /// How many locations of a space hold each `(sampled, size)` content.
+    /// A content no location holds is not in the map.
+    ///
+    /// One indexed lookup per content (`entries_content`): turso does not
+    /// use the index for `sampled IN (…) GROUP BY`, which scanned every row
+    /// of the space (10 s warm for a handful of setlists at 2.5M+ files)
+    /// and held the database while it did.
     #[tracing::instrument(name = "drive.store.copy_counts", skip_all, fields(copies.asked = keys.len(), store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn copy_counts(
         &self,
         space: &str,
         keys: &[(String, i64)],
     ) -> turso::Result<HashMap<(String, i64), usize>> {
-        let wanted: std::collections::HashSet<(&str, i64)> =
-            keys.iter().map(|(s, n)| (s.as_str(), *n)).collect();
-        let mut sampled: Vec<&str> = wanted.iter().map(|(s, _)| *s).collect();
-        sampled.sort_unstable();
-        sampled.dedup();
+        let mut wanted: Vec<(&str, i64)> = keys.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
         let mut out = HashMap::new();
         let conn = self.reader().await;
-        for chunk in sampled.chunks(500) {
-            let marks: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
-            let mut params = vec![Value::Text(space.into())];
-            params.extend(chunk.iter().map(|s| Value::Text((*s).into())));
+        let started = Instant::now();
+        for (sampled, size) in wanted {
             let mut rows = conn
                 .query(
-                    &format!(
-                        "SELECT sampled, size, count(DISTINCT location) FROM entries \
-                         WHERE space = ?1 AND dir = 0 AND sampled IN ({}) GROUP BY sampled, size",
-                        marks.join(", ")
-                    ),
-                    params,
+                    "SELECT count(DISTINCT location) FROM entries \
+                     WHERE space = ?1 AND sampled = ?2 AND size = ?3 AND dir = 0",
+                    vec![
+                        Value::Text(space.into()),
+                        Value::Text(sampled.into()),
+                        Value::Integer(size),
+                    ],
                 )
                 .await?;
-            while let Some(row) = rows.next().await? {
-                let s = text(row.get_value(0)?);
-                let size = int(row.get_value(1)?);
-                if wanted.contains(&(s.as_str(), size)) {
-                    out.insert((s, size), int(row.get_value(2)?).max(0) as usize);
+            if let Some(row) = rows.next().await? {
+                let n = int(row.get_value(0)?).max(0) as usize;
+                if n > 0 {
+                    out.insert((sampled.to_string(), size), n);
                 }
             }
         }
+        tracing::Span::current().record("store.query_ms", ms(started));
         Ok(out)
     }
 
