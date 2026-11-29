@@ -350,3 +350,97 @@ async fn a_refused_sign_in_ends_the_connection_and_says_so() {
     assert_eq!(end.ended, super::Ended::SignInRefused);
     assert_eq!(end.name, "voyager");
 }
+
+/// A mirror's file its device cannot give comes from the location it
+/// mirrors (Studio's setlists, asked of Starcommand's mirrors, were
+/// refused "not shown").
+#[tokio::test]
+async fn a_mirror_s_file_comes_from_the_location_it_mirrors() {
+    use axum::extract::{Path as UrlPath, Query, State};
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    let location = |id: &str, device: &str, mirror_of: &str| drive_files::space::Location {
+        id: id.into(),
+        name: id.into(),
+        device: device.into(),
+        path: format!("/{id}"),
+        volume: String::new(),
+        storage: String::new(),
+        mirror_of: mirror_of.into(),
+        index: String::new(),
+        files: 0,
+        bytes: 0,
+        built: 0,
+    };
+    rooms
+        .edit("a/drive:space", "t", |d| {
+            drive_files::space::add_location(d, &location("songs", "pc", "")).unwrap();
+            drive_files::space::add_location(d, &location("songs-mirror", "nas", "songs")).unwrap();
+        })
+        .await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    let hash = blobs.put(b"Crescendum".to_vec()).await.unwrap();
+    let c = crate::catalog::Catalog {
+        rooms: rooms.clone(),
+        blobs,
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    // The mirror's device (nas) is not connected; the original's is.
+    rooms.auth.remember("ta", person("agent", &["a"])).await;
+    let mut agent = Client::connect(&rooms, "ta", Duration::from_secs(3600)).await;
+    agent.send(ToNode::Agent {
+        space: "a".into(),
+        device: "pc".into(),
+    });
+    while !rooms.agent_online("a", "pc").await {
+        tokio::task::yield_now().await;
+    }
+    let query: std::collections::HashMap<String, String> = [(
+        "path".to_string(),
+        "Setlists/Crescendum.setlist".to_string(),
+    )]
+    .into();
+    let got = tokio::spawn(crate::catalog::fetch(
+        UrlPath(("a".to_string(), "songs-mirror".to_string())),
+        State(c),
+        Query(query),
+        axum::http::HeaderMap::new(),
+    ));
+    let asked = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ToClient::Fetch {
+                req,
+                location,
+                path,
+            } = agent.next().await
+            {
+                assert_eq!(path, "Setlists/Crescendum.setlist");
+                break (req, location);
+            }
+        }
+    })
+    .await;
+    let Ok((req, asked)) = asked else {
+        let res = got.await.unwrap();
+        panic!(
+            "the location it mirrors was never asked; answered {}",
+            res.status()
+        );
+    };
+    assert_eq!(asked, "songs", "asked of the location it mirrors");
+    agent.send(ToNode::Fetched {
+        req,
+        result: Ok(hash),
+    });
+    let res = got.await.unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"Crescendum");
+}

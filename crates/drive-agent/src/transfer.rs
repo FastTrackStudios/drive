@@ -119,7 +119,7 @@ impl Agent {
 
 /// A location's folder as the one root requests may reach.
 pub fn location_rules(folder: &str, agent_dir: &Path) -> Rules {
-    Rules::new(
+    let mut rules = Rules::new(
         &[Root {
             mount: folder.to_string(),
             name: String::new(),
@@ -130,7 +130,26 @@ pub fn location_rules(folder: &str, agent_dir: &Path) -> Rules {
             home: false,
         }],
         agent_dir,
-    )
+    );
+    // A mirror is a location kept in the agent's own folder
+    // (`<agent>/mirror/<id>`, as `places::confined` allows): its files are
+    // shown. Requests stay inside that folder (the root's confinement), so
+    // the rest of the agent's folder (credentials, keys, indexes) is still
+    // out of reach.
+    if is_mirror(Path::new(folder), agent_dir) {
+        let agent = std::fs::canonicalize(agent_dir).unwrap_or_else(|_| agent_dir.to_path_buf());
+        rules.deny.retain(|d| *d != agent);
+    }
+    rules
+}
+
+/// Whether `folder` is one of the agent's mirrors: a folder inside
+/// `<agent>/mirror/`, never that folder or the agent's itself.
+fn is_mirror(folder: &Path, agent_dir: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mirrors = real(agent_dir).join("mirror");
+    let folder = real(folder);
+    folder.starts_with(&mirrors) && folder != mirrors
 }
 
 #[cfg(test)]
@@ -163,5 +182,46 @@ mod tests {
         );
         // Another folder is not this location.
         assert!(r.resolve("/", "etc/passwd").is_err());
+    }
+
+    /// A mirror (`<agent>/mirror/<id>`) is a location in the agent's own
+    /// folder: its files are fetched, the rest of the agent's folder still
+    /// never is. Starcommand's mirrors were refused "not shown".
+    #[test]
+    fn a_mirror_s_files_are_shown_and_the_agent_s_folder_still_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let agent = t.path().join("drive");
+        let mirror = agent.join("mirror").join("d59e14b16ba0ceb3");
+        std::fs::create_dir_all(mirror.join("Setlists")).unwrap();
+        std::fs::write(mirror.join("Setlists/Crescendum.setlist"), b"s").unwrap();
+        std::fs::write(agent.join("config.json"), b"{}").unwrap();
+        std::fs::create_dir_all(agent.join("mirror/other")).unwrap();
+        std::fs::write(agent.join("mirror/other/x.wav"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(agent.join("config.json"), mirror.join("creds")).unwrap();
+        let folder = mirror.to_string_lossy().into_owned();
+        let r = location_rules(&folder, &agent);
+        assert!(r.resolve(&folder, "Setlists/Crescendum.setlist").is_ok());
+        assert!(r.resolve(&folder, "../../config.json").is_err());
+        assert!(r.resolve(&folder, "../other/x.wav").is_err());
+        #[cfg(unix)]
+        assert!(
+            r.resolve(&folder, "creds").is_err(),
+            "a link out of the mirror"
+        );
+
+        // Not mirrors: the agent's folder, its mirror folder, a folder elsewhere.
+        assert!(is_mirror(&mirror, &agent));
+        assert!(!is_mirror(&agent, &agent));
+        assert!(!is_mirror(&agent.join("mirror"), &agent));
+        assert!(!is_mirror(t.path(), &agent));
+        let whole = t.path().to_string_lossy().into_owned();
+        assert_eq!(
+            location_rules(&whole, &agent)
+                .resolve(&whole, "drive/config.json")
+                .unwrap_err(),
+            "not shown",
+            "a location holding the agent's folder still hides it"
+        );
     }
 }

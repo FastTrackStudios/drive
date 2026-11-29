@@ -496,7 +496,9 @@ pub async fn stats(
     ))
 }
 
-/// `?path=&name=`: one file from a location, brought from its device.
+/// `?path=&name=`: one file from a location, brought from its device. A
+/// mirror's file its device cannot give (offline, refused, no answer) is
+/// brought from the location it mirrors, where the same file lives.
 pub async fn fetch(
     UrlPath((space_id, location)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
@@ -508,60 +510,118 @@ pub async fn fetch(
         "" => path.rsplit('/').next().unwrap_or("file").to_string(),
         n => n.to_string(),
     };
-    // Over iroh when its device serves files that way (docs/transfer.md):
-    // the ranges asked for, streamed as they come.
-    if let Some(device) = crate::transfer::location_device(&c.rooms, &space_id, &location).await {
+    let inline = crate::wants_inline(&p);
+    let e = match fetch_one(&c, &space_id, &location, path, &name, inline, &headers).await {
+        Ok(r) => return r,
+        Err(e) => e,
+    };
+    let original = match &e {
+        FetchError::NoLocation => None,
+        _ => mirrored(&c.rooms, &space_id, &location).await,
+    };
+    let Some(original) = original else {
+        return fetch_failed(e, &location);
+    };
+    let why = fetch_why(&e);
+    match fetch_one(&c, &space_id, &original, path, &name, inline, &headers).await {
+        Ok(r) => {
+            tracing::info!(fetch.location = %location, fetch.from = %original, fetch.why = %why, "a mirror's file came from the location it mirrors");
+            r
+        }
+        // The mirror's own answer says what went wrong first.
+        Err(_) => fetch_failed(e, &location),
+    }
+}
+
+/// The location `location` mirrors, if it is a mirror.
+async fn mirrored(rooms: &Rooms, space: &str, location: &str) -> Option<String> {
+    rooms
+        .read(&drive_files::space_doc(space), |d| {
+            drive_files::space::locations(d)
+                .into_iter()
+                .find(|l| l.id == location)
+                .map(|l| l.mirror_of)
+        })
+        .await
+        .filter(|m| !m.is_empty() && m != location)
+}
+
+fn fetch_why(e: &FetchError) -> String {
+    match e {
+        FetchError::NoLocation => "no such location".into(),
+        FetchError::Offline(d) => format!("{d} is offline"),
+        FetchError::Timeout => "no answer".into(),
+        FetchError::Refused(why) => why.clone(),
+    }
+}
+
+/// One file of `location`, from its device: over iroh when it serves
+/// files that way (docs/transfer.md), the ranges asked for streamed as they
+/// come; else through the node's blobs.
+async fn fetch_one(
+    c: &Catalog,
+    space_id: &str,
+    location: &str,
+    path: &str,
+    name: &str,
+    inline: bool,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, FetchError> {
+    let query = || {
+        let mut query = HashMap::new();
+        query.insert("name".to_string(), name.to_string());
+        if inline {
+            query.insert("inline".to_string(), "1".to_string());
+        }
+        query
+    };
+    if let Some(device) = crate::transfer::location_device(&c.rooms, space_id, location).await {
         let ask = drive_proto::Browse::ProvideLocation {
-            location: location.clone(),
+            location: location.to_string(),
             path: path.to_string(),
         };
-        match crate::transfer::provide(&c.rooms, &space_id, &device, ask).await {
-            Ok(Some((got, src))) => {
-                if c.blobs.has(&got.hash).await.unwrap_or(false) {
-                    let mut query = HashMap::new();
-                    query.insert("name".to_string(), name);
-                    if crate::wants_inline(&p) {
-                        query.insert("inline".to_string(), "1".to_string());
-                    }
-                    return match crate::get_blob_ranged(
+        if let Some((got, src)) = crate::transfer::provide(&c.rooms, space_id, &device, ask).await?
+        {
+            if c.blobs.has(&got.hash).await.unwrap_or(false) {
+                return Ok(
+                    match crate::get_blob_ranged(
                         UrlPath(got.hash),
-                        Query(query),
-                        headers,
-                        State(c.blobs),
+                        Query(query()),
+                        headers.clone(),
+                        State(c.blobs.clone()),
                     )
                     .await
                     {
                         Ok(r) => r,
                         Err(s) => s.into_response(),
-                    };
-                }
-                let Some(t) = c.rooms.transfer.get() else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                let reply = crate::transfer::Reply {
-                    name,
-                    cache: Some(c.blobs.clone()),
-                    inline: crate::wants_inline(&p),
-                };
-                return crate::transfer::respond(t, &got, src, &headers, reply);
+                    },
+                );
             }
-            Ok(None) => {}
-            Err(e) => return fetch_failed(e, &location),
+            let Some(t) = c.rooms.transfer.get() else {
+                return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            };
+            let reply = crate::transfer::Reply {
+                name: name.to_string(),
+                cache: Some(c.blobs.clone()),
+                inline,
+            };
+            return Ok(crate::transfer::respond(t, &got, src, headers, reply));
         }
     }
-    let hash = match c.rooms.fetch(&space_id, &location, path).await {
-        Ok(h) => h,
-        Err(e) => return fetch_failed(e, &location),
-    };
-    let mut query = HashMap::new();
-    query.insert("name".to_string(), name);
-    if crate::wants_inline(&p) {
-        query.insert("inline".to_string(), "1".to_string());
-    }
-    match crate::get_blob_ranged(UrlPath(hash), Query(query), headers, State(c.blobs)).await {
-        Ok(r) => r,
-        Err(s) => s.into_response(),
-    }
+    let hash = c.rooms.fetch(space_id, location, path).await?;
+    Ok(
+        match crate::get_blob_ranged(
+            UrlPath(hash),
+            Query(query()),
+            headers.clone(),
+            State(c.blobs.clone()),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(s) => s.into_response(),
+        },
+    )
 }
 
 fn fetch_failed(e: FetchError, location: &str) -> Response {
