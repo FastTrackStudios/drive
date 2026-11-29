@@ -122,7 +122,6 @@ pub struct DocNames {
     pub(crate) locations: HashMap<String, space::Location>,
     pub(crate) devices: HashMap<String, String>,
     storages: HashMap<String, String>,
-    pub(crate) available: HashMap<String, HashMap<String, drive_files::projects::Available>>,
     /// The folders adopted into the Drive tree (docs/adopt.md).
     pub(crate) adoptions: Vec<drive_files::adopt::Adoption>,
 }
@@ -137,10 +136,6 @@ fn doc_names(d: &loro::LoroDoc) -> DocNames {
         .into_iter()
         .map(|l| (l.id.clone(), l))
         .collect();
-    let available = locations
-        .keys()
-        .map(|l| (l.clone(), drive_files::projects::available(d, l)))
-        .collect();
     DocNames {
         locations,
         devices: space::devices(d)
@@ -151,7 +146,6 @@ fn doc_names(d: &loro::LoroDoc) -> DocNames {
             .into_iter()
             .map(|x| (x.id, x.name))
             .collect(),
-        available,
         adoptions: drive_files::adopt::adoptions(d),
     }
 }
@@ -187,7 +181,6 @@ pub(crate) async fn names(c: &Catalog, space_id: &str) -> Names {
             locations: HashMap::new(),
             devices: HashMap::new(),
             storages: HashMap::new(),
-            available: HashMap::new(),
             adoptions: Vec::new(),
         }),
     };
@@ -195,6 +188,31 @@ pub(crate) async fn names(c: &Catalog, space_id: &str) -> Names {
         doc,
         online: c.rooms.agents_online(space_id).await,
     }
+}
+
+/// What of these `(location, path)` files is on the node, read in one
+/// short look at the space's document. The names keep no copy of every
+/// kept file: building that, under the rooms' lock every sync and fetch
+/// shares, took over a second each time the document changed.
+pub(crate) async fn kept(
+    c: &Catalog,
+    space_id: &str,
+    files: &[(String, String)],
+) -> HashMap<(String, String), drive_files::projects::Available> {
+    if files.is_empty() {
+        return HashMap::new();
+    }
+    c.rooms
+        .read(&drive_files::space_doc(space_id), |d| {
+            files
+                .iter()
+                .filter_map(|(l, p)| {
+                    drive_files::projects::available_one(d, l, p)
+                        .map(|a| ((l.clone(), p.clone()), a))
+                })
+                .collect()
+        })
+        .await
 }
 
 #[tracing::instrument(name = "drive.hits", skip_all, fields(hits.count = found.len()))]
@@ -211,6 +229,12 @@ pub(crate) async fn hits(c: &Catalog, space_id: &str, found: Vec<Found>) -> Vec<
         .copy_counts(space_id, &keys)
         .await
         .unwrap_or_default();
+    let wanted: Vec<(String, String)> = found
+        .iter()
+        .filter(|f| !f.dir)
+        .map(|f| (f.location.clone(), f.path.clone()))
+        .collect();
+    let on_node = kept(c, space_id, &wanted).await;
     let mut out = Vec::with_capacity(found.len());
     for f in found {
         let copies = if f.dir || f.sampled.is_empty() {
@@ -223,11 +247,8 @@ pub(crate) async fn hits(c: &Catalog, space_id: &str, found: Vec<Found>) -> Vec<
         };
         let loc = n.doc.locations.get(&f.location);
         let device = loc.map(|l| l.device.clone()).unwrap_or_default();
-        let available = n
-            .doc
-            .available
-            .get(&f.location)
-            .and_then(|m| m.get(&f.path))
+        let available = on_node
+            .get(&(f.location.clone(), f.path.clone()))
             .filter(|a| a.size == f.size && a.mtime == f.mtime)
             .map(|a| a.hash.clone());
         out.push(Hit {
@@ -736,6 +757,53 @@ mod tests {
             serde_json::to_value(&*cached).unwrap(),
             slow(c, space_id, 50).await
         );
+    }
+
+    /// A hit says which of its files are on the node, read for those files
+    /// alone (the names keep no table of every kept file).
+    #[tokio::test]
+    async fn kept_files_are_looked_up_for_the_files_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("drive.db"))
+            .await
+            .unwrap();
+        let rooms = Arc::new(Rooms::new(store, crate::auth::Auth::new(None)));
+        let c = Catalog {
+            rooms: rooms.clone(),
+            blobs: drive_files::storage::StorageConfig::Fs {
+                root: dir.path().join("blobs").to_string_lossy().into_owned(),
+            }
+            .blobs()
+            .unwrap(),
+            names: Default::default(),
+            reports: Default::default(),
+        };
+        let kept_one = drive_files::projects::Available {
+            hash: "H".into(),
+            size: 7,
+            mtime: 9,
+        };
+        rooms
+            .edit(&drive_files::space_doc("home"), "t", |d| {
+                drive_files::projects::set_available(d, "a", "Setlists/x.setlist", Some(&kept_one))
+                    .unwrap();
+            })
+            .await;
+        let key = |l: &str, p: &str| (l.to_string(), p.to_string());
+        let got = kept(
+            &c,
+            "home",
+            &[
+                key("a", "Setlists/x.setlist"),
+                key("a", "Setlists/y.setlist"),
+                key("b", "Setlists/x.setlist"),
+            ],
+        )
+        .await;
+        assert_eq!(got.len(), 1);
+        let a = &got[&key("a", "Setlists/x.setlist")];
+        assert_eq!((a.hash.as_str(), a.size, a.mtime), ("H", 7, 9));
+        assert!(kept(&c, "home", &[]).await.is_empty());
     }
 
     #[tokio::test]

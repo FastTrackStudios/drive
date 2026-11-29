@@ -249,13 +249,12 @@ pub async fn file(
             }
             Err(e) => return fail(e).into_response(),
         };
-        let kept = n
-            .doc
-            .available
-            .get(&adoption.location)
-            .and_then(|m| m.get(&loc_path))
+        let key = (adoption.location.clone(), loc_path.clone());
+        let kept = crate::catalog::kept(&c, &space_id, std::slice::from_ref(&key))
+            .await
+            .remove(&key)
             .filter(|a| a.size == found.size && a.mtime == found.mtime)
-            .map(|a| a.hash.clone());
+            .map(|a| a.hash);
         if let Some(hash) = kept {
             span.record("tree.outcome", "node_copy");
             return blob(&c, hash, query, headers).await;

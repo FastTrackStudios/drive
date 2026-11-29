@@ -284,6 +284,16 @@ pub fn set_available(
     Ok(())
 }
 
+/// One file of a location, if it is on the node: its record.
+pub fn available_one(doc: &LoroDoc, location: &str, path: &str) -> Option<Available> {
+    let loc = child(&doc.get_map("available"), location)?;
+    child(&loc, path).map(|m| Available {
+        hash: s(&m, "hash"),
+        size: n(&m, "size"),
+        mtime: n(&m, "mtime"),
+    })
+}
+
 /// What of a location is on the node: path → its record.
 pub fn available(doc: &LoroDoc, location: &str) -> std::collections::HashMap<String, Available> {
     child(&doc.get_map("available"), location)
