@@ -51,6 +51,30 @@ runs:
         fi
         echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
         echo "$KIND: $dir; wrapper ${RUSTC_WRAPPER:-none}"
+    # Several jobs start at once on this host, and devenv's eval cache can
+    # refuse a second opener ("pool timed out while waiting for an open
+    # connection", which failed v26.11.17's checks): open it once here, with
+    # retries, before any step runs in the shell.
+    - name: dev shell (warm)
+      shell: bash
+      run: |
+        set -uo pipefail
+        for i in 1 2 3 4 5; do
+          if out=$(devenv shell -- true 2>&1); then
+            echo "dev shell ready (try $i)"
+            exit 0
+          fi
+          echo "$out" | tail -3
+          if ! grep -qiE "pool timed out|database is locked|eval cache" <<<"$out"; then
+            echo "::error::devenv shell failed"
+            exit 1
+          fi
+          wait=$(( (RANDOM % 10) + i * 5 ))
+          echo "::warning::devenv's eval cache is busy (try $i); again in ${wait}s"
+          sleep "$wait"
+        done
+        echo "::error::devenv's eval cache stayed busy"
+        exit 1
     - name: dev shell
       shell: devenv shell -- bash -e {0}
       run: fleet-doctor
