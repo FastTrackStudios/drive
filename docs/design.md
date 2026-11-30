@@ -177,7 +177,9 @@ what a node keeps: "every document in org X", "all media of record Y",
   belongs to this account". Orgs sign memberships ("this account is an
   editor of this org"). Every node checks signatures itself, so
   permissions hold offline. Every update is signed by its device key and
-  rejected by peers when the key lacks the role.
+  rejected by peers when the key lacks the role. How a Drive checks a
+  sign-in today, offline, and what the issuer must change for each Drive
+  to check tokens itself: [auth.md](auth.md).
 - **People come from the issuer.** An org's members (account, email,
   name, picture, role) are the issuer's: the node lists them to that
   org's own signed-in members at `GET /orgs/{org}/members` (asked with
