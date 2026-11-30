@@ -90,6 +90,50 @@ type ListKey = (String, String, String);
 /// A piece of another device's file: (file key, start, bytes).
 type Piece = (String, u64, Arc<Vec<u8>>);
 
+/// The last pieces read of other devices' files. Its lock is held only to
+/// look a piece up or put one in, never while one is fetched: `read_disk`
+/// once matched on the guard (which a `match` keeps for the whole
+/// `match`), fetched on a miss and locked again to keep the piece. That
+/// hung the FUSE worker, then every read of another device's disk behind
+/// it, until the whole mount stopped answering.
+#[derive(Default)]
+struct Pieces(Mutex<Vec<Piece>>);
+
+impl Pieces {
+    /// Bytes `offset..end` of the file `key`: in a kept piece, or in the
+    /// one `fetch` brings (`None`: nothing there), which is then kept (the
+    /// oldest goes once [`CHUNKS_KEPT`] are).
+    fn get_or_fetch<E>(
+        &self,
+        key: &str,
+        offset: u64,
+        end: u64,
+        fetch: impl FnOnce() -> Result<Option<(u64, Vec<u8>)>, E>,
+    ) -> Result<Option<Piece>, E> {
+        let hit = |p: &Piece| p.0 == key && p.1 <= offset && p.1 + p.2.len() as u64 >= end;
+        let kept = self
+            .0
+            .lock()
+            .expect("pieces")
+            .iter()
+            .find(|p| hit(p))
+            .cloned();
+        if let Some(p) = kept {
+            return Ok(Some(p));
+        }
+        let Some((start, body)) = fetch()? else {
+            return Ok(None);
+        };
+        let p = (key.to_string(), start, Arc::new(body));
+        let mut pieces = self.0.lock().expect("pieces");
+        if pieces.len() >= CHUNKS_KEPT {
+            pieces.remove(0);
+        }
+        pieces.push(p.clone());
+        Ok(Some(p))
+    }
+}
+
 pub struct DevicesFs {
     agent: Arc<Agent>,
     view: Arc<RwLock<View>>,
@@ -102,7 +146,7 @@ pub struct DevicesFs {
     guard: Vec<PathBuf>,
     disks: Mutex<HashMap<String, (Instant, Disks)>>,
     lists: Mutex<HashMap<ListKey, (Instant, Listed)>>,
-    pieces: Mutex<Vec<Piece>>,
+    pieces: Pieces,
     /// Devices that last timed out, and when.
     slow: Mutex<HashMap<String, Instant>>,
     uid: u32,
@@ -132,7 +176,7 @@ impl DevicesFs {
             guard,
             disks: Mutex::new(HashMap::new()),
             lists: Mutex::new(HashMap::new()),
-            pieces: Mutex::new(Vec::new()),
+            pieces: Pieces::default(),
             slow: Mutex::new(HashMap::new()),
             uid,
             gid,
@@ -489,27 +533,19 @@ impl DevicesFs {
             root.mount, entry.size, entry.mtime
         );
         let end = (offset + u64::from(size)).min(entry.size);
-        let hit = |p: &Piece| p.0 == key && p.1 <= offset && p.1 + p.2.len() as u64 >= end;
-        let piece = match self.pieces.lock().expect("pieces").iter().find(|p| hit(p)) {
-            Some(p) => p.clone(),
-            None => {
-                let start = offset - offset % CHUNK;
-                let range = format!("bytes={start}-{}", start + CHUNK - 1);
-                let q = [("root", root.mount.as_str()), ("path", rel)];
-                let (start, body) = match self.ask(device, "file", &q, Some(range), CHUNK_WAIT)? {
-                    (206, b) => (start, b),
-                    (200, b) => (0, b),
-                    (416, _) => return Ok(Vec::new()),
-                    (code, _) => return Err(errno_of_status(code)),
-                };
-                let p = (key, start, Arc::new(body));
-                let mut pieces = self.pieces.lock().expect("pieces");
-                if pieces.len() >= CHUNKS_KEPT {
-                    pieces.remove(0);
-                }
-                pieces.push(p.clone());
-                p
+        let fetched = self.pieces.get_or_fetch(&key, offset, end, || {
+            let start = offset - offset % CHUNK;
+            let range = format!("bytes={start}-{}", start + CHUNK - 1);
+            let q = [("root", root.mount.as_str()), ("path", rel)];
+            match self.ask(device, "file", &q, Some(range), CHUNK_WAIT)? {
+                (206, b) => Ok(Some((start, b))),
+                (200, b) => Ok(Some((0, b))),
+                (416, _) => Ok(None),
+                (code, _) => Err(errno_of_status(code)),
             }
+        })?;
+        let Some(piece) = fetched else {
+            return Ok(Vec::new());
         };
         let from = (offset - piece.1) as usize;
         let to = ((end - piece.1) as usize).min(piece.2.len());
@@ -945,6 +981,96 @@ mod tests {
         assert!(guarded(&guard, Path::new("/"), "home/x/Drive"));
         assert!(!guarded(&guard, Path::new("/home/x"), "Drives"));
         assert!(!guarded(&guard, Path::new("/home/x"), "Music"));
+    }
+
+    /// `f` on its own thread, finished within a few seconds (a deadlock
+    /// fails the test instead of hanging it).
+    fn finishes<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("still waiting after 5 s: the piece cache deadlocked")
+    }
+
+    #[test]
+    fn a_piece_fetched_on_a_miss_is_kept_without_deadlocking() {
+        let pieces = Arc::new(Pieces::default());
+        let p = pieces.clone();
+        let got =
+            finishes(move || p.get_or_fetch::<()>("f", 10, 20, || Ok(Some((0, vec![7; 100])))));
+        let piece = got.unwrap().expect("fetched");
+        assert_eq!((piece.1, piece.2.len()), (0, 100));
+        let p = pieces.clone();
+        let again = finishes(move || {
+            p.get_or_fetch::<()>("f", 50, 60, || panic!("kept: not fetched again"))
+        });
+        assert!(again.unwrap().is_some());
+    }
+
+    #[test]
+    fn a_slow_fetch_does_not_hold_up_another_read() {
+        let pieces = Arc::new(Pieces::default());
+        pieces
+            .get_or_fetch::<()>("kept", 0, 1, || Ok(Some((0, vec![1; 8]))))
+            .unwrap();
+        let (started, wait) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let p = pieces.clone();
+        let slow = std::thread::spawn(move || {
+            p.get_or_fetch::<()>("slow", 0, 1, || {
+                started.send(()).unwrap();
+                held.recv().unwrap();
+                Ok(Some((0, vec![2; 8])))
+            })
+        });
+        wait.recv().unwrap();
+        // While the other device is still answering, a kept piece reads,
+        // and so does a miss that is fetched meanwhile.
+        let p = pieces.clone();
+        let (kept, other) = finishes(move || {
+            (
+                p.get_or_fetch::<()>("kept", 0, 4, || panic!("kept"))
+                    .unwrap(),
+                p.get_or_fetch::<()>("other", 0, 4, || Ok(Some((0, vec![3; 8]))))
+                    .unwrap(),
+            )
+        });
+        assert!(kept.is_some() && other.is_some());
+        release.send(()).unwrap();
+        assert!(slow.join().unwrap().unwrap().is_some());
+    }
+
+    #[test]
+    fn nothing_there_and_a_refusal_keep_nothing() {
+        let pieces = Pieces::default();
+        assert_eq!(pieces.get_or_fetch::<()>("f", 0, 1, || Ok(None)), Ok(None));
+        assert_eq!(
+            pieces.get_or_fetch("f", 0, 1, || Err(Errno::ENOENT)),
+            Err(Errno::ENOENT)
+        );
+        assert!(pieces.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_last_pieces_are_kept() {
+        let pieces = Pieces::default();
+        for i in 0..CHUNKS_KEPT + 2 {
+            let key = format!("f{i}");
+            pieces
+                .get_or_fetch::<()>(&key, 0, 1, || Ok(Some((0, vec![0; 4]))))
+                .unwrap();
+        }
+        let kept: Vec<String> = pieces
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.0.clone())
+            .collect();
+        assert_eq!(kept.len(), CHUNKS_KEPT);
+        assert_eq!(kept[0], "f2", "the oldest went first");
     }
 
     #[test]

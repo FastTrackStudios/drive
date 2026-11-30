@@ -716,6 +716,9 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 fuse_watch::watch(m.clone());
             }
             run_until_stopped(daemon::serve(a.clone(), view)).await?;
+            // Unmounting joins the FUSE workers: one stuck in a handler
+            // would keep the agent from stopping until systemd kills it.
+            stop_within(UNMOUNT_WAIT);
             drop(others);
             drop(main);
             tracing::info!(mount.at = %at.display(), "unmounted");
@@ -1730,6 +1733,28 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 /// Run until Ctrl-C or SIGTERM (systemd's stop).
+/// How long a stopping agent waits for its mount to come down.
+#[cfg(feature = "mount")]
+const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// End the process if it has not ended by itself within `wait`, saying why.
+#[cfg(feature = "mount")]
+fn stop_within(wait: std::time::Duration) {
+    let spawned = std::thread::Builder::new()
+        .name("stop-within".into())
+        .spawn(move || {
+            std::thread::sleep(wait);
+            tracing::error!(
+                stop.wait_s = wait.as_secs(),
+                "the mount did not come down in time (a FUSE worker is stuck); the agent exits anyway"
+            );
+            std::process::exit(1);
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the stop deadline could not start");
+    }
+}
+
 async fn run_until_stopped(work: impl std::future::Future<Output = ()>) -> Result<(), String> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
