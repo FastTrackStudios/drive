@@ -266,7 +266,14 @@ fn failed(e: FetchError, name: &str, space: &str, device: &str) -> Response {
         FetchError::Timeout => answer(
             StatusCode::GATEWAY_TIMEOUT,
             "timeout",
-            &format!("{name} did not answer (its agent may be older than browsing)"),
+            &format!(
+                "{name} did not answer (its Drive may be older than browsing: update Drive on {name})"
+            ),
+        ),
+        FetchError::Outdated(why) => answer(
+            StatusCode::NOT_IMPLEMENTED,
+            "outdated",
+            &format!("{name}: {why}"),
         ),
         FetchError::Refused(why) => {
             let outside =

@@ -764,7 +764,7 @@ impl Drive {
         let name = lock(&self.0.me).name.clone();
         let token = lock(&self.0.token).clone();
         self.send(&ToNode::Hello {
-            version: drive_proto::VERSION,
+            version: drive_proto::HELLO,
             name,
             token,
         });

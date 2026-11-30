@@ -695,6 +695,7 @@ pub async fn get(
                         Err(("no-generator", w))
                     }
                     Err(FetchError::Refused(w)) => Err(("failed", w)),
+                    Err(FetchError::Outdated(w)) => Err(("outdated", w)),
                     Err(FetchError::Offline(_)) => {
                         Err(("offline", "the device that has this file is offline".into()))
                     }

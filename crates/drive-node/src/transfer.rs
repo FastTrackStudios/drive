@@ -39,6 +39,45 @@ pub struct Transfer {
     pub fetcher: Arc<Fetcher>,
     /// Blobs being written to the store now.
     filling: Mutex<HashSet<String>>,
+    /// Hashes whose fetch failed verification (the device's file changed
+    /// in place since it hashed it), and those a device was already asked
+    /// to hash again: each hash is re-hashed once, never in a loop.
+    mismatched: std::sync::Mutex<Mismatched>,
+}
+
+/// See [`Transfer::mismatched`].
+#[derive(Default)]
+struct Mismatched {
+    failed: HashSet<String>,
+    rehashed: HashSet<String>,
+}
+
+/// The most hashes remembered as failed (then they are forgotten).
+const MISMATCHED_MAX: usize = 10_000;
+
+impl Transfer {
+    /// A fetch of `hash` failed verification.
+    pub fn mismatch(&self, hash: &str) {
+        let mut m = self.mismatched.lock().expect("mismatched");
+        if m.failed.len() >= MISMATCHED_MAX {
+            *m = Mismatched::default();
+        }
+        m.failed.insert(hash.to_string());
+    }
+
+    /// Whether a device that answered `hash` should be asked to hash its
+    /// file again: it failed verification and was not re-hashed yet. Says
+    /// yes once per hash.
+    pub fn rehash(&self, hash: &str) -> bool {
+        let mut m = self.mismatched.lock().expect("mismatched");
+        m.failed.contains(hash) && m.rehashed.insert(hash.to_string())
+    }
+
+    fn note(&self, src: &Source, e: &std::io::Error) {
+        if drive_transfer::is_mismatch(e) {
+            self.mismatch(&src.hash.to_hex());
+        }
+    }
 }
 
 impl Transfer {
@@ -48,6 +87,7 @@ impl Transfer {
         Ok(Transfer {
             fetcher: Arc::new(fetcher),
             filling: Mutex::new(HashSet::new()),
+            mismatched: Default::default(),
         })
     }
 
@@ -110,7 +150,23 @@ pub async fn provide(
     if !known {
         return Ok(None);
     }
-    match rooms.browse(space, device, ask, PROVIDE).await {
+    let answer = match rooms.browse(space, device, ask.clone(), PROVIDE).await {
+        // Its last fetch failed verification: once, ask it to hash the file
+        // again, if it can (protocol 4's `rehash`; never sent otherwise).
+        Ok(Browsed::Provided(p))
+            if rooms
+                .agent_speaks(space, device)
+                .await
+                .is_some_and(|s| s.can(drive_proto::cap::REHASH))
+                && rooms.transfer.get().is_some_and(|t| t.rehash(&p.hash)) =>
+        {
+            let fresh = ask.fresh().expect("a provide");
+            tracing::info!(transfer.device = %device, transfer.hash = %p.hash, "a device asked to hash a file again (its fetch failed verification)");
+            rooms.browse(space, device, fresh, PROVIDE).await
+        }
+        other => other,
+    };
+    match answer {
         Ok(Browsed::Provided(p)) => {
             let addr = drive_transfer::addr_from_str(&p.endpoint).map_err(FetchError::Refused)?;
             let hash = p
@@ -221,6 +277,7 @@ fn measured(
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
     struct Done {
         t: Arc<Transfer>,
+        src: Source,
         peer: drive_transfer::EndpointId,
         began: Instant,
         first: Option<Duration>,
@@ -246,6 +303,7 @@ fn measured(
     }
     let mut done = Done {
         t: t.clone(),
+        src: src.clone(),
         peer: src.addr.id,
         began: Instant::now(),
         first: None,
@@ -256,11 +314,14 @@ fn measured(
     s.map(move |item| {
         // The whole of `done` lives in the closure (its drop is the event).
         let d = &mut done;
-        if let Ok(b) = &item {
-            if d.first.is_none() {
-                d.first = Some(d.began.elapsed());
+        match &item {
+            Ok(b) => {
+                if d.first.is_none() {
+                    d.first = Some(d.began.elapsed());
+                }
+                d.got += b.len() as u64;
             }
-            d.got += b.len() as u64;
+            Err(e) => d.t.note(&d.src, e),
         }
         item
     })
@@ -344,6 +405,7 @@ pub fn fill(t: Arc<Transfer>, src: Source, blobs: BlobStore) {
                             }
                         }
                         Err(e) => {
+                            t.note(&src, &e);
                             w.abandon().await;
                             return Err(e.to_string());
                         }

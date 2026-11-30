@@ -403,11 +403,19 @@ impl Agent {
                 self.browse_sidecars(file, &kinds).await.map(Browsed::Key)
             }
             Browse::Provide { root, path } => self
-                .provide_browsed(&rules, &root, &path)
+                .provide_browsed(&rules, &root, &path, false)
                 .await
                 .map(Browsed::Provided),
             Browse::ProvideLocation { location, path } => self
-                .provide_location(&location, &path)
+                .provide_location(&location, &path, false)
+                .await
+                .map(Browsed::Provided),
+            Browse::ProvideFresh { root, path } => self
+                .provide_browsed(&rules, &root, &path, true)
+                .await
+                .map(Browsed::Provided),
+            Browse::ProvideLocationFresh { location, path } => self
+                .provide_location(&location, &path, true)
                 .await
                 .map(Browsed::Provided),
             Browse::Index { root, path, name } => {

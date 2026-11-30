@@ -21,6 +21,44 @@ use crate::{EndpointAddr, EndpointId, Hash, Settings};
 
 /// Tries per range after a failure that delivered nothing new.
 const TRIES: u32 = 5;
+
+/// Why one request for a range failed.
+enum Failed {
+    /// Dropped, refused, short: worth trying again.
+    Again(String),
+    /// What the device sent did not hash to the blob: the file changed in
+    /// place since it was hashed there. Never tried again (it would only
+    /// fail the same way); the stream ends with an
+    /// [`io::ErrorKind::InvalidData`] error, so the caller can ask the
+    /// device to hash it again.
+    Mismatch(String),
+}
+
+impl From<String> for Failed {
+    fn from(s: String) -> Failed {
+        Failed::Again(s)
+    }
+}
+
+/// Whether the device reset the stream with iroh-blobs' internal error:
+/// what its store does when the file it references no longer matches the
+/// outboard it keeps for that hash (it validates what it reads). Then it
+/// cannot serve this hash at all, however often it is asked.
+fn unservable(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<iroh::endpoint::ReadError>())
+        .is_some_and(|r| {
+            matches!(r, iroh::endpoint::ReadError::Reset(code)
+                if *code == iroh_blobs::protocol::ERR_INTERNAL)
+        })
+}
+
+/// Whether an error from [`Fetcher::stream`] means the device's file no
+/// longer matches the hash it served it under.
+#[must_use]
+pub fn is_mismatch(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidData
+}
 /// Verified chunks buffered between the connection and the reader.
 const BUFFER: usize = 16;
 
@@ -141,7 +179,21 @@ impl Fetcher {
             let why = match res {
                 Ok(()) if pos > end => return,
                 Ok(()) => "the device sent less than asked".to_string(),
-                Err(e) => e,
+                Err(Failed::Again(e)) => e,
+                Err(Failed::Mismatch(e)) => {
+                    tracing::warn!(
+                        transfer.outcome = "mismatch",
+                        transfer.peer = %src.addr.id.fmt_short(),
+                        transfer.hash = %src.hash.to_hex(),
+                        transfer.at = pos,
+                        transfer.why = %e,
+                        "what a device sent did not match its hash (the file changed in place)"
+                    );
+                    let _ = tx
+                        .send(Err(io::Error::new(io::ErrorKind::InvalidData, e)))
+                        .await;
+                    return;
+                }
             };
             if pos > before {
                 tries = 0;
@@ -171,7 +223,7 @@ impl Fetcher {
         pos: &mut u64,
         end: u64,
         tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failed> {
         let conn = self.conn(&src.addr).await?;
         let request = GetRequest::blob_ranges(src.hash, ChunkRanges::bytes(*pos..end + 1));
         let connected = fsm::start(conn, request, Default::default())
@@ -181,16 +233,33 @@ impl Fetcher {
         let fsm::ConnectedNext::StartRoot(root) =
             connected.next().await.map_err(|e| e.to_string())?
         else {
-            return Err("an answer of the wrong kind".into());
+            return Err(Failed::Again("an answer of the wrong kind".into()));
         };
-        let (mut content, size) = root.next().next().await.map_err(|e| e.to_string())?;
+        let (mut content, size) = root.next().next().await.map_err(|e| match e {
+            fsm::AtBlobHeaderNextError::Read { ref source, .. } if unservable(source) => {
+                Failed::Mismatch(format!("the device cannot serve this hash: {e}"))
+            }
+            other => Failed::Again(other.to_string()),
+        })?;
         if size != src.size {
-            return Err("the file changed on its device".into());
+            return Err(Failed::Again("the file changed on its device".into()));
         }
         loop {
             match content.next().await {
                 fsm::BlobContentNext::More((next, item)) => {
-                    match item.map_err(|e| e.to_string())? {
+                    let item = item.map_err(|e| {
+                        use iroh_blobs::get::fsm::DecodeError as D;
+                        match e {
+                            D::ParentHashMismatch { .. } | D::LeafHashMismatch { .. } => {
+                                Failed::Mismatch(e.to_string())
+                            }
+                            D::Read { ref source, .. } if unservable(source) => {
+                                Failed::Mismatch(format!("the device cannot serve this hash: {e}"))
+                            }
+                            other => Failed::Again(other.to_string()),
+                        }
+                    })?;
+                    match item {
                         BaoContentItem::Leaf(leaf) => {
                             let (a, b) = (leaf.offset, leaf.offset + leaf.data.len() as u64);
                             let from = (*pos).max(a);

@@ -274,8 +274,12 @@ impl Agent {
         let cfg = self.cfg.lock().expect("cfg").clone();
         self.drive.set_presence(
             &self.space_id,
-            serde_json::json!({ "hue": 175, "data": { "device": cfg.device_id, "agent": true } })
-                .to_string(),
+            serde_json::json!({ "hue": 175, "data": {
+                "device": cfg.device_id, "agent": true,
+                // Protocol 4: what this agent speaks (MCP `devices`, the app).
+                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES
+            } })
+            .to_string(),
         );
     }
 

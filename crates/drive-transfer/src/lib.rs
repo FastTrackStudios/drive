@@ -20,7 +20,7 @@ mod fetch;
 mod provide;
 mod served;
 
-pub use fetch::{Fetcher, Source};
+pub use fetch::{Fetcher, Source, is_mismatch};
 pub use iroh::{EndpointAddr, EndpointId};
 pub use iroh_blobs::Hash;
 pub use provide::{Allow, Extra, Provided, Provider, Pruned};

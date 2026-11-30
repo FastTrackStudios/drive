@@ -327,6 +327,7 @@ impl Drive {
             space: space.to_string(),
             device: device.to_string(),
         });
+        self.send(speaks());
     }
 
     /// Answer a [`Event::Fetch`]: the blob's hash on the node, or why not.
@@ -495,7 +496,7 @@ impl Drive {
         // This computer's own agent needs no token; an agent elsewhere
         // signs in (`drive sign-in`) and sends its token.
         let hello = ToNode::Hello {
-            version: drive_proto::VERSION,
+            version: drive_proto::HELLO,
             name: self.0.name.clone(),
             token: self.0.token.clone(),
         };
@@ -569,6 +570,7 @@ impl Drive {
                 let agent = self.0.agent.lock().expect("agent").clone();
                 if let Some((space, device)) = agent {
                     self.send(ToNode::Agent { space, device });
+                    self.send(speaks());
                 }
             }
             ToClient::Synced {
@@ -681,6 +683,18 @@ impl Drive {
             // Only for live listings, which this client does not ask for.
             ToClient::Listed { .. } => {}
         }
+    }
+}
+
+/// What an agent says after [`ToNode::Agent`] (protocol 4): its version
+/// and capabilities. A node of version 3 skips it.
+fn speaks() -> ToNode {
+    ToNode::Speaks {
+        version: drive_proto::VERSION,
+        capabilities: drive_proto::CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
     }
 }
 

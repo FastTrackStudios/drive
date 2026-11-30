@@ -16,6 +16,7 @@ use super::tools::opt_str;
 
 pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
     let on = ctx.online();
+    let speaking = ctx.speaking();
     let me = ctx.a.device_id();
     let vols = space::volumes(&ctx.a.space);
     let locs = space::locations(&ctx.a.space);
@@ -34,15 +35,23 @@ pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
                     })
                 })
                 .collect();
+            // Only an agent that is here says what it speaks.
+            let sp = on.contains(&d.id).then(|| speaking.get(&d.id).cloned().unwrap_or_default());
             json!({
                 "id": d.id, "name": d.name, "kind": d.kind, "os": d.os, "roles": d.roles,
                 "online": on.contains(&d.id), "this_device": d.id == me,
+                "protocol": sp.as_ref().map(|s| s.version),
+                "capabilities": sp.as_ref().and_then(|s| s.capabilities.clone()),
+                "update": sp.as_ref().filter(|s| s.outdated()).map(|_| format!("update Drive on {}", d.name)),
                 "locations": locs.iter().filter(|l| l.device == d.id).count(),
                 "volumes": volumes
             })
         })
         .collect();
-    Ok(json!({ "devices": out, "online_means": "its Drive agent is connected now" }))
+    Ok(
+        json!({ "devices": out, "online_means": "its Drive agent is connected now",
+        "protocol_means": "the sync protocol its agent speaks (3: an agent from before it said; `update` then suggests updating it)" }),
+    )
 }
 
 pub async fn locations(ctx: &Ctx, args: &Value) -> Result<Value, String> {
