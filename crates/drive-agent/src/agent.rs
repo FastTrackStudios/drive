@@ -410,6 +410,36 @@ impl Agent {
         let _ = self.peers.set(std::sync::Arc::downgrade(apps));
     }
 
+    /// What device `device`'s agent says it speaks (its presence, protocol
+    /// 4); `None` while it is not connected.
+    pub(crate) fn speaking(&self, device: &str) -> Option<drive_proto::Speaking> {
+        self.drive
+            .others(&self.space_id)
+            .into_iter()
+            .find_map(|(_, _, json)| {
+                let v = serde_json::from_str::<serde_json::Value>(&json).ok()?;
+                (v["data"]["device"].as_str()? == device).then(|| speaking_of(&v["data"]))
+            })
+    }
+
+    /// The peer protocol, when this device may read `device`'s files
+    /// straight from it over iroh (drive#37): this device serves over
+    /// iroh, `device` has an endpoint in the registry, and its agent is
+    /// connected and says it speaks protocol 4 with [`drive_proto::cap::PROVIDE`].
+    /// Otherwise (`None`: an agent of version 3, an older one, one that is
+    /// off) its files come through the node as before.
+    pub(crate) fn direct_to(&self, device: &str) -> Option<std::sync::Arc<crate::apps::Apps>> {
+        if device == self.device_id() || self.provider.get().is_none() {
+            return None;
+        }
+        let apps = self.peers.get().and_then(std::sync::Weak::upgrade)?;
+        if !space::endpoints(&self.space).contains_key(device) {
+            return None;
+        }
+        let sp = self.speaking(device)?;
+        (sp.version >= 4 && sp.can(drive_proto::cap::PROVIDE)).then_some(apps)
+    }
+
     /// A blob's bytes on this device's disk, fetching them if needed (see
     /// [`Agent::fetch_into`] for from where). Checked against the hash
     /// either way, and written as they come (drive#218: never the whole
@@ -863,6 +893,26 @@ pub(crate) fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// This device's description, for the registry.
+/// What an agent's presence data says it speaks.
+pub fn speaking_of(data: &serde_json::Value) -> drive_proto::Speaking {
+    match data["protocol"].as_u64() {
+        Some(v) => drive_proto::Speaking {
+            version: v as u32,
+            capabilities: Some(
+                data["capabilities"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+        },
+        None => drive_proto::Speaking::default(),
+    }
+}
+
 pub fn this_device(id: &str, name: &str) -> Device {
     Device {
         id: id.to_string(),

@@ -142,6 +142,39 @@ mount's deadlines are unchanged: a read past its deadline gives up, the
 download goes on, and the next read picks it up. An app's fetch of the same
 blob waits on a download already under way rather than starting its own.
 
+## Another device's files, straight from it (part of #37)
+
+A file of another computer in the mount (`Devices/<device>/Disks/...` and
+`Devices/<device>/Locations/...`) is read a 4 MiB piece at a time straight
+from that computer over iroh-blobs, verified, when:
+
+- this device serves over iroh, the other has an endpoint in the registry,
+- and its agent is connected and its presence says protocol 4 with
+  `provide` ([protocol.md](protocol.md)).
+
+It is asked once per file version with the apps' peer protocol
+(`provide_path` for a disk's file, `provide_location` for a location's,
+confined there as the node's asks are); then each piece is a ranged
+`GetRequest` from the same connection. Nothing is brought here whole
+first: a location file is opened at once and only the pieces read are
+fetched (the mount's last pieces are kept, as before).
+
+Otherwise (an agent of version 3, one without `provide`, no endpoint) and
+whenever a direct piece fails or takes longer than 10 s, the node's path is
+taken: `/browse/.../file` by 4 MiB range for a disk's file, the whole file
+through `/fetch` into the Devices folder's copy for a location's. A device
+whose direct path failed is read through the node for a minute before it
+is tried directly again.
+
+**Mirrors.** A storage server mirrors other computers' locations a file at
+a time by range into a partial outside the mirror
+(`<agent>/mirror-part/<location>/<path>.<size>-<mtime>.part`, one per
+version of the file): over iroh straight from that computer (checked
+against the file's full BLAKE3) when it speaks protocol 4 with `provide`,
+else from the node's `/fetch` with `Range` from where the partial stops.
+A pass that stops resumes the file on the next one; the finished partial
+is renamed into the mirror.
+
 ## Settings
 
 | Where | Setting | What |
@@ -195,6 +228,10 @@ tailnet when possible, through the relay otherwise.
 | `drive-agent` `transfer::tests::location_files_stay_inside_their_folder` | `..`, absolute paths, symlinks out, another root and the agent's folder refused |
 | `drive-files` `endpoints_beside_devices_and_nodes`, `blobs_written_as_they_arrive`, `ranges_and_sizes` | the registry keys; a blob kept only whole and matching; ranged reads |
 | `drive-proto` `provide_leaves_browsing_alone` | the old `Browse` decoder reads every old request and fails only on the new ones |
+| `drive-agent` `apps::tests::a_device_s_file_is_read_by_range_straight_from_it` | two agents: ranges of a disk's file and of a location's file straight from the other over iroh, the node out of reach; nothing brought whole |
+| `apps::tests::a_device_that_cannot_be_reached_directly_is_read_through_the_node` | its endpoint gone: the read falls back to the node in time |
+| `apps::tests::a_version_3_device_is_read_through_the_node` | a device that never said what it speaks is never asked over iroh |
+| `apps::tests::a_mirror_resumes_a_partial_file_*` | a part-copied file resumed where it stopped: over iroh, and from the node for a version-3 device |
 | `drive-native` `tests/transfer.rs` | a node and a device in one process: browsed ranges (and 416), a location's range streamed, the whole file kept on the node and then served from there; a root outside refused |
 
 ## Next
@@ -203,10 +240,9 @@ tailnet when possible, through the relay otherwise.
   the node's flags (#35).
 - Smaller binaries: iroh without metrics and portmapper, if iroh-blobs
   lets its iroh features be trimmed (#36).
-- Devices fetching from each other directly (a laptop opening a file on
-  the NAS), storage servers' mirrors by range, and the tree's own blobs
-  from storages over iroh-blobs too (#37; the tree's blobs from devices
-  are done, above).
+- The tree's own blobs from storages over iroh-blobs too (#37; devices
+  reading each other's files, mirrors by range and the tree's blobs from
+  devices are done, above).
 - Compacting the list of hashed files, hashing media ahead of the first
   ask, streaming whole kept blobs (#38). (Re-hashing a file served under
   a stale hash is done: [protocol.md](protocol.md).)

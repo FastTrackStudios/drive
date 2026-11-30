@@ -488,22 +488,4 @@ fn seed(from: &Path, to: &Path) {
     }
 }
 
-/// What an agent's presence data says it speaks.
-pub fn speaking_of(data: &Value) -> drive_proto::Speaking {
-    match data["protocol"].as_u64() {
-        Some(v) => drive_proto::Speaking {
-            version: v as u32,
-            capabilities: Some(
-                data["capabilities"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            ),
-        },
-        None => drive_proto::Speaking::default(),
-    }
-}
+pub use crate::agent::speaking_of;
