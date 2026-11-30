@@ -64,7 +64,8 @@ pub async fn locations(ctx: &Ctx, args: &Value) -> Result<Value, String> {
                 "storage": storages.iter().find(|s| s.id == l.storage).map(|s| s.name.clone()),
                 "mirror_of": (!l.mirror_of.is_empty()).then_some(l.mirror_of.clone()),
                 "files": l.files, "bytes": l.bytes, "size": human(l.bytes.max(0) as u64),
-                "indexed_at": l.built
+                "indexed_at": l.built,
+                "ignores": space::ignores(&ctx.a.space, &l.id)
             })
         })
         .collect();
@@ -499,7 +500,10 @@ pub async fn folder_summary(ctx: &Ctx, args: &Value) -> Result<Value, String> {
             page.into_iter().for_each(|e| sum.add(&Row::from(e)));
         }
         let dups = location_dups(ctx, &loc.id, &path, top).await?;
-        Ok(sum.into_json(&format!("{}:{path}", loc.name), dups))
+        let mut v = sum.into_json(&format!("{}:{path}", loc.name), dups);
+        // What its index leaves out (`ignore_folder` adds to it).
+        v["ignores"] = json!(space::ignores(&ctx.a.space, &loc.id));
+        Ok(v)
     } else if let Some(dp) = args.get("drive_path").and_then(Value::as_str) {
         let dp = dp.trim_matches('/');
         let rows = drive_rows(ctx, dp);

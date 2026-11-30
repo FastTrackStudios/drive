@@ -5,7 +5,8 @@
 //! and the node can search and browse it, even while its device is off.
 //!
 //! Walking respects ignore rules: `.gitignore`, `.ignore` and
-//! `.driveignore` files, hidden files, and [`DEFAULT_IGNORES`].
+//! `.driveignore` files, hidden files, [`DEFAULT_IGNORES`], and the
+//! location's own ignore list in the registry ([`Ignores`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -30,6 +31,65 @@ pub const DEFAULT_IGNORES: &[&str] = &[
     ".direnv",
     "result",
 ];
+
+/// A location's ignore list from the registry
+/// ([`crate::space::ignores`]): gitignore lines, relative to its root.
+/// Cheap to clone (the matcher is shared).
+#[derive(Clone)]
+pub struct Ignores(std::sync::Arc<ignore::gitignore::Gitignore>);
+
+impl Default for Ignores {
+    fn default() -> Ignores {
+        Ignores(std::sync::Arc::new(ignore::gitignore::Gitignore::empty()))
+    }
+}
+
+impl Ignores {
+    /// A matcher for `patterns`; a line that is no glob is left out.
+    pub fn new(patterns: &[String]) -> Ignores {
+        let mut b = ignore::gitignore::GitignoreBuilder::new("");
+        for p in patterns {
+            let _ = b.add_line(None, p);
+        }
+        Ignores(std::sync::Arc::new(
+            b.build()
+                .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty()),
+        ))
+    }
+
+    /// `patterns` and [`DEFAULT_IGNORES`]: what a live watch drops events
+    /// under (a build in `target/` changes nothing the index keeps).
+    pub fn with_defaults(patterns: &[String]) -> Ignores {
+        let all: Vec<String> = DEFAULT_IGNORES
+            .iter()
+            .map(|p| p.to_string())
+            .chain(patterns.iter().cloned())
+            .collect();
+        Ignores::new(&all)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `rel` (relative to the location's root, `/`-separated)
+    /// is left out, itself or by a folder it is in.
+    pub fn ignored(&self, rel: &str, dir: bool) -> bool {
+        let rel = rel.trim_matches('/');
+        !rel.is_empty()
+            && !self.is_empty()
+            && self
+                .0
+                .matched_path_or_any_parents(Path::new(rel), dir)
+                .is_ignore()
+    }
+
+    /// Whether `rel` itself is left out (its folders were asked first,
+    /// as a walk does).
+    fn ignored_here(&self, rel: &str, dir: bool) -> bool {
+        !self.is_empty() && self.0.matched(Path::new(rel), dir).is_ignore()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IndexEntry {
@@ -83,6 +143,7 @@ pub fn walk(
         location,
         root,
         tree.as_ref().map(|t| t as &dyn Previous),
+        &Ignores::default(),
         walk_threads(),
     )
 }
@@ -136,16 +197,17 @@ struct Seen {
 /// Entries a walking thread hands over at once.
 pub const EMIT: usize = 1024;
 
-/// [`walk`] on `threads` threads, with the last walk as `previous`: the
-/// whole index, in path order.
+/// [`walk`] on `threads` threads, with the last walk as `previous` and
+/// the location's `ignores`: the whole index, in path order.
 pub fn walk_with(
     location: &str,
     root: &Path,
     previous: Option<&dyn Previous>,
+    ignores: &Ignores,
     threads: usize,
 ) -> (LocationIndex, WalkStats) {
     let found = std::sync::Mutex::new(Vec::new());
-    let stats = walk_into(root, previous, threads, &|mut batch| {
+    let stats = walk_into(root, previous, ignores, threads, &|mut batch| {
         found.lock().expect("walk").append(&mut batch);
     });
     let mut entries = found.into_inner().expect("walk");
@@ -167,20 +229,22 @@ pub fn walk_with(
 pub fn walk_streamed(
     root: &Path,
     previous: Option<&dyn Previous>,
+    ignores: &Ignores,
     emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
 ) -> WalkStats {
-    walk_into(root, previous, walk_threads(), emit)
+    walk_into(root, previous, ignores, walk_threads(), emit)
 }
 
 /// [`walk_streamed`] on `threads` threads.
 pub fn walk_into(
     root: &Path,
     previous: Option<&dyn Previous>,
+    ignores: &Ignores,
     threads: usize,
     emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
 ) -> WalkStats {
     let total = std::sync::Mutex::new(WalkStats::default());
-    walker(root, threads).run(|| {
+    walker(root, ignores, threads).run(|| {
         let mut out = Emitter {
             batch: Vec::with_capacity(EMIT),
             stats: WalkStats::default(),
@@ -202,14 +266,31 @@ pub fn walk_into(
     total.into_inner().expect("walk")
 }
 
-/// The parallel walker over `root`, with Drive's ignore rules.
-fn walker(root: &Path, threads: usize) -> ignore::WalkParallel {
+/// The parallel walker over `root`, with Drive's ignore rules and the
+/// location's own: an ignored folder is not gone into at all.
+fn walker(root: &Path, ignores: &Ignores, threads: usize) -> ignore::WalkParallel {
     let mut overrides = ignore::overrides::OverrideBuilder::new(root);
     for pat in DEFAULT_IGNORES {
         let _ = overrides.add(&format!("!{pat}"));
     }
-    ignore::WalkBuilder::new(root)
-        .hidden(true)
+    let mut b = ignore::WalkBuilder::new(root);
+    if !ignores.is_empty() {
+        let (ignores, base) = (ignores.clone(), root.to_path_buf());
+        b.filter_entry(move |d| {
+            let Some(rel) = d
+                .path()
+                .strip_prefix(&base)
+                .ok()
+                .and_then(|r| r.to_str())
+                .filter(|r| !r.is_empty())
+            else {
+                return true;
+            };
+            let dir = d.file_type().is_some_and(|t| t.is_dir());
+            !ignores.ignored_here(&rel.replace('\\', "/"), dir)
+        });
+    }
+    b.hidden(true)
         .git_ignore(true)
         .git_global(false)
         .git_exclude(false)
@@ -388,13 +469,15 @@ impl AncestorCache {
 
 /// Walk a location that is in a storage (an S3 bucket, a WebDAV share),
 /// through OpenDAL: listed recursively, sampled hashes read as ranges.
-/// The default ignores apply; ignore files are not read. Its last walk is
-/// asked a folder at a time, as [`walk_streamed`]'s is.
+/// The default ignores and the location's `ignores` apply; ignore files
+/// are not read. Its last walk is asked a folder at a time, as
+/// [`walk_streamed`]'s is.
 pub async fn walk_storage(
     location: &str,
     op: &opendal::Operator,
     root: &str,
     previous: Option<&impl AsyncPrevious>,
+    ignores: &Ignores,
 ) -> opendal::Result<(LocationIndex, WalkStats)> {
     let mut old = AncestorCache::default();
     let base = format!("{}/", root.trim_matches('/'))
@@ -420,6 +503,7 @@ pub async fn walk_storage(
             || rel
                 .split('/')
                 .any(|seg| seg.starts_with('.') || globs.matched(seg, false).is_ignore())
+            || ignores.ignored(rel, e.metadata().is_dir())
         {
             continue;
         }
@@ -885,7 +969,9 @@ mod tests {
         }
         .operator()
         .unwrap();
-        let (idx, st) = walk_storage("s", &op, "lib", None::<&Tree>).await.unwrap();
+        let (idx, st) = walk_storage("s", &op, "lib", None::<&Tree>, &Ignores::default())
+            .await
+            .unwrap();
         let paths: Vec<&str> = idx.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["Strings", "Strings/legato.wav", "empty.txt"]);
         assert_eq!(st.hashed, 2);
@@ -898,9 +984,94 @@ mod tests {
         // Walked again with that walk as its last, a folder at a time:
         // nothing is read again.
         let last = Tree::new(idx.clone());
-        let (again, st) = walk_storage("s", &op, "lib", Some(&last)).await.unwrap();
+        let (again, st) = walk_storage("s", &op, "lib", Some(&last), &Ignores::default())
+            .await
+            .unwrap();
         assert_eq!(st.hashed, 0);
         assert_eq!(again.entries, idx.entries);
+    }
+
+    /// The registry's ignores (gitignore lines from the location's root),
+    /// on top of the folder's own ignore files: an ignored folder is not
+    /// gone into, on a disk and in a storage alike.
+    #[tokio::test]
+    async fn a_locations_ignores_leave_folders_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join("k8s");
+        for d in [
+            "hermes-hermes-backups/2026-11-01/work/repo",
+            "apps/hermes-hermes-backups",
+            "apps/data",
+            "logs",
+        ] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        std::fs::write(
+            r.join("hermes-hermes-backups/2026-11-01/work/repo/a.rs"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(r.join("apps/hermes-hermes-backups/keep.txt"), b"k").unwrap();
+        std::fs::write(r.join("apps/data/db.sqlite"), b"db").unwrap();
+        std::fs::write(r.join("logs/today.log"), b"l").unwrap();
+        std::fs::write(r.join("logs/today.txt"), b"t").unwrap();
+        std::fs::write(r.join(".driveignore"), "*.txt\n").unwrap();
+
+        let ig = Ignores::new(&[
+            "/hermes-hermes-backups/".into(),
+            "*.log".into(),
+            "# not a pattern".into(),
+        ]);
+        let (idx, st) = walk_with("k8s", &r, None, &ig, 2);
+        let paths: Vec<&str> = idx.entries.iter().map(|e| e.path.as_str()).collect();
+        // Anchored: only the root's folder; `.driveignore` still applies.
+        assert_eq!(
+            paths,
+            [
+                "apps",
+                "apps/data",
+                "apps/data/db.sqlite",
+                "apps/hermes-hermes-backups",
+                "logs"
+            ]
+        );
+        assert_eq!((st.files, st.dirs), (1, 4));
+        assert!(ig.ignored("hermes-hermes-backups/2026-11-01/work/repo/a.rs", false));
+        assert!(ig.ignored("/hermes-hermes-backups", true));
+        assert!(!ig.ignored("apps/hermes-hermes-backups/keep.txt", false));
+        assert!(!ig.ignored("", true));
+        assert!(Ignores::with_defaults(&[]).ignored("crate/target/debug/x", false));
+
+        // Without the list, the folder is back.
+        let (all, _) = walk_with("k8s", &r, None, &Ignores::default(), 2);
+        assert!(
+            all.entries
+                .iter()
+                .any(|e| e.path.starts_with("hermes-hermes-backups/"))
+        );
+
+        let op = crate::storage::StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into(),
+        }
+        .operator()
+        .unwrap();
+        let (bucket, _) = walk_storage("s", &op, "k8s", None::<&Tree>, &ig)
+            .await
+            .unwrap();
+        let got: Vec<&str> = bucket.entries.iter().map(|e| e.path.as_str()).collect();
+        // A storage reads no ignore files: the .txt files stay.
+        assert_eq!(
+            got,
+            [
+                "apps",
+                "apps/data",
+                "apps/data/db.sqlite",
+                "apps/hermes-hermes-backups",
+                "apps/hermes-hermes-backups/keep.txt",
+                "logs",
+                "logs/today.txt"
+            ]
+        );
     }
 
     #[test]
@@ -913,9 +1084,11 @@ mod tests {
                 std::fs::write(r.join(format!("d{d}/sub/f{f}.wav")), format!("{d}-{f}")).unwrap();
             }
         }
-        let (whole, stats) = walk_with("loc", r, None, 4);
+        let (whole, stats) = walk_with("loc", r, None, &Ignores::default(), 4);
         let batches = std::sync::Mutex::new(Vec::new());
-        let streamed = walk_into(r, None, 4, &|b| batches.lock().unwrap().push(b));
+        let streamed = walk_into(r, None, &Ignores::default(), 4, &|b| {
+            batches.lock().unwrap().push(b)
+        });
         let batches = batches.into_inner().unwrap();
         assert!(batches.len() > 1 && batches.iter().all(|b| b.len() <= EMIT));
         let mut got: Vec<IndexEntry> = batches.into_iter().flatten().collect();
@@ -926,7 +1099,7 @@ mod tests {
 
         // Again with the first walk as its last: nothing hashed.
         let tree = Tree::new(whole.clone());
-        let again = walk_into(r, Some(&tree), 4, &|_| {});
+        let again = walk_into(r, Some(&tree), &Ignores::default(), 4, &|_| {});
         assert_eq!((again.files, again.hashed), (stats.files, 0));
     }
 

@@ -23,6 +23,10 @@
 //! Every computer's files (indexed in place, searchable while it is off):
 //! drive [--dir DIR] location add NAME PATH        # a folder on this device
 //! drive [--dir DIR] location pause|resume NAME    # keep its last index, stop walking it
+//! drive [--dir DIR] location ignore|unignore NAME PATTERN…  # gitignore lines from its root
+//!                                   # (`/backups/`, `*.log`) its index leaves out;
+//!                                   # its device walks it again; nothing on disk changes
+//! drive [--dir DIR] location ignores NAME          # its ignore list
 //! drive [--dir DIR] location rm NAME_OR_ID [--force]   # stop tracking it (alias remove);
 //!                                   # its folder and files stay; refused while a
 //!                                   # folder is adopted from it, and for another
@@ -140,6 +144,7 @@ mod index_db;
 mod indexes;
 mod kache;
 mod locate;
+mod location_ignore;
 mod location_rm;
 mod mcp;
 #[cfg(feature = "mount")]
@@ -773,6 +778,55 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             } else {
                 format!("{} resumes: it is walked again on the next pass.", l.name)
             });
+        }
+        "location"
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("ignore" | "unignore" | "ignores")
+            ) =>
+        {
+            use location_ignore::Ask;
+            let ask = location_ignore::parse(args)?;
+            let a = start(dir).await?;
+            let (who, patterns, on) = match ask {
+                Ask::Show(who) => {
+                    let l = location_rm::find(&space::locations(&a.space), &a.device_id(), &who)?;
+                    let ig = space::ignores(&a.space, &l.id);
+                    if ig.is_empty() {
+                        out(format!("{} ignores nothing of its own (its ignore files and Drive's defaults still apply).", l.name));
+                    }
+                    for p in ig {
+                        out(p);
+                    }
+                    return Ok(());
+                }
+                Ask::Ignore(who, p) => (who, p, true),
+                Ask::Unignore(who, p) => (who, p, false),
+            };
+            let c = a.set_location_ignores(&who, &patterns, on)?;
+            settle(&a).await;
+            let same = patterns.len() - c.changed.len();
+            out(match (on, c.changed.is_empty()) {
+                (true, false) => format!(
+                    "{} no longer indexes {}: its device walks it again and drops them from its index and search. Nothing on disk is touched; `drive location unignore {} PATTERN` takes one back.",
+                    c.location.name,
+                    c.changed.join(", "),
+                    c.location.name
+                ),
+                (false, false) => format!(
+                    "{} indexes {} again: its device walks it again.",
+                    c.location.name,
+                    c.changed.join(", ")
+                ),
+                (true, true) => format!("{} already ignored all of them.", c.location.name),
+                (false, true) => format!("{} ignored none of them.", c.location.name),
+            });
+            if same > 0 && !c.changed.is_empty() {
+                out(format!("{same} were as asked already."));
+            }
+            if !c.ignores.is_empty() {
+                out(format!("{} ignores: {}", c.location.name, c.ignores.join("  ")));
+            }
         }
         "location" if matches!(args.get(1).map(String::as_str), Some("rm" | "remove")) => {
             let usage = "location rm NAME_OR_ID [--force]";

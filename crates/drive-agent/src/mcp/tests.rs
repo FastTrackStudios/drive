@@ -271,6 +271,7 @@ fn tools_are_described_and_none_destroys() {
         "add_to_project",
         "create_project",
         "index_folder",
+        "ignore_folder",
         "propose_rule",
         "plan",
         "apply_plan",
@@ -1082,4 +1083,61 @@ async fn frontmatter_tags_become_drive_tags_only_when_asked() {
         .await
         .unwrap();
     assert_eq!(again["writes"], 0, "nothing left to do");
+}
+
+/// Ignoring a folder changes only the location's ignore list: a dry run
+/// changes nothing, the files stay, and `locations` and `folder_summary`
+/// show it.
+#[tokio::test]
+async fn a_folder_is_ignored_without_touching_it() {
+    let w = world(100).await;
+    let before = snapshot(w.disk.path());
+    let loc = w.ctx().location("Scratch").unwrap();
+    let dry = w
+        .call(
+            "ignore_folder",
+            json!({ "location": "Scratch", "path": "Mixes", "dry_run": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry["would_ignore"]["pattern"], "/Mixes/");
+    assert!(space::ignores(&w.ctx().a.space, &loc.id).is_empty());
+
+    let v = w
+        .call(
+            "ignore_folder",
+            json!({ "location": "Scratch", "path": "/Mixes/" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v["ignored"]["pattern"], "/Mixes/");
+    assert_eq!(v["undo"], "drive location unignore Scratch /Mixes/");
+    let again = w
+        .call(
+            "ignore_folder",
+            json!({ "location": "Scratch", "path": "Mixes" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["already_ignored"], "/Mixes/");
+    let l = w.call("locations", json!({})).await.unwrap();
+    assert_eq!(l["locations"][0]["ignores"], json!(["/Mixes/"]));
+    let s = w
+        .call("folder_summary", json!({ "location": "Scratch" }))
+        .await
+        .unwrap();
+    assert_eq!(s["ignores"], json!(["/Mixes/"]));
+
+    for bad in ["", "Songs/../..", "Nowhere", "Songs/s001.txt"] {
+        assert!(
+            w.call(
+                "ignore_folder",
+                json!({ "location": "Scratch", "path": bad })
+            )
+            .await
+            .is_err(),
+            "{bad:?} is refused"
+        );
+    }
+    assert_eq!(snapshot(w.disk.path()), before, "nothing on disk changed");
 }
