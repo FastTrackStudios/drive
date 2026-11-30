@@ -116,6 +116,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     a.report_volumes();
     // This peer's graph (docs/graph.md), kept up to date as its documents change.
     tokio::spawn(crate::graph::keep_up(a.clone()));
+    // Saved files' blobs to the node (write-back, crate::pending): what the
+    // last run left queued first, then each as it is saved.
+    tokio::spawn(a.clone().send_pending_forever());
 
     // Indexing runs beside the loop, one pass at a time: a big location
     // (millions of files) takes hours to walk, and the node's fetches,
@@ -258,6 +261,8 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                 }
                 Ok(Event::Online(true)) => {
                     a.announce();
+                    // The node is back: what waits for it goes now.
+                    a.pending.retry_now();
                 }
                 Ok(Event::Changed(doc)) if doc == a.space_id => {
                     // A location removed (`drive location rm`): its watch,

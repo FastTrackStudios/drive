@@ -1,6 +1,7 @@
 //! The space's files as a file system (FUSE, Linux): every file is listed
 //! whether or not its bytes are here; reading fetches them; writing keeps
-//! the new bytes in a scratch file and uploads them on close. Each file's
+//! the new bytes in a scratch file and, on close, commits them to this
+//! device's cache (the node gets them in the background: write-back). Each file's
 //! sync state is its `user.drive.state` extended attribute, and who holds
 //! its bytes is `user.drive.holders`.
 
@@ -31,6 +32,9 @@ const TTL: Duration = Duration::from_secs(1);
 
 const STATE: &str = "user.drive.state";
 const HOLDERS: &str = "user.drive.holders";
+/// Why a saved file's bytes have not reached the node yet (present only
+/// while they have not).
+const UPLOAD: &str = "user.drive.upload";
 
 /// An open file: a scratch copy when written to.
 struct Open {
@@ -157,17 +161,19 @@ impl DriveFs {
         })
     }
 
-    /// A written file's bytes kept (cache, storages, node), within the
-    /// keep deadline.
-    fn upload(&self, id: TreeID, path: &std::path::Path) -> Result<(String, u64), Errno> {
+    /// A written file's bytes kept: committed to this device's cache (on
+    /// the disk) and queued for the node, never waiting on the network
+    /// (write-back, crate::pending); within the keep deadline all the same
+    /// (a disk can hang too).
+    fn keep(&self, id: TreeID, path: &std::path::Path) -> Result<(String, u64), Errno> {
         within(
             &self.rt,
             self.deadlines.keep,
-            "upload",
-            self.agent.upload(id, path),
+            "keep",
+            self.agent.write_back(id, path),
         )?
         .map_err(|e| {
-            tracing::warn!(error = %e, "an upload failed");
+            tracing::warn!(error = %e, "a saved file could not be kept");
             Errno::EIO
         })
     }
@@ -335,7 +341,7 @@ impl DriveFs {
     /// The scratch copy's bytes, as the file's content (the copy stays).
     fn upload_scratch(&self, id: TreeID, path: &std::path::Path, f: &File) -> Result<(), Errno> {
         let _ = f.sync_all();
-        let (hash, size) = self.upload(id, path)?;
+        let (hash, size) = self.keep(id, path)?;
         tree::set_content(&self.agent.files, id, size, &hash).map_err(|_| Errno::EIO)?;
         self.agent.commit_files();
         Ok(())
@@ -350,6 +356,12 @@ impl DriveFs {
                 Ok(self.agent.holders(&e.hash).join(", ").into_bytes())
             }
             (HOLDERS, _) => Ok(Vec::new()),
+            (UPLOAD, Some(e)) => self
+                .agent
+                .pending
+                .get(&e.hash)
+                .map(|i| i.describe().into_bytes())
+                .ok_or(Errno::ENODATA),
             _ => Err(Errno::ENODATA),
         }
     }
@@ -434,7 +446,7 @@ impl Filesystem for DriveFs {
                     drop(open);
                     let tmp = self.scratch_path(e.id)?;
                     std::fs::write(&tmp, b"").map_err(|_| Errno::EIO)?;
-                    let uploaded = self.upload(e.id, &tmp);
+                    let uploaded = self.keep(e.id, &tmp);
                     let _ = std::fs::remove_file(&tmp);
                     let (hash, _) = uploaded?;
                     tree::set_content(&self.agent.files, e.id, 0, &hash).map_err(|_| Errno::EIO)?;
@@ -807,8 +819,13 @@ impl Filesystem for DriveFs {
         }
     }
 
-    fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let names = format!("{STATE}\0{HOLDERS}\0");
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let pending = matches!(self.entry_of(ino), Ok(Some(e)) if self.agent.pending.has(&e.hash));
+        let names = if pending {
+            format!("{STATE}\0{HOLDERS}\0{UPLOAD}\0")
+        } else {
+            format!("{STATE}\0{HOLDERS}\0")
+        };
         reply_xattr(reply, size, names.as_bytes());
     }
 
@@ -988,5 +1005,115 @@ mod tests {
             write_took < Duration::from_secs(10),
             "the write took {write_took:?}"
         );
+    }
+
+    /// Write-back: with a node that takes connections and never answers,
+    /// saving a file (a new one, and over an old one) returns at once and
+    /// succeeds, well inside the keep deadline; reading it back gives the
+    /// new bytes; its state is `uploading`. Once the node answers, the
+    /// queued blobs reach it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saving_a_file_never_waits_on_the_node() {
+        use std::time::Instant;
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, mnt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = Arc::new(rt.block_on(Agent::start_with(
+            dir.path(),
+            config(),
+            "Voyager",
+            dir.path().join("state"),
+        )));
+        let old = tree::create_file(&a.files, None, "song.txt").unwrap();
+        let src = dir.path().join("src.txt");
+        std::fs::write(&src, b"first take").unwrap();
+        let (h, size) = rt.block_on(a.upload(old, &src)).unwrap();
+        tree::set_content(&a.files, old, size, &h).unwrap();
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        a.cfg.lock().unwrap().node = format!("ws://{}/sync", silent.local_addr().unwrap());
+
+        let fs = DriveFs::new(a.clone(), rt.handle().clone()).with_deadlines(Deadlines {
+            look: Duration::from_secs(1),
+            data: Duration::from_secs(1),
+            keep: Duration::from_secs(30),
+        });
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-write-back-test".into())];
+        config.n_threads = Some(2);
+        let session = match fuser::spawn_mount(fs, mnt.path(), &config) {
+            Ok(s) => s,
+            Err(_) => return, // no FUSE here (a CI container)
+        };
+
+        let m = mnt.path().to_path_buf();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let new = std::fs::write(m.join("new.txt"), b"brand new").map_err(|e| e.raw_os_error());
+            let over =
+                std::fs::write(m.join("song.txt"), b"second take").map_err(|e| e.raw_os_error());
+            let took = t.elapsed();
+            let back = (
+                std::fs::read(m.join("new.txt")).ok(),
+                std::fs::read(m.join("song.txt")).ok(),
+            );
+            let state = xattr(&m.join("new.txt"), STATE);
+            let upload = xattr(&m.join("new.txt"), UPLOAD);
+            let _ = done.send((new, over, took, back, state, upload));
+        });
+        let got = outcome.recv_timeout(Duration::from_secs(30));
+        drop(session);
+        drop(silent);
+        let (new, over, took, back, state, upload) =
+            got.expect("the mount was still waiting after 30 s");
+        assert_eq!(new, Ok(()));
+        assert_eq!(over, Ok(()));
+        assert!(took < Duration::from_secs(3), "two saves took {took:?}");
+        assert_eq!(back.0.as_deref(), Some(&b"brand new"[..]));
+        assert_eq!(back.1.as_deref(), Some(&b"second take"[..]));
+        assert_eq!(state.as_deref(), Some("uploading"));
+        assert_eq!(upload.as_deref(), Some("uploading"), "not tried yet");
+
+        let new_h = drive_files::hash::of_bytes(b"brand new");
+        let over_h = drive_files::hash::of_bytes(b"second take");
+        let song = tree::lookup(&a.files, None, "song.txt").unwrap();
+        assert_eq!(song.hash, over_h, "the tree points at the new bytes");
+        assert!(a.pending.has(&new_h) && a.pending.has(&over_h));
+
+        // The node answers again: the queued blobs go to it.
+        let (url, node) = rt.block_on(crate::pending::agent_tests::fake_node(0, 200));
+        a.cfg.lock().unwrap().node = url;
+        rt.block_on(a.drain_pending(true));
+        assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
+        let blobs = rt.block_on(node.blobs.lock());
+        assert_eq!(
+            blobs.get(&new_h).map(Vec::as_slice),
+            Some(&b"brand new"[..])
+        );
+        assert_eq!(
+            blobs.get(&over_h).map(Vec::as_slice),
+            Some(&b"second take"[..])
+        );
+    }
+
+    /// An extended attribute of a file, as text.
+    #[cfg(target_os = "linux")]
+    fn xattr(path: &std::path::Path, name: &str) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let n = std::ffi::CString::new(name).unwrap();
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: both names are NUL-terminated; the buffer is as long as said.
+        let len =
+            unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if len < 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        String::from_utf8(buf).ok()
     }
 }

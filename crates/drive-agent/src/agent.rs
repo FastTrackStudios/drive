@@ -195,6 +195,8 @@ pub struct Agent {
     /// Each other device's location: the published index (its registry
     /// `built`) this device last downloaded, so it is not fetched again.
     pub(crate) fetched: Mutex<std::collections::HashMap<String, i64>>,
+    /// Blobs written here still to be sent to the node (write-back).
+    pub pending: crate::pending::Pending,
 }
 
 impl Agent {
@@ -252,6 +254,7 @@ impl Agent {
             unpublished: Default::default(),
             index_db,
             fetched: Default::default(),
+            pending: crate::pending::Pending::new(dir),
         }
     }
 
@@ -344,14 +347,26 @@ impl Agent {
         if e.hash.is_empty() {
             return State::Waiting;
         }
+        // Saved here, its bytes not on the node yet (write-back).
+        if self.pending.has(&e.hash) {
+            return State::Uploading;
+        }
         if self.is_busy(&e.hash, State::Downloading) {
             return State::Downloading;
         }
         match (self.is_cached(&e.hash), self.is_pinned(e)) {
             (true, true) => State::Pinned,
             (true, false) => State::Local,
+            (false, _) if self.not_stored_yet(&e.hash) => State::Waiting,
             (false, _) => State::Cloud,
         }
+    }
+
+    /// Whether blob `hash` is held only on devices' own disks so far: saved
+    /// on another device, which has yet to send it to the node or a storage.
+    fn not_stored_yet(&self, hash: &str) -> bool {
+        let holders = space::holders(&self.space, hash);
+        !holders.is_empty() && !holders.iter().any(|(_, how)| how == "stored")
     }
 
     /// Who holds a file's bytes, by name (devices and storages).
@@ -414,6 +429,12 @@ impl Agent {
             .await
             .map_err(|e| format!("the node: {e}"))?;
         if !resp.status().is_success() {
+            if self.not_stored_yet(hash) {
+                return Err(format!(
+                    "blob {hash} is not on the node yet: the device that saved it has still to send it ({})",
+                    resp.status()
+                ));
+            }
             return Err(format!("no storage has blob {hash} ({})", resp.status()));
         }
         crate::stream::response_to_file(resp, hash, tmp).await
@@ -445,26 +466,48 @@ impl Agent {
         Ok(bytes)
     }
 
-    /// Keep a file's new bytes: into the cache, then every storage this
-    /// device runs and the node. Returns the hash and size; the caller
-    /// then commits the tree (the upload's commit point).
+    /// Keep a file's new bytes: committed to this device's cache and
+    /// queued for the node ([`Agent::write_back`]), then one try at
+    /// sending them now (a failed try stays queued, sent later). Returns
+    /// the hash and size; the caller then commits the tree.
     pub async fn upload(&self, file_id: TreeID, src: &Path) -> Result<(String, u64), String> {
         let id = tree::id_string(file_id);
         let _busy = self.busy_while(&id, State::Uploading);
-        self.upload_inner(src).await
+        let (h, size) = self.keep_here(src).await?;
+        if self.pending.has(&h) {
+            let _ = self.send_pending(&h).await;
+        }
+        Ok((h, size))
+    }
+
+    /// Write-back (the mount's save): a file's new bytes committed to
+    /// this device's cache, on the disk before this returns, and queued
+    /// for the node, never waiting on the network. The caller then points
+    /// the tree at the hash: reads here see the new bytes at once, and the
+    /// background sender ([`Agent::send_pending_forever`]) brings them to
+    /// the node, after which other devices can fetch them.
+    pub async fn write_back(&self, file_id: TreeID, src: &Path) -> Result<(String, u64), String> {
+        let id = tree::id_string(file_id);
+        let _busy = self.busy_while(&id, State::Uploading);
+        self.keep_here(src).await
     }
 
     /// The file copied into the cache first (by the kernel, never through
-    /// memory), then hashed there: the hash is of the bytes kept, even if
-    /// `src` changes meanwhile. From the cache it goes to the storages and
-    /// the node a piece at a time (drive#218: a 10 GB video took 30 GB).
-    async fn upload_inner(&self, src: &Path) -> Result<(String, u64), String> {
+    /// memory), fsynced, then hashed there: the hash is of the bytes kept,
+    /// even if `src` changes meanwhile. Recorded as held here and queued
+    /// for the node (unless the node holds it already).
+    async fn keep_here(&self, src: &Path) -> Result<(String, u64), String> {
         let cache = self.dir.join("cache");
         let tmp = crate::stream::tmp_beside(&cache.join("upload"));
         let copied = async {
             tokio::fs::copy(src, &tmp)
                 .await
                 .map_err(|e| format!("{}: {e}", src.display()))?;
+            let t = tmp.clone();
+            tokio::task::spawn_blocking(move || std::fs::File::open(&t)?.sync_all())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
             let h = crate::stream::hash_file(&tmp).await?;
             let size = tokio::fs::metadata(&tmp)
                 .await
@@ -477,28 +520,48 @@ impl Agent {
                 tokio::fs::rename(&tmp, &cached)
                     .await
                     .map_err(|e| e.to_string())?;
+                let c = cached.clone();
+                tokio::task::spawn_blocking(move || crate::pending::sync_dir(&c))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>((h, size, cached))
+            Ok::<_, String>((h, size))
         }
         .await;
-        let (h, size, cached) = match copied {
+        let (h, size) = match copied {
             Ok(c) => c,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
                 return Err(e);
             }
         };
-        self.keep_file(&h, &cached).await;
+        let on_node = space::holders(&self.space, &h)
+            .iter()
+            .any(|(who, how)| who == "node" && how == "stored");
+        if !on_node {
+            self.pending.add(&h, size)?;
+        }
+        let _ = space::set_held(&self.space, &self.device_id(), &h, Some("local"));
+        self.commit_space();
         Ok((h, size))
     }
 
-    /// [`Agent::keep_blob`] for a file on disk (the blob's own bytes),
-    /// read a piece at a time.
-    pub async fn keep_file(&self, h: &str, file: &Path) {
-        let me = self.device_id();
-        let _ = space::set_held(&self.space, &me, h, Some("local"));
+    /// One try at sending a queued blob from the cache to every storage
+    /// this device runs and the node. Off the queue only once the node
+    /// holds it; a refusal or no answer keeps it queued (and the copy
+    /// here), tried again later.
+    pub async fn send_pending(&self, h: &str) -> Result<(), String> {
+        let file = self.cache_path(h)?;
+        let Ok(meta) = tokio::fs::metadata(&file).await else {
+            // Never dropped: it stays queued, and loudly so.
+            let e = "its bytes are missing from this device's cache";
+            tracing::error!(blob.hash = %h, "a pending upload's bytes are missing from the cache");
+            self.pending.failed(h, e, false);
+            return Err(e.into());
+        };
         for (sid, store) in &self.stores {
-            match crate::stream::file_to_store(store, h, file).await {
+            match crate::stream::file_to_store(store, h, &file).await {
                 Ok(()) => {
                     let _ = space::set_held(&self.space, sid, h, Some("stored"));
                 }
@@ -506,14 +569,76 @@ impl Agent {
             }
         }
         let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
-        match crate::stream::put_file(&self.http, &url, file).await {
-            Ok(r) if r.status().is_success() => {
+        // A node that takes the connection and never answers is given up
+        // on (and tried again later): a minute, and a second per 256 KiB.
+        let wait = std::time::Duration::from_secs(60 + meta.len() / (256 << 10));
+        let sent =
+            tokio::time::timeout(wait, crate::stream::put_file(&self.http, &url, &file)).await;
+        let outcome = match sent {
+            Err(_) => Err((format!("no answer in {} s", wait.as_secs()), false)),
+            Ok(Err(e)) => Err((e, false)),
+            Ok(Ok(r)) if r.status().is_success() => Ok(()),
+            Ok(Ok(r)) => Err((r.status().to_string(), r.status().is_client_error())),
+        };
+        let r = match outcome {
+            Ok(()) => {
                 let _ = space::set_held(&self.space, "node", h, Some("stored"));
+                self.pending.done(h);
+                tracing::info!(blob.hash = %h, blob.bytes = meta.len(), "a pending upload reached the node");
+                Ok(())
             }
-            Ok(r) => tracing::warn!(status = %r.status(), "the node refused a blob"),
-            Err(e) => tracing::warn!(error = %e, "the node is unreachable; the blob stays here"),
-        }
+            Err((e, refused)) => {
+                if refused {
+                    tracing::warn!(blob.hash = %h, error = %e, "the node refused a blob; it stays here and is tried again");
+                } else {
+                    tracing::warn!(blob.hash = %h, error = %e, "the node is unreachable; the blob stays here and is sent later");
+                }
+                self.pending.failed(h, &e, refused);
+                Err(e)
+            }
+        };
         self.commit_space();
+        r
+    }
+
+    /// Every queued blob due for a try (all of them with `now`), tried
+    /// once. Returns how long until the next one is due.
+    pub async fn drain_pending(&self, now: bool) -> Option<std::time::Duration> {
+        let at = if now { i64::MAX } else { drive_files::now_ms() };
+        let (due, next) = self.pending.due(at);
+        let mut sooner = next;
+        for item in due {
+            if self.send_pending(&item.hash).await.is_err() {
+                let w = self.pending.wait_after(item.tries + 1);
+                sooner = Some(sooner.map_or(w, |s| s.min(w)));
+            }
+        }
+        sooner
+    }
+
+    /// The background sender: queued blobs to the node, from the queue
+    /// left by the last run on, then as they come, each failed one tried
+    /// again after a growing wait (and all of them once the node is back:
+    /// [`crate::pending::Pending::retry_now`]).
+    pub async fn send_pending_forever(self: std::sync::Arc<Self>) {
+        loop {
+            let now = self.pending.take_retry_now();
+            let next = self.drain_pending(now).await;
+            // Also picks up what another process (`drive put`) queued.
+            let wait = next
+                .unwrap_or(std::time::Duration::from_secs(60))
+                .min(std::time::Duration::from_secs(60));
+            tokio::select! {
+                _ = self.pending.kick.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// Whether this device may let go of its copy of blob `h`: no app
+    /// holds it, and it is not still waiting to reach the node.
+    pub fn may_drop(&self, h: &str) -> bool {
+        !self.leases.holds_hash(h) && !self.pending.has(h)
     }
 
     /// A blob's bytes into every storage this device runs and the node,
@@ -565,7 +690,7 @@ impl Agent {
                 .iter()
                 .any(|(_, how)| how == "stored");
             let allowed = self.cfg.lock().expect("cfg").allow_evict;
-            if stored && allowed && !self.still_wanted(e) {
+            if stored && allowed && !self.still_wanted(e) && !self.pending.has(&e.hash) {
                 if let Ok(p) = self.cache_path(&e.hash) {
                     let _ = std::fs::remove_file(p);
                 }
