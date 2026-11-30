@@ -300,7 +300,17 @@ impl Agent {
         } else {
             self.walk_storage(db, loc, walk, last.as_ref()).await?
         };
-        if stats.files + stats.dirs == 0 && had > 0 {
+        // Unless the location's own ignore list is what left everything out
+        // (the folder is there, readable, and what is in it is ignored):
+        // then the empty index is the truth.
+        if stats.files + stats.dirs == 0
+            && had > 0
+            && !(loc.storage.is_empty()
+                && ignored_away(
+                    Path::new(&loc.path),
+                    &index::Ignores::new(&space::ignores(&self.space, &loc.id)),
+                ))
+        {
             return Err(format!(
                 "found nothing where {had} entries were before: kept the last index (is the folder readable by this process?)"
             ));
@@ -609,6 +619,25 @@ impl Agent {
 
 /// Why a location's folder cannot be indexed now, if it cannot: missing, not
 /// a folder, or not listable by this process.
+/// Whether the folder at `root` has something in it and the location's
+/// ignore list leaves out some of it at the top: an empty walk of it is
+/// the ignore list's doing, not a disk gone or unreadable (an unmounted
+/// mount point is an empty folder; one not there cannot be read).
+fn ignored_away(root: &Path, ignores: &index::Ignores) -> bool {
+    if ignores.is_empty() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let dir = e.file_type().is_ok_and(|t| t.is_dir());
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| ignores.ignored(n, dir))
+    })
+}
+
 fn unreadable_root(root: &Path) -> Result<(), String> {
     match std::fs::read_dir(root) {
         Ok(_) => Ok(()),
@@ -776,5 +805,45 @@ mod reindex_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("a removed location's index stayed in the database");
+    }
+
+    /// An ignore list that leaves out everything empties the index; a
+    /// folder emptied out from under it (an unmounted disk) still keeps
+    /// the last one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ignoring_everything_empties_the_index_but_an_emptied_folder_keeps_it() {
+        let (url, _node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "nas", "NAS").await;
+        let root = disk.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("backups/2026")).unwrap();
+        std::fs::write(root.join("backups/2026/a.tar"), b"a").unwrap();
+        let loc = a.add_location("k8s", &root).unwrap();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "backups/2026/a.tar").await.is_some());
+
+        space::set_ignored(&a.space, &loc.id, "/backups/", true).unwrap();
+        a.commit_space();
+        let stats = a
+            .index_location(&loc)
+            .await
+            .expect("the empty walk is real");
+        assert_eq!(stats.files + stats.dirs, 0);
+        assert!(a.index_entry(&loc.id, "backups").await.is_none());
+        let meta = a.index_db.meta(&loc.id).await.unwrap().unwrap();
+        assert_eq!((meta.files, meta.dirs), (0, 0), "the index is empty");
+
+        // Taken back: the files return; then the folder is emptied (a
+        // disk unmounted leaves its mount point empty).
+        space::set_ignored(&a.space, &loc.id, "/backups/", false).unwrap();
+        a.commit_space();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "backups/2026/a.tar").await.is_some());
+        space::set_ignored(&a.space, &loc.id, "/other/", true).unwrap();
+        a.commit_space();
+        std::fs::remove_dir_all(root.join("backups")).unwrap();
+        let err = a.index_location(&loc).await.unwrap_err();
+        assert!(err.contains("kept the last index"), "{err}");
+        assert!(a.index_entry(&loc.id, "backups/2026/a.tar").await.is_some());
     }
 }

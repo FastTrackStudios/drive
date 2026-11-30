@@ -155,7 +155,10 @@ Voyager while it is off.
   again: what matches leaves the index, the node's copy of it (search,
   copies, duplicates), what is kept available, and everything that reads
   the index (sidecars, hashing ahead, rules); a live watch drops changes
-  under it. Taken back, the files come back on that walk. Nothing on disk
+  under it. A list that leaves out everything in the folder empties its
+  index (a folder found empty or unreadable instead keeps the last one).
+  A location rescanned every ten minutes for being too big to watch is
+  watched live once a walk finds it small enough. Taken back, the files come back on that walk. Nothing on disk
   is ever touched: unlike a `.driveignore`, nothing is written into the
   folder. A storage's walk applies it too (it reads no ignore files).
   Older agents keep reading the location as before and walk it whole.
@@ -167,7 +170,18 @@ Voyager while it is off.
   (below). Re-walks read only new or changed files.
   Published as one blob (postcard + zstd) and as rows in the node's Turso
   database. A watcher re-indexes a location a few seconds after it
-  changes; a full pass runs every ten minutes.
+  changes; a full pass runs every ten minutes. Only locations of at most
+  20,000 folders on local disks are watched; the size is read again after
+  each walk. The size counts only the folders the walk keeps, and on Linux
+  only those are watched, one inotify watch each (a recursive watch would
+  take one per folder, ignored ones included): a folder made in a watched
+  one is watched as it appears unless the walk would leave it out, one
+  removed is let go, and after each walk the watches follow the index.
+  All locations' watches together stay within half of
+  `fs.inotify.max_user_watches` (the limit is shared with every program of
+  the user); a location that would pass it is rescanned instead, and
+  decided again after its next walk. On macOS and Windows the root is
+  watched as one tree and changes under ignored folders are dropped.
 - **Search** (`GET /search`, `drive search`, the app's Computers
   tab): every device's files at once, each with its device, location,
   whether that device is online, and how many copies exist.
