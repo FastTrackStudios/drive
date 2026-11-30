@@ -313,7 +313,10 @@ fn addresses_round_trip_as_text() {
 #[ignore]
 async fn through_n0s_relay() {
     let t = tempfile::tempdir().unwrap();
-    let n0 = Settings::default();
+    let n0 = Settings {
+        relay: Some(drive_net::N0_RELAYS.into()),
+        local_only: false,
+    };
     let f = Arc::new(
         Fetcher::start(&t.path().join("node/iroh.key"), &n0)
             .await
@@ -359,6 +362,74 @@ async fn through_n0s_relay() {
         "through a relay"
     );
     p.shutdown().await;
+}
+
+/// A relay server of our own, on localhost over plain HTTP (as ours runs
+/// behind Caddy): the provider and the fetcher use it alone, and the
+/// fetcher dials an address with the relay only (no direct addresses), so
+/// the connection starts through it and the file still arrives whole.
+#[tokio::test]
+async fn through_a_local_relay() {
+    let mut relay = iroh_relay::server::RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0));
+    relay.key_cache_capacity = Some(64);
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(relay);
+    let server = iroh_relay::server::Server::spawn(config).await.unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap());
+    let ours = Settings {
+        relay: Some(url.clone()),
+        local_only: false,
+    };
+    assert_eq!(
+        ours.relays(),
+        std::slice::from_ref(&url),
+        "a list replaces the default"
+    );
+
+    let t = tempfile::tempdir().unwrap();
+    let f = Arc::new(
+        Fetcher::start(&t.path().join("node/iroh.key"), &ours)
+            .await
+            .unwrap(),
+    );
+    let id = f.id();
+    let p = Provider::start(&t.path().join("agent"), &ours, Arc::new(move |x| *x == id))
+        .await
+        .unwrap();
+    p.online(std::time::Duration::from_secs(10)).await;
+    let data = noise(3 << 20, 9);
+    let file = t.path().join("take.wav");
+    std::fs::write(&file, &data).unwrap();
+    let got = p.provide(&file).await.unwrap();
+    let full = p.addr();
+    let want: iroh::RelayUrl = url.parse().unwrap();
+    let relay_only = EndpointAddr::from_parts(
+        full.id,
+        full.addrs
+            .iter()
+            .filter(|a| matches!(a, iroh::TransportAddr::Relay(_)))
+            .cloned(),
+    );
+    assert_eq!(
+        relay_only.addrs.iter().collect::<Vec<_>>(),
+        [&iroh::TransportAddr::Relay(want)],
+        "the provider's home relay is ours: {full:?}"
+    );
+    let src = Source {
+        addr: relay_only,
+        hash: got.hash.parse().unwrap(),
+        size: got.size,
+    };
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        collect(f.stream(src, 0, u64::MAX)),
+    )
+    .await
+    .expect("through the relay within a minute")
+    .unwrap();
+    assert!(bytes == data, "the file arrives whole");
+    p.shutdown().await;
+    server.shutdown().await.unwrap();
 }
 
 #[test]

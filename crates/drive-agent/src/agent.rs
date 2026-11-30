@@ -63,10 +63,12 @@ pub struct Config {
     /// byte it has.
     #[serde(default)]
     pub allow_evict: bool,
-    /// Our own iroh relay (`https://relay.example.com`) for file transfers
-    /// between devices; none: n0's public relays (docs/transfer.md).
-    /// `DRIVE_RELAY` overrides it.
-    #[serde(default)]
+    /// The iroh relays for file transfers between devices, in order: a
+    /// list (`["https://relay.example.com", "n0"]`) or one string, entries
+    /// separated by commas; `n0` is n0's public relays. None: ours, then
+    /// n0's (`drive_net::DEFAULT_RELAYS`, docs/transfer.md). A list
+    /// replaces the default; `DRIVE_RELAY` overrides both.
+    #[serde(default, deserialize_with = "relay_list")]
     pub relay: Option<String>,
     /// Whether file rules may move or rename files in this device's
     /// locations (docs/rules.md). Off unless turned on by hand; even on, a
@@ -1036,6 +1038,13 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// The config's `relay`: one string or a list of them, kept as one
+/// comma-separated string (what `drive_net::Settings::relay` takes).
+fn relay_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let list = drive_net::deserialize_relays(d)?;
+    Ok((!list.is_empty()).then(|| list.join(",")))
+}
+
 #[cfg(test)]
 pub(crate) mod fetch_tests {
     use std::collections::HashMap;
@@ -1099,6 +1108,41 @@ pub(crate) mod fetch_tests {
             server: Default::default(),
             search: Default::default(),
         }
+    }
+
+    /// `relay` in config.json: absent (the default), one string, or a
+    /// list; kept as one comma-separated string either way.
+    #[test]
+    fn the_relay_is_a_string_or_a_list() {
+        let base = serde_json::to_value(config("ws://n/sync")).unwrap();
+        let with = |relay: serde_json::Value| {
+            let mut v = base.clone();
+            match relay {
+                serde_json::Value::Null => {
+                    v.as_object_mut().unwrap().remove("relay");
+                }
+                r => {
+                    v["relay"] = r;
+                }
+            }
+            serde_json::from_value::<Config>(v).unwrap().relay
+        };
+        assert_eq!(with(serde_json::Value::Null), None);
+        assert_eq!(
+            with(serde_json::json!("https://r.example.com")).as_deref(),
+            Some("https://r.example.com")
+        );
+        let list = with(serde_json::json!(["https://r.example.com", "n0"]));
+        assert_eq!(list.as_deref(), Some("https://r.example.com,n0"));
+        let settings = crate::transfer::settings(list);
+        if std::env::var_os("DRIVE_RELAY").is_none() {
+            assert_eq!(settings.relays(), ["https://r.example.com", "n0"]);
+        }
+        // Saved and read back, the same.
+        let mut c = config("ws://n/sync");
+        c.relay = Some("https://r.example.com,n0".into());
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.relay, c.relay);
     }
 
     /// Eight at once ask for a blob only the node has: one download.

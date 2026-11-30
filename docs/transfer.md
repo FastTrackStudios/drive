@@ -21,7 +21,8 @@ the node to a browser, without being uploaded whole first (#26). Written
   in the space registry); anyone else is refused at the handshake.
 - **Connections are direct when they can be** (same LAN or tailnet: iroh
   tries every address an endpoint has) and go through a relay otherwise:
-  n0's public relays for now, our own later (a setting).
+  our own (`relay.fasttrackstudio.app`) first, n0's public relays as a
+  fallback ([Relays](#relays)).
 - **Agents from before** (no endpoint in the registry) keep the old paths.
 - Document sync (Loro) stays on the existing websocket.
 - The endpoint also answers kache build-cache lookups from the device's
@@ -40,7 +41,7 @@ Code: `crates/drive-transfer` (the endpoint, the provider, the fetcher),
 | Ranges | `GetRequest::blob_ranges(hash, ChunkRanges)`: any set of 1 KiB chunks, sent in 16 KiB chunk groups with the hash-tree nodes needed to check them. |
 | Resumption | Not a feature of a single request; a request for the remaining range is. `Fetcher` re-dials and asks for the rest from the last verified byte it delivered (5 tries without progress). |
 | Writes from peers | Push requests are disabled by default (`EventMask::DEFAULT`); observe requests too. |
-| Relays | `presets::N0`: n0's production relays and its DNS/pkarr address lookup. `RelayMode::custom([url])` for our own; `iroh-relay` (same version) is the server to run on the VPS later. |
+| Relays | `presets::N0` (n0's DNS/pkarr address lookup) with a custom relay map: ours, then n0's production relays ([Relays](#relays)). Ours is `iroh-relay` (same version) on the VPS. |
 | wasm | iroh runs in browsers (relay-only, no direct UDP); the iroh-blobs fs store does not (native only). Browsers keep HTTP from the node. |
 | Licence | MIT OR Apache-2.0 (iroh, iroh-blobs, iroh-relay, bao-tree): compatible with Drive's GPL-3.0-or-later. |
 | Size | Release builds, stripped: `drive-agent` 39.0 → 54.4 MB (+15.4), `drive-node` 58.4 → 71.2 MB (+12.8): QUIC (noq), rustls with ring, redb, the relay client, portmapper, metrics, DNS and pkarr lookup. |
@@ -175,14 +176,38 @@ else from the node's `/fetch` with `Range` from where the partial stops.
 A pass that stops resumes the file on the next one; the finished partial
 is renamed into the mirror.
 
+## Relays
+
+The VPS is just another peer; the relay only carries packets between two
+ends that cannot reach each other directly (end-to-end encrypted: it sees
+endpoint ids, never the bytes). Every Drive uses, in order:
+
+1. **ours**, `https://relay.fasttrackstudio.app`: `iroh-relay` 1.5 on the
+   VPS behind Caddy (FastTrackStudios/infra, `modules/services/relay.nix`),
+   plain HTTP behind the proxy, so no QUIC address discovery there;
+2. **n0's** public relays (`n0` in a list: iroh's default map), which also
+   answer QUIC address discovery.
+
+An endpoint picks its home relay by latency among them, and dials a peer
+at whatever relay that peer's address names, in the map or not. So a
+device whose relay list differs (or an old release that knows only n0's)
+still reaches the others. Address lookup stays n0's DNS/pkarr, beside the
+addresses the registry carries (`iroh_addr`).
+
+A list (`--relay`, `relay`, `DRIVE_RELAY`, `services.drive.relays`)
+replaces the default entirely: `https://relay.example.com` alone uses no
+other; `n0` alone is n0's only (the default before #35). Relay URLs given
+are used without QUIC address discovery.
+
 ## Settings
 
 | Where | Setting | What |
 |---|---|---|
-| node | `--relay URL` | our own relay instead of n0's |
+| node | `--relay URL,URL,n0` (repeatable; `--server-relay` when it runs inside `drive serve`/`drive mount`, or `relay` in the config's `server` section: a string or a list) | its relays, in order; replaces the default (ours, then n0's). Unset inside Drive's process: the agent's relays |
 | node | `--iroh-local` | no relay and no address lookup: direct addresses only |
 | node | `--no-iroh` | no endpoint: every file the old way |
-| agent | `relay` in `config.json`, or `DRIVE_RELAY` | our own relay |
+| agent | `relay` in `config.json` (a string or a list), or `DRIVE_RELAY` (over the config) | its relays, in order; replaces the default |
+| nix | `services.drive.relays` | both of the above ([nix.md](nix.md)) |
 | agent | `DRIVE_IROH_LOCAL=1` | direct addresses only |
 
 The agent's endpoint key is `transfer/iroh.key` in its folder, the node's
@@ -224,7 +249,10 @@ tailnet when possible, through the relay otherwise.
 | `a_dropped_connection_resumes_where_it_stopped` | a 48 MB range, the connection closed twice mid-way: every byte arrives once, in order |
 | `serving_changes_nothing` | files made read-only (0444 in 0555 folders) served whole and in ranges; names, sizes, times and bytes the same after |
 | `provider_never_writes` | the provider's source holds no writing call, no `ImportMode::Copy`, no `export`; pushes stay disabled |
+| `through_a_local_relay` | a relay server on localhost (plain HTTP, as ours behind Caddy) as the only relay of both ends; dialed with the relay address alone, a 3 MB file arrives whole |
 | `through_n0s_relay` (ignored) | dialing through n0's relay works |
+| `drive-net` `ours_first_then_n0s_by_default`, `a_list_replaces_the_default` | the default list and its map (ours without QUIC discovery, n0's four); a list replaces it; a bad URL is an error |
+| `drive-agent` `the_relay_is_a_string_or_a_list` | `relay` in `config.json`: absent, a string, a list; saved and read back |
 | `drive-agent` `transfer::tests::location_files_stay_inside_their_folder` | `..`, absolute paths, symlinks out, another root and the agent's folder refused |
 | `drive-files` `endpoints_beside_devices_and_nodes`, `blobs_written_as_they_arrive`, `ranges_and_sizes` | the registry keys; a blob kept only whole and matching; ranged reads |
 | `drive-proto` `provide_leaves_browsing_alone` | the old `Browse` decoder reads every old request and fails only on the new ones |
@@ -236,8 +264,8 @@ tailnet when possible, through the relay otherwise.
 
 ## Next
 
-- Our own relay (`iroh-relay`), and its URL in every agent's config and
-  the node's flags (#35).
+- Our own relay deployed (FastTrackStudios/infra, `modules/services/relay.nix`),
+  and a transfer forced through it measured against n0's (#35).
 - Smaller binaries: iroh without metrics and portmapper, if iroh-blobs
   lets its iroh features be trimmed (#36).
 - The tree's own blobs from storages over iroh-blobs too (#37; devices

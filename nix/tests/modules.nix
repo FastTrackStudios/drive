@@ -140,6 +140,7 @@ battleshipDrive = {
   vps = hm pkgs {
     services.drive = {
       enable = true;
+      relays = [ "https://relay.example.com" ];
       server.enable = true;
       server.org = "codywright";
       web.enable = true;
@@ -286,6 +287,22 @@ battleshipDrive = {
     (expect "vps: checked as a server" (
       (envOf (svc vps).drive-update).DRIVE_UPDATE_UNITS == "server=drive.service"
     ))
+    (expect "battleship (one): ours, then n0's, to the server in the process" (
+      has (svc battleship).drive.Service.ExecStart "--server-relay https://relay.fasttrackstudio.app,n0"
+    ))
+    (expect "battleship (one): and to its agent, beside its environment" (
+      (envOf (svc battleship).drive).DRIVE_RELAY == "https://relay.fasttrackstudio.app,n0"
+      && (envOf (svc battleship).drive).OTEL_EXPORTER_OTLP_ENDPOINT == "http://127.0.0.1:4318"
+    ))
+    (expect "battleship (split): to drive-node and to the mount" (
+      has (svc battleshipSplit).drive-server.Service.ExecStart "--relay https://relay.fasttrackstudio.app,n0"
+      && (envOf (svc battleshipSplit).drive-mount).DRIVE_RELAY == "https://relay.fasttrackstudio.app,n0"
+    ))
+    (expect "vps: a list replaces the default" (
+      has (svc vps).drive.Service.ExecStart "--server-relay https://relay.example.com"
+      && !(has (svc vps).drive.Service.ExecStart "n0")
+      && (envOf (svc vps).drive).DRIVE_RELAY == "https://relay.example.com"
+    ))
     (expect "vps: the window" (
       (envOf (svc vps).drive-update).DRIVE_UPDATE_RESTART == "window"
       && (envOf (svc vps).drive-update).DRIVE_UPDATE_WINDOW == "04:00-05:00"
@@ -325,6 +342,14 @@ battleshipDrive = {
     ))
     (expect "mac: the tarball fallback" (
       mac.launchd.daemons.drive-update.serviceConfig.EnvironmentVariables.DRIVE_UPDATE_TARBALL == "auto"
+    ))
+    (expect "mac: the daemon's relays" (
+      mac.launchd.daemons.drive-agent.serviceConfig.EnvironmentVariables.DRIVE_RELAY
+      == "https://relay.fasttrackstudio.app,n0"
+    ))
+    (expect "mac (home-manager): the agent's relays" (
+      macHm.launchd.agents.drive.config.EnvironmentVariables.DRIVE_RELAY
+      == "https://relay.fasttrackstudio.app,n0"
     ))
     (expect "mac: Drive.app in the menu bar" (mac.launchd.user.agents ? drive-app))
   ];

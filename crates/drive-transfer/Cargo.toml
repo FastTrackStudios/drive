@@ -22,3 +22,6 @@ drive-net = { path = "../drive-net" }
 
 [dev-dependencies]
 tempfile = "3"
+# A relay server on localhost (plain HTTP), to force a transfer through
+# one (`through_a_local_relay`): tests only.
+iroh-relay = { version = "1.5", default-features = false, features = ["server"] }

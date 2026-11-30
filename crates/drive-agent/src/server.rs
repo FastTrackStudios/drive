@@ -108,7 +108,11 @@ pub fn plan(
     }
     let mut settings = config.settings.clone().overlaid(asked.settings.clone());
     // The same machine reaches others through the same relay.
-    settings.relay = settings.relay.or(agent_relay);
+    if settings.relay.is_empty() {
+        settings.relay = agent_relay
+            .map(|r| drive_net::relay_list(&r))
+            .unwrap_or_default();
+    }
     let listen = settings
         .listen
         .or(near)

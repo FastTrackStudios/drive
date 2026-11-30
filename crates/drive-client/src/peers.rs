@@ -35,8 +35,8 @@ pub struct PeerOptions {
     /// Where its copies for its peers and its key are kept (default:
     /// `peers` in the client's data folder, [`crate::data_dir`]).
     pub dir: Option<PathBuf>,
-    /// Its relay (`Settings::relay`: ours; empty: n0's public ones), or
-    /// direct addresses only.
+    /// Its relays (`Settings::relay`; none set: ours, then n0's public
+    /// ones), or direct addresses only.
     pub settings: Settings,
     /// Advertise on the local network, and dial the devices seen there
     /// that [`PeerOptions::allow`] lets in.

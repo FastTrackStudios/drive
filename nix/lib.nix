@@ -76,6 +76,22 @@ rec {
         '';
       };
 
+      relays = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "https://relay.fasttrackstudio.app"
+          "n0"
+        ];
+        example = [ "https://relay.example.com" ];
+        description = ''
+          The iroh relays for file transfers, in order: relay URLs, and `n0`
+          for n0's public ones. Our own first, n0's as a fallback (the
+          default). Given to the server (`--relay`) and the background
+          process (`DRIVE_RELAY`, over the config's `relay`). A list
+          replaces the default; [ ]: each program's own default (the same).
+        '';
+      };
+
       mount = {
         enable = mkEnableOption (
           if defaults.isDarwin then
@@ -254,7 +270,19 @@ rec {
         "${p}=${cfg.web.apps.${p}}"
       ]) (lib.attrNames cfg.web.apps)
     )
+    ++ lib.optionals (cfg.relays != [ ]) [
+      "--relay"
+      (relayList cfg)
+    ]
     ++ cfg.server.extraArgs;
+
+  # The relays as one value (`--relay`, `DRIVE_RELAY`).
+  relayList = cfg: lib.concatStringsSep "," cfg.relays;
+
+  # The relays for Drive's own process (its agent's endpoint): DRIVE_RELAY,
+  # under `mount.environment`. Its server takes them as `--server-relay`.
+  relayEnv = cfg: lib.optionalAttrs (cfg.relays != [ ]) { DRIVE_RELAY = relayList cfg; };
+
 
   # The server's flags as Drive's process takes them: `--flag` becomes
   # `--server-flag`, values unchanged.

@@ -136,6 +136,7 @@ in
             RUST_LOG = "drive_agent=info,drive=info,drive_native=warn,drive_node=info,tower_http=warn";
           }
           // lib.optionalAttrs (one && cfg.server.enable) cfg.server.environment
+          // drive.relayEnv cfg
           // cfg.mount.environment;
           StandardOutPath = "${logs}/drive-agent.log";
           StandardErrorPath = "${logs}/drive-agent.log";

@@ -4,6 +4,7 @@
 //! drive-node --listen 127.0.0.1:8096 --data ./data \
 //!     --app /=apps/drive/dist --app /frame=../frame-app/dist \
 //!     --org codywright [--issuer https://auth.fasttrackstudio.app] [--backup-to r2.json] [--no-backfill]
+//!     [--relay https://relay.fasttrackstudio.app,n0]   # iroh relays (default: ours, then n0's)
 //! drive-node backup [--data ./data]           # one backup now (node stopped)
 //! drive-node restore FILE [--data ./data]     # merge a backup back in
 //! drive-node rename-app FROM TO --org ORG     # an app's documents and spine entries follow a new name

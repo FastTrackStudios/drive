@@ -9,6 +9,7 @@ license.workspace = true
 drive-proto.workspace = true
 drive-files = { path = "../drive-files" }
 drive-transfer = { path = "../drive-transfer" }
+drive-net = { path = "../drive-net" }
 drive-sync = { path = "../drive-sync" }
 drive-spine.workspace = true
 drive-rules.workspace = true

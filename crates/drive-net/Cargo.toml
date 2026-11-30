@@ -10,5 +10,6 @@ license.workspace = true
 # elsewhere: the default ring would be a second (drive#36).
 iroh = { version = "1.5", default-features = false, features = ["portmapper", "fast-apple-datapath", "tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = { version = "0.6", default-features = false }
+serde.workspace = true
 serde_json.workspace = true
 drive-local = { path = "../drive-local" }

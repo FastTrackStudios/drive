@@ -45,6 +45,7 @@ drive-node = { path = "../drive-node" }
 drive-transfer = { path = "../drive-transfer" }
 # The space's documents with the account's other Drives over iroh (drive#215).
 drive-sync = { path = "../drive-sync", features = ["iroh"] }
+drive-net = { path = "../drive-net" }
 drive-kache = { path = "../drive-kache" }
 drive-local = { path = "../drive-local" }
 # No metrics (unused) and one TLS backend, aws-lc-rs, as rustls uses here
