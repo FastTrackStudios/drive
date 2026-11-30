@@ -576,6 +576,44 @@ impl Watchers {
     }
 }
 
+/// Hash this device's media ahead of the node's first ask, a pass every
+/// ten minutes (the index lock held, as other whole-location readers do),
+/// and once a day let go of served files that are gone. Nothing when the
+/// device doesn't serve files over iroh.
+async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
+    const EVERY: Duration = Duration::from_secs(600);
+    const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+    // After the first index pass has had its start.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let mut last_prune: Option<tokio::time::Instant> = None;
+    loop {
+        if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+            last_prune = Some(tokio::time::Instant::now());
+            let p = a.prune_served().await;
+            if p.paths > 0 || p.lines > 0 {
+                tracing::info!(
+                    transfer.pruned_paths = p.paths,
+                    transfer.pruned_lines = p.lines,
+                    "served files that are gone were let go"
+                );
+            }
+        }
+        {
+            let _pass = indexing.lock().await;
+            let got = a.hash_ahead(50).await;
+            if got.files > 0 || got.failed > 0 {
+                tracing::info!(
+                    transfer.ahead_files = got.files,
+                    transfer.ahead_bytes = got.bytes,
+                    transfer.ahead_failed = got.failed,
+                    "media hashed ahead for serving"
+                );
+            }
+        }
+        tokio::time::sleep(EVERY).await;
+    }
+}
+
 #[cfg(test)]
 mod busy_tests {
     use super::*;
@@ -623,43 +661,5 @@ mod busy_tests {
         std::fs::write(disk.path().join("take 2.wav"), b"RIFF").unwrap();
         let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
         assert_eq!(got.ok().flatten(), Some(loc.id), "a change is seen live");
-    }
-}
-
-/// Hash this device's media ahead of the node's first ask, a pass every
-/// ten minutes (the index lock held, as other whole-location readers do),
-/// and once a day let go of served files that are gone. Nothing when the
-/// device doesn't serve files over iroh.
-async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
-    const EVERY: Duration = Duration::from_secs(600);
-    const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
-    // After the first index pass has had its start.
-    tokio::time::sleep(Duration::from_secs(120)).await;
-    let mut last_prune: Option<tokio::time::Instant> = None;
-    loop {
-        if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
-            last_prune = Some(tokio::time::Instant::now());
-            let p = a.prune_served().await;
-            if p.paths > 0 || p.lines > 0 {
-                tracing::info!(
-                    transfer.pruned_paths = p.paths,
-                    transfer.pruned_lines = p.lines,
-                    "served files that are gone were let go"
-                );
-            }
-        }
-        {
-            let _pass = indexing.lock().await;
-            let got = a.hash_ahead(50).await;
-            if got.files > 0 || got.failed > 0 {
-                tracing::info!(
-                    transfer.ahead_files = got.files,
-                    transfer.ahead_bytes = got.bytes,
-                    transfer.ahead_failed = got.failed,
-                    "media hashed ahead for serving"
-                );
-            }
-        }
-        tokio::time::sleep(EVERY).await;
     }
 }
