@@ -38,6 +38,7 @@ use tokio::runtime::Handle;
 
 use crate::adopt::Spot;
 use crate::agent::Agent;
+use crate::deadline::{Deadlines, within};
 
 /// The first inode of the adopted side.
 pub const ADOPTED_BASE: u64 = 1 << 61;
@@ -77,8 +78,14 @@ pub struct AdoptFs<F> {
     inner: F,
     agent: Arc<Agent>,
     rt: Handle,
+    /// How long a request waits on the index database or the node.
+    deadlines: Deadlines,
     paths: Mutex<Paths>,
-    open: Mutex<HashMap<u64, File>>,
+    /// Open files, shared so reads, writes and syncs use them after
+    /// letting go of the table's lock: a slow disk (or an fsync) never
+    /// stalls every other adopted file behind it (as drive#63 was in the
+    /// tree's own files).
+    open: Mutex<HashMap<u64, Arc<File>>>,
     next_fh: AtomicU64,
 }
 
@@ -98,6 +105,7 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
             inner,
             agent,
             rt,
+            deadlines: Deadlines::default(),
             paths: Mutex::new(Paths {
                 next: ADOPTED_BASE,
                 ..Paths::default()
@@ -105,6 +113,12 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
             open: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
         }
+    }
+
+    /// An open file, held apart from the table (whose lock is let go at
+    /// once).
+    fn opened(&self, fh: FileHandle) -> Option<Arc<File>> {
+        self.open.lock().expect("open").get(&fh.0).cloned()
     }
 
     fn mine(ino: INodeNo) -> bool {
@@ -171,10 +185,13 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
                     };
                     return Ok(Node::Elsewhere(location, root));
                 }
-                let e = self
-                    .rt
-                    .block_on(self.agent.index_entry(&location.id, &path))
-                    .ok_or(Errno::ENOENT)?;
+                let e = within(
+                    &self.rt,
+                    self.deadlines.look,
+                    "index entry",
+                    self.agent.index_entry(&location.id, &path),
+                )?
+                .ok_or(Errno::ENOENT)?;
                 Ok(Node::Elsewhere(location, e))
             }
         }
@@ -309,10 +326,13 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
 
     fn rows_mine(&self, ino: INodeNo) -> Result<Rows, Errno> {
         let path = self.path(ino)?;
-        let list = self
-            .rt
-            .block_on(self.agent.logical_list(&path))
-            .map_err(|_| Errno::ENOENT)?;
+        let list = within(
+            &self.rt,
+            self.deadlines.look,
+            "folder listing",
+            self.agent.logical_list(&path),
+        )?
+        .map_err(|_| Errno::ENOENT)?;
         let mut rows = vec![
             (ino, FileType::Directory, ".".to_string()),
             (ino, FileType::Directory, "..".to_string()),
@@ -509,8 +529,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                     .map_err(errno)?;
             }
             if let Some(size) = size {
-                let open = self.open.lock().expect("open");
-                match fh.and_then(|f| open.get(&f.0)) {
+                match fh.and_then(|f| self.opened(f)) {
                     Some(f) => f.set_len(size).map_err(errno)?,
                     None => OpenOptions::new()
                         .write(true)
@@ -704,10 +723,13 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                     if e.dir {
                         return Err(Errno::EISDIR);
                     }
-                    let p = self
-                        .rt
-                        .block_on(self.agent.bring_location_file(&loc, &e))
-                        .map_err(|why| {
+                    let p = within(
+                        &self.rt,
+                        self.deadlines.data,
+                        "fetch from a location",
+                        self.agent.bring_location_file(&loc, &e),
+                    )?
+                    .map_err(|why| {
                             tracing::warn!(fetch.location = %loc.name, fetch.why = %why, "a file of an adopted folder could not be brought here");
                             Errno::EIO
                         })?;
@@ -716,7 +738,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                 Node::Above => return Err(Errno::EISDIR),
             };
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            self.open.lock().expect("open").insert(fh, f);
+            self.open.lock().expect("open").insert(fh, Arc::new(f));
             Ok(fh)
         })();
         match r {
@@ -741,8 +763,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                 .inner
                 .read(req, ino, fh, offset, size, flags, lock, reply);
         }
-        let open = self.open.lock().expect("open");
-        let Some(f) = open.get(&fh.0) else {
+        let Some(f) = self.opened(fh) else {
             return reply.error(Errno::EBADF);
         };
         let mut buf = vec![0u8; size as usize];
@@ -772,8 +793,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                 .inner
                 .write(req, ino, fh, offset, data, wf, flags, lock, reply);
         }
-        let open = self.open.lock().expect("open");
-        let Some(f) = open.get(&fh.0) else {
+        let Some(f) = self.opened(fh) else {
             return reply.error(Errno::EBADF);
         };
         let r = if flags.0 & libc::O_APPEND != 0 {
@@ -813,8 +833,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
         if !Self::mine(ino) {
             return self.inner.fsync(req, ino, fh, datasync, reply);
         }
-        let open = self.open.lock().expect("open");
-        match open.get(&fh.0).map(|f| {
+        match self.opened(fh).map(|f| {
             if datasync {
                 f.sync_data()
             } else {
@@ -900,7 +919,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
             let path = join(&self.path(parent)?, n);
             let attr = Self::attr(self.ino(&path), &Node::Here(real, m));
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            self.open.lock().expect("open").insert(fh, f);
+            self.open.lock().expect("open").insert(fh, Arc::new(f));
             Ok((attr, fh))
         })();
         match r {

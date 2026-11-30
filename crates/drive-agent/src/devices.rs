@@ -43,6 +43,7 @@ use tokio::runtime::Handle;
 
 use crate::agent::Agent;
 use crate::browse::Rules;
+use crate::deadline::{Deadlines, within};
 use crate::places::confined;
 pub use crate::view::View;
 
@@ -61,6 +62,9 @@ const CHUNKS_KEPT: usize = 8;
 /// A device that did not answer in time is not asked again for this long:
 /// its disks answer "host is down" at once meanwhile.
 const SLOW_REST: Duration = Duration::from_secs(60);
+/// Beyond a browse request's own timeout, for whatever reqwest's does not
+/// count (drive#217): the request is never waited on longer than both.
+const ASK_SLACK: Duration = Duration::from_secs(2);
 
 pub const LOCATIONS: &str = "Locations";
 pub const DISKS: &str = "Disks";
@@ -138,6 +142,8 @@ pub struct DevicesFs {
     agent: Arc<Agent>,
     view: Arc<RwLock<View>>,
     rt: Handle,
+    /// How long a request waits on the index database or the node.
+    deadlines: Deadlines,
     /// Added to every inode this hands out (its root is `base + 1`), so it
     /// can share one mount's inode space with the Drive tree.
     base: u64,
@@ -171,6 +177,7 @@ impl DevicesFs {
             agent,
             view,
             rt,
+            deadlines: Deadlines::default(),
             base,
             paths: Mutex::new((by_ino, by_path)),
             guard,
@@ -253,10 +260,13 @@ impl DevicesFs {
                 let Some(rel) = parts.next() else {
                     return Ok(Node::Location(loc));
                 };
-                let e = self
-                    .rt
-                    .block_on(self.agent.index_entry(&loc.id, rel))
-                    .ok_or(Errno::ENOENT)?;
+                let e = within(
+                    &self.rt,
+                    self.deadlines.look,
+                    "index entry",
+                    self.agent.index_entry(&loc.id, rel),
+                )?
+                .ok_or(Errno::ENOENT)?;
                 Ok(Node::Entry(loc, e))
             }
             Some(DISKS) => {
@@ -291,12 +301,14 @@ impl DevicesFs {
     }
 
     fn children(&self, node: &Node) -> Result<Vec<(String, bool)>, Errno> {
-        let tree_list = |loc: &Location, at: &str| {
-            self.rt
-                .block_on(self.agent.index_list(&loc.id, at))
-                .iter()
-                .map(|e| (e.name().to_string(), e.dir))
-                .collect()
+        let tree_list = |loc: &Location, at: &str| -> Result<Vec<(String, bool)>, Errno> {
+            let list = within(
+                &self.rt,
+                self.deadlines.look,
+                "index listing",
+                self.agent.index_list(&loc.id, at),
+            )?;
+            Ok(list.iter().map(|e| (e.name().to_string(), e.dir)).collect())
         };
         Ok(match node {
             Node::Root => {
@@ -312,8 +324,8 @@ impl DevicesFs {
                     .map(|l| (l.name.clone(), true))
                     .collect()
             }
-            Node::Location(l) => tree_list(l, ""),
-            Node::Entry(l, e) if e.dir => tree_list(l, &e.path),
+            Node::Location(l) => tree_list(l, "")?,
+            Node::Entry(l, e) if e.dir => tree_list(l, &e.path)?,
             Node::Entry(..) => Vec::new(),
             Node::Disks(d) => self
                 .disks(d)?
@@ -588,7 +600,7 @@ impl DevicesFs {
             browse.outcome = tracing::field::Empty,
         );
         let _in = span.enter();
-        let r = self.rt.block_on(async {
+        let asked = within(&self.rt, wait + ASK_SLACK, "browse", async {
             let mut req = self.agent.http.get(url).query(query).timeout(wait);
             if let Some(r) = range {
                 req = req.header(reqwest::header::RANGE, r);
@@ -598,6 +610,21 @@ impl DevicesFs {
             let body = res.bytes().await?;
             Ok::<_, reqwest::Error>((status, body.to_vec()))
         });
+        let r = match asked {
+            Ok(r) => r,
+            Err(_) => {
+                self.slow
+                    .lock()
+                    .expect("slow")
+                    .insert(device.to_string(), Instant::now());
+                span.record("browse.outcome", "timeout");
+                return Err(if self.online(device) {
+                    Errno::ETIMEDOUT
+                } else {
+                    Errno::EHOSTDOWN
+                });
+            }
+        };
         match r {
             Ok((status, body)) => {
                 if status == 504 {
@@ -672,24 +699,23 @@ impl DevicesFs {
             (c.node_http(), c.space.clone())
         };
         let url = format!("{node}/fetch/{space}/{}", loc.id);
-        let bytes = self
-            .rt
-            .block_on(async {
-                let r = self
-                    .agent
-                    .http
-                    .get(&url)
-                    .query(&[("path", e.path.as_str())])
-                    .timeout(Duration::from_secs(300))
-                    .send()
-                    .await
-                    .map_err(|x| x.to_string())?;
-                if !r.status().is_success() {
-                    return Err(format!("{}: {}", r.status(), r.text().await.unwrap_or_default()));
-                }
-                r.bytes().await.map_err(|x| x.to_string())
-            })
-            .map_err(|why| {
+        let wait = self.deadlines.data;
+        let bytes = within(&self.rt, wait, "fetch from a location", async {
+            let r = self
+                .agent
+                .http
+                .get(&url)
+                .query(&[("path", e.path.as_str())])
+                .timeout(wait)
+                .send()
+                .await
+                .map_err(|x| x.to_string())?;
+            if !r.status().is_success() {
+                return Err(format!("{}: {}", r.status(), r.text().await.unwrap_or_default()));
+            }
+            r.bytes().await.map_err(|x| x.to_string())
+        })?
+        .map_err(|why| {
                 tracing::warn!(fetch.location = %loc.name, fetch.why = %why, "a file could not be brought here");
                 Errno::EIO
             })?;
@@ -704,10 +730,13 @@ impl DevicesFs {
                 Ok(self.state(loc, e).as_bytes().to_vec())
             }
             (Node::Entry(_, e), "user.drive.copies") if !e.dir => {
-                let copies = self
-                    .rt
-                    .block_on(self.agent.index_db.copies(&e.sampled, Some(e.size)))
-                    .unwrap_or_default();
+                let copies = within(
+                    &self.rt,
+                    self.deadlines.look,
+                    "copies",
+                    self.agent.index_db.copies(&e.sampled, Some(e.size)),
+                )?
+                .unwrap_or_default();
                 let v = self.view.read().expect("view");
                 let list: Vec<String> = copies
                     .iter()

@@ -121,6 +121,8 @@ mod available;
 mod browse;
 mod daemon;
 #[cfg(feature = "mount")]
+mod deadline;
+#[cfg(feature = "mount")]
 mod devices;
 mod disks;
 mod fileprovider;

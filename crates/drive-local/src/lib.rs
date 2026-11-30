@@ -347,6 +347,12 @@ impl Client {
         self.inner.call_value(op, self.timeout)
     }
 
+    /// [`Client::call_op`], giving up on the answer after `t` (none: wait
+    /// as long as it takes) whatever [`Client::set_timeout`] says.
+    pub fn call_op_within(&self, op: Op, t: Option<Duration>) -> Result<serde_json::Value> {
+        self.inner.call_value(op, t)
+    }
+
     /// Give up on any one answer after `t` (none: wait as long as it takes;
     /// a fetch of a big file from another computer takes what it takes).
     pub fn set_timeout(&mut self, t: Option<Duration>) {
