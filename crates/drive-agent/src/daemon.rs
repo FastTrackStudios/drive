@@ -162,7 +162,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     // stop. Only small locations on local disks are watched live (see
     // `places::watch_refusal`); the others are rescanned every ten minutes.
     let (changed_tx, mut changed) = mpsc::unbounded_channel::<String>();
-    let mut watchers = Watchers::default();
+    let mut watchers = Watchers::new();
     watchers.add_new(&a, &changed_tx).await;
     // The registry's locations as last seen: one gone (`drive location
     // rm`, here or on another device) is unwatched and forgotten at once.
@@ -327,12 +327,15 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                 Err(_) => break,
             },
             Some(id) = indexed.recv() => {
+                // A watched location's folder watches follow its walk; a
+                // walk may have made one small enough to watch (its ignore
+                // list changed, a big folder went).
+                watchers.sync(&a, &id).await;
                 rules_due.push(id);
-                // A walk may have made a location small enough to watch
-                // (its ignore list changed, a big folder went).
                 watchers.add_new(&a, &changed_tx).await;
             }
-            Some(_) = fresh.recv() => {
+            Some(id) = fresh.recv() => {
+                watchers.sync(&a, &id).await;
                 watchers.add_new(&a, &changed_tx).await;
             }
             Some(id) = changed.recv() => {
@@ -522,24 +525,86 @@ impl Drop for Claim {
 /// The live watches on this device's locations, by location id, and the
 /// locations refused one. A refusal for size is decided again from the
 /// location's index on every [`Watchers::add_new`] (an ignore list or a
-/// deleted folder may have made it small); one for its disk or a failed
-/// watch stands until [`Watchers::forget`]. One refused only because it is
-/// not indexed yet is not recorded: it is asked again on the next change.
+/// deleted folder may have made it small, another location's watch may
+/// have gone); one for its disk or a failed watch stands until
+/// [`Watchers::forget`]. One refused only because it is not indexed yet
+/// is not recorded: it is asked again on the next change.
 #[derive(Default)]
 struct Watchers {
-    by_location: HashMap<String, notify::RecommendedWatcher>,
+    by_location: HashMap<String, Watch>,
     refused: HashMap<String, Refused>,
+    /// How many folder watches this device's locations may hold together
+    /// (see [`watch_budget`]); `None`: no limit known.
+    budget: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refused {
-    /// Too many folders at the index last read.
+    /// Too many folders at the index last read, or more than the share of
+    /// the system's watch limit left.
     TooBig,
     /// A network disk, or the watch failed.
     ForGood,
 }
 
+/// Whether a watch holds each folder the walk keeps, one at a time: on
+/// Linux (inotify) and the BSDs (kqueue) a recursive watch is one watch
+/// per folder anyway, ignored folders included. FSEvents (macOS) and
+/// ReadDirectoryChangesW (Windows) watch a whole tree as one, cheaply:
+/// there the root is watched recursively and only the events under
+/// ignored folders are dropped.
+const PER_FOLDER: bool = !cfg!(any(target_os = "macos", target_os = "windows"));
+
+/// The share (percent) of the system's inotify watch limit Drive's live
+/// watches may take together. The limit is per user: editors, build
+/// tools and other programs watch from the same pool, and one that runs
+/// out breaks every watch on the machine.
+const WATCH_SHARE_PERCENT: usize = 50;
+
+/// How many folder watches Drive's locations may hold together: a share
+/// of `fs.inotify.max_user_watches` on Linux; none known elsewhere.
+fn watch_budget() -> Option<usize> {
+    if !PER_FOLDER {
+        return None;
+    }
+    let max: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(max * WATCH_SHARE_PERCENT / 100)
+}
+
 impl Watchers {
+    fn new() -> Watchers {
+        let budget = watch_budget();
+        tracing::info!(
+            watch.budget = budget.unwrap_or(0),
+            "live watches may hold this many folders together"
+        );
+        Watchers {
+            budget,
+            ..Watchers::default()
+        }
+    }
+
+    /// The folder watches held now, over every location.
+    fn in_use(&self) -> usize {
+        self.by_location.values().map(Watch::len).sum()
+    }
+
+    /// The folders a location's watch holds, sorted.
+    #[cfg(test)]
+    fn watched(&self, id: &str) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<_> = self
+            .by_location
+            .get(id)
+            .map(|w| w.0.dirs.lock().expect("watch").iter().cloned().collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
     /// Stop watching locations this device no longer has (removed from
     /// the registry) or has paused.
     fn drop_gone(&mut self, a: &Agent) {
@@ -560,9 +625,28 @@ impl Watchers {
         self.refused.remove(id);
     }
 
+    /// A watched location's folder watches brought in line with its index
+    /// after a walk: a folder the walk found is watched (one made before
+    /// its parent was), one it no longer keeps (gone, or left out by a
+    /// `.driveignore`) let go.
+    async fn sync(&mut self, a: &Agent, id: &str) {
+        let Some(w) = self.by_location.get(id).filter(|_| PER_FOLDER) else {
+            return;
+        };
+        let Some(dirs) = indexed_dirs(a, id).await else {
+            return;
+        };
+        if let Err(e) = w.0.sync(&dirs) {
+            self.by_location.remove(id);
+            self.refused.insert(id.to_string(), Refused::TooBig);
+            tracing::warn!(location.id = %id, error = %e, "a location's watch ran out of the system's watches; it is rescanned every ten minutes");
+        }
+    }
+
     /// Watch every local location of this device not watched yet. Only
     /// small locations on local disks are watched live (see
-    /// `places::watch_refusal`); the others are rescanned every ten minutes.
+    /// `places::watch_refusal`), and only while all of them together stay
+    /// within [`watch_budget`]; the others are rescanned every ten minutes.
     async fn add_new(&mut self, a: &Agent, tx: &mpsc::UnboundedSender<String>) {
         let new: Vec<_> = a
             .my_locations()
@@ -584,57 +668,269 @@ impl Watchers {
                 .ok()
                 .flatten()
                 .map(|m| m.dirs as usize);
-            match crate::places::watch_refusal(std::path::Path::new(&loc.path), dirs) {
-                Some(why) => {
-                    let was = self.refused.get(&loc.id).copied();
-                    if let Some(n) = dirs {
-                        let r = if n > crate::places::WATCH_MAX_DIRS {
+            // The watches it would hold: each folder the walk kept, and
+            // its root (the index counts only what the walk kept).
+            let need = dirs.unwrap_or(0) + 1;
+            let in_use = self.in_use();
+            let refusal = match crate::places::watch_refusal(std::path::Path::new(&loc.path), dirs)
+            {
+                Some(why) => Some((
+                    why,
+                    dirs.map(|n| {
+                        if n > crate::places::WATCH_MAX_DIRS {
                             Refused::TooBig
                         } else {
                             Refused::ForGood
-                        };
-                        self.refused.insert(loc.id.clone(), r);
-                    }
-                    // Said once, not on every look at a big location.
-                    if was.is_none() {
-                        tracing::info!(location.name = %loc.name, watch.skipped = %why, "a location is rescanned every ten minutes instead of watched");
-                    }
-                    continue;
+                        }
+                    }),
+                )),
+                None => self
+                    .budget
+                    .filter(|b| PER_FOLDER && in_use + need > *b)
+                    .map(|b| {
+                        (
+                            format!("{need} folders, with {in_use} watched already, would pass {b} (a share of the system's watch limit)"),
+                            Some(Refused::TooBig),
+                        )
+                    }),
+            };
+            if let Some((why, r)) = refusal {
+                let was = self.refused.get(&loc.id).copied();
+                if let Some(r) = r {
+                    self.refused.insert(loc.id.clone(), r);
                 }
-                None => {
-                    if self.refused.remove(&loc.id).is_some() {
-                        tracing::info!(location.name = %loc.name, location.dirs = dirs.unwrap_or(0), "a location refused a watch is small enough now");
-                    }
+                // Said once, not on every look at a big location.
+                if was.is_none() {
+                    tracing::info!(location.name = %loc.name, watch.skipped = %why, "a location is rescanned every ten minutes instead of watched");
                 }
+                continue;
             }
-            let (tx, id) = (tx.clone(), loc.id.clone());
+            if self.refused.remove(&loc.id).is_some() {
+                tracing::info!(location.name = %loc.name, location.dirs = need - 1, "a location refused a watch is small enough now");
+            }
             // Changes only under what the walk leaves out (the location's
-            // ignores, `target/` and the like) change nothing it keeps.
+            // ignores, `target/` and the like) change nothing it keeps,
+            // and such folders are not watched.
             let ignores =
                 drive_files::index::Ignores::with_defaults(&space::ignores(&a.space, &loc.id));
             let root = std::path::PathBuf::from(&loc.path);
-            match notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
-                if r.is_ok_and(|e| !e.kind.is_access() && !all_ignored(&root, &ignores, &e.paths)) {
-                    let _ = tx.send(id.clone());
+            let started = Watch::start(root, ignores, loc.id.clone(), tx.clone());
+            let started = match started {
+                Ok(w) if PER_FOLDER => {
+                    let listed = indexed_dirs(a, &loc.id).await.unwrap_or_default();
+                    w.0.sync(&listed).map(|()| w)
                 }
-            }) {
-                Ok(mut w) => match w.watch(
-                    std::path::Path::new(&loc.path),
-                    notify::RecursiveMode::Recursive,
-                ) {
-                    Ok(()) => {
-                        tracing::info!(location.name = %loc.name, "a location is watched live");
-                        self.by_location.insert(loc.id.clone(), w);
-                    }
-                    Err(e) => {
-                        self.refused.insert(loc.id.clone(), Refused::ForGood);
-                        tracing::warn!(location.name = %loc.name, error = %e, "a location cannot be watched; it is rescanned every ten minutes")
-                    }
-                },
-                Err(e) => tracing::warn!(error = %e, "no file watcher"),
+                r => r,
+            };
+            match started {
+                Ok(w) => {
+                    tracing::info!(location.name = %loc.name, watch.folders = w.len(), "a location is watched live");
+                    self.by_location.insert(loc.id.clone(), w);
+                }
+                Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
+                    self.refused.insert(loc.id.clone(), Refused::TooBig);
+                    tracing::warn!(location.name = %loc.name, error = %e, "the system ran out of watches for a location; it is rescanned every ten minutes")
+                }
+                Err(e) => {
+                    self.refused.insert(loc.id.clone(), Refused::ForGood);
+                    tracing::warn!(location.name = %loc.name, error = %e, "a location cannot be watched; it is rescanned every ten minutes")
+                }
             }
         }
     }
+}
+
+/// The folders of a location's index (relative paths), as its daemon
+/// holds them.
+async fn indexed_dirs(a: &Agent, id: &str) -> Option<Vec<String>> {
+    a.index_db.db().await.ok()?.dirs(id).await.ok()
+}
+
+/// One location's live watch (see [`PER_FOLDER`]). Per folder, a folder
+/// made in a watched one is watched as it appears, with what is already
+/// in it, unless the walk leaves it out; one removed or moved away is let
+/// go with everything under it.
+struct Watch(Arc<WatchInner>);
+
+struct WatchInner {
+    watcher: std::sync::Mutex<notify::RecommendedWatcher>,
+    /// The folders watched (the root alone when not [`PER_FOLDER`]).
+    dirs: std::sync::Mutex<HashSet<std::path::PathBuf>>,
+    root: std::path::PathBuf,
+    ignores: drive_files::index::Ignores,
+}
+
+/// A folder a watch event says came or went.
+enum Folder {
+    Made(std::path::PathBuf),
+    Gone(std::path::PathBuf),
+}
+
+impl Watch {
+    /// Watch `root`: recursively, or (per folder) the root alone, its
+    /// other folders added by [`WatchInner::sync`]. A change the walk
+    /// would keep sends `id` on `changed`.
+    fn start(
+        root: std::path::PathBuf,
+        ignores: drive_files::index::Ignores,
+        id: String,
+        changed: mpsc::UnboundedSender<String>,
+    ) -> notify::Result<Watch> {
+        let (folders_tx, folders) = std::sync::mpsc::channel::<Folder>();
+        let (r, ig) = (root.clone(), ignores.clone());
+        let mut watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+            let Ok(e) = e else { return };
+            if e.kind.is_access() || all_ignored(&r, &ig, &e.paths) {
+                return;
+            }
+            if PER_FOLDER {
+                for f in folders_of(&e) {
+                    let _ = folders_tx.send(f);
+                }
+            }
+            let _ = changed.send(id.clone());
+        })?;
+        let mode = if PER_FOLDER {
+            notify::RecursiveMode::NonRecursive
+        } else {
+            notify::RecursiveMode::Recursive
+        };
+        watcher.watch(&root, mode)?;
+        let inner = Arc::new(WatchInner {
+            watcher: std::sync::Mutex::new(watcher),
+            dirs: std::sync::Mutex::new(HashSet::from([root.clone()])),
+            root,
+            ignores,
+        });
+        if PER_FOLDER {
+            // Not on the watcher's own thread: adding a watch waits on it.
+            // Ends when the watch is dropped (its handler, and so the
+            // sender, go with it).
+            let weak = Arc::downgrade(&inner);
+            std::thread::Builder::new()
+                .name("drive-watch".into())
+                .spawn(move || {
+                    while let Ok(f) = folders.recv() {
+                        let Some(w) = weak.upgrade() else { break };
+                        match f {
+                            Folder::Made(p) => {
+                                if let Err(e) = w.watch_tree(&p) {
+                                    tracing::warn!(watch.folder = %p.display(), error = %e, "a new folder could not be watched; the ten-minute rescan still finds its changes");
+                                }
+                            }
+                            Folder::Gone(p) => w.unwatch_tree(&p),
+                        }
+                    }
+                })
+                .map_err(notify::Error::io)?;
+        }
+        Ok(Watch(inner))
+    }
+
+    fn len(&self) -> usize {
+        self.0.dirs.lock().expect("watch").len()
+    }
+}
+
+impl WatchInner {
+    /// Watch `under` and the folders in it the walk keeps (nothing when
+    /// it leaves `under` out).
+    fn watch_tree(&self, under: &std::path::Path) -> notify::Result<usize> {
+        let dirs = drive_files::index::kept_folders(&self.root, under, &self.ignores);
+        self.watch_all(dirs)
+    }
+
+    /// Watch each of `dirs` not watched yet. One gone since it was listed
+    /// is passed over (its parent's watch saw it go); running out of the
+    /// system's watches stops.
+    fn watch_all(
+        &self,
+        dirs: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> notify::Result<usize> {
+        let mut w = self.watcher.lock().expect("watch");
+        let mut held = self.dirs.lock().expect("watch");
+        let mut added = 0;
+        for d in dirs {
+            if held.contains(&d) {
+                continue;
+            }
+            match w.watch(&d, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    held.insert(d);
+                    added += 1;
+                }
+                Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(added)
+    }
+
+    /// Let go of `gone` and every folder watched under it (not the root).
+    fn unwatch_tree(&self, gone: &std::path::Path) {
+        let mut w = self.watcher.lock().expect("watch");
+        let mut held = self.dirs.lock().expect("watch");
+        if gone == self.root || !held.contains(gone) {
+            return;
+        }
+        let under: Vec<_> = held
+            .iter()
+            .filter(|p| p.starts_with(gone))
+            .cloned()
+            .collect();
+        for p in under {
+            let _ = w.unwatch(&p);
+            held.remove(&p);
+        }
+    }
+
+    /// Watch the index's folders (`dirs`, relative to the root) and let
+    /// go of watched ones the walk no longer keeps. One watched but not
+    /// in the index that the walk would keep (made since the walk) stays.
+    fn sync(&self, dirs: &[String]) -> notify::Result<()> {
+        let want: HashSet<std::path::PathBuf> = std::iter::once(self.root.clone())
+            .chain(dirs.iter().map(|d| self.root.join(d)))
+            .collect();
+        let extra: Vec<_> = self
+            .dirs
+            .lock()
+            .expect("watch")
+            .iter()
+            .filter(|p| !want.contains(*p))
+            .cloned()
+            .collect();
+        for p in extra {
+            if !p.is_dir() || !drive_files::index::kept_here(&self.root, &p, &self.ignores) {
+                self.unwatch_tree(&p);
+            }
+        }
+        self.watch_all(want).map(|_| ())
+    }
+}
+
+/// The folders a watch event says came (made, or moved in) or went
+/// (removed, or moved away). A path that is no folder now and was none
+/// watched comes to nothing in [`WatchInner::unwatch_tree`].
+fn folders_of(e: &notify::Event) -> Vec<Folder> {
+    use notify::EventKind;
+    let renamed = matches!(
+        e.kind,
+        EventKind::Modify(notify::event::ModifyKind::Name(_))
+    );
+    let (made, gone) = (
+        renamed || matches!(e.kind, EventKind::Create(_)),
+        renamed || matches!(e.kind, EventKind::Remove(_)),
+    );
+    e.paths
+        .iter()
+        .filter_map(|p| {
+            if p.is_dir() {
+                made.then(|| Folder::Made(p.clone()))
+            } else {
+                gone.then(|| Folder::Gone(p.clone()))
+            }
+        })
+        .collect()
 }
 
 /// Whether every path of a watch event is one the walk leaves out (an
@@ -853,5 +1149,145 @@ mod busy_tests {
         std::fs::write(root.join("new.txt"), b"n").unwrap();
         let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
         assert_eq!(got.ok().flatten(), Some(loc.id), "the rest still is");
+    }
+
+    /// Waits up to ten seconds for `ok` on a location's watched folders.
+    async fn watched_until(
+        watchers: &Watchers,
+        id: &str,
+        ok: impl Fn(&[std::path::PathBuf]) -> bool,
+    ) -> Vec<std::path::PathBuf> {
+        for _ in 0..100 {
+            let now = watchers.watched(id);
+            if ok(&now) {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        watchers.watched(id)
+    }
+
+    /// Per folder (Linux): only the folders the walk keeps are watched,
+    /// not an ignored subtree (270k folders of backups would exhaust the
+    /// system's watches); a folder made in a kept one is watched as it
+    /// appears, one made in an ignored one or ignored itself is not, and
+    /// one removed is let go.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_holds_only_the_folders_the_walk_keeps() {
+        let (url, _node_dir) = crate::adopt::tests::node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::adopt::tests::device(&url, dir.path(), "nas", "NAS").await;
+        let root = disk.path().canonicalize().unwrap();
+        for d in [
+            "keep/a/b",
+            "backups/2026/x",
+            "crate/target/debug",
+            ".hidden/in",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("keep/take.wav"), b"RIFF").unwrap();
+        let loc = a.add_location("k8s", &root).unwrap();
+        space::set_ignored(&a.space, &loc.id, "/backups/", true).unwrap();
+        a.commit_space();
+        a.index_location(&loc).await.unwrap();
+        let (tx, _changed) = mpsc::unbounded_channel::<String>();
+        let mut watchers = Watchers::default();
+        watchers.add_new(&a, &tx).await;
+        let at = |p: &[&str]| -> Vec<std::path::PathBuf> {
+            let mut v: Vec<_> = p.iter().map(|p| root.join(p)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            watchers.watched(&loc.id),
+            at(&["", "crate", "keep", "keep/a", "keep/a/b"]),
+            "kept folders only"
+        );
+        assert_eq!(
+            watchers.in_use(),
+            5,
+            "what the size check counted, and the root"
+        );
+
+        // Ignored ones first: the watch's events are handled in order.
+        std::fs::create_dir_all(root.join("backups/2026/more")).unwrap();
+        std::fs::create_dir_all(root.join("keep/target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("keep/.secret")).unwrap();
+        std::fs::create_dir_all(root.join("keep/new/deeper")).unwrap();
+        let got = watched_until(&watchers, &loc.id, |w| {
+            w.contains(&root.join("keep/new/deeper"))
+        })
+        .await;
+        assert_eq!(
+            got,
+            at(&[
+                "",
+                "crate",
+                "keep",
+                "keep/a",
+                "keep/a/b",
+                "keep/new",
+                "keep/new/deeper"
+            ]),
+            "a kept folder made is watched, with what is in it; ignored ones are not"
+        );
+
+        std::fs::remove_dir_all(root.join("keep/new")).unwrap();
+        let got = watched_until(&watchers, &loc.id, |w| !w.contains(&root.join("keep/new"))).await;
+        assert_eq!(
+            got,
+            at(&["", "crate", "keep", "keep/a", "keep/a/b"]),
+            "a removed folder is let go"
+        );
+
+        // Its ignore list changes: walked again and watched anew.
+        space::set_ignored(&a.space, &loc.id, "/keep/a/", true).unwrap();
+        a.commit_space();
+        a.index_location(&loc).await.unwrap();
+        watchers.forget(&loc.id);
+        watchers.add_new(&a, &tx).await;
+        assert_eq!(watchers.watched(&loc.id), at(&["", "crate", "keep"]));
+
+        // A folder the walk finds that the watch missed is watched after it.
+        std::fs::create_dir_all(root.join("crate/src")).unwrap();
+        watched_until(&watchers, &loc.id, |w| w.contains(&root.join("crate/src"))).await;
+        watchers.by_location[&loc.id]
+            .0
+            .unwatch_tree(&root.join("crate/src"));
+        a.index_location(&loc).await.unwrap();
+        watchers.sync(&a, &loc.id).await;
+        assert!(watchers.watched(&loc.id).contains(&root.join("crate/src")));
+    }
+
+    /// The live watches together stay within a share of the system's
+    /// limit: a location that would pass it is refused as too big, and
+    /// decided again later.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_past_its_share_of_the_system_limit_is_refused() {
+        let (url, _node_dir) = crate::adopt::tests::node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::adopt::tests::device(&url, dir.path(), "nas", "NAS").await;
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(disk.path().join(d)).unwrap();
+        }
+        let loc = a.add_location("k8s", disk.path()).unwrap();
+        a.index_location(&loc).await.unwrap();
+        let (tx, _changed) = mpsc::unbounded_channel::<String>();
+        let mut watchers = Watchers {
+            budget: Some(3),
+            ..Watchers::default()
+        };
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.is_empty(), "4 watches would pass 3");
+        assert_eq!(watchers.refused.get(&loc.id), Some(&Refused::TooBig));
+
+        watchers.budget = Some(4);
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.contains_key(&loc.id), "decided again");
+        assert_eq!(watchers.in_use(), 4);
+        assert!(watch_budget().is_some_and(|b| b > 0), "read from /proc");
     }
 }

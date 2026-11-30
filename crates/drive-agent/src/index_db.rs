@@ -390,6 +390,22 @@ impl IndexDb {
         Ok(out)
     }
 
+    /// Every folder of a location's index, by path (not its root).
+    pub async fn dirs(&self, location: &str) -> turso::Result<Vec<String>> {
+        let r = self.reader().await;
+        let mut rows = r
+            .query(
+                "SELECT path FROM entries WHERE location = ?1 AND dir = 1 ORDER BY path",
+                vec![t(location)],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(text(row.get_value(0)?));
+        }
+        Ok(out)
+    }
+
     /// A folder's entries (`""`: the location's root), folders first, by
     /// name.
     pub async fn list(&self, location: &str, dir: &str) -> turso::Result<Vec<IndexEntry>> {

@@ -269,11 +269,47 @@ pub fn walk_into(
 /// The parallel walker over `root`, with Drive's ignore rules and the
 /// location's own: an ignored folder is not gone into at all.
 fn walker(root: &Path, ignores: &Ignores, threads: usize) -> ignore::WalkParallel {
+    rules(root, root, ignores).threads(threads).build_parallel()
+}
+
+/// The folders a walk of `root` keeps at and under `under` (`root` or a
+/// folder in it), by the walk's own rules (ignore files, hidden, the
+/// defaults, the location's list): what a live watch on Linux watches,
+/// one folder at a time. Nothing when `under` itself is left out.
+pub fn kept_folders(root: &Path, under: &Path, ignores: &Ignores) -> Vec<std::path::PathBuf> {
+    if under != root && !kept_here(root, under, ignores) {
+        return Vec::new();
+    }
+    rules(root, under, ignores)
+        .build()
+        .filter_map(Result::ok)
+        .filter(|d| d.file_type().is_some_and(|t| t.is_dir()))
+        .map(ignore::DirEntry::into_path)
+        .collect()
+}
+
+/// Whether a walk of `root` keeps the folder `path` (in it, not `root`),
+/// as the walk of its parent folder judges it; its parents are taken
+/// to be kept.
+pub fn kept_here(root: &Path, path: &Path, ignores: &Ignores) -> bool {
+    let Some(parent) = path.parent().filter(|p| p.starts_with(root)) else {
+        return false;
+    };
+    rules(root, parent, ignores)
+        .max_depth(Some(1))
+        .build()
+        .filter_map(Result::ok)
+        .any(|d| d.depth() == 1 && d.path() == path && d.file_type().is_some_and(|t| t.is_dir()))
+}
+
+/// A walk from `start` (`root` or a folder in it) with the rules of a
+/// walk of `root`.
+fn rules(root: &Path, start: &Path, ignores: &Ignores) -> ignore::WalkBuilder {
     let mut overrides = ignore::overrides::OverrideBuilder::new(root);
     for pat in DEFAULT_IGNORES {
         let _ = overrides.add(&format!("!{pat}"));
     }
-    let mut b = ignore::WalkBuilder::new(root);
+    let mut b = ignore::WalkBuilder::new(start);
     if !ignores.is_empty() {
         let (ignores, base) = (ignores.clone(), root.to_path_buf());
         b.filter_entry(move |d| {
@@ -301,9 +337,8 @@ fn walker(root: &Path, ignores: &Ignores, threads: usize) -> ignore::WalkParalle
                 .build()
                 .unwrap_or_else(|_| ignore::overrides::Override::empty()),
         )
-        .follow_links(false)
-        .threads(threads)
-        .build_parallel()
+        .follow_links(false);
+    b
 }
 
 /// One walking thread's output: handed over [`EMIT`] entries at a time,

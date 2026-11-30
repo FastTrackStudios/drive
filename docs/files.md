@@ -172,7 +172,16 @@ Voyager while it is off.
   database. A watcher re-indexes a location a few seconds after it
   changes; a full pass runs every ten minutes. Only locations of at most
   20,000 folders on local disks are watched; the size is read again after
-  each walk.
+  each walk. The size counts only the folders the walk keeps, and on Linux
+  only those are watched, one inotify watch each (a recursive watch would
+  take one per folder, ignored ones included): a folder made in a watched
+  one is watched as it appears unless the walk would leave it out, one
+  removed is let go, and after each walk the watches follow the index.
+  All locations' watches together stay within half of
+  `fs.inotify.max_user_watches` (the limit is shared with every program of
+  the user); a location that would pass it is rescanned instead, and
+  decided again after its next walk. On macOS and Windows the root is
+  watched as one tree and changes under ignored folders are dropped.
 - **Search** (`GET /search`, `drive search`, the app's Computers
   tab): every device's files at once, each with its device, location,
   whether that device is online, and how many copies exist.
