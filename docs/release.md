@@ -49,11 +49,10 @@ Other.
 3. **Nix packages**, built from `github:FastTrackStudios/drive/<tag>`
    exactly as a machine evaluates them, unstamped, and pushed to
    `fasttrackstudio.cachix.org`. For x86_64-linux they are built on
-   THEBATTLESHIP (`#drive`, `#drive-node`, `#drive-desktop`). For
-   aarch64-darwin they are built on airlock (`#drive`, `#drive-node`); this
-   job is optional, since airlock's Nix store is short of room, so a failure
-   there does not block the release. A Mac whose cache lacks the package
-   uses the release's macOS tarball, checked against `SHA256SUMS`.
+   THEBATTLESHIP (`#drive`, `#drive-node`, `#drive-desktop`). Linux only
+   for now: building aarch64-darwin on airlock filled its internal disk (its
+   Nix store) on 2026-11-30, crashing its runner. The Macs use the
+   release's macOS tarball, checked against `SHA256SUMS`.
 4. **GitHub Release**: the tag's notes, every tarball, and one `SHA256SUMS`.
 
 Machines run the release from Nix through `services.drive`
