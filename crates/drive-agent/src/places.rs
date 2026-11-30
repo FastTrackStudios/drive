@@ -553,7 +553,10 @@ impl Agent {
             }
             return Ok(h);
         }
-        let bytes = {
+        // From the storage a piece at a time into a temp file, hashed as it
+        // comes (the node's URL needs the hash first), then sent from there
+        // as it is read: never the whole file in memory.
+        let op = {
             let own = self
                 .cfg
                 .lock()
@@ -562,37 +565,41 @@ impl Agent {
                 .iter()
                 .find(|s| s.id == loc.storage)
                 .cloned();
-            let op = own
-                .ok_or("its storage is not run here")?
+            own.ok_or("its storage is not run here")?
                 .config
                 .operator()
-                .map_err(|e| e.to_string())?;
-            inside(Path::new("/"), path).ok_or("a path outside the location")?;
-            let key = format!(
-                "{}/{}",
-                loc.path.trim_matches('/'),
-                path.trim_start_matches('/')
-            );
-            op.read(key.trim_start_matches('/'))
-                .await
                 .map_err(|e| e.to_string())?
-                .to_vec()
         };
-        tracing::Span::current().record("fetch.bytes", bytes.len());
-        crate::telemetry::mark_rss();
-        let h = drive_files::hash::of_bytes(&bytes);
-        let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
-        let r = self
-            .http
-            .put(&url)
-            .body(bytes)
-            .send()
+        inside(Path::new("/"), path).ok_or("a path outside the location")?;
+        let key = format!(
+            "{}/{}",
+            loc.path.trim_matches('/'),
+            path.trim_start_matches('/')
+        );
+        let key = key.trim_start_matches('/');
+        let cache = self.dir.join("cache");
+        tokio::fs::create_dir_all(&cache)
             .await
             .map_err(|e| e.to_string())?;
-        if !r.status().is_success() {
-            return Err(format!("the node refused the bytes ({})", r.status()));
+        let tmp = crate::stream::tmp_beside(&cache.join("fetch"));
+        let sent = async {
+            let h = crate::stream::object_to_file(&op, key, &tmp).await?;
+            let size = tokio::fs::metadata(&tmp)
+                .await
+                .map_err(|e| e.to_string())?
+                .len();
+            tracing::Span::current().record("fetch.bytes", size);
+            let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
+            let r = crate::stream::put_file(&self.http, &url, &tmp).await?;
+            crate::telemetry::mark_rss();
+            if !r.status().is_success() {
+                return Err(format!("the node refused the bytes ({})", r.status()));
+            }
+            Ok(h)
         }
-        Ok(h)
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        sent
     }
 }
 

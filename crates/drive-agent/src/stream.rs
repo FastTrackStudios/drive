@@ -47,13 +47,67 @@ impl Sink {
     }
 
     /// Done: refused unless what was written has this hash.
-    async fn finish(mut self, hash: &str) -> Result<(), String> {
-        self.file.flush().await.map_err(|e| e.to_string())?;
-        if self.hasher.finalize().to_hex().as_str() != hash {
+    async fn finish(self, hash: &str) -> Result<(), String> {
+        if self.done().await? != hash {
             return Err(format!("blob {hash} came back changed"));
         }
         Ok(())
     }
+
+    /// Done: the hash of what was written.
+    async fn done(mut self) -> Result<String, String> {
+        self.file.flush().await.map_err(|e| e.to_string())?;
+        Ok(self.hasher.finalize().to_hex().to_string())
+    }
+}
+
+/// Object `key` of a storage into `tmp`, a piece at a time; its hash.
+/// For a file a location in a storage has, whose hash nobody knows yet.
+pub(crate) async fn object_to_file(
+    op: &opendal::Operator,
+    key: &str,
+    tmp: &Path,
+) -> Result<String, String> {
+    let size = op
+        .stat(key)
+        .await
+        .map_err(|e| format!("{key}: {e}"))?
+        .content_length();
+    let mut out = Sink::create(tmp).await?;
+    let mut pos = 0u64;
+    while pos < size {
+        let to = (pos + PIECE as u64).min(size);
+        let piece = op
+            .read_with(key)
+            .range(pos..to)
+            .await
+            .map_err(|e| format!("{key}: {e}"))?
+            .to_bytes();
+        if piece.is_empty() {
+            return Err(format!("{key} got shorter"));
+        }
+        out.write(&piece).await?;
+        pos += piece.len() as u64;
+    }
+    out.done().await
+}
+
+/// A file on disk into `tmp`, a piece at a time, checked against `hash`
+/// (a cached blob into a working copy's folder).
+pub(crate) async fn file_to_file(src: &Path, hash: &str, tmp: &Path) -> Result<(), String> {
+    let mut f = tokio::fs::File::open(src)
+        .await
+        .map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut out = Sink::create(tmp).await?;
+    let mut buf = vec![0u8; PIECE];
+    loop {
+        let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.write(&buf[..n]).await?;
+    }
+    out.finish(hash).await
 }
 
 /// Blob `hash` from `store` into `tmp`, a piece at a time, checked.
@@ -194,6 +248,21 @@ pub(crate) async fn hash_file(file: &Path) -> Result<String, String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
+impl crate::agent::Agent {
+    /// Blob `hash` into `tmp`, a piece at a time and checked: from the
+    /// cache when it is there, else wherever [`Agent::fetch_into`] finds
+    /// it. Nothing is added to the cache.
+    ///
+    /// [`Agent::fetch_into`]: crate::agent::Agent::fetch_into
+    pub(crate) async fn blob_into(&self, hash: &str, tmp: &Path) -> Result<(), String> {
+        let cached = self.cache_path(hash)?;
+        if cached.exists() && file_to_file(&cached, hash, tmp).await.is_ok() {
+            return Ok(());
+        }
+        self.fetch_into(hash, tmp).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +394,141 @@ mod tests {
             .is_err()
         );
         assert!(!bad.exists());
+    }
+}
+
+/// The paths that still read whole files (drive#218), end to end: a node
+/// and a device that runs a storage of its own.
+#[cfg(test)]
+mod agent_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use drive_files::space;
+
+    use super::PIECE;
+    use crate::adopt::tests::{config, node};
+    use crate::agent::{Agent, OwnStorage};
+
+    /// Bigger than a few pieces, and not a multiple of one.
+    fn big() -> Vec<u8> {
+        (0..(PIECE * 2 + 777))
+            .map(|i| (i * 13 % 241) as u8)
+            .collect()
+    }
+
+    /// A device whose own storage keeps its blobs (and its storage
+    /// location's files) under `root`.
+    async fn with_storage(url: &str, dir: &Path, root: &Path) -> Arc<Agent> {
+        let mut cfg = config(url, "studio", "Studio PC");
+        cfg.storages.push(OwnStorage {
+            id: "bucket".into(),
+            name: "Bucket".into(),
+            config: drive_files::storage::StorageConfig::Fs {
+                root: root.to_string_lossy().into_owned(),
+            },
+        });
+        cfg.save(dir).unwrap();
+        let a = Agent::start_with(dir, cfg, "Studio PC", dir.join("state")).await;
+        a.drive.online().await;
+        space::add_device(&a.space, &crate::agent::this_device("studio", "Studio PC")).unwrap();
+        a.commit_space();
+        Arc::new(a)
+    }
+
+    /// Only the cache's own blobs: no temp file left behind.
+    fn no_temp_left(cache: &Path) {
+        let left: Vec<_> = std::fs::read_dir(cache)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".tmp"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(left.is_empty(), "temp files left: {left:?}");
+    }
+
+    async fn node_has(url: &str, hash: &str) -> Vec<u8> {
+        let r = reqwest::get(format!("{url}/blobs/{hash}")).await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        r.bytes().await.unwrap().to_vec()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_of_a_location_in_a_storage_reaches_the_node_intact() {
+        let (url, _node_dir) = node().await;
+        let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = with_storage(&url, dir.path(), root.path()).await;
+        let bytes = big();
+        std::fs::create_dir_all(root.path().join("media/Takes")).unwrap();
+        std::fs::write(root.path().join("media/Takes/take.wav"), &bytes).unwrap();
+        space::add_location(
+            &a.space,
+            &space::Location {
+                id: "inbucket".into(),
+                name: "Bucket media".into(),
+                device: "studio".into(),
+                path: "media".into(),
+                volume: String::new(),
+                storage: "bucket".into(),
+                mirror_of: String::new(),
+                index: String::new(),
+                files: 0,
+                bytes: 0,
+                built: 0,
+            },
+        )
+        .unwrap();
+
+        let h = a.answer_fetch("inbucket", "Takes/take.wav").await.unwrap();
+        assert_eq!(h, drive_files::hash::of_bytes(&bytes));
+        assert_eq!(node_has(&url, &h).await, bytes);
+        no_temp_left(&dir.path().join("cache"));
+        assert!(a.answer_fetch("inbucket", "Takes/none.wav").await.is_err());
+        assert!(a.answer_fetch("inbucket", "../escape").await.is_err());
+        no_temp_left(&dir.path().join("cache"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_available_file_on_the_node_is_published_to_a_public_storage_intact() {
+        let (url, _node_dir) = node().await;
+        let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = with_storage(&url, dir.path(), root.path()).await;
+        let bytes = big();
+        let h = drive_files::hash::of_bytes(&bytes);
+        let r = reqwest::Client::new()
+            .put(format!("{url}/blobs/{h}"))
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        drive_files::projects::set_available(
+            &a.space,
+            "loc",
+            "Mixes/final.wav",
+            Some(&drive_files::projects::Available {
+                hash: h.clone(),
+                size: bytes.len() as i64,
+                mtime: 1,
+            }),
+        )
+        .unwrap();
+        space::set_public(&a.space, "bucket", "https://media.example.com").unwrap();
+
+        assert_eq!(a.publish_available().await, 1);
+        let kept = std::fs::read(root.path().join(drive_files::blob::key(&h))).unwrap();
+        assert_eq!(kept, bytes);
+        assert!(
+            space::holders(&a.space, &h)
+                .iter()
+                .any(|(who, _)| who == "bucket")
+        );
+        // Published from a temp file: the cache gains nothing, keeps nothing.
+        assert!(!a.is_cached(&h));
+        no_temp_left(&dir.path().join("cache"));
+        // Already there: nothing again.
+        assert_eq!(a.publish_available().await, 0);
     }
 }

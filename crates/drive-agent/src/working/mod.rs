@@ -18,7 +18,7 @@ use drive_files::working::{self, WorkingCopy};
 use drive_files::{hash, space, tree};
 use loro::{LoroDoc, TreeID};
 
-use crate::agent::{Agent, write_atomic_async};
+use crate::agent::Agent;
 use plan::{Action, InTree, OnDisk, Synced};
 
 /// The folder (in the agent's) where each working copy's last-sync view is.
@@ -615,30 +615,54 @@ impl Agent {
             .map(|e| e.page)
             .unwrap_or_default();
         let mut page_at = Vec::new();
-        let bytes = if !page.is_empty() {
-            let doc = self.page(&page).await;
-            page_at = drive_spine::pages::version(&doc);
-            drive_spine::pages::text(&doc).into_bytes()
-        } else if h.is_empty() {
-            Vec::new()
-        } else {
-            self.fetch_bytes(h).await?
-        };
-        if !h.is_empty() && hash::of_bytes(&bytes) != h {
-            return Err(format!("{rel}: the bytes came back changed"));
-        }
-        // The fetch may have taken a while: check again just before.
-        if changed() {
-            return Err(format!("{rel}: changed on disk during the pass; next time"));
-        }
+        // The new bytes beside the file first: a page's text, or the blob a
+        // piece at a time and checked against its hash (drive#218: never
+        // the whole file in memory). Nothing on disk is replaced until then.
+        let tmp = crate::stream::tmp_beside(&path);
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p).map_err(|e| format!("{rel}: {e}"))?;
         }
-        if expected.is_some() {
-            crate::rules_fs::to_trash(folder, rel)?;
+        let filled = if !page.is_empty() {
+            let doc = self.page(&page).await;
+            page_at = drive_spine::pages::version(&doc);
+            let text = drive_spine::pages::text(&doc);
+            if !h.is_empty() && hash::of_bytes(text.as_bytes()) != h {
+                return Err(format!("{rel}: the bytes came back changed"));
+            }
+            tokio::fs::write(&tmp, text)
+                .await
+                .map_err(|e| e.to_string())
+        } else if h.is_empty() {
+            tokio::fs::write(&tmp, b"").await.map_err(|e| e.to_string())
+        } else {
+            self.blob_into(h, &tmp).await
+        };
+        let placed = async {
+            filled.map_err(|e| format!("{rel}: {e}"))?;
+            let len = tokio::fs::metadata(&tmp)
+                .await
+                .map_err(|e| format!("{rel}: {e}"))?
+                .len();
+            // The fetch may have taken a while: check again just before.
+            if changed() {
+                return Err(format!("{rel}: changed on disk during the pass; next time"));
+            }
+            if expected.is_some() {
+                crate::rules_fs::to_trash(folder, rel)?;
+            }
+            tokio::fs::rename(&tmp, &path)
+                .await
+                .map_err(|e| format!("{rel}: {e}"))?;
+            Ok(len)
         }
-        let len = bytes.len() as u64;
-        write_atomic_async(path.clone(), bytes).await?;
+        .await;
+        let len = match placed {
+            Ok(len) => len,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
         if !h.is_empty() && page.is_empty() {
             let _ = space::set_held(&self.space, &self.device_id(), h, Some("local"));
         }
