@@ -3176,6 +3176,7 @@ dependencies = [
  "drive-sidecars",
  "drive-sites",
  "drive-spine",
+ "drive-sync",
  "drive-transfer",
  "fuser",
  "futures",

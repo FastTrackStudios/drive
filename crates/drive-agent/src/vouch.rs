@@ -536,7 +536,9 @@ pub async fn keep(a: Arc<crate::agent::Agent>) {
     let mut failing = false;
     loop {
         if door.held(&key).is_some() {
-            a.publish_capabilities(true);
+            a.holds_statement
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            a.publish_capabilities();
         }
         let due = door.held(&key).is_none_or(|h| now() >= h.renew_at());
         if !due {
@@ -565,7 +567,9 @@ pub async fn keep(a: Arc<crate::agent::Agent>) {
         match door.renew(&http, &bearer, &key).await {
             Ok(h) => {
                 tracing::info!(device.statement_exp = h.exp, device.sub = %h.sub, "the issuer vouched for this device's key");
-                a.publish_capabilities(true);
+                a.holds_statement
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                a.publish_capabilities();
                 failing = false;
                 wait = Duration::from_secs(60);
             }

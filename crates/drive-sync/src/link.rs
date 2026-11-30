@@ -77,7 +77,11 @@ pub async fn link(
                 match m {
                     ToClient::Welcome { .. } => {
                         online = true;
-                        for id in rooms.open_here().await {
+                        // The registry first (who the devices are, where
+                        // they are), then the rest.
+                        let mut open = rooms.open_here().await;
+                        open.sort_by_key(|id| (!id.ends_with("/drive:space"), id.clone()));
+                        for id in open {
                             if !joined.contains(&id) {
                                 join(&rooms, peer, &tx, &up, &mut joined, id).await;
                             }

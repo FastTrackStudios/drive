@@ -39,6 +39,7 @@ fn config(node: String, id: &str, server: ServerConfig) -> Config {
         relay: None,
         allow_rule_moves: false,
         issuer: None,
+        peers: Vec::new(),
         kache: Default::default(),
         apps: Default::default(),
         server,

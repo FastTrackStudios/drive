@@ -60,7 +60,10 @@ pub struct Net(Arc<Inner>);
 
 struct Inner {
     rooms: Arc<Rooms>,
-    router: Router,
+    endpoint: iroh::Endpoint,
+    /// None: the endpoint is another's, which routes [`ALPN`] here
+    /// ([`Slot`]).
+    router: Option<Router>,
     allow: Allow,
     door: Option<Arc<dyn Door>>,
     access: Access,
@@ -75,6 +78,8 @@ struct State {
     connected: HashMap<EndpointId, usize>,
     /// Devices to keep a connection to (dialed again when it drops).
     wanted: HashSet<EndpointId>,
+    /// The connections up now.
+    conns: Vec<Connection>,
 }
 
 impl Inner {
@@ -84,13 +89,7 @@ impl Inner {
 
     /// Whether the device at the other end of `conn` may go on.
     async fn admits(&self, conn: &Connection) -> bool {
-        admits(
-            &self.allow,
-            self.door.as_deref(),
-            self.router.endpoint(),
-            conn,
-        )
-        .await
+        admits(&self.allow, self.door.as_deref(), &self.endpoint, conn).await
     }
 }
 
@@ -183,7 +182,11 @@ impl ProtocolHandler for Handler {
 async fn run(inner: Arc<Inner>, conn: Connection) {
     let remote = conn.remote_id();
     let via = remote.to_string();
-    *inner.state().connected.entry(remote).or_default() += 1;
+    {
+        let mut st = inner.state();
+        *st.connected.entry(remote).or_default() += 1;
+        st.conns.push(conn.clone());
+    }
     tracing::info!(sync.peer = %remote.fmt_short(), "a device connected for documents");
     // Its streams: it is their client.
     let serving = {
@@ -212,6 +215,7 @@ async fn run(inner: Arc<Inner>, conn: Connection) {
     conn.close(0u32.into(), b"done");
     serving.abort();
     let mut st = inner.state();
+    st.conns.retain(|c| c.stable_id() != conn.stable_id());
     if let Some(n) = st.connected.get_mut(&remote) {
         *n -= 1;
         if *n == 0 {
@@ -264,10 +268,12 @@ impl Net {
             );
             Inner {
                 rooms,
-                router: open
-                    .into_iter()
-                    .fold(gated, |r, (alpn, inner)| r.accept(alpn, inner))
-                    .spawn(),
+                endpoint: endpoint.clone(),
+                router: Some(
+                    open.into_iter()
+                        .fold(gated, |r, (alpn, inner)| r.accept(alpn, inner))
+                        .spawn(),
+                ),
                 allow: opts.allow,
                 door,
                 access: opts.access,
@@ -277,8 +283,57 @@ impl Net {
             }
         });
         let net = Net(inner);
+        net.find_nearby(mdns);
+        Ok(net)
+    }
+
+    /// Take part on an endpoint that already exists (a Drive's own, which
+    /// also serves its files): its router must send [`ALPN`] to `slot`
+    /// ([`Slot::protocol`]), behind whatever door it has; `door` (or
+    /// `allow`) also checks the devices this one dials. `mdns`: advertise
+    /// and find devices nearby on it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach(
+        endpoint: iroh::Endpoint,
+        slot: &Slot,
+        rooms: Arc<Rooms>,
+        allow: Allow,
+        door: Option<Arc<dyn Door>>,
+        access: Access,
+        hello: Hello,
+        mdns: bool,
+    ) -> Net {
+        let lookup = if mdns {
+            match drive_net::mdns(&endpoint) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mDNS is off: devices nearby are not found");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let net = Net(Arc::new(Inner {
+            rooms,
+            endpoint,
+            router: None,
+            allow,
+            door,
+            access,
+            hello,
+            state: Mutex::new(State::default()),
+            _mdns: lookup.clone(),
+        }));
+        let _ = slot.0.set(Arc::downgrade(&net.0));
+        net.find_nearby(lookup);
+        net
+    }
+
+    /// Dial the devices mDNS finds that `allow` names.
+    fn find_nearby(&self, mdns: Option<drive_net::MdnsAddressLookup>) {
         if let Some(mdns) = mdns {
-            let weak = Arc::downgrade(&net.0);
+            let weak = Arc::downgrade(&self.0);
             tokio::spawn(async move {
                 let mut events = mdns.subscribe().await;
                 while let Some(e) = events.next().await {
@@ -294,21 +349,20 @@ impl Net {
                 }
             });
         }
-        Ok(net)
     }
 
     /// This device's endpoint id.
     pub fn id(&self) -> EndpointId {
-        self.0.router.endpoint().id()
+        self.0.endpoint.id()
     }
 
     /// Where it can be reached now (relay and direct addresses).
     pub fn addr(&self) -> EndpointAddr {
-        self.0.router.endpoint().addr()
+        self.0.endpoint.addr()
     }
 
     pub fn endpoint(&self) -> &iroh::Endpoint {
-        self.0.router.endpoint()
+        &self.0.endpoint
     }
 
     /// The devices connected now.
@@ -341,7 +395,7 @@ impl Net {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
-                let endpoint = inner.router.endpoint().clone();
+                let endpoint = inner.endpoint.clone();
                 match endpoint.connect(addr.clone(), ALPN).await {
                     Ok(conn) => {
                         if inner.admits(&conn).await {
@@ -367,9 +421,69 @@ impl Net {
         self.0.state().wanted.remove(id);
     }
 
-    /// Close every connection and the endpoint.
+    /// Stop keeping a connection to `id` and close the ones up now (a
+    /// network partition, a device refused since).
+    pub fn drop_peer(&self, id: &EndpointId) {
+        let conns: Vec<Connection> = {
+            let mut st = self.0.state();
+            st.wanted.remove(id);
+            st.conns
+                .iter()
+                .filter(|c| c.remote_id() == *id)
+                .cloned()
+                .collect()
+        };
+        for c in conns {
+            c.close(0u32.into(), b"dropped");
+        }
+    }
+
+    /// The devices it keeps a connection to.
+    pub fn wanted(&self) -> Vec<EndpointId> {
+        self.0.state().wanted.iter().copied().collect()
+    }
+
+    /// Close every connection, and the endpoint when it is this Net's own.
     pub async fn shutdown(&self) {
-        self.0.state().wanted.clear();
-        let _ = self.0.router.shutdown().await;
+        let conns = {
+            let mut st = self.0.state();
+            st.wanted.clear();
+            std::mem::take(&mut st.conns)
+        };
+        for c in conns {
+            c.close(0u32.into(), b"shutdown");
+        }
+        if let Some(r) = &self.0.router {
+            let _ = r.shutdown().await;
+        }
+    }
+}
+
+/// Where an endpoint that isn't a [`Net`]'s own sends [`ALPN`]: its
+/// connections go to the Net attached to it ([`Net::attach`]), refused
+/// until one is.
+#[derive(Clone, Default)]
+pub struct Slot(Arc<std::sync::OnceLock<Weak<Inner>>>);
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("drive-sync slot")
+    }
+}
+
+impl Slot {
+    /// The protocol to give the endpoint's router.
+    pub fn protocol(&self) -> Protocol {
+        (ALPN.to_vec(), Box::new(self.clone()))
+    }
+}
+
+impl ProtocolHandler for Slot {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        match self.0.get().and_then(Weak::upgrade) {
+            Some(inner) => run(inner, conn).await,
+            None => conn.close(1u32.into(), b"documents are not shared yet"),
+        }
+        Ok(())
     }
 }

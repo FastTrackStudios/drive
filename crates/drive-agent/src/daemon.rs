@@ -96,6 +96,10 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         Ok(p) => extra.push(p),
         Err(e) => tracing::warn!(error = %e, "the graph is not shared with other devices"),
     }
+    // The space's documents with the account's other Drives (crate::mesh):
+    // `drive/sync/1` on the same endpoint, behind the same door.
+    let slot = drive_sync::net::Slot::default();
+    extra.push(slot.protocol());
     let transfer = a.start_transfer(extra).await;
     if let Some(x) = apps
         && let Err(e) = crate::apps::serve(x).await
@@ -106,6 +110,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         Ok(()) => {
             // This device's statement (drive#183), kept current.
             tokio::spawn(crate::vouch::keep(a.clone()));
+            tokio::spawn(crate::mesh::run(a.clone(), slot));
             if let Some(k) = kache {
                 crate::kache::run(a.clone(), k);
             }

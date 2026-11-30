@@ -121,9 +121,14 @@ pub fn plan(
     })
 }
 
+/// The server's document rooms, once its store has opened.
+pub type RoomsCell = Arc<std::sync::OnceLock<Arc<drive_sync::Rooms>>>;
+
 /// The server running in this process.
 pub struct Running {
     pub listen: SocketAddr,
+    /// Its rooms, for the agent to share with its peers (crate::mesh).
+    rooms: RoomsCell,
     /// Its `/search`, answered from this Drive's catalog once the agent
     /// is attached (None: the server's own rows answer, the hub's).
     search: Option<Arc<crate::search::ServerSearch>>,
@@ -154,6 +159,11 @@ pub async fn start_with(
     opts.search = search
         .clone()
         .map(|s| s as Arc<dyn drive_node::catalog::SearchSource>);
+    let rooms = RoomsCell::default();
+    let cell = rooms.clone();
+    opts.on_rooms = Some(Arc::new(move |r| {
+        let _ = cell.set(r);
+    }));
     let listener = match drive_node::server::bind(plan.listen).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -178,6 +188,7 @@ pub async fn start_with(
     });
     Ok(Some(Running {
         listen,
+        rooms,
         search,
         stop,
         task: Some(task),
@@ -191,6 +202,7 @@ impl Running {
         if let Some(s) = &self.search {
             s.attach(a.clone());
         }
+        let _ = a.server_rooms.set(self.rooms.clone());
     }
 
     /// Stop it (after the mount and the agent): requests in flight finish

@@ -68,3 +68,34 @@ takes such a check as `Options::door`.
   each behind the same door as the documents: the graph's derived data
   (`drive/graph/1`, docs/graph.md). `Peers::endpoint` asks the connected
   devices over them.
+
+## Drive servers peer to peer (drive#215 phase 3)
+
+Every Drive that runs a server (`drive serve` / `drive mount`, on by
+default when the device's node is this machine) shares that server's
+document rooms with the account's other Drive servers over iroh:
+`drive/sync/1` on the device's own endpoint (the one that serves its
+files), direct or through a relay, each connection behind the device
+door (account-vouched statements, docs/auth.md "Devices"). Code:
+`crates/drive-agent/src/mesh.rs`, `drive_sync::net::Net::attach` and
+`Slot`.
+
+- **No hub.** Each server links to the others it knows; a link joins
+  every document open on that server (the registry first), so an edit on
+  A reaches C through B, and a partition merges when it heals (Loro). The
+  VPS is one more peer that is always on.
+- **The node path stays.** A device that points at another machine's
+  server keeps syncing through it over the websocket; that server's rooms
+  are the same ones it shares with its peers, so both paths converge on
+  the same documents.
+- **Who is dialed.** Every device whose registry entry says `peer-sync`
+  (`drive_proto::cap::PEER_SYNC`, published once its server's rooms are
+  shared), at its registered `iroh`/`iroh_addr`, less the denied keys
+  (dropped at once when denied); and the config's `peers` (addresses or
+  endpoint ids). The registry is read again every 30 s.
+- **What a peer may open:** the space's documents (`<space>/…`).
+- **A fresh device** needs one way in: a peer in `peers`, or its node
+  (the first sync brings the registry, which names the rest). An account
+  directory at the issuer ("where are this account's devices") would
+  remove that step; it isn't built (#183).
+- mDNS is not used on the device endpoint yet (standalone apps keep it).
