@@ -105,7 +105,7 @@ impl ProtocolHandler for Handler {
 
 async fn answer(a: &Agent, apps: Option<&Apps>, ask: Ask) -> Answer {
     let r = match &ask {
-        Ask::ProvideLocation { location, path } => a.provide_location(location, path).await,
+        Ask::ProvideLocation { location, path } => a.provide_location(location, path, false).await,
         Ask::ProvidePath { path } => provide_path(a, path).await,
         Ask::Blob(hash) => provide_blob(a, apps, hash).await,
     };
@@ -144,7 +144,7 @@ async fn provide_path(a: &Agent, path: &str) -> Result<drive_proto::Provided, St
         .map_err(|_| "not under that disk")?
         .to_string_lossy()
         .into_owned();
-    a.provide_browsed(&a.browse_rules(), &root.mount, &rel)
+    a.provide_browsed(&a.browse_rules(), &root.mount, &rel, false)
         .await
 }
 

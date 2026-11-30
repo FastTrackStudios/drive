@@ -85,6 +85,11 @@ The node sends these only to devices whose registry entry has `iroh`. An
 agent from before never sees them (it would skip a message it cannot
 decode, and the node would wait).
 
+Protocol 4 ([protocol.md](protocol.md)) adds `Browse::ProvideFresh` and
+`Browse::ProvideLocationFresh`: the same, hashing the file again even if
+its size and time did not change. The node sends them once per hash whose
+fetch failed verification, and only to an agent that says `rehash`.
+
 ## On the node
 
 | Route | Device with an endpoint | Device without |
@@ -202,6 +207,6 @@ tailnet when possible, through the relay otherwise.
   the NAS), storage servers' mirrors by range, and the tree's own blobs
   from storages over iroh-blobs too (#37; the tree's blobs from devices
   are done, above).
-- Re-hashing a file served under a stale hash, compacting the list of
-  hashed files, hashing media ahead of the first ask, streaming whole
-  kept blobs (#38).
+- Compacting the list of hashed files, hashing media ahead of the first
+  ask, streaming whole kept blobs (#38). (Re-hashing a file served under
+  a stale hash is done: [protocol.md](protocol.md).)

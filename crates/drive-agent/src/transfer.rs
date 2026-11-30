@@ -74,9 +74,19 @@ impl Agent {
     }
 
     /// Serve a confined, resolved file.
-    async fn provide_file(&self, file: &Path) -> Result<drive_proto::Provided, String> {
+    /// `fresh`: hash it again even if its size and time did not change.
+    async fn provide_file(
+        &self,
+        file: &Path,
+        fresh: bool,
+    ) -> Result<drive_proto::Provided, String> {
         let p = self.provider()?;
-        let got = p.provide(file).await?;
+        let got = if fresh {
+            tracing::info!(transfer.file = %file.display(), "a file hashed again (the node's fetch of it failed verification)");
+            p.provide_fresh(file).await?
+        } else {
+            p.provide(file).await?
+        };
         Ok(drive_proto::Provided {
             hash: got.hash,
             size: got.size,
@@ -91,9 +101,10 @@ impl Agent {
         rules: &Rules,
         root: &str,
         path: &str,
+        fresh: bool,
     ) -> Result<drive_proto::Provided, String> {
         let file = rules.resolve(root, path)?;
-        self.provide_file(&file).await
+        self.provide_file(&file, fresh).await
     }
 
     /// A file of one of this device's locations (`Browse::ProvideLocation`):
@@ -102,6 +113,7 @@ impl Agent {
         &self,
         location: &str,
         path: &str,
+        fresh: bool,
     ) -> Result<drive_proto::Provided, String> {
         let loc = self
             .my_locations()
@@ -113,7 +125,7 @@ impl Agent {
         }
         let rules = location_rules(&loc.path, &self.dir);
         let file = rules.resolve(&loc.path, path)?;
-        self.provide_file(&file).await
+        self.provide_file(&file, fresh).await
     }
 }
 

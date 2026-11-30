@@ -25,16 +25,96 @@ use serde::{Deserialize, Serialize};
 /// 3 added [`ToNode::ListSubscribe`], [`ToNode::ListUnsubscribe`] and
 /// [`ToClient::Listed`] (drive#159), at the ends of their enums, so every
 /// message of version 2 is encoded as it was.
-pub const VERSION: u32 = 3;
+///
+/// 4 added [`ToNode::Speaks`] (an agent's version and [capabilities]
+/// after [`ToNode::Agent`]) and [`Browse::ProvideFresh`] /
+/// [`Browse::ProvideLocationFresh`] (hash a file again), again at the ends
+/// of their enums. **The rule:** a new message is appended to its enum,
+/// never inserted or changed (postcard numbers variants by position); a
+/// message a peer may not know is sent only to one whose capabilities
+/// name it; a peer skips a message it cannot decode.
+///
+/// [capabilities]: CAPABILITIES
+pub const VERSION: u32 = 4;
+
+/// What a client says in [`ToNode::Hello`]: 3, whatever it speaks, so a
+/// node of version 3 (which answers only 2 and 3) still lets it in. What
+/// it speaks beyond that it says in [`ToNode::Speaks`], which such a node
+/// skips.
+pub const HELLO: u32 = 3;
 
 /// The oldest version still answered: a client of version 2 lists by
 /// asking again ([`ToNode::List`]) and is never sent what it does not know.
 pub const OLDEST: u32 = 2;
 
-/// Whether a peer that says it speaks `version` is answered.
+/// Whether a peer that says it speaks `version` is answered: from
+/// [`OLDEST`] on, and newer ones too (a newer peer only ever added
+/// messages at the ends of the enums, and says which it needs).
 #[must_use]
 pub fn speaks(version: u32) -> bool {
-    (OLDEST..=VERSION).contains(&version)
+    version >= OLDEST
+}
+
+/// Capabilities an agent names in [`ToNode::Speaks`].
+pub mod cap {
+    /// It answers [`crate::ToClient::Browse`] (docs/browse.md).
+    pub const BROWSE: &str = "browse";
+    /// It serves files over iroh ([`crate::Browse::Provide`],
+    /// [`crate::Browse::ProvideLocation`]).
+    pub const PROVIDE: &str = "provide";
+    /// It hashes a file again when asked ([`crate::Browse::ProvideFresh`],
+    /// [`crate::Browse::ProvideLocationFresh`]).
+    pub const REHASH: &str = "rehash";
+}
+
+/// What an agent of this build can do: it says so in [`ToNode::Speaks`].
+pub const CAPABILITIES: &[&str] = &[cap::BROWSE, cap::PROVIDE, cap::REHASH];
+
+/// An agent's version and capabilities as the node knows them: one that
+/// never said ([`ToNode::Speaks`] is version 4) is version 3, with none
+/// known (it may still answer what version 3 has, browsing included).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Speaking {
+    pub version: u32,
+    /// `None`: it never said (version 3).
+    pub capabilities: Option<Vec<String>>,
+}
+
+impl Default for Speaking {
+    fn default() -> Self {
+        Speaking {
+            version: 3,
+            capabilities: None,
+        }
+    }
+}
+
+impl Speaking {
+    /// Whether it said it can do `cap`.
+    #[must_use]
+    pub fn can(&self, cap: &str) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|x| x == cap))
+    }
+
+    /// Whether `ask` may be sent to it: what version 3 had is sent unless
+    /// it said it cannot; what came after only when it said it can.
+    #[must_use]
+    pub fn may_ask(&self, ask: &Browse) -> bool {
+        let needs = ask.needs();
+        match (&self.capabilities, ask.since()) {
+            (None, 3) => true,
+            (None, _) => false,
+            (Some(_), _) => self.can(needs),
+        }
+    }
+
+    /// Older than this build: "update Drive on it" is worth saying.
+    #[must_use]
+    pub fn outdated(&self) -> bool {
+        self.version < VERSION
+    }
 }
 
 /// Whether a document id is under a listing's prefix: `*/rest` matches
@@ -151,6 +231,13 @@ pub enum ToNode {
     ListSubscribe { prefix: String },
     /// Version 3: stop hearing about `prefix`.
     ListUnsubscribe { prefix: String },
+    /// Version 4, after [`ToNode::Agent`]: the version this agent speaks
+    /// and what it can do ([`cap`]). A node of version 3 skips it; an
+    /// agent that never sends it is version 3 with no capabilities known.
+    Speaks {
+        version: u32,
+        capabilities: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -263,6 +350,56 @@ pub enum Browse {
     /// The same for a file of one of the device's locations (`path`
     /// relative to the location's folder).
     ProvideLocation { location: String, path: String },
+    /// Version 4: [`Browse::Provide`], hashing the file again even though
+    /// its size and time did not change (the node's fetch of the hash it
+    /// was given failed verification: it changed in place). Sent only to
+    /// an agent whose capabilities name [`cap::REHASH`].
+    ProvideFresh { root: String, path: String },
+    /// Version 4: [`Browse::ProvideLocation`], hashing it again.
+    ProvideLocationFresh { location: String, path: String },
+}
+
+impl Browse {
+    /// The capability an agent needs to answer it.
+    #[must_use]
+    pub fn needs(&self) -> &'static str {
+        match self {
+            Browse::Provide { .. } | Browse::ProvideLocation { .. } => cap::PROVIDE,
+            Browse::ProvideFresh { .. } | Browse::ProvideLocationFresh { .. } => cap::REHASH,
+            _ => cap::BROWSE,
+        }
+    }
+
+    /// The protocol version that added it.
+    #[must_use]
+    pub fn since(&self) -> u32 {
+        match self {
+            Browse::ProvideFresh { .. } | Browse::ProvideLocationFresh { .. } => 4,
+            _ => 3,
+        }
+    }
+
+    /// The same ask, hashing the file again ([`Browse::ProvideFresh`]);
+    /// `None` for what is not a provide.
+    #[must_use]
+    pub fn fresh(&self) -> Option<Browse> {
+        match self {
+            Browse::Provide { root, path } | Browse::ProvideFresh { root, path } => {
+                Some(Browse::ProvideFresh {
+                    root: root.clone(),
+                    path: path.clone(),
+                })
+            }
+            Browse::ProvideLocation { location, path }
+            | Browse::ProvideLocationFresh { location, path } => {
+                Some(Browse::ProvideLocationFresh {
+                    location: location.clone(),
+                    path: path.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The most entries one [`Browse::List`] answers with.
@@ -628,7 +765,7 @@ mod tests {
             removed: vec!["home/a:c".into()],
         };
         assert_eq!(decode::<ToClient>(&encode(&listed)).unwrap(), listed);
-        assert!(speaks(2) && speaks(VERSION) && !speaks(1) && !speaks(VERSION + 1));
+        assert!(speaks(2) && speaks(VERSION) && !speaks(1) && speaks(VERSION + 1));
     }
 
     #[test]
@@ -648,5 +785,185 @@ mod tests {
         // A rename: the old id goes, the new one comes.
         apply_listed(&mut list, vec![info("a2", 0)], &["b".into()]);
         assert_eq!(list, vec![info("a2", 0), info("c", 2)]);
+    }
+
+    /// Version 4 sits at the ends of the enums: a node of version 3 lets a
+    /// new agent in (its Hello says 3) and decodes every message it knew;
+    /// it fails (and skips) only `Speaks`. An agent of version 3 fails only
+    /// the new browse asks.
+    #[test]
+    fn version_4_leaves_version_3_alone() {
+        // ToNode as version 3 had it.
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[allow(dead_code)]
+        enum V3ToNode {
+            Hello {
+                version: u32,
+                name: String,
+                token: Option<String>,
+            },
+            Join {
+                doc: DocId,
+                version_vector: Vec<u8>,
+            },
+            Update {
+                doc: DocId,
+                bytes: Vec<u8>,
+            },
+            Presence {
+                doc: DocId,
+                json: String,
+            },
+            Leave {
+                doc: DocId,
+            },
+            List {
+                prefix: String,
+            },
+            Agent {
+                space: String,
+                device: String,
+            },
+            Fetched {
+                req: u64,
+                result: Result<String, String>,
+            },
+            Browsed {
+                req: u64,
+                result: Result<Browsed, String>,
+            },
+            ListSubscribe {
+                prefix: String,
+            },
+            ListUnsubscribe {
+                prefix: String,
+            },
+        }
+        // A version-3 node's check, as it was.
+        let v3_speaks = |v: u32| (2..=3).contains(&v);
+        let hello = encode(&ToNode::Hello {
+            version: HELLO,
+            name: "Voyager".into(),
+            token: None,
+        });
+        match decode::<V3ToNode>(&hello).unwrap() {
+            V3ToNode::Hello { version, .. } => assert!(v3_speaks(version)),
+            other => panic!("{other:?}"),
+        }
+        let agent = encode(&ToNode::Agent {
+            space: "home".into(),
+            device: "voyager".into(),
+        });
+        assert_eq!(
+            decode::<V3ToNode>(&agent).unwrap(),
+            V3ToNode::Agent {
+                space: "home".into(),
+                device: "voyager".into()
+            }
+        );
+        let speaks_msg = ToNode::Speaks {
+            version: VERSION,
+            capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+        };
+        assert!(decode::<V3ToNode>(&encode(&speaks_msg)).is_err());
+        assert_eq!(decode::<ToNode>(&encode(&speaks_msg)).unwrap(), speaks_msg);
+
+        // Browse as version 3 had it.
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[allow(dead_code)]
+        enum V3Browse {
+            Roots,
+            List {
+                root: String,
+                path: String,
+                offset: u32,
+                limit: u32,
+                hidden: bool,
+            },
+            Read {
+                root: String,
+                path: String,
+                start: u64,
+                len: u32,
+            },
+            Key {
+                root: String,
+                path: String,
+            },
+            Sidecars {
+                root: String,
+                path: String,
+                kinds: Vec<String>,
+                force: bool,
+            },
+            Index {
+                root: String,
+                path: String,
+                name: String,
+            },
+            Provide {
+                root: String,
+                path: String,
+            },
+            ProvideLocation {
+                location: String,
+                path: String,
+            },
+        }
+        let old = encode(&Browse::ProvideLocation {
+            location: "l".into(),
+            path: "a.wav".into(),
+        });
+        assert_eq!(
+            decode::<V3Browse>(&old).unwrap(),
+            V3Browse::ProvideLocation {
+                location: "l".into(),
+                path: "a.wav".into()
+            }
+        );
+        for new in [
+            Browse::ProvideFresh {
+                root: "/".into(),
+                path: "a".into(),
+            },
+            Browse::ProvideLocationFresh {
+                location: "l".into(),
+                path: "a".into(),
+            },
+        ] {
+            assert!(decode::<V3Browse>(&encode(&new)).is_err());
+            assert_eq!(decode::<Browse>(&encode(&new)).unwrap(), new);
+        }
+    }
+
+    #[test]
+    fn what_may_be_asked_of_whom() {
+        let fresh = Browse::ProvideLocationFresh {
+            location: "l".into(),
+            path: "a".into(),
+        };
+        let provide = Browse::ProvideLocation {
+            location: "l".into(),
+            path: "a".into(),
+        };
+        // Version 3 (it never said): what version 3 had, never the new.
+        let v3 = Speaking::default();
+        assert!(v3.may_ask(&provide) && v3.may_ask(&Browse::Roots));
+        assert!(!v3.may_ask(&fresh));
+        assert!(v3.outdated());
+        // Version 4 says what it can.
+        let v4 = Speaking {
+            version: VERSION,
+            capabilities: Some(CAPABILITIES.iter().map(|c| c.to_string()).collect()),
+        };
+        assert!(v4.may_ask(&fresh) && v4.may_ask(&provide) && !v4.outdated());
+        // One that said it does not browse is told so at once.
+        let bare = Speaking {
+            version: VERSION,
+            capabilities: Some(vec![cap::PROVIDE.into()]),
+        };
+        assert!(!bare.may_ask(&Browse::Roots) && bare.may_ask(&provide) && !bare.may_ask(&fresh));
+        assert_eq!(provide.fresh(), Some(fresh.clone()));
+        assert_eq!(Browse::Roots.fresh(), None);
     }
 }

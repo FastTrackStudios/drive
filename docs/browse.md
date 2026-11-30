@@ -72,7 +72,10 @@ All under `/browse/{space}/{device}/`:
 | `POST index` `{root, path, name}` | `{location}`; `409` when the folder already is one |
 
 Errors carry `{"state", "why"}`: `offline` (503), `timeout` (504),
-`refused` (403: outside what the device lets be browsed), `missing` (404).
+`refused` (403: outside what the device lets be browsed), `missing` (404),
+`outdated` (501: the device's agent said what it speaks and this is not
+among it, so it was never asked; "update Drive on it",
+[protocol.md](protocol.md)).
 
 ### Sidecars of a browsed file
 

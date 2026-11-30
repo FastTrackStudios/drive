@@ -57,7 +57,7 @@ async fn device(
     url: &str,
     dir: &std::path::Path,
     folder: std::path::PathBuf,
-) -> (Drive, Arc<Provider>) {
+) -> (Drive, Arc<Provider>, Arc<std::sync::atomic::AtomicUsize>) {
     let d = Drive::connect(
         &format!("{}/sync", url.replace("http", "ws")),
         "Voyager",
@@ -117,20 +117,39 @@ async fn device(
     d.register_agent("home", "voyager");
     let mut events = d.events();
     let (answer, prov) = (d.clone(), p.clone());
+    let fresh_asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked_fresh = fresh_asks.clone();
     tokio::spawn(async move {
         while let Ok(ev) = events.recv().await {
             if let Event::Browse { req, ask } = ev {
                 let file = match &ask {
-                    Browse::Provide { root, path } if root == "/Volumes/dev-drive" => {
+                    Browse::Provide { root, path } | Browse::ProvideFresh { root, path }
+                        if root == "/Volumes/dev-drive" =>
+                    {
                         Some(folder.join(path))
                     }
-                    Browse::ProvideLocation { location, path } if location == "loc-1" => {
+                    Browse::ProvideLocation { location, path }
+                    | Browse::ProvideLocationFresh { location, path }
+                        if location == "loc-1" =>
+                    {
                         Some(folder.join(path))
                     }
                     _ => None,
                 };
-                let r = match file {
-                    Some(f) => prov.provide(&f).await.map(|got| {
+                let fresh = matches!(
+                    ask,
+                    Browse::ProvideFresh { .. } | Browse::ProvideLocationFresh { .. }
+                );
+                if fresh {
+                    asked_fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let got = match &file {
+                    Some(f) if fresh => Some(prov.provide_fresh(f).await),
+                    Some(f) => Some(prov.provide(f).await),
+                    None => None,
+                };
+                let r = match got {
+                    Some(got) => got.map(|got| {
                         Browsed::Provided(drive_proto::Provided {
                             hash: got.hash,
                             size: got.size,
@@ -152,7 +171,7 @@ async fn device(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!drive_files::space::node_endpoints(&reg).is_empty());
-    (d, p)
+    (d, p, fresh_asks)
 }
 
 async fn get(url: String, range: Option<&str>) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
@@ -173,7 +192,7 @@ async fn ranges_stream_from_the_device_over_iroh() {
     std::fs::create_dir_all(&folder).unwrap();
     let take = noise(3_000_017);
     std::fs::write(folder.join("take.wav"), &take).unwrap();
-    let (_d, _p) = device(&url, dir.path(), folder.clone()).await;
+    let (_d, _p, _) = device(&url, dir.path(), folder.clone()).await;
     let hash = blake3_hex(&take);
 
     // Browsing: whole, then ranges (seeking).
@@ -236,6 +255,66 @@ async fn ranges_stream_from_the_device_over_iroh() {
     )
     .await;
     assert_eq!(st, 404);
+}
+
+/// A GET that may fail mid-body: the status, and the body if all of it came.
+async fn try_get(url: String) -> (u16, Option<Vec<u8>>) {
+    let r = reqwest::Client::new().get(url).send().await.unwrap();
+    let st = r.status().as_u16();
+    (st, r.bytes().await.ok().map(|b| b.to_vec()))
+}
+
+/// Protocol 4 / #38: a file changed in place, its size and time kept, is
+/// still served under its old hash; the node's fetch fails verification,
+/// and the next ask has the device (which can: it says `rehash`) hash it
+/// again, once. Then it streams as it is now.
+#[tokio::test]
+async fn a_file_changed_in_place_is_hashed_again() {
+    let (url, _data) = node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Memos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("take.wav");
+    let before = noise(1_000_003);
+    std::fs::write(&file, &before).unwrap();
+    let (_d, _p, fresh_asks) = device(&url, dir.path(), folder.clone()).await;
+    let base = format!("{url}/browse/home/voyager/file?root=%2FVolumes%2Fdev-drive&path=take.wav");
+    let (st, body) = try_get(base.clone()).await;
+    assert_eq!(st, 200);
+    assert!(body.unwrap() == before);
+
+    // Changed in place: same size, its time put back as it was.
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let mut after = before.clone();
+    for b in after.iter_mut().take(300_000) {
+        *b ^= 0x5a;
+    }
+    std::fs::write(&file, &after).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    // The old hash: what comes does not verify, so it never all comes.
+    let (_, body) = try_get(base.clone()).await;
+    assert!(
+        body.as_ref().is_none_or(|b| *b != after),
+        "nothing unverified passes"
+    );
+    assert_eq!(fresh_asks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Asked again: the device hashes it again, and it streams.
+    let (st, body) = try_get(base.clone()).await;
+    assert_eq!(st, 200);
+    assert!(body.unwrap() == after, "the file as it is now");
+    assert_eq!(fresh_asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Once: an ask after that is a plain one (the new hash is good).
+    let (st, body) = try_get(base).await;
+    assert_eq!(st, 200);
+    assert!(body.unwrap() == after);
+    assert_eq!(fresh_asks.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 fn blake3_hex(b: &[u8]) -> String {

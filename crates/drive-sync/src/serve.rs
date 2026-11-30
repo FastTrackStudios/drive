@@ -107,7 +107,8 @@ pub async fn serve(
             ToNode::Hello { .. }
             | ToNode::Agent { .. }
             | ToNode::Fetched { .. }
-            | ToNode::Browsed { .. } => {}
+            | ToNode::Browsed { .. }
+            | ToNode::Speaks { .. } => {}
         }
     }
     let name = name.unwrap_or_default();

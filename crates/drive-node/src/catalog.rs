@@ -572,7 +572,7 @@ fn fetch_why(e: &FetchError) -> String {
         FetchError::NoLocation => "no such location".into(),
         FetchError::Offline(d) => format!("{d} is offline"),
         FetchError::Timeout => "no answer".into(),
-        FetchError::Refused(why) => why.clone(),
+        FetchError::Refused(why) | FetchError::Outdated(why) => why.clone(),
     }
 }
 
@@ -660,6 +660,7 @@ fn fetch_failed(e: FetchError, location: &str) -> Response {
             tracing::warn!(fetch.location = %location, fetch.why = %why, "a device refused a fetch");
             (StatusCode::NOT_FOUND, why).into_response()
         }
+        FetchError::Outdated(why) => (StatusCode::NOT_IMPLEMENTED, why).into_response(),
     }
 }
 

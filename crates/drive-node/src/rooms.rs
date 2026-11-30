@@ -22,6 +22,8 @@ pub use drive_sync::IDLE;
 
 type Outbox = mpsc::UnboundedSender<ToClient>;
 type PendingFetch = (Peer, oneshot::Sender<Result<String, String>>);
+/// A connected agent: its peer, outbox, and what it said it speaks.
+type AgentConn = (Peer, Outbox, drive_proto::Speaking);
 type PendingBrowse = (Peer, oneshot::Sender<Result<drive_proto::Browsed, String>>);
 
 /// The node's database as `drive-sync`'s store of snapshots.
@@ -56,8 +58,9 @@ pub struct Rooms {
     /// The documents, their peers and presence.
     pub sync: drive_sync::Rooms,
     pub store: Arc<Store>,
-    /// Connected agents, by (space, device): their peer and outbox.
-    agents: Mutex<HashMap<(String, String), (Peer, Outbox)>>,
+    /// Connected agents, by (space, device): their peer, outbox, and the
+    /// version and capabilities they said (protocol 4; version 3 until).
+    agents: Mutex<HashMap<(String, String), AgentConn>>,
     /// Fetches waiting for an agent's answer: (expected agent peer, sender).
     pending: Mutex<HashMap<u64, PendingFetch>>,
     /// Browse requests waiting for an agent's answer: (expected agent peer, sender).
@@ -81,6 +84,9 @@ pub enum FetchError {
     Timeout,
     /// It answered that it could not.
     Refused(String),
+    /// Its agent is too old for this ask (it said what it can, and this is
+    /// not among it): never sent, said at once.
+    Outdated(String),
 }
 
 impl Rooms {
@@ -264,6 +270,30 @@ impl Rooms {
             .collect()
     }
 
+    /// What `device`'s agent in `space` said it speaks (`None`: not
+    /// connected).
+    pub async fn agent_speaks(&self, space: &str, device: &str) -> Option<drive_proto::Speaking> {
+        self.agents
+            .lock()
+            .await
+            .get(&(space.to_string(), device.to_string()))
+            .map(|(_, _, s)| s.clone())
+    }
+
+    /// Every connected agent in `space` and what it speaks.
+    pub async fn agents_speaking(&self, space: &str) -> Vec<(String, drive_proto::Speaking)> {
+        let mut out: Vec<_> = self
+            .agents
+            .lock()
+            .await
+            .iter()
+            .filter(|((s, _), _)| s == space)
+            .map(|((_, d), (_, _, sp))| (d.clone(), sp.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Whether `device`'s agent is connected in `space`.
     pub async fn agent_online(&self, space: &str, device: &str) -> bool {
         self.agents
@@ -281,13 +311,21 @@ impl Rooms {
         ask: drive_proto::Browse,
         wait: Duration,
     ) -> Result<drive_proto::Browsed, FetchError> {
-        let (agent_peer, outbox) = self
+        let (agent_peer, outbox, speaking) = self
             .agents
             .lock()
             .await
             .get(&(space.to_string(), device.to_string()))
-            .map(|(p, o)| (*p, o.clone()))
+            .map(|(p, o, s)| (*p, o.clone(), s.clone()))
             .ok_or_else(|| FetchError::Offline(device.to_string()))?;
+        // Never a message it cannot decode (it would wait out `wait`).
+        if !speaking.may_ask(&ask) {
+            return Err(FetchError::Outdated(format!(
+                "its Drive (protocol {}) cannot do this ({}): update Drive on it",
+                speaking.version,
+                ask.needs()
+            )));
+        }
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.browsing.lock().await.insert(req, (agent_peer, tx));
@@ -368,7 +406,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.clone()))
-            .map(|(p, o)| (*p, o.clone()))
+            .map(|(p, o, _)| (*p, o.clone()))
             .ok_or_else(|| FetchError::Offline(device.clone()))?;
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -454,10 +492,10 @@ impl Rooms {
             }
             ToNode::Agent { space, device } => {
                 tracing::info!(agent.space = %space, agent.device = %device, peer, "an agent connected");
-                self.agents
-                    .lock()
-                    .await
-                    .insert((space.clone(), device), (peer, out.clone()));
+                self.agents.lock().await.insert(
+                    (space.clone(), device),
+                    (peer, out.clone(), drive_proto::Speaking::default()),
+                );
                 // Its device lets this node fetch its files once the
                 // registry names the node's endpoint.
                 crate::transfer::publish(self, &space).await;
@@ -485,6 +523,21 @@ impl Rooms {
             ToNode::List { prefix } => {
                 let docs = self.listing(who, &prefix).await;
                 let _ = out.send(ToClient::Docs { prefix, docs });
+            }
+            ToNode::Speaks {
+                version,
+                capabilities,
+            } => {
+                // Said after `Agent`, on the same connection.
+                for ((space, device), (p, _, s)) in self.agents.lock().await.iter_mut() {
+                    if *p == peer {
+                        tracing::info!(agent.space = %space, agent.device = %device, agent.protocol = version, agent.capabilities = %capabilities.join(","), "an agent said what it speaks");
+                        *s = drive_proto::Speaking {
+                            version,
+                            capabilities: Some(capabilities.clone()),
+                        };
+                    }
+                }
             }
             // A connection's live listings are its session's.
             ToNode::ListSubscribe { .. } | ToNode::ListUnsubscribe { .. } => {}
@@ -892,7 +945,7 @@ pub(crate) async fn session(
                 .lock()
                 .await
                 .get(&key)
-                .is_some_and(|(p, _)| *p == peer)
+                .is_some_and(|(p, _, _)| *p == peer)
         {
             agent = Some(key);
         }
@@ -900,7 +953,7 @@ pub(crate) async fn session(
     for id in joined {
         rooms.leave(peer, &name, &id).await;
     }
-    rooms.agents.lock().await.retain(|_, (p, _)| *p != peer);
+    rooms.agents.lock().await.retain(|_, (p, _, _)| *p != peer);
     rooms.sync.forget_peer(peer);
     ConnectionEnd {
         ended,

@@ -266,6 +266,36 @@ impl Ctx {
         on
     }
 
+    /// What each connected agent said it speaks (its presence; protocol
+    /// 4): an agent that says nothing is version 3, capabilities unknown.
+    pub fn speaking(&self) -> std::collections::HashMap<String, drive_proto::Speaking> {
+        let mut out: std::collections::HashMap<String, drive_proto::Speaking> = self
+            .a
+            .drive
+            .others(&self.a.space_id)
+            .into_iter()
+            .filter_map(|(_, _, json)| {
+                let v = serde_json::from_str::<Value>(&json).ok()?;
+                let data = &v["data"];
+                let device = data["device"].as_str()?.to_string();
+                Some((device, speaking_of(data)))
+            })
+            .collect();
+        out.insert(
+            self.a.device_id(),
+            drive_proto::Speaking {
+                version: drive_proto::VERSION,
+                capabilities: Some(
+                    drive_proto::CAPABILITIES
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect(),
+                ),
+            },
+        );
+        out
+    }
+
     pub fn location(&self, name: &str) -> Result<Location, String> {
         space::locations(&self.a.space)
             .into_iter()
@@ -455,5 +485,25 @@ fn seed(from: &Path, to: &Path) {
         if p.extension().is_some_and(|x| x == "loro") {
             let _ = std::fs::copy(&p, to.join(e.file_name()));
         }
+    }
+}
+
+/// What an agent's presence data says it speaks.
+pub fn speaking_of(data: &Value) -> drive_proto::Speaking {
+    match data["protocol"].as_u64() {
+        Some(v) => drive_proto::Speaking {
+            version: v as u32,
+            capabilities: Some(
+                data["capabilities"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+        },
+        None => drive_proto::Speaking::default(),
     }
 }

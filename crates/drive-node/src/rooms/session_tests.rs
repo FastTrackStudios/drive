@@ -444,3 +444,125 @@ async fn a_mirror_s_file_comes_from_the_location_it_mirrors() {
         .unwrap();
     assert_eq!(&body[..], b"Crescendum");
 }
+
+/// Protocol 4 (docs/p2p.md): an agent from before says nothing of what it
+/// speaks: it is version 3, still asked what version 3 had, and never
+/// sent what it cannot decode; one that says `Speaks` is recorded and
+/// asked the new things too.
+#[tokio::test]
+async fn agents_of_both_versions_and_what_each_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    rooms.auth.remember("t3", person("old", &["a"])).await;
+    rooms.auth.remember("t4", person("new", &["a"])).await;
+    let hour = Duration::from_secs(3600);
+    let fresh = drive_proto::Browse::ProvideLocationFresh {
+        location: "music".into(),
+        path: "kick.wav".into(),
+    };
+
+    // Version 3: Hello says 3, no Speaks.
+    let mut old = Client::connect(&rooms, "t3", hour).await;
+    old.send(ToNode::Agent {
+        space: "a".into(),
+        device: "old-pc".into(),
+    });
+    while !rooms.agent_online("a", "old-pc").await {
+        tokio::task::yield_now().await;
+    }
+    let sp = rooms.agent_speaks("a", "old-pc").await.unwrap();
+    assert_eq!(sp, drive_proto::Speaking::default());
+    assert_eq!(sp.version, 3);
+    assert!(sp.outdated());
+    // The new ask is refused at once, never sent.
+    let got = rooms
+        .browse("a", "old-pc", fresh.clone(), Duration::from_secs(5))
+        .await;
+    assert!(
+        matches!(&got, Err(super::FetchError::Outdated(why)) if why.contains("update Drive")),
+        "{got:?}"
+    );
+    // What version 3 had is still sent to it.
+    let roots = {
+        let rooms = rooms.clone();
+        tokio::spawn(async move {
+            rooms
+                .browse(
+                    "a",
+                    "old-pc",
+                    drive_proto::Browse::Roots,
+                    Duration::from_secs(5),
+                )
+                .await
+        })
+    };
+    let (req, ask) = loop {
+        if let ToClient::Browse { req, ask } = old.next().await {
+            break (req, ask);
+        }
+    };
+    assert_eq!(
+        ask,
+        drive_proto::Browse::Roots,
+        "the first browse it was sent"
+    );
+    old.send(ToNode::Browsed {
+        req,
+        result: Ok(drive_proto::Browsed::Roots(Vec::new())),
+    });
+    assert!(roots.await.unwrap().is_ok());
+    assert!(
+        old.recv.try_recv().is_err(),
+        "nothing more was sent to the old agent"
+    );
+
+    // Version 4: Speaks after Agent.
+    let mut new = Client::connect(&rooms, "t4", hour).await;
+    new.send(ToNode::Agent {
+        space: "a".into(),
+        device: "new-pc".into(),
+    });
+    new.send(ToNode::Speaks {
+        version: drive_proto::VERSION,
+        capabilities: drive_proto::CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    });
+    let sp = loop {
+        match rooms.agent_speaks("a", "new-pc").await {
+            Some(s) if s.capabilities.is_some() => break s,
+            _ => tokio::task::yield_now().await,
+        }
+    };
+    assert!(!sp.outdated() && sp.can(drive_proto::cap::REHASH));
+    let asked = {
+        let (rooms, fresh) = (rooms.clone(), fresh.clone());
+        tokio::spawn(async move {
+            rooms
+                .browse("a", "new-pc", fresh, Duration::from_secs(5))
+                .await
+        })
+    };
+    let (req, ask) = loop {
+        if let ToClient::Browse { req, ask } = new.next().await {
+            break (req, ask);
+        }
+    };
+    assert_eq!(ask, fresh);
+    new.send(ToNode::Browsed {
+        req,
+        result: Err("no such file".into()),
+    });
+    assert!(matches!(
+        asked.await.unwrap(),
+        Err(super::FetchError::Refused(_))
+    ));
+    let all = rooms.agents_speaking("a").await;
+    assert_eq!(
+        all.iter()
+            .map(|(d, s)| (d.as_str(), s.version))
+            .collect::<Vec<_>>(),
+        [("new-pc", drive_proto::VERSION), ("old-pc", 3)]
+    );
+}

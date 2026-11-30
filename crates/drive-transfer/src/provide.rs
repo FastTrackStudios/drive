@@ -256,6 +256,14 @@ impl Provider {
         Ok(Provided { hash, size, mtime })
     }
 
+    /// [`Provider::provide`], hashing the file again even though its size
+    /// and time did not change: it changed in place (some tools keep the
+    /// time), and a fetch of the hash remembered failed verification.
+    pub async fn provide_fresh(&self, file: &Path) -> Result<Provided, String> {
+        self.served.remove(&file.to_string_lossy());
+        self.provide(file).await
+    }
+
     /// Stop serving a file this device no longer has (a cache object let
     /// go): its entry in the blob store and its remembered hash go; the
     /// file is not touched.
