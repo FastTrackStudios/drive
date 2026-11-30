@@ -28,11 +28,13 @@ pub fn load(dir: &Path, space_id: &str) -> Result<Copies, String> {
     let docs = dir.join("state").join("docs");
     let read = |id: &str| -> Result<LoroDoc, String> {
         let path = drive_native::copy_path(&docs, id);
-        let bytes = std::fs::read(&path)
+        // The snapshot and the changes saved after it.
+        let pieces = drive_native::copies::read(&path)
             .map_err(|e| format!("no copy of {id} at {}: {e}", path.display()))?;
         let doc = LoroDoc::new();
-        doc.import(&bytes)
-            .map_err(|e| format!("{} does not read: {e}", path.display()))?;
+        if !drive_native::copies::import_pieces(&doc, &pieces) {
+            return Err(format!("{} does not read", path.display()));
+        }
         Ok(doc)
     };
     Ok(Copies {

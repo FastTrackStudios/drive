@@ -52,9 +52,20 @@ pub(crate) fn save_me(json: &str) {
     }
 }
 
-pub(crate) async fn load_doc(id: &str) -> Option<Vec<u8>> {
-    idb::load(id).await
+/// This device's copy of `id`: one snapshot (IndexedDB keeps it whole).
+pub(crate) async fn load_doc(id: &str) -> Option<Vec<Vec<u8>>> {
+    idb::load(id).await.map(|b| vec![b])
 }
+
+/// A copy here is always saved whole.
+pub(crate) const APPENDS: bool = false;
+
+pub(crate) fn wants_snapshot(_id: &str) -> bool {
+    true
+}
+
+/// Never asked for here ([`APPENDS`]): kept whole instead.
+pub(crate) fn append_doc(_id: &str, _bytes: Vec<u8>) {}
 
 /// Save a document's copy soon (IndexedDB keeps the saves in order).
 pub(crate) fn save_doc(id: &str, bytes: Vec<u8>) {
