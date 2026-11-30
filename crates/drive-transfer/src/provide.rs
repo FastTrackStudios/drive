@@ -29,7 +29,7 @@ use iroh_blobs::store::fs::options::Options;
 use iroh_blobs::{BlobFormat, BlobsProtocol};
 
 use crate::served::{Line, Served};
-use crate::{EndpointAddr, EndpointId, Settings};
+use crate::{Door, EndpointAddr, EndpointId, Settings};
 
 /// Who may connect: called with each peer's endpoint id at the handshake.
 pub type Allow = Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>;
@@ -66,10 +66,11 @@ pub struct Provider {
 /// handler), behind the same door: the kache lookups (`drive-kache`).
 pub type Extra = (Vec<u8>, Box<dyn DynProtocolHandler>);
 
-/// A protocol behind a door: only peers `allow` lets in.
+/// A protocol behind a door: only peers the door lets in.
 struct Gate {
     inner: Box<dyn DynProtocolHandler>,
-    allow: Allow,
+    door: Arc<dyn Door>,
+    endpoint: iroh::Endpoint,
 }
 
 impl std::fmt::Debug for Gate {
@@ -81,11 +82,10 @@ impl std::fmt::Debug for Gate {
 impl ProtocolHandler for Gate {
     async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
         let conn = accepting.await?;
-        let who = conn.remote_id();
-        if !(self.allow)(&who) {
+        if !self.door.admits(&self.endpoint, &conn).await {
             tracing::warn!(
                 transfer.outcome = "refused",
-                transfer.peer = %who.fmt_short(),
+                transfer.peer = %conn.remote_id().fmt_short(),
                 "an endpoint that is not one of this org's devices or its node asked for files"
             );
             conn.close(1u32.into(), b"not one of this org's devices");
@@ -127,6 +127,17 @@ impl Provider {
         allow: Allow,
         extra: Vec<Extra>,
     ) -> Result<Provider, String> {
+        Provider::start_door(dir, settings, Arc::new(drive_net::Allowing(allow)), extra).await
+    }
+
+    /// [`Provider::start_with`] behind `door` (drive#183: device
+    /// statements), which also speaks its own protocols, open to anyone.
+    pub async fn start_door(
+        dir: &Path,
+        settings: &Settings,
+        door: Arc<dyn Door>,
+        extra: Vec<Extra>,
+    ) -> Result<Provider, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let key = crate::secret_key(&dir.join("iroh.key"))?;
         let root = dir.join("blobs");
@@ -138,27 +149,26 @@ impl Provider {
         let store = FsStore::load_with_opts(root.join("blobs.db"), opts)
             .await
             .map_err(|e| format!("blob store: {e}"))?;
+        let open = door.protocols();
         let mut alpns = vec![iroh_blobs::ALPN.to_vec()];
         alpns.extend(extra.iter().map(|(alpn, _)| alpn.clone()));
+        alpns.extend(open.iter().map(|(alpn, _)| alpn.clone()));
         let endpoint = crate::endpoint(key, settings, alpns).await?;
         // Read-only: the default events refuse pushes (a peer writing into
         // the store) and observing; every get is served.
         let blobs = BlobsProtocol::new(&store, None);
-        let mut router = Router::builder(endpoint).accept(
-            iroh_blobs::ALPN,
-            Gate {
-                inner: blobs.into(),
-                allow: allow.clone(),
-            },
-        );
+        let gate = |inner: Box<dyn DynProtocolHandler>| Gate {
+            inner,
+            door: door.clone(),
+            endpoint: endpoint.clone(),
+        };
+        let mut router =
+            Router::builder(endpoint.clone()).accept(iroh_blobs::ALPN, gate(blobs.into()));
         for (alpn, inner) in extra {
-            router = router.accept(
-                alpn,
-                Gate {
-                    inner,
-                    allow: allow.clone(),
-                },
-            );
+            router = router.accept(alpn, gate(inner));
+        }
+        for (alpn, inner) in open {
+            router = router.accept(alpn, inner);
         }
         let router = router.spawn();
         Ok(Provider {

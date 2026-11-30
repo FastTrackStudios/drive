@@ -47,6 +47,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         allow_evict: false,
         relay: None,
         allow_rule_moves: false,
+        issuer: None,
         kache: Default::default(),
         apps: Default::default(),
         server: Default::default(),

@@ -65,10 +65,20 @@ pub mod cap {
     /// It hashes a file again when asked ([`crate::Browse::ProvideFresh`],
     /// [`crate::Browse::ProvideLocationFresh`]).
     pub const REHASH: &str = "rehash";
+    /// Its iroh doors check device statements (drive#183): it presents its
+    /// own over `drive/device/1` and verifies its peers'. In the registry
+    /// (a device's `capabilities`), it also says the device holds one, so
+    /// its peers let it in only with a statement from then on.
+    pub const DEVICE_STATEMENT: &str = "device-statement";
 }
 
 /// What an agent of this build can do: it says so in [`ToNode::Speaks`].
-pub const CAPABILITIES: &[&str] = &[cap::BROWSE, cap::PROVIDE, cap::REHASH];
+pub const CAPABILITIES: &[&str] = &[
+    cap::BROWSE,
+    cap::PROVIDE,
+    cap::REHASH,
+    cap::DEVICE_STATEMENT,
+];
 
 /// An agent's version and capabilities as the node knows them: one that
 /// never said ([`ToNode::Speaks`] is version 4) is version 3, with none

@@ -9,8 +9,9 @@ itself (#215, phase 2).
 them (FastTrackStudios/auth#6). Each Drive checks those tokens itself
 ([Checked here](#checked-here-phase-2a-implemented), implemented in
 `crates/drive-node/src/auth/local.rs`). The issuer check below is now the
-fallback for the tokens that can't be checked here. Device statements
-(phase 2b) are not implemented in Drive yet.
+fallback for the tokens that can't be checked here. Devices let each
+other in by account-vouched keys ([Devices](#devices-phase-2b-183-implemented),
+phase 2b, `crates/drive-agent/src/vouch.rs`).
 
 ## The issuer check (the fallback)
 
@@ -139,23 +140,59 @@ first by `Auth::recheck`:
   revoked sign-in until it expires: the access token lifetime
   (`AUTH_OIDC_ACCESS_TOKEN_TTL_SECONDS`, 15 minutes) bounds it.
 
-## Devices (phase 2b, #183)
+## Devices (phase 2b, #183, implemented)
 
 People's tokens are for apps. Drives trust each other through **device
 keys**: each Drive's iroh key, vouched for by the account.
 
-- **Where it's signed:** after sign-in, the Drive asks the issuer to sign a
-  statement, `{ device iroh key, account (sub), orgs and roles, iat, exp }`,
-  with the same asymmetric key set (a JWT, or a signed record with a `kid`
-  from the JWKS). Ask for it again before it expires, and when the device
-  joins or leaves an org.
-- **What peers check:** in the iroh handshake, the other side presents its
-  statement. The peer checks the signature against its cached JWKS, that
-  the statement names the key the connection is actually from (iroh's
-  authenticated node id), that it hasn't expired, and that the account or
-  one of its orgs is the same as this Drive's. A device of another account
-  is refused. Updates are accepted only when the statement gives the role
-  they need.
-- **Still needed:** an issuer route that signs device keys, and revocation
-  for a lost device: short-lived statements, plus a deny list carried in
-  the replicated registry.
+- **The statement.** After sign-in, each Drive asks the issuer
+  (`POST /auth/devices/statement`, `{"public_key": <its iroh key>}`, its
+  session as `Bearer`) to vouch for its key. The answer is a JWT signed
+  with the same Ed25519 keys as access tokens: `typ:
+  device-statement+jwt`, `aud: fts-device`, `token_use: device`, `sub`,
+  `orgs`, `cnf.jwk` = the key, 24 h. It is kept in the device's folder
+  (`device-statement.json`, mode 600) and asked for again at half its
+  life; while the issuer can't be reached the last one is presented
+  until it runs out (`vouch::keep`). The issuer is the config's `issuer`
+  (written by `drive sign-in`), else the server's `--issuer`, else the
+  node's (`/orgs`). `sign-out` deletes the statement.
+- **The exchange.** Statements travel over their own iroh protocol,
+  `drive/device/1`, open to anyone: one stream, each side sends
+  `{"statement": …}` and the acceptor answers with its own, but only to a
+  peer it lets in (a statement says which account and orgs a device is
+  of). An acceptor with no statement for a peer asks it back over that
+  protocol (to the connection's own address), so every dialer (files,
+  documents, the apps protocol, kache, the graph) is checked without its
+  protocol changing.
+- **What is checked** (`drive_node::auth::device`, every connection the
+  agent's endpoint accepts, `vouch::Door`): the signature against the
+  cached JWKS (`issuer-keys.json` in the device's folder; offline too), the
+  algorithm from the key (`EdDSA` only), `typ`, `aud`, `token_use`, `iss`,
+  `exp`/`iat`/`nbf` with 60 s of skew, `cnf.jwk` an Ed25519 key **equal to
+  the endpoint id iroh authenticated the connection as**, and the account:
+  this Drive's own `sub`, or a member of the space's org. The org is the
+  one the node checks a signed-in person against for that space
+  (`auth::device::org_of_space`: the org of its registry document,
+  `<space>/drive:space`), so device trust and sign-in never disagree.
+  `--space-org cody=codywright` only renames old documents once; after it
+  the space is `codywright`. Anything else is refused.
+- **Revocation.** `drive device revoke NAME` (or an endpoint id) puts the
+  device's key on the space's deny list (`denied` in the registry). A
+  denied key is refused whatever it presents, and is no longer let in by
+  id. A statement can't be recalled at the issuer (it lasts 24 h), so the
+  deny list is what stops a lost device; sign its session out at the
+  issuer too, since a session still reaches a node over the websocket.
+- **Transition.** A peer that presents no statement (an older Drive, the
+  node's fetcher, which accepts nothing) is let in by id as before, if it
+  is in the registry (a device's `iroh`, or `nodes`), and logged once an
+  hour (`device.outcome = by-id`). Once a device holds a statement it
+  publishes the `device-statement` capability in its registry entry
+  (`capabilities`; `drive_proto::cap::DEVICE_STATEMENT`), and from then on
+  every Drive lets it in **only** with a valid statement (strict). A peer
+  that didn't answer for its statement isn't asked again for ten minutes.
+- **Roles** aren't used yet: every device of the account or org may sync
+  and fetch, as today.
+
+What's left: nodes have no statement (they are let in by id, from
+`nodes`); a revoked device can still edit its own copy of the registry,
+but no Drive lets it in to sync that edit.

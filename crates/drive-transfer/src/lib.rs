@@ -25,7 +25,9 @@ pub use iroh::{EndpointAddr, EndpointId};
 pub use iroh_blobs::Hash;
 pub use provide::{Allow, Extra, Provided, Provider, Pruned};
 
-pub use drive_net::{Settings, addr_from_str, addr_to_string, endpoint, secret_key};
+pub use drive_net::{
+    Allowing, BoxFuture, Door, Settings, addr_from_str, addr_to_string, endpoint, secret_key,
+};
 
 #[cfg(test)]
 mod tests;

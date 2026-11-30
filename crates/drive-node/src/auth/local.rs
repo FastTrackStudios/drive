@@ -23,7 +23,7 @@ use super::Principal;
 pub(crate) const AUDIENCE: &str = "architect-auth";
 
 /// Clock skew allowed on `exp`, `nbf` and `iat`, in seconds.
-const SKEW: u64 = 60;
+pub(crate) const SKEW: u64 = 60;
 
 /// Keys are fetched again after the JWKS's `max-age`, and at least this
 /// often whatever it says.
@@ -37,7 +37,7 @@ const FETCH: Duration = Duration::from_secs(5);
 
 /// The `typ` of the issuer's device statements (drive#183): never an
 /// access token.
-const DEVICE_TYP: &str = "device-statement+jwt";
+pub(crate) const DEVICE_TYP: &str = "device-statement+jwt";
 
 /// What the local check says of a token.
 #[derive(Debug, PartialEq)]
@@ -169,6 +169,18 @@ impl Keys {
             Ok(None) => Local::Undecided("the token carries no orgs".into()),
             Err(why) => Local::Refused(why),
         }
+    }
+
+    /// The Ed25519 key `kid` names: the kept keys, fetched again (at most
+    /// once within [`Keys::refetch`]) when it isn't among them.
+    pub(crate) async fn key_for(self: &Arc<Self>, kid: &str) -> Option<[u8; 32]> {
+        if kid.is_empty() {
+            return None;
+        }
+        if let Some(k) = self.keys(false).await.and_then(|s| s.key(kid)) {
+            return Some(k);
+        }
+        self.keys(true).await.and_then(|s| s.key(kid))
     }
 
     /// The keys: the disk copy on first use, fetched when there are none,
@@ -322,24 +334,24 @@ fn write(file: &std::path::Path, saved: &Saved) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 /// A JWT's parts.
-struct Jwt {
-    header: serde_json::Value,
+pub(crate) struct Jwt {
+    pub(crate) header: serde_json::Value,
     /// `None` when the payload isn't JSON (refused once the signature holds).
-    claims: Option<serde_json::Value>,
+    pub(crate) claims: Option<serde_json::Value>,
     /// What the signature covers: `header.payload` as sent.
-    signed: String,
-    signature: Vec<u8>,
+    pub(crate) signed: String,
+    pub(crate) signature: Vec<u8>,
 }
 
 impl Jwt {
-    fn parse(token: &str) -> Option<Jwt> {
+    pub(crate) fn parse(token: &str) -> Option<Jwt> {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut parts = token.split('.');
         let (Some(h), Some(p), Some(s), None) =

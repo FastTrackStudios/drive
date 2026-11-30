@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use drive_files::space;
 use drive_proto::Root;
-use drive_transfer::{Allow, Provider, Settings};
+use drive_transfer::{Provider, Settings};
 
 use crate::agent::Agent;
 use crate::browse::Rules;
@@ -40,15 +40,75 @@ impl Agent {
         settings: Settings,
         extra: Vec<drive_transfer::Extra>,
     ) -> Result<(), String> {
-        let doc = self.space.clone();
-        let allow: Allow =
-            Arc::new(move |id| space::allowed_endpoints(&doc).contains(&id.to_string()));
-        let p = Provider::start_with(&self.dir.join("transfer"), &settings, allow, extra).await?;
+        // The space's devices (by statement, drive#183) and, as before,
+        // its registered devices and nodes by id.
+        let issuer = self.issuer().await;
+        let verifier = issuer.as_deref().map(|i| {
+            drive_node::auth::device::Verifier::new(i, Some(self.dir.join(crate::vouch::KEYS_FILE)))
+        });
+        let name = self.cfg.lock().expect("cfg").space.clone();
+        let door = crate::vouch::Door::new(&self.dir, self.space.clone(), &name, verifier);
+        let gate: Arc<dyn drive_transfer::Door> =
+            Arc::new(crate::vouch::Gate { door: door.clone() });
+        let p = Provider::start_door(&self.dir.join("transfer"), &settings, gate, extra).await?;
         p.online(std::time::Duration::from_secs(5)).await;
-        tracing::info!(transfer.endpoint = %p.id().fmt_short(), "serving files over iroh");
+        tracing::info!(transfer.endpoint = %p.id().fmt_short(), transfer.statements = issuer.is_some(), "serving files over iroh");
+        let _ = self.door.set(door);
         let _ = self.provider.set(p);
         self.publish_endpoint();
         Ok(())
+    }
+
+    /// The issuer this device's session is from: its config's, the
+    /// server's `--issuer`, else the node's (asked once, kept for this run).
+    pub async fn issuer(&self) -> Option<String> {
+        let (known, node) = {
+            let c = self.cfg.lock().expect("cfg");
+            (
+                c.issuer
+                    .clone()
+                    .or_else(|| c.server.settings.issuer.clone()),
+                c.node_http(),
+            )
+        };
+        if let Some(i) = known.filter(|i| !i.is_empty()) {
+            return Some(i.trim_end_matches('/').to_string());
+        }
+        let asked = async {
+            let orgs: serde_json::Value = self
+                .http
+                .get(format!("{node}/orgs"))
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            orgs["auth"]["issuer"]
+                .as_str()
+                .map(|i| i.trim_end_matches('/').to_string())
+        };
+        let found = tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+            .await
+            .ok()
+            .flatten()?;
+        self.cfg.lock().expect("cfg").issuer = Some(found.clone());
+        Some(found)
+    }
+
+    /// Say in the registry what this device speaks; `device-statement`
+    /// only while it holds a statement (its peers then let it in only with
+    /// one). Written only when it changed.
+    pub fn publish_capabilities(&self, holds_statement: bool) {
+        let caps: Vec<&str> = drive_proto::CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|c| holds_statement || *c != drive_proto::cap::DEVICE_STATEMENT)
+            .collect();
+        let me = self.device_id();
+        if space::set_capabilities(&self.space, &me, &caps).unwrap_or(false) {
+            self.commit_space();
+        }
     }
 
     /// Put this device's endpoint (and its address now) in the registry;
