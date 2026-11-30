@@ -368,6 +368,7 @@ pub(crate) mod agent_tests {
             allow_evict: false,
             relay: None,
             allow_rule_moves: false,
+            issuer: None,
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),

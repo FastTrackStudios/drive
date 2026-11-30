@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::http::HeaderMap;
 use tokio::sync::Mutex;
 
+pub mod device;
 mod local;
 
 /// How long an answer from the issuer is kept.

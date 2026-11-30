@@ -100,3 +100,42 @@ pub fn mdns(
 }
 
 pub use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+
+/// A boxed future, for [`Door`].
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A protocol an endpoint speaks: its ALPN and its handler.
+pub type Protocol = (Vec<u8>, Box<dyn iroh::protocol::DynProtocolHandler>);
+
+/// Who may connect to an endpoint, decided per connection at the
+/// handshake (drive#183): by the connection's authenticated endpoint id,
+/// and possibly by asking the peer over it (its device statement).
+pub trait Door: Send + Sync + 'static {
+    /// Whether the peer at the other end of `conn` (accepted, or dialed,
+    /// by `endpoint`) may go on.
+    fn admits<'a>(
+        &'a self,
+        endpoint: &'a iroh::Endpoint,
+        conn: &'a iroh::endpoint::Connection,
+    ) -> BoxFuture<'a, bool>;
+
+    /// Protocols the door itself speaks on the endpoint, answered before
+    /// anyone is let in (the device statements' exchange).
+    fn protocols(&self) -> Vec<Protocol> {
+        Vec::new()
+    }
+}
+
+/// A door that lets in the endpoint ids a rule names (today's check).
+pub struct Allowing(pub std::sync::Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>);
+
+impl Door for Allowing {
+    fn admits<'a>(
+        &'a self,
+        _: &'a iroh::Endpoint,
+        conn: &'a iroh::endpoint::Connection,
+    ) -> BoxFuture<'a, bool> {
+        let ok = (self.0)(&conn.remote_id());
+        Box::pin(async move { ok })
+    }
+}

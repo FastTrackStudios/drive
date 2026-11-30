@@ -44,10 +44,12 @@ is really empty only then.
 
 ## Who is let in
 
-Until devices are vouched for by their account (drive#183), a device lets
-in only the devices in `PeerOptions::peers` and those it dialed, or every
-Drive device on the network with `trusting_the_network()`. A device that
-is not let in is refused at the handshake, both ways.
+A standalone app lets in only the devices in `PeerOptions::peers` and
+those it dialed, or every Drive device on the network with
+`trusting_the_network()`. A device that is not let in is refused at the
+handshake, both ways. A Drive's own endpoint checks account-vouched
+device statements (drive#183, docs/auth.md "Devices"); `drive_sync::net`
+takes such a check as `Options::door`.
 
 ## How it works
 

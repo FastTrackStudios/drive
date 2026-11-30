@@ -17,7 +17,7 @@ use futures::StreamExt;
 use iroh::endpoint::{Accepting, Connection};
 use iroh::protocol::{AcceptError, DynProtocolHandler, ProtocolHandler, Router};
 
-pub use drive_net::{EndpointAddr, EndpointId, SecretKey, Settings};
+pub use drive_net::{Door, EndpointAddr, EndpointId, SecretKey, Settings};
 
 use crate::frames::{link_stream, serve_stream};
 use crate::{Access, Hello, Rooms};
@@ -43,6 +43,9 @@ pub struct Options {
     pub mdns: bool,
     /// Who may connect, and be dialed.
     pub allow: Allow,
+    /// Who may connect, decided per connection (drive#183: device
+    /// statements); with one, `allow` only picks whom to dial nearby.
+    pub door: Option<Arc<dyn Door>>,
     /// What a connected device may open and change.
     pub access: Access,
     /// Who this device says it is.
@@ -59,6 +62,7 @@ struct Inner {
     rooms: Arc<Rooms>,
     router: Router,
     allow: Allow,
+    door: Option<Arc<dyn Door>>,
     access: Access,
     hello: Hello,
     state: Mutex<State>,
@@ -76,6 +80,29 @@ struct State {
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the device at the other end of `conn` may go on.
+    async fn admits(&self, conn: &Connection) -> bool {
+        admits(
+            &self.allow,
+            self.door.as_deref(),
+            self.router.endpoint(),
+            conn,
+        )
+        .await
+    }
+}
+
+async fn admits(
+    allow: &Allow,
+    door: Option<&dyn Door>,
+    endpoint: &iroh::Endpoint,
+    conn: &Connection,
+) -> bool {
+    match door {
+        Some(d) => d.admits(endpoint, conn).await,
+        None => allow(&conn.remote_id()),
     }
 }
 
@@ -101,6 +128,8 @@ fn refuse(conn: &Connection) {
 struct Gate {
     inner: Box<dyn DynProtocolHandler>,
     allow: Allow,
+    door: Option<Arc<dyn Door>>,
+    endpoint: iroh::Endpoint,
 }
 
 impl std::fmt::Debug for Gate {
@@ -112,7 +141,7 @@ impl std::fmt::Debug for Gate {
 impl ProtocolHandler for Gate {
     async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
         let conn = accepting.await?;
-        if !(self.allow)(&conn.remote_id()) {
+        if !admits(&self.allow, self.door.as_deref(), &self.endpoint, &conn).await {
             refuse(&conn);
             return Err(AcceptError::from_err(std::io::Error::other("not allowed")));
         }
@@ -131,10 +160,10 @@ impl ProtocolHandler for Gate {
 impl ProtocolHandler for Handler {
     async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
         let conn = accepting.await?;
-        let allowed = self
-            .0
-            .upgrade()
-            .is_some_and(|i| (i.allow)(&conn.remote_id()));
+        let allowed = match self.0.upgrade() {
+            Some(i) => i.admits(&conn).await,
+            None => false,
+        };
         if !allowed {
             refuse(&conn);
             return Err(AcceptError::from_err(std::io::Error::other("not allowed")));
@@ -195,8 +224,14 @@ async fn run(inner: Arc<Inner>, conn: Connection) {
 impl Net {
     /// Bring this device onto the network, answering from `rooms`.
     pub async fn start(rooms: Arc<Rooms>, opts: Options) -> Result<Net, String> {
+        let open = opts
+            .door
+            .as_ref()
+            .map(|d| d.protocols())
+            .unwrap_or_default();
         let mut alpns = vec![ALPN.to_vec()];
         alpns.extend(opts.protocols.iter().map(|(a, _)| a.clone()));
+        alpns.extend(open.iter().map(|(a, _)| a.clone()));
         let endpoint = drive_net::endpoint(opts.key, &opts.settings, alpns).await?;
         let mdns = if opts.mdns && !opts.settings.local_only {
             match drive_net::mdns(&endpoint) {
@@ -210,29 +245,36 @@ impl Net {
             None
         };
         let allow = opts.allow.clone();
+        let door = opts.door.clone();
         let protocols = opts.protocols;
-        let inner = Arc::new_cyclic(|weak: &Weak<Inner>| Inner {
-            rooms,
-            router: protocols
-                .into_iter()
-                .fold(
-                    Router::builder(endpoint).accept(ALPN, Handler(weak.clone())),
-                    |r, (alpn, inner)| {
-                        r.accept(
-                            alpn,
-                            Gate {
-                                inner,
-                                allow: allow.clone(),
-                            },
-                        )
-                    },
-                )
-                .spawn(),
-            allow: opts.allow,
-            access: opts.access,
-            hello: opts.hello,
-            state: Mutex::new(State::default()),
-            _mdns: mdns.clone(),
+        let inner = Arc::new_cyclic(|weak: &Weak<Inner>| {
+            let gated = protocols.into_iter().fold(
+                Router::builder(endpoint.clone()).accept(ALPN, Handler(weak.clone())),
+                |r, (alpn, inner)| {
+                    r.accept(
+                        alpn,
+                        Gate {
+                            inner,
+                            allow: allow.clone(),
+                            door: door.clone(),
+                            endpoint: endpoint.clone(),
+                        },
+                    )
+                },
+            );
+            Inner {
+                rooms,
+                router: open
+                    .into_iter()
+                    .fold(gated, |r, (alpn, inner)| r.accept(alpn, inner))
+                    .spawn(),
+                allow: opts.allow,
+                door,
+                access: opts.access,
+                hello: opts.hello,
+                state: Mutex::new(State::default()),
+                _mdns: mdns.clone(),
+            }
         });
         let net = Net(inner);
         if let Some(mdns) = mdns {
@@ -302,7 +344,7 @@ impl Net {
                 let endpoint = inner.router.endpoint().clone();
                 match endpoint.connect(addr.clone(), ALPN).await {
                     Ok(conn) => {
-                        if (inner.allow)(&conn.remote_id()) {
+                        if inner.admits(&conn).await {
                             wait = Duration::from_millis(500);
                             run(inner, conn).await;
                         } else {

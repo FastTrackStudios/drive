@@ -136,6 +136,7 @@ impl Peers {
                         settings: opts.settings,
                         mdns: opts.mdns,
                         allow,
+                        door: None,
                         access: all,
                         hello,
                         protocols: opts.protocols,

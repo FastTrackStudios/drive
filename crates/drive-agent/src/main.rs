@@ -8,6 +8,7 @@
 //! drive [--dir DIR] join  --node URL --space home --name Laptop --code K7Q2XM
 //! drive [--dir DIR] devices | storages
 //! drive [--dir DIR] device rm NAME                # forget a device, its locations and storages
+//! drive [--dir DIR] device revoke NAME            # a lost device: its key is refused everywhere (drive#183)
 //! drive [--dir DIR] storage add fs     NAME PATH
 //! drive [--dir DIR] storage add s3     NAME BUCKET ENDPOINT KEY SECRET [REGION]
 //! drive [--dir DIR] storage add webdav NAME ENDPOINT [USER PASSWORD]
@@ -171,6 +172,7 @@ mod tagging;
 mod telemetry;
 mod transfer;
 mod view;
+mod vouch;
 mod working;
 
 use std::io::Write;
@@ -263,6 +265,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 allow_evict: false,
                 relay: None,
                 allow_rule_moves: false,
+                issuer: None,
                 kache: Default::default(),
                 apps: Default::default(),
                 server: Default::default(),
@@ -299,6 +302,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     allow_evict: false,
                     relay: None,
                     allow_rule_moves: false,
+                    issuer: None,
                     kache: Default::default(),
                     apps: Default::default(),
                     server: Default::default(),
@@ -361,6 +365,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 cfg.token = Some(token);
                 cfg.token_expires = bundle["session"]["expires_at"].as_str().map(str::to_string);
                 cfg.signed_in_as = bundle["user"]["email"].as_str().or(bundle["user"]["name"].as_str()).map(str::to_string);
+                cfg.issuer = Some(issuer.trim_end_matches('/').to_string());
                 cfg.save(dir)?;
                 out(format!(
                     "Signed in as {} until {}. Restart the agent (or it picks the session up on its next start).",
@@ -376,6 +381,9 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             cfg.token_expires = None;
             cfg.signed_in_as = None;
             cfg.save(dir)?;
+            // Its device statement too: it stops presenting it (peers that
+            // saw it keep it until it runs out; `device revoke` denies it).
+            let _ = std::fs::remove_file(dir.join(vouch::FILE));
             out("Signed out: this device's session is gone from its config.");
         }
         "invite" => {
@@ -411,6 +419,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 allow_evict: false,
                 relay: prior.as_ref().and_then(|c| c.relay.clone()),
                 allow_rule_moves: false,
+                issuer: None,
                 kache: Default::default(),
                 apps: Default::default(),
                 server: prior.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
@@ -427,6 +436,41 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .find(|x| x.id == d.approved_by)
                 .map_or(d.approved_by.clone(), |x| x.name);
             out(format!("Joined {} as {name}, approved by {by}.", cfg.space));
+        }
+        "device" if args.get(1).map(String::as_str) == Some("revoke") => {
+            // A lost device (drive#183): its key goes on the space's deny
+            // list; its statement is refused even while valid, and it is no
+            // longer let in by id. NAME, a device id, or an endpoint id.
+            let who = args.get(2).ok_or("device revoke NAME")?.clone();
+            let a = start(dir).await?;
+            let endpoints = space::endpoints(&a.space);
+            let device = space::devices(&a.space).into_iter().find(|d| d.name == who || d.id == who);
+            let (endpoint, name) = match &device {
+                Some(d) => {
+                    if d.id == a.device_id() {
+                        return Err("that is this device; revoke it from another one".into());
+                    }
+                    let (id, _) = endpoints
+                        .get(&d.id)
+                        .ok_or(format!("{} has no iroh key in the registry to revoke", d.name))?;
+                    (id.clone(), d.name.clone())
+                }
+                None => {
+                    let id: drive_transfer::EndpointId =
+                        who.parse().map_err(|_| format!("no device {who}, and not an endpoint id"))?;
+                    (id.to_string(), String::new())
+                }
+            };
+            let me = a.device_id();
+            space::deny_endpoint(&a.space, &endpoint, &name, &me, drive_files::now_ms())
+                .map_err(|e| e.to_string())?;
+            a.commit_space();
+            settle(&a).await;
+            let shown = if name.is_empty() { endpoint.clone() } else { format!("{name} ({endpoint})") };
+            out(format!(
+                "Revoked {shown}: every Drive of this space refuses its key from now on, statement or not. \
+                 Sign it out at the issuer too (its session still reaches a node)."
+            ));
         }
         "device" if args.get(1).map(String::as_str) == Some("rm") => {
             let who = args.get(2).ok_or("device rm NAME")?.clone();

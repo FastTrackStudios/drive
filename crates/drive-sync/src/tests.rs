@@ -312,6 +312,7 @@ async fn two_devices_sync_over_iroh_with_no_node() {
                 settings: local.clone(),
                 mdns: false,
                 allow: Arc::new(|_| true),
+                door: None,
                 access: all(),
                 hello: Hello {
                     name: name.into(),
@@ -369,6 +370,7 @@ async fn a_device_not_allowed_is_refused() {
         settings: local.clone(),
         mdns: false,
         allow,
+        door: None,
         access: all(),
         hello: Hello::default(),
         protocols: Vec::new(),
@@ -425,6 +427,7 @@ mod another_protocol {
             settings: local.clone(),
             mdns: false,
             allow: Arc::new(move |id| *id == allowed_id),
+            door: None,
             access: all(),
             hello: Hello::default(),
             protocols: vec![(

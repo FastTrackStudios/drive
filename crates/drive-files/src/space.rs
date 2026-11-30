@@ -170,13 +170,78 @@ pub fn node_endpoints(doc: &LoroDoc) -> Vec<String> {
     out
 }
 
-/// Every endpoint id the space's devices and nodes have: who an agent
-/// lets fetch its files.
+/// Every endpoint id the space's devices and nodes have, less the denied
+/// ones: who an agent lets in by id alone (a peer without a device
+/// statement, drive#183).
 pub fn allowed_endpoints(doc: &LoroDoc) -> std::collections::HashSet<String> {
+    let denied = denied(doc);
     endpoints(doc)
         .into_values()
         .map(|(id, _)| id)
         .chain(node_endpoints(doc))
+        .filter(|id| !denied.contains_key(id))
+        .collect()
+}
+
+/// Deny a device key (a lost device, drive#183): `denied`: endpoint id →
+/// `{ device, by, at }`. Its statements are refused even while valid, and
+/// it is no longer let in by id. Kept: a denied key stays denied.
+pub fn deny_endpoint(
+    doc: &LoroDoc,
+    endpoint: &str,
+    device: &str,
+    by: &str,
+    at: i64,
+) -> loro::LoroResult<()> {
+    let m = doc.get_map("denied").ensure_mergeable_map(endpoint)?;
+    m.insert("device", device)?;
+    m.insert("by", by)?;
+    m.insert("at", at)?;
+    Ok(())
+}
+
+/// The denied device keys: endpoint id → the device it was.
+pub fn denied(doc: &LoroDoc) -> std::collections::HashMap<String, String> {
+    let map = doc.get_map("denied");
+    map.keys()
+        .map(|k| {
+            let device = child(&map, &k).map(|m| s(&m, "device")).unwrap_or_default();
+            (k.to_string(), device)
+        })
+        .collect()
+}
+
+/// What a device's Drive says it speaks (`capabilities`, comma separated;
+/// `drive_proto::cap`), kept in the registry so a peer knows it even
+/// while the device is offline. Written only when it changed (`true`).
+pub fn set_capabilities(doc: &LoroDoc, device: &str, caps: &[&str]) -> loro::LoroResult<bool> {
+    let m = doc.get_map("devices").ensure_mergeable_map(device)?;
+    let caps = caps.join(",");
+    if s(&m, "capabilities") == caps {
+        return Ok(false);
+    }
+    m.insert("capabilities", caps)?;
+    Ok(true)
+}
+
+/// Endpoint id → the capabilities its device last published.
+pub fn endpoint_capabilities(doc: &LoroDoc) -> std::collections::HashMap<String, Vec<String>> {
+    let map = doc.get_map("devices");
+    map.keys()
+        .filter_map(|k| {
+            let m = child(&map, &k)?;
+            let id = s(&m, "iroh");
+            let caps = s(&m, "capabilities");
+            (!id.is_empty()).then(|| {
+                (
+                    id,
+                    caps.split(',')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                )
+            })
+        })
         .collect()
 }
 

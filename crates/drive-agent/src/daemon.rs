@@ -104,6 +104,8 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     }
     match transfer {
         Ok(()) => {
+            // This device's statement (drive#183), kept current.
+            tokio::spawn(crate::vouch::keep(a.clone()));
             if let Some(k) = kache {
                 crate::kache::run(a.clone(), k);
             }

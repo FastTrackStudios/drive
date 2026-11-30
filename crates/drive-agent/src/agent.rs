@@ -46,6 +46,11 @@ pub struct Config {
     pub token_expires: Option<String>,
     #[serde(default)]
     pub signed_in_as: Option<String>,
+    /// The issuer that session is from (`drive sign-in` writes it): asked
+    /// for this device's statement, and whose keys check its peers'
+    /// (drive#183). None: the server's `--issuer`, else the node's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     /// Whether this device may let go of its copies of Drive files once a
     /// storage holds them (eviction, unpinning). Off unless turned on by
     /// hand: until there are verified second copies, Drive keeps every
@@ -196,6 +201,8 @@ pub struct Agent {
     /// This device's iroh endpoint serving its files (docs/transfer.md),
     /// once the daemon has started it.
     pub provider: std::sync::OnceLock<drive_transfer::Provider>,
+    /// Who that endpoint lets in (drive#183: device statements).
+    pub door: std::sync::OnceLock<std::sync::Arc<crate::vouch::Door>>,
     /// What apps hold pinned here (docs/app-files.md): never evicted.
     pub leases: crate::apps::Leases,
     /// Every location's index, decoded once and shared until its file
@@ -275,6 +282,7 @@ impl Agent {
             http,
             busy: Mutex::new(HashSet::new()),
             provider: std::sync::OnceLock::new(),
+            door: std::sync::OnceLock::new(),
             leases: Default::default(),
             unpublished: Default::default(),
             index_db,
@@ -1068,6 +1076,7 @@ pub(crate) mod fetch_tests {
             allow_evict: false,
             relay: None,
             allow_rule_moves: false,
+            issuer: None,
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),
