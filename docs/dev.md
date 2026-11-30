@@ -43,6 +43,14 @@ under `.dev/` (gitignored) on port `18096`:
 | Native client cache & store | `~/.local/share/drive` | `.dev/client` (`DRIVE_CLIENT_DIR`) |
 | `kache` S3 port | `127.0.0.1:9778` | off by default (`drive kache port 19778` if testing) |
 
+The stack keeps two processes, `drive-node` and the agent (`drive serve` or
+`drive mount`, with `--no-server`), so each has its own log and PID. On a
+real machine the server runs inside the agent's process (drive#215, one
+`drive` unit: [nix.md](nix.md#one-process-drive215)); to try that here, stop
+the dev node and run `scripts/dev.sh cli serve --server` (it listens on the
+dev agent's node address, `127.0.0.1:$DRIVE_DEV_PORT`, data in
+`.dev/agent/server`).
+
 ### Common commands
 
 ```sh

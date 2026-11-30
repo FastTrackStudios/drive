@@ -14,6 +14,48 @@ Both use `services.drive`. Nix still decides what runs and how: which
 services, their flags, the restart policy, a pin. The release decides
 which version runs.
 
+## One process (drive#215)
+
+A machine runs **one** background process, the `drive` unit: `drive mount
+<path>` (or `drive serve` without a mount, and always on macOS), with the
+server (what `drive-node` was) inside it when `server.enable` is on. It
+listens where drive-node listened (`server.listen`, `127.0.0.1:8096`), so
+other machines, the web app and the desktop app reach it unchanged. Off,
+the process runs with `--no-server` and uses the server its config names
+(today's laptops and Macs, on `drive.fasttrackstudio.app`). A machine that
+is only a server (the VPS, no `drive init`) runs `drive serve --server`.
+
+| | `layout = "one"` (default) | `layout = "split"` (deprecated) |
+|---|---|---|
+| Linux units | `drive` | `drive-server` (drive-node) and `drive-mount` |
+| macOS (launchd) | `app.fasttrackstudio.drive` | the same, and `app.fasttrackstudio.drive.server` |
+| The server's settings | `--server --server-listen … --server-data … --server-org … --server-issuer … --server-app PREFIX=DIR` | `drive-node --listen … --data …` |
+| drive-update restarts | `drive` (checked at `/health` and with `drive status`), then the desktop | the server, the mount, the desktop |
+
+`server.extraArgs` are drive-node's flags either way: in the one process
+each `--flag` is passed as `--server-flag`. The one unit takes
+`server.workingDirectory` (relative `dataDir` and web app folders resolve
+from it, as before) and both `server.environment` and `mount.environment`.
+
+One process means one stop: the mount comes down first (within its 15 s
+deadline, drive#216), then the server, which saves every changed document
+before the process ends.
+
+`layout = "split"` keeps the two units for one release, so a machine can be
+cut over when it suits; it prints a deprecation warning. The launcher never
+runs the one unit on a release from before drive#215 (it would run without
+a server): it falls back to the pinned package and says so in the log.
+
+### Cutting a machine over
+
+1. Let drive-update install a release with drive#215 first (`drive-update
+   status`). Until then, set `layout = "split"` if the flake input moves.
+2. Switch with the default layout. home-manager stops `drive-server` and
+   `drive-mount` and starts `drive`: the same data folder, the same
+   address, the same mount.
+3. Check: `systemctl --user status drive`, `curl http://127.0.0.1:8096/health`,
+   `drive status`. Back: `layout = "split"` and switch again.
+
 ## A workstation (Linux)
 
 ```nix
@@ -24,7 +66,7 @@ which version runs.
 
   services.drive = {
     enable = true;
-    mount.enable = true;          # drive mount ~/Drive  (unit drive-mount)
+    mount.enable = true;          # drive mount ~/Drive --no-server  (unit drive)
     desktop.enable = true;        # drive-app --background in the tray (drive-desktop)
     # autoUpdate is on by default: every 15 min, switch at once.
   };
@@ -40,7 +82,7 @@ services.drive = {
   mount.environment.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
   desktop.enable = true;
   server = {
-    enable = true;                # drive-node  (unit drive-server)
+    enable = true;                # the server in the same process (unit drive)
     listen = "127.0.0.1:8096";
     workingDirectory = "/run/media/Development/fasttrackstudio/drive";
     dataDir = "data";
@@ -77,7 +119,8 @@ services.drive = {
 ```
 
 `mount.enable` with `mount.path = null` runs the background process
-without a mount (`drive serve`).
+without a mount (`drive serve`). The VPS has no device set up (no `drive
+init`), so its one unit, `drive serve --server …`, runs only the server.
 
 ## A Mac (nix-darwin)
 
@@ -108,8 +151,9 @@ release, a switch no longer copies `appPackage` over a newer Drive.app.
 | `enable` | false | |
 | `package`, `serverPackage`, `desktopPackage` | this flake's | The fallback: what runs before the first update, or with updating off |
 | `version` | null | null follows the latest release. A tag (`"v26.11.15"`) runs that release, older or newer, and never moves from it |
+| `layout` | `"one"` | `"split"`: drive-server and drive-mount, deprecated (above) |
 | `mount.{enable,path,dir,environment}` | off, `~/Drive`, agent default | |
-| `server.{enable,listen,dataDir,workingDirectory,org,issuer,extraArgs,environment}` | off, `127.0.0.1:8096`, `~/.local/share/drive-node` | `drive-node`'s flags |
+| `server.{enable,listen,dataDir,workingDirectory,org,issuer,extraArgs,environment}` | off, `127.0.0.1:8096`, `~/.local/share/drive-node` | the server's settings (`--server-*` in the one process, `drive-node`'s flags in split) |
 | `web.{enable,apps}` | off, `{}` | prefix → folder, `--app PREFIX=DIR` |
 | `desktop.enable` | off | |
 | `autoUpdate.enable` | true | |
@@ -142,11 +186,13 @@ Each run (`drive-update.timer`, or launchd's `StartInterval`):
 4. `restart`: `immediate` switches now. `window` and `manual` stop here,
    with the release staged.
 5. It switches `current -> versions/<tag>` (atomically), then restarts the
-   running units in order: the server, then the mount, then the desktop.
-   Units that were stopped stay stopped. Each restarted unit must be
-   active, and must still be the same process a few seconds later. The
-   server must answer `GET /health` and the background process must answer
-   `drive status` (its app socket).
+   running units in order: `drive` (split: the server, then the mount),
+   then the desktop. Units that were stopped stay stopped. Each restarted
+   unit must be active, and must still be the same process a few seconds
+   later. The server must answer `GET /health` and the background process
+   must answer `drive status` (its app socket); the one `drive` unit, when
+   it is both, must answer both (`server+mount=drive.service` in
+   `DRIVE_UPDATE_UNITS`).
 6. If a check fails, it switches `current` back, restarts the units again,
    and marks the release `failed`, so the timer does not try it again.
    Otherwise it keeps `keep` previous versions and drops older GC roots.
@@ -168,9 +214,8 @@ drive-update: up to date at v26.11.15
 drive-update: v26.11.16 is available (running v26.11.15)
 drive-update: v26.11.16: fetching drive, drive-desktop, drive-node from the binary cache
 drive-update: v26.11.16: staged and smoke-tested
-drive-update: v26.11.16: switching from v26.11.15; restarting drive-server.service drive-mount.service drive-desktop.service
-drive-update: drive-server.service: healthy
-drive-update: drive-mount.service: healthy
+drive-update: v26.11.16: switching from v26.11.15; restarting drive.service drive-desktop.service
+drive-update: drive.service: healthy
 drive-update: drive-desktop.service: healthy
 drive-update: now at v26.11.16 (was v26.11.15)
 ```
@@ -178,7 +223,7 @@ drive-update: now at v26.11.16 (was v26.11.15)
 A failure:
 
 ```
-drive-update: v26.11.17 failed its health check: drive-server.service is not answering at http://127.0.0.1:8096/health; rolling back to v26.11.16
+drive-update: v26.11.17 failed its health check: drive.service is not answering at http://127.0.0.1:8096/health; rolling back to v26.11.16
 drive-update: rolled back to v26.11.16; healthy
 drive-update: v26.11.17 failed its health check (...); not tried again (drive-update forget-failed v26.11.17)
 ```
@@ -206,8 +251,10 @@ as before.
   [`nix/tests/drive-update-test.sh`](../nix/tests/drive-update-test.sh),
   which runs the updater against a fake GitHub (file:// URLs), a fake Nix
   and a fake systemctl. It covers staging, the restart order, rollback
-  after a failed health check, uncached releases, smoke failures, the
-  window, manual apply, pruning, pins, the tarball checksum, and a bad tag.
+  after a failed health check, the one process checked as both server and
+  agent, uncached releases, smoke failures, the window, manual apply,
+  pruning, pins, the tarball checksum, and a bad tag.
 - `checks.x86_64-linux.modules`: both modules evaluated for Linux and
   macOS, with home-manager's and nix-darwin's options stubbed. The units
-  they write are checked against today's setups.
+  they write are checked against today's setups, in the one-process layout
+  (THEBATTLESHIP, the VPS, a laptop, the Macs) and the split one.

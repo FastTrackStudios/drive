@@ -176,6 +176,24 @@ is_current v26.11.21
 rm -rf "$state/versions/v26.11.29" "$store/v26.11.29"
 : >"$svc/log"
 
+echo "# the one process (drive#215): one unit, checked as the server and the agent"
+rm -f "$root/srv/health"
+touch "$svc/t-drive.active"
+release v26.11.28
+latest v26.11.28
+one=(DRIVE_UPDATE_UNITS="server+mount=t-drive desktop=t-desktop" DRIVE_UPDATE_SERVER_URL="file://$root/srv")
+expect "its server not answering rolls it back" 1 "t-drive is not answering at file://$root/srv/health" "${one[@]}"
+is_current v26.11.21
+echo ok >"$root/srv/health"
+CMD="forget-failed v26.11.28" run || true
+: >"$svc/log"
+expect "both answering" 0 "t-drive: healthy" "${one[@]}"
+[ "$(tr '\n' ' ' <"$svc/log")" = "t-drive t-desktop " ] && ok "one restart for the one process" || bad "restarts: $(tr '\n' ' ' <"$svc/log")"
+CMD=rollback run "${one[@]}" || true
+is_current v26.11.21
+rm -rf "$state/versions/v26.11.28" "$store/v26.11.28"
+: >"$svc/log"
+
 echo "# a release not in the binary cache is never built"
 release v26.11.23 uncached
 latest v26.11.23

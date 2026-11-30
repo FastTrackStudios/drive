@@ -12,6 +12,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use drive_node::server::{DEFAULT_LISTEN, Settings};
+
 struct Args {
     listen: SocketAddr,
     data: PathBuf,
@@ -20,61 +22,42 @@ struct Args {
     apps: Vec<(String, PathBuf)>,
 }
 
+/// The flags, read as `drive serve` reads its `--server-…` ones
+/// ([`Settings::flag`]).
 fn args() -> Result<Args, String> {
-    let mut a = Args {
-        listen: "127.0.0.1:8096".parse().expect("a socket address"),
-        data: PathBuf::from("data"),
-        opts: drive_node::Options::default(),
-        apps: Vec::new(),
-    };
+    let mut s = Settings::default();
     let mut it = std::env::args()
         .skip(1)
         .filter(|a| a != "backup" && a != "restore" && a != "rename-app")
         .skip_while(|a| !a.starts_with("--"));
     while let Some(flag) = it.next() {
-        if flag == "--no-backfill" {
-            a.opts.no_backfill = true;
-            continue;
-        }
-        if flag == "--no-iroh" {
-            a.opts.no_iroh = true;
-            continue;
-        }
-        if flag == "--iroh-local" {
-            a.opts.iroh.local_only = true;
-            continue;
-        }
-        let value = it.next().ok_or(format!("{flag} needs a value"))?;
-        match flag.as_str() {
-            "--listen" => a.listen = value.parse().map_err(|e| format!("--listen: {e}"))?,
-            "--data" => a.data = value.into(),
-            "--org" => a.opts.org = Some(value),
-            "--issuer" => a.opts.issuer = Some(value),
-            "--relay" => a.opts.iroh.relay = Some(value),
-            "--space-org" => {
-                let (space, org) = value
-                    .split_once('=')
-                    .ok_or("--space-org takes SPACE=ORG".to_string())?;
-                a.opts.space_org.push((space.to_string(), org.to_string()));
-            }
-            "--backup-to" => {
-                let json = std::fs::read_to_string(&value)
-                    .map_err(|e| format!("--backup-to {value}: {e}"))?;
-                a.opts.backup_to = Some(
-                    serde_json::from_str(&json).map_err(|e| format!("--backup-to {value}: {e}"))?,
-                );
-            }
-            "--app" => {
-                let (prefix, dir) = value
-                    .split_once('=')
-                    .ok_or("--app takes PREFIX=DIR".to_string())?;
-                a.apps
-                    .push((prefix.trim_end_matches('/').to_string(), dir.into()));
-            }
-            other => return Err(format!("unknown flag {other}")),
+        let name = flag.strip_prefix("--").unwrap_or(&flag).to_string();
+        if !s.flag(&name, || it.next())? {
+            return Err(format!("unknown flag {flag}"));
         }
     }
-    Ok(a)
+    Ok(Args {
+        listen: s.listen_or(DEFAULT_LISTEN.parse().expect("a socket address")),
+        data: s.data.clone().unwrap_or_else(|| PathBuf::from("data")),
+        opts: s.options()?,
+        apps: s.app_dirs(),
+    })
+}
+
+/// Ctrl-C or SIGTERM (systemd, launchd stopping the node).
+async fn stopped() {
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut t) => {
+                t.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
 }
 
 #[tokio::main]
@@ -160,20 +143,10 @@ async fn main() {
     }
     // Bound before the store opens: an agent that connects while the node
     // starts waits in the backlog instead of being refused.
-    let listener = tokio::net::TcpListener::bind(args.listen)
+    let listener = drive_node::server::bind(args.listen)
         .await
         .expect("the address is free");
-    let started = std::time::Instant::now();
-    let app = drive_node::router(&args.data, args.apps, args.opts).await;
-    tracing::info!(
-        node.listen = %args.listen,
-        node.start_ms = started.elapsed().as_millis() as u64,
-        "drive-node listening"
-    );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .expect("the server runs");
+    drive_node::server::run(listener, &args.data, args.apps, args.opts, stopped())
+        .await
+        .expect("the server runs");
 }

@@ -1,7 +1,8 @@
 # The modules evaluated, without home-manager or nix-darwin themselves (their
 # options stubbed: nothing to download), for Linux and macOS: the units they
-# write, checked against today's setups (THEBATTLESHIP's node, mount and tray,
-# a VPS's server and web client, a Mac's daemon). Built as
+# write, checked against today's setups (THEBATTLESHIP's server, mount and
+# tray in one process, and in the deprecated split layout; a VPS's server and
+# web client; a laptop on another machine's server; a Mac's daemon). Built as
 # checks.<system>.modules; its output is the units as JSON.
 {
   self,
@@ -25,6 +26,7 @@ let
     {
       options = {
         assertions = list;
+        warnings = list;
         home.packages = list;
         home.homeDirectory = mkOption { type = types.str; };
         home.username = mkOption { type = types.str; };
@@ -45,6 +47,7 @@ let
   darwinStubs = {
     options = {
       assertions = list;
+      warnings = list;
       environment.systemPackages = list;
       launchd.daemons = anything;
       launchd.user.agents = anything;
@@ -91,28 +94,37 @@ let
   checkout = "/run/media/Development/fasttrackstudio";
 
   # THEBATTLESHIP today (nix-config hosts/THEBATTLESHIP/drive.nix).
-  battleship = hm pkgs {
+battleshipDrive = {
+    enable = true;
+    mount.enable = true;
+    mount.environment.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    desktop.enable = true;
+    server = {
+      enable = true;
+      listen = "127.0.0.1:8096";
+      workingDirectory = "${checkout}/drive";
+      dataDir = "data";
+      org = "codywright";
+      issuer = "https://auth.fasttrackstudio.app";
+      environment.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
+    };
+    web = {
+      enable = true;
+      apps = {
+        "/" = "target/dx/drive-app/release/web/public";
+        "/studio" = "${checkout}/studio/target/dx/studio-app/debug/web/public";
+      };
+      };
+  };
+  battleship = hm pkgs { services.drive = battleshipDrive; };
+  # The same, staged: the layout before drive#215 (deprecated).
+  battleshipSplit = hm pkgs { services.drive = battleshipDrive // { layout = "split"; }; };
+
+  # A laptop on another machine's server.
+  laptop = hm pkgs {
     services.drive = {
       enable = true;
       mount.enable = true;
-      mount.environment.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
-      desktop.enable = true;
-      server = {
-        enable = true;
-        listen = "127.0.0.1:8096";
-        workingDirectory = "${checkout}/drive";
-        dataDir = "data";
-        org = "codywright";
-        issuer = "https://auth.fasttrackstudio.app";
-        environment.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318";
-      };
-      web = {
-        enable = true;
-        apps = {
-          "/" = "target/dx/drive-app/release/web/public";
-          "/studio" = "${checkout}/studio/target/dx/studio-app/debug/web/public";
-        };
-      };
     };
   };
 
@@ -188,26 +200,33 @@ let
   expect = what: cond: if cond then true else throw "checks.modules: ${what}";
 
   checks = [
-    (expect "battleship: the node's flags" (
-      has (svc battleship).drive-server.Service.ExecStart "drive-node drive-node --listen 127.0.0.1:8096 --data data --org codywright --issuer https://auth.fasttrackstudio.app --app '/=target/dx/drive-app/release/web/public' --app '/studio=${checkout}/studio/"
+    # One process (drive#215): the mount with the server in it.
+    (expect "battleship: one unit, drive mount ~/Drive with the server's flags" (
+      has (svc battleship).drive.Service.ExecStart "drive drive mount /home/cody/Drive --server --server-listen 127.0.0.1:8096 --server-data data --server-org codywright --server-issuer https://auth.fasttrackstudio.app --server-app '/=target/dx/drive-app/release/web/public' --server-app '/studio=${checkout}/studio/"
     ))
-    (expect "battleship: the node's working directory" (
-      (svc battleship).drive-server.Service.WorkingDirectory == "${checkout}/drive"
+    (expect "battleship: no drive-server, no drive-mount" (
+      !((svc battleship) ? drive-server) && !((svc battleship) ? drive-mount)
     ))
-    (expect "battleship: drive mount ~/Drive" (
-      has (svc battleship).drive-mount.Service.ExecStart "drive drive mount /home/cody/Drive"
+    (expect "battleship: the server's working directory" (
+      (svc battleship).drive.Service.WorkingDirectory == "${checkout}/drive"
     ))
-    (expect "battleship: the mount after the server" (
-      (svc battleship).drive-mount.Unit.After == [ "drive-server.service" ]
+    (expect "battleship: the server's folders mounted first" (
+      (svc battleship).drive.Unit.RequiresMountsFor == [ "${checkout}/drive" ]
+    ))
+    (expect "battleship: the mount's PATH and both environments" (
+      let
+        e = envOf (svc battleship).drive;
+      in
+      has e.PATH "/run/wrappers/bin" && e.OTEL_EXPORTER_OTLP_ENDPOINT == "http://127.0.0.1:4318"
     ))
     (expect "battleship: the tray" (
       has (svc battleship).drive-desktop.Service.ExecStart "drive-desktop drive-app --background"
     ))
-    (expect "battleship: restart order server, mount, desktop" (
+    (expect "battleship: restart order drive (checked as server and agent), desktop" (
       (envOf (svc battleship).drive-update).DRIVE_UPDATE_UNITS
-      == "server=drive-server.service mount=drive-mount.service desktop=drive-desktop.service"
+      == "server+mount=drive.service desktop=drive-desktop.service"
     ))
-    (expect "battleship: health at the node's address" (
+    (expect "battleship: health at the server's address" (
       (envOf (svc battleship).drive-update).DRIVE_UPDATE_SERVER_URL == "http://127.0.0.1:8096"
     ))
     (expect "battleship: fetches all three" (
@@ -219,8 +238,41 @@ let
     (expect "battleship: state under ~/.local/state/drive" (
       (envOf (svc battleship).drive-update).DRIVE_UPDATE_STATE == "/home/cody/.local/state/drive"
     ))
-    (expect "vps: server and web, no mount, no tray" (
-      (svc vps) ? drive-server && !((svc vps) ? drive-mount) && !((svc vps) ? drive-desktop)
+    (expect "battleship: no warning" (battleship.warnings == [ ]))
+    # The split layout, for one release (deprecated).
+    (expect "split: the node's flags" (
+      has (svc battleshipSplit).drive-server.Service.ExecStart "drive-node drive-node --listen 127.0.0.1:8096 --data data --org codywright --issuer https://auth.fasttrackstudio.app --app '/=target/dx/drive-app/release/web/public' --app '/studio=${checkout}/studio/"
+    ))
+    (expect "split: the node's working directory" (
+      (svc battleshipSplit).drive-server.Service.WorkingDirectory == "${checkout}/drive"
+    ))
+    (expect "split: drive mount ~/Drive, no server in it" (
+      has (svc battleshipSplit).drive-mount.Service.ExecStart "drive drive mount /home/cody/Drive --no-server"
+    ))
+    (expect "split: the mount after the server, no one unit" (
+      (svc battleshipSplit).drive-mount.Unit.After == [ "drive-server.service" ]
+      && !((svc battleshipSplit) ? drive)
+    ))
+    (expect "split: restart order server, mount, desktop" (
+      (envOf (svc battleshipSplit).drive-update).DRIVE_UPDATE_UNITS
+      == "server=drive-server.service mount=drive-mount.service desktop=drive-desktop.service"
+    ))
+    (expect "split: deprecated" (
+      lib.length battleshipSplit.warnings == 1
+      && has (lib.head battleshipSplit.warnings) "deprecated"
+    ))
+    (expect "laptop: no server here" (
+      has (svc laptop).drive.Service.ExecStart "drive drive mount /home/cody/Drive --no-server"
+      && (envOf (svc laptop).drive-update).DRIVE_UPDATE_UNITS == "mount=drive.service"
+    ))
+    (expect "vps: the server and web in drive serve, no mount, no tray" (
+      has (svc vps).drive.Service.ExecStart "drive drive serve --server --server-listen 127.0.0.1:8096 --server-data /home/cody/.local/share/drive-node --server-org codywright --server-app '/=/srv/drive-web'"
+      && !((svc vps) ? drive-server)
+      && !((svc vps) ? drive-mount)
+      && !((svc vps) ? drive-desktop)
+    ))
+    (expect "vps: checked as a server" (
+      (envOf (svc vps).drive-update).DRIVE_UPDATE_UNITS == "server=drive.service"
     ))
     (expect "vps: the window" (
       (envOf (svc vps).drive-update).DRIVE_UPDATE_RESTART == "window"
@@ -231,7 +283,11 @@ let
     ))
     (expect "off: no updater" (!((svc off) ? drive-update) && off.systemd.user.timers == { }))
     (expect "mac (home-manager): drive serve" (
-      lib.drop 3 macHm.launchd.agents.drive.config.ProgramArguments == [ "serve" ]
+      lib.drop 3 macHm.launchd.agents.drive.config.ProgramArguments == [
+        "serve"
+        "--no-server"
+      ]
+      && !(macHm.launchd.agents ? drive-server)
     ))
     (expect "mac (home-manager): hourly" (
       macHm.launchd.agents.drive-update.config.StartInterval == 3600
@@ -243,6 +299,14 @@ let
     (expect "mac: the daemon as rat, with today's label" (
       mac.launchd.daemons.drive-agent.serviceConfig.UserName == "rat"
       && mac.launchd.daemons.drive-agent.serviceConfig.Label == "app.fasttrackstudio.drive"
+      && lib.drop 3 mac.launchd.daemons.drive-agent.serviceConfig.ProgramArguments == [
+        "serve"
+        "--no-server"
+      ]
+    ))
+    (expect "mac: checked as the agent" (
+      mac.launchd.daemons.drive-update.serviceConfig.EnvironmentVariables.DRIVE_UPDATE_UNITS
+      == "mount=app.fasttrackstudio.drive"
     ))
     (expect "mac: updates Drive.app too" (
       mac.launchd.daemons.drive-update.serviceConfig.EnvironmentVariables.DRIVE_UPDATE_APP == "1"
@@ -257,6 +321,8 @@ let
     battleship = svc battleship // {
       timers = battleship.systemd.user.timers;
     };
+    battleshipSplit = svc battleshipSplit;
+    laptop = svc laptop;
     vps = svc vps;
     macHm = macHm.launchd.agents;
     mac = mac.launchd.daemons;

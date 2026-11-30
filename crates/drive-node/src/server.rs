@@ -1,0 +1,326 @@
+//! A node run by a program: `drive-node` itself, and Drive's own process
+//! (`drive serve`, `drive mount`), which runs it in-process (drive#215).
+//! Both read the same settings ([`Settings`], one flag parser) and start it
+//! the same way ([`bind`], then [`run`]).
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::Options;
+
+/// Where a node listens unless told otherwise.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8096";
+
+/// How long a stopping node waits for requests in flight (a download, an
+/// upload) before it lets them go.
+pub const GRACE: Duration = Duration::from_secs(5);
+
+/// A web app the node serves: its build under a URL prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// `""` for the root, else `/studio` (no trailing slash).
+    pub prefix: String,
+    pub dir: PathBuf,
+}
+
+/// A node's settings, as flags (`--listen`, `--data`, `--org`, …) or as a
+/// config file's section. Unset ones take their defaults where the node
+/// starts ([`Settings::listen_or`], the caller's data folder).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+    /// The database and blobs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// The node's own iroh relay ([`drive_transfer::Settings::relay`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<App>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub space_org: Vec<(String, String)>,
+    /// A JSON file with the storage daily backups also go to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_to: Option<PathBuf>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_backfill: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_iroh: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub iroh_local: bool,
+}
+
+impl Settings {
+    /// Take one flag, named without its dashes or prefix (`listen`,
+    /// `app`, `no-iroh`): `value` gives the next argument when the flag has
+    /// one. `Ok(false)`: not a node flag.
+    pub fn flag(
+        &mut self,
+        name: &str,
+        value: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, String> {
+        match name {
+            "no-backfill" => self.no_backfill = true,
+            "no-iroh" => self.no_iroh = true,
+            "iroh-local" => self.iroh_local = true,
+            "listen" | "data" | "org" | "issuer" | "relay" | "space-org" | "backup-to" | "app" => {
+                let v = value().ok_or(format!("--{name} needs a value"))?;
+                match name {
+                    "listen" => {
+                        self.listen = Some(v.parse().map_err(|e| format!("--{name} {v}: {e}"))?)
+                    }
+                    "data" => self.data = Some(v.into()),
+                    "org" => self.org = Some(v),
+                    "issuer" => self.issuer = Some(v),
+                    "relay" => self.relay = Some(v),
+                    "backup-to" => self.backup_to = Some(v.into()),
+                    "space-org" => {
+                        let (space, org) = v
+                            .split_once('=')
+                            .ok_or(format!("--{name} takes SPACE=ORG"))?;
+                        self.space_org.push((space.to_string(), org.to_string()));
+                    }
+                    _ => {
+                        let (prefix, dir) = v
+                            .split_once('=')
+                            .ok_or(format!("--{name} takes PREFIX=DIR"))?;
+                        self.apps.push(App {
+                            prefix: prefix.trim_end_matches('/').to_string(),
+                            dir: dir.into(),
+                        });
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// These settings with `over`'s on top: what it sets wins, its apps
+    /// and space renames replace these when it names any.
+    pub fn overlaid(mut self, over: Settings) -> Settings {
+        self.listen = over.listen.or(self.listen);
+        self.data = over.data.or(self.data);
+        self.org = over.org.or(self.org);
+        self.issuer = over.issuer.or(self.issuer);
+        self.relay = over.relay.or(self.relay);
+        self.backup_to = over.backup_to.or(self.backup_to);
+        if !over.apps.is_empty() {
+            self.apps = over.apps;
+        }
+        if !over.space_org.is_empty() {
+            self.space_org = over.space_org;
+        }
+        self.no_backfill |= over.no_backfill;
+        self.no_iroh |= over.no_iroh;
+        self.iroh_local |= over.iroh_local;
+        self
+    }
+
+    pub fn listen_or(&self, default: SocketAddr) -> SocketAddr {
+        self.listen.unwrap_or(default)
+    }
+
+    /// The node's [`Options`] (the backup storage read from its file).
+    pub fn options(&self) -> Result<Options, String> {
+        let backup_to = match &self.backup_to {
+            Some(f) => {
+                let json = std::fs::read_to_string(f)
+                    .map_err(|e| format!("--backup-to {}: {e}", f.display()))?;
+                Some(
+                    serde_json::from_str(&json)
+                        .map_err(|e| format!("--backup-to {}: {e}", f.display()))?,
+                )
+            }
+            None => None,
+        };
+        Ok(Options {
+            org: self.org.clone(),
+            space_org: self.space_org.clone(),
+            issuer: self.issuer.clone(),
+            backup_to,
+            no_backfill: self.no_backfill,
+            iroh: drive_transfer::Settings {
+                relay: self.relay.clone(),
+                local_only: self.iroh_local,
+            },
+            no_iroh: self.no_iroh,
+        })
+    }
+
+    /// The apps as [`crate::router`] takes them.
+    pub fn app_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.apps
+            .iter()
+            .map(|a| (a.prefix.clone(), a.dir.clone()))
+            .collect()
+    }
+}
+
+/// The node's socket, bound before its store opens: a device that connects
+/// while the node starts waits in the backlog instead of being refused.
+pub async fn bind(listen: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(listen).await
+}
+
+/// Run a node on `listener` until `stop` ends, then stop it: no new
+/// connections, requests in flight given [`GRACE`], every changed document
+/// saved. drive-node's `main` and Drive's in-process server both run this.
+pub async fn run(
+    listener: tokio::net::TcpListener,
+    data: &Path,
+    apps: Vec<(String, PathBuf)>,
+    opts: Options,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listen = listener.local_addr()?;
+    let started = std::time::Instant::now();
+    let (app, rooms) = crate::build(data, apps, opts).await;
+    tracing::info!(
+        node.listen = %listen,
+        node.start_ms = started.elapsed().as_millis() as u64,
+        "drive-node listening"
+    );
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        stop.await;
+        let _ = stopping.send(());
+    });
+    let grace = async {
+        match stopped.await {
+            Ok(()) => tokio::time::sleep(GRACE).await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let served = tokio::select! {
+        r = serve => r,
+        _ = grace => {
+            tracing::warn!(node.grace_s = GRACE.as_secs(), "requests still open past the stop grace; let go");
+            Ok(())
+        }
+    };
+    rooms.flush_now().await;
+    tracing::info!(node.listen = %listen, "drive-node stopped; its documents are saved");
+    served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Settings, String> {
+        let mut s = Settings::default();
+        let mut it = args.iter().map(|a| a.to_string());
+        while let Some(a) = it.next() {
+            let name = a.trim_start_matches("--").to_string();
+            if !s.flag(&name, || it.next())? {
+                return Err(format!("unknown flag {a}"));
+            }
+        }
+        Ok(s)
+    }
+
+    #[test]
+    fn flags_parse_into_settings_and_options() {
+        let s = parse(&[
+            "--listen",
+            "127.0.0.1:9000",
+            "--data",
+            "d",
+            "--org",
+            "o",
+            "--issuer",
+            "https://i",
+            "--relay",
+            "https://r",
+            "--app",
+            "/studio/=dist",
+            "--space-org",
+            "cody=codywright",
+            "--no-backfill",
+            "--iroh-local",
+        ])
+        .unwrap();
+        assert_eq!(s.listen, Some("127.0.0.1:9000".parse().unwrap()));
+        assert_eq!(
+            s.app_dirs(),
+            vec![("/studio".into(), PathBuf::from("dist"))]
+        );
+        let o = s.options().unwrap();
+        assert_eq!(o.org.as_deref(), Some("o"));
+        assert_eq!(o.iroh.relay.as_deref(), Some("https://r"));
+        assert!(o.iroh.local_only && o.no_backfill && !o.no_iroh);
+        assert_eq!(o.space_org, vec![("cody".into(), "codywright".into())]);
+        assert!(parse(&["--listen"]).is_err());
+        assert!(parse(&["--app", "nodir"]).is_err());
+        assert!(parse(&["--nope"]).is_err());
+    }
+
+    #[test]
+    fn what_is_given_later_wins() {
+        let base = parse(&["--org", "a", "--app", "/=one", "--data", "d"]).unwrap();
+        let top = parse(&["--org", "b", "--no-iroh"]).unwrap();
+        let s = base.clone().overlaid(top);
+        assert_eq!(s.org.as_deref(), Some("b"));
+        assert_eq!(s.data, Some(PathBuf::from("d")));
+        assert_eq!(s.apps, base.apps);
+        assert!(s.no_iroh);
+        let s = base.overlaid(parse(&["--app", "/=two"]).unwrap());
+        assert_eq!(s.app_dirs(), vec![(String::new(), PathBuf::from("two"))]);
+        // A config section round-trips, unset fields left out.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("listen") && !json.contains("no_iroh\":false"));
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+    }
+
+    #[tokio::test]
+    async fn a_node_answers_then_stops_when_asked() {
+        let data = tempfile::tempdir().unwrap();
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let opts = Options {
+            no_backfill: true,
+            no_iroh: true,
+            ..Default::default()
+        };
+        let path = data.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            run(listener, &path, Vec::new(), opts, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        let health = reqwest::get(format!("http://{addr}/health"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(health, "ok");
+        tx.send(()).unwrap();
+        tokio::time::timeout(GRACE + Duration::from_secs(5), task)
+            .await
+            .expect("the node stops")
+            .unwrap()
+            .unwrap();
+        assert!(
+            reqwest::get(format!("http://{addr}/health")).await.is_err(),
+            "nothing answers once it stopped"
+        );
+    }
+}

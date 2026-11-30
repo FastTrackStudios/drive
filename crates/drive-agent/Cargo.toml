@@ -40,6 +40,8 @@ opentelemetry_sdk = { version = "0.30", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.30", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls-webpki-roots", "trace"] }
 tracing-opentelemetry = "0.31"
 drive-proto = { path = "../drive-proto" }
+# The server, run in this process by `drive serve` / `drive mount` (drive#215).
+drive-node = { path = "../drive-node" }
 drive-transfer = { path = "../drive-transfer" }
 drive-kache = { path = "../drive-kache" }
 drive-local = { path = "../drive-local" }
@@ -59,8 +61,6 @@ turso = "=0.8.4"
 tempfile = "3"
 # The macOS extension's bridge, driven against this agent end to end.
 drive-fileprovider = { path = "../drive-fileprovider" }
-# The MCP server's tests run a node in the same process.
-drive-node = { path = "../drive-node" }
 axum = "0.8"
 
 [features]

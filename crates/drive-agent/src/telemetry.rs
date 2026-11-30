@@ -29,7 +29,7 @@ fn named(var: &str) -> bool {
 /// Install the subscriber (once, at start).
 pub fn init(service: &str) -> Guard {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "drive=info".into());
+        .unwrap_or_else(|_| "drive=info,drive_node=info,tower_http=warn".into());
     let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let provider = (named("OTEL_EXPORTER_OTLP_ENDPOINT")
         || named("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
