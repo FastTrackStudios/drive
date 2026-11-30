@@ -65,7 +65,7 @@ impl Agent {
 
     /// One pass of this device's role.
     #[tracing::instrument(name = "drive.place", skip_all, fields(process.rss_mb = tracing::field::Empty))]
-    pub async fn place(&self) -> Done {
+    pub async fn place(self: &std::sync::Arc<Self>) -> Done {
         let _rss = crate::telemetry::RssOnDrop;
         let me = self.device_id();
         let role = self.role();
@@ -101,7 +101,7 @@ impl Agent {
             "local"
         };
         for h in &p.fetch {
-            match self.fetch(h).await {
+            match self.fetch_once(h).await {
                 Ok(_) => {
                     let _ = space::set_held(
                         &self.space,

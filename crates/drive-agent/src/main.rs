@@ -663,7 +663,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             }
         }
         "pin" | "unpin" => {
-            let a = start(dir).await?;
+            let a = std::sync::Arc::new(start(dir).await?);
             let p = args.get(1).ok_or("pin PATH")?;
             let e = tree::resolve(&a.files, p)
                 .ok_or(format!("no {p}"))?
@@ -1273,7 +1273,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             ));
         }
         "place" => {
-            let a = start(dir).await?;
+            let a = std::sync::Arc::new(start(dir).await?);
             let d = a.place().await;
             settle(&a).await;
             out(format!(

@@ -199,10 +199,13 @@ pub struct Agent {
     pub pending: crate::pending::Pending,
     /// Downloads under way for [`Agent::fetch_once`], by hash.
     in_flight: Mutex<std::collections::HashMap<String, InFlight>>,
+    /// The apps' peer protocol (set by [`crate::apps::Apps::open`]): how a
+    /// blob only another device keeps is fetched from it over iroh.
+    peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
 }
 
 /// One download of [`Agent::fetch_once`], awaited by everyone asking.
-type InFlight =
+pub(crate) type InFlight =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<PathBuf, String>>>;
 
 impl Agent {
@@ -262,6 +265,7 @@ impl Agent {
             fetched: Default::default(),
             pending: crate::pending::Pending::new(dir),
             in_flight: Default::default(),
+            peers: Default::default(),
         }
     }
 
@@ -397,11 +401,17 @@ impl Agent {
             .collect()
     }
 
-    /// A blob's bytes on this device's disk, fetching them if needed: from
-    /// this device's own storages first, then the node. Checked against the
-    /// hash either way, and written as they come (drive#218: never the
-    /// whole blob in memory).
-    pub async fn fetch(&self, hash: &str) -> Result<PathBuf, String> {
+    /// Who to ask for a blob that only other devices keep (once).
+    pub(crate) fn set_peers(&self, apps: &std::sync::Arc<crate::apps::Apps>) {
+        let _ = self.peers.set(std::sync::Arc::downgrade(apps));
+    }
+
+    /// A blob's bytes on this device's disk, fetching them if needed (see
+    /// [`Agent::fetch_into`] for from where). Checked against the hash
+    /// either way, and written as they come (drive#218: never the whole
+    /// blob in memory). Callers go through [`Agent::fetch_once`], so one
+    /// blob is never downloaded twice at once.
+    async fn fetch(&self, hash: &str) -> Result<PathBuf, String> {
         let path = self.cache_path(hash)?;
         if path.exists() {
             return Ok(path);
@@ -455,14 +465,68 @@ impl Agent {
         download.await
     }
 
+    /// The download of blob `hash` under way for [`Agent::fetch_once`], if
+    /// there is one, to wait on rather than start another.
+    pub(crate) fn downloading(&self, hash: &str) -> Option<InFlight> {
+        self.in_flight.lock().expect("in flight").get(hash).cloned()
+    }
+
     /// Blob `hash` into `tmp`, a piece at a time: from this device's
-    /// storages, else the node.
+    /// storages, else the node, else another device that keeps it (over
+    /// iroh, verified by hash: drive#37). A blob saved on a device that
+    /// has not sent it to the node yet (write-back: no holder has it
+    /// `stored`) is asked of the devices first, the node after.
     pub(crate) async fn fetch_into(&self, hash: &str, tmp: &Path) -> Result<(), String> {
         for (_, store) in &self.stores {
             if crate::stream::store_to_file(store, hash, tmp).await.is_ok() {
                 return Ok(());
             }
         }
+        let devices_first = self.not_stored_yet(hash);
+        let mut why = Vec::new();
+        if devices_first {
+            match self.fetch_from_devices(hash, tmp).await {
+                Ok(()) => return Ok(()),
+                Err(e) => why.push(e),
+            }
+        }
+        // Whatever a failed try left in `tmp` goes before the next one.
+        let _ = tokio::fs::remove_file(tmp).await;
+        match self.fetch_from_node(hash, tmp).await {
+            Ok(()) => return Ok(()),
+            Err(e) => why.push(e),
+        }
+        if !devices_first {
+            let _ = tokio::fs::remove_file(tmp).await;
+            match self.fetch_from_devices(hash, tmp).await {
+                Ok(()) => return Ok(()),
+                Err(e) => why.push(e),
+            }
+        }
+        Err(why.join("; "))
+    }
+
+    /// Blob `hash` into `tmp` from a device that keeps it, over iroh.
+    async fn fetch_from_devices(&self, hash: &str, tmp: &Path) -> Result<(), String> {
+        let apps = self
+            .peers
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or("other devices: this agent does not reach them over iroh")?;
+        apps.fetch_from_keepers(hash, tmp, &|_| {})
+            .await
+            .map(|_| ())
+            .map_err(|why| {
+                if why.is_empty() {
+                    "no other device keeps it".to_string()
+                } else {
+                    why.join("; ")
+                }
+            })
+    }
+
+    /// Blob `hash` into `tmp` from the node.
+    async fn fetch_from_node(&self, hash: &str, tmp: &Path) -> Result<(), String> {
         let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
         let resp = self
             .http
@@ -709,7 +773,7 @@ impl Agent {
     }
 
     /// Keep a file here always (and fetch it now), or let it go.
-    pub async fn pin(&self, e: &Entry, on: bool) -> Result<(), String> {
+    pub async fn pin(self: &std::sync::Arc<Self>, e: &Entry, on: bool) -> Result<(), String> {
         let id = tree::id_string(e.id);
         {
             let mut cfg = self.cfg.lock().expect("cfg");
@@ -724,7 +788,7 @@ impl Agent {
         }
         let me = self.device_id();
         if on {
-            self.fetch(&e.hash).await?;
+            self.fetch_once(&e.hash).await?;
             let _ = space::set_held(&self.space, &me, &e.hash, Some("pinned"));
         } else {
             // Unpinned and evicted: back to the cloud (if a storage has it).

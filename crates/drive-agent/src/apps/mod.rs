@@ -101,14 +101,17 @@ impl Apps {
         let settings = a.cfg.lock().expect("cfg").apps.clone();
         let cache = cache::AppCache::open(&a.dir.join("app-cache"), settings.budget())
             .map_err(|e| format!("the app cache: {e}"))?;
-        Ok(Arc::new(Apps {
+        let apps = Arc::new(Apps {
             a: a.clone(),
             cache,
             fetcher: OnceLock::new(),
             conns: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
-        }))
+        });
+        // The mount, pins and placement fetch from other devices this way too.
+        a.set_peers(&apps);
+        Ok(apps)
     }
 
     fn lock(&self, hash: &str) -> Arc<tokio::sync::Mutex<()>> {

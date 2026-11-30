@@ -218,7 +218,11 @@ impl Agent {
 
     /// A file's bytes, fetched here if they are not, then copied into
     /// `into` (the asker's own folder: it may not read the agent's cache).
-    pub async fn fp_fetch(&self, id: &str, into: &Path) -> Result<FpFetched, String> {
+    pub async fn fp_fetch(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        into: &Path,
+    ) -> Result<FpFetched, String> {
         let t = parse(id)?.ok_or("the top is a folder")?;
         let (p, e) = self.fp_entry(t)?;
         if e.dir {
@@ -234,7 +238,7 @@ impl Agent {
         if e.hash.is_empty() {
             std::fs::write(&dest, b"").map_err(|x| x.to_string())?;
         } else {
-            let src = self.fetch(&e.hash).await?;
+            let src = self.fetch_once(&e.hash).await?;
             let tmp = dest.with_extension("drive-part");
             std::fs::copy(&src, &tmp)
                 .and_then(|_| std::fs::rename(&tmp, &dest))

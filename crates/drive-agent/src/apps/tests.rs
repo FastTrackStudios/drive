@@ -1071,7 +1071,7 @@ async fn fetching_a_blob_leaves_an_apps_partial_alone() {
     // An app's resumable fetch of the same blob is half done.
     let part = d.a.cache_path(&e.hash).unwrap().with_extension("part");
     std::fs::write(&part, b"half").unwrap();
-    let got = d.a.fetch(&e.hash).await.unwrap();
+    let got = d.a.fetch_once(&e.hash).await.unwrap();
     assert_eq!(std::fs::read(got).unwrap(), pattern(4096, 9));
     assert_eq!(
         std::fs::read(&part).unwrap(),
@@ -1097,7 +1097,7 @@ async fn a_big_file_goes_up_and_comes_back_a_piece_at_a_time() {
     assert_eq!(std::fs::read(&cached).unwrap(), bytes);
     // From the node this time.
     std::fs::remove_file(&cached).unwrap();
-    let got = d.a.fetch(&e.hash).await.unwrap();
+    let got = d.a.fetch_once(&e.hash).await.unwrap();
     assert_eq!(std::fs::read(got).unwrap(), bytes);
     let temps: Vec<_> = std::fs::read_dir(cached.parent().unwrap())
         .unwrap()
@@ -1188,4 +1188,92 @@ async fn media_is_hashed_ahead_once_and_let_go_when_gone() {
     assert_eq!(v.a.hash_ahead(50).await.files, 0, "hashed once");
     std::fs::remove_file(d.join("take.wav")).unwrap();
     assert_eq!(v.a.prune_served().await.paths, 1);
+}
+
+/// A file saved on Voyager through write-back: Voyager has not sent its
+/// bytes to the node yet, so Voyager is the only one with them.
+async fn saved_on_voyager_only(w: &World, name: &str, bytes: &[u8]) -> String {
+    let src = w.v.disk.path().join(name);
+    std::fs::write(&src, bytes).unwrap();
+    let id = tree::create_file(&w.v.a.files, None, name).unwrap();
+    let (h, size) = w.v.a.write_back(id, &src).await.unwrap();
+    tree::set_content(&w.v.a.files, id, size, &h).unwrap();
+    w.v.a.commit_files();
+    assert!(w.v.a.pending.has(&h), "queued for the node, never sent");
+    let (ba, h2, n) = (w.b.a.clone(), h.clone(), name.to_string());
+    wait_until(
+        "Battleship sees the file and Voyager holding it",
+        move || {
+            tree::lookup(&ba.files, None, &n).is_some_and(|e| e.hash == h2)
+                && !space::holders(&ba.space, &h2).is_empty()
+        },
+    )
+    .await;
+    let on_node = reqwest::get(format!("{}/blobs/{h}", w.url)).await.unwrap();
+    assert!(!on_node.status().is_success(), "the node has no copy");
+    h
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// drive#37: a blob only the device that saved it has (write-back, the
+/// node never reached) comes to another device from that device over
+/// iroh, checked against its hash: once however many ask at once (the
+/// mount, a pin, placement), and through the mount itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_only_its_saving_device_has_comes_from_that_device() {
+    let w = world().await;
+    let take = pattern(2_000_000, 7);
+    let h = saved_on_voyager_only(&w, "new take.wav", &take).await;
+    // Battleship cannot reach the node at all from here on.
+    w.b.a.cfg.lock().unwrap().node = format!("ws://127.0.0.1:{}/sync", closed_port());
+
+    let asks: Vec<_> = (0..4)
+        .map(|_| {
+            let (a, h) = (w.b.a.clone(), h.clone());
+            tokio::spawn(async move { a.fetch_once(&h).await })
+        })
+        .collect();
+    for ask in asks {
+        let got = ask.await.unwrap().expect("fetched from Voyager");
+        assert_eq!(std::fs::read(got).unwrap(), take);
+    }
+    assert!(
+        space::holders(&w.b.a.space, &h)
+            .iter()
+            .any(|(who, how)| who == "battleship" && how == "local"),
+        "Battleship holds it now"
+    );
+
+    // The same through Battleship's mount.
+    #[cfg(all(target_os = "linux", feature = "mount"))]
+    if std::path::Path::new("/dev/fuse").exists() {
+        let mix = pattern(1_500_000, 8);
+        saved_on_voyager_only(&w, "new mix.wav", &mix).await;
+        let fs = crate::fs::DriveFs::new(w.b.a.clone(), tokio::runtime::Handle::current())
+            .with_deadlines(crate::deadline::Deadlines {
+                look: Duration::from_secs(2),
+                data: Duration::from_secs(20),
+                keep: Duration::from_secs(2),
+            });
+        let mnt = tempfile::tempdir().unwrap();
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-from-devices-test".into())];
+        config.n_threads = Some(2);
+        if let Ok(session) = fuser::spawn_mount(fs, mnt.path(), &config) {
+            let path = mnt.path().join("new mix.wav");
+            let read = tokio::task::spawn_blocking(move || std::fs::read(path))
+                .await
+                .unwrap();
+            drop(session);
+            assert_eq!(read.map_err(|e| e.raw_os_error()), Ok(mix));
+        }
+    }
 }

@@ -303,6 +303,19 @@ impl Apps {
                 how: How::Cached,
             });
         }
+        // The mount (or a pin, or placement) is fetching it already: that
+        // download, not a second one.
+        if let Some(d) = self.a.downloading(hash) {
+            let path = d.await?;
+            let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            on_bytes(size);
+            return Ok(LocalFile {
+                path,
+                size,
+                hash: Some(hash.to_string()),
+                how: How::Fetched,
+            });
+        }
         let started = std::time::Instant::now();
         let part = path.with_extension("part");
         let (size, from, via) = self.fetch_tree(hash, size, &part, on_bytes).await?;
@@ -336,36 +349,10 @@ impl Apps {
         part: &Path,
         on_bytes: OnBytes<'_>,
     ) -> Result<(u64, u64, &'static str), String> {
-        let me = self.a.device_id();
-        let mut why = Vec::new();
-        // Devices that keep it, asked one after another (rarely more than one).
-        let keepers: Vec<String> = space::holders(&self.a.space, hash)
-            .into_iter()
-            .filter(|(who, how)| *who != me && (how == "local" || how == "pinned"))
-            .map(|(who, _)| who)
-            .filter(|who| space::endpoints(&self.a.space).contains_key(who))
-            .collect();
-        for dev in keepers {
-            match self.ask(&dev, &Ask::Blob(hash.to_string())).await {
-                Ok((addr, ans)) if ans.hash.as_deref() == Some(hash) => {
-                    let src = drive_transfer::Source {
-                        addr,
-                        hash: hash.parse().map_err(|_| "a bad hash")?,
-                        size: ans.size,
-                    };
-                    match self.fetch_iroh(src, part, on_bytes).await {
-                        Ok(from) => return Ok((ans.size, from, "device")),
-                        Err(e) => why.push(format!("{}: {e}", self.device_name(&dev))),
-                    }
-                }
-                Ok((_, ans)) => why.push(format!(
-                    "{}: {}",
-                    self.device_name(&dev),
-                    ans.err.unwrap_or_else(|| "another hash".into())
-                )),
-                Err(e) => why.push(format!("{}: {e}", self.device_name(&dev))),
-            }
-        }
+        let mut why = match self.fetch_from_keepers(hash, part, on_bytes).await {
+            Ok((n, from)) => return Ok((n, from, "device")),
+            Err(why) => why,
+        };
         match self.fetch_node(hash, size, part, on_bytes).await {
             Ok((n, from)) => return Ok((n, from, "node")),
             Err(e) => why.push(format!("the node: {e}")),
@@ -383,6 +370,53 @@ impl Apps {
             "no copy of it could be fetched ({})",
             why.join("; ")
         ))
+    }
+
+    /// A tree blob into `part` from another device that keeps it (iroh),
+    /// asked one after another (rarely more than one), resuming from what
+    /// `part` holds and checked against the hash. Returns (size, resumed
+    /// from); else why each device could not give it (none: no other
+    /// device keeps it).
+    pub(crate) async fn fetch_from_keepers(
+        &self,
+        hash: &str,
+        part: &Path,
+        on_bytes: OnBytes<'_>,
+    ) -> Result<(u64, u64), Vec<String>> {
+        let me = self.a.device_id();
+        let mut why = Vec::new();
+        let Ok(blob) = hash.parse() else {
+            return Err(vec!["a bad hash".into()]);
+        };
+        let endpoints = space::endpoints(&self.a.space);
+        let keepers: Vec<String> = space::holders(&self.a.space, hash)
+            .into_iter()
+            .filter(|(who, how)| *who != me && (how == "local" || how == "pinned"))
+            .map(|(who, _)| who)
+            .filter(|who| endpoints.contains_key(who))
+            .collect();
+        for dev in keepers {
+            match self.ask(&dev, &Ask::Blob(hash.to_string())).await {
+                Ok((addr, ans)) if ans.hash.as_deref() == Some(hash) => {
+                    let src = drive_transfer::Source {
+                        addr,
+                        hash: blob,
+                        size: ans.size,
+                    };
+                    match self.fetch_iroh(src, part, on_bytes).await {
+                        Ok(from) => return Ok((ans.size, from)),
+                        Err(e) => why.push(format!("{}: {e}", self.device_name(&dev))),
+                    }
+                }
+                Ok((_, ans)) => why.push(format!(
+                    "{}: {}",
+                    self.device_name(&dev),
+                    ans.err.unwrap_or_else(|| "another hash".into())
+                )),
+                Err(e) => why.push(format!("{}: {e}", self.device_name(&dev))),
+            }
+        }
+        Err(why)
     }
 
     /// From the node, resuming by range from what `part` already has.
