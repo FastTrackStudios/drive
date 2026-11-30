@@ -170,8 +170,12 @@ keys**: each Drive's iroh key, vouched for by the account.
   algorithm from the key (`EdDSA` only), `typ`, `aud`, `token_use`, `iss`,
   `exp`/`iat`/`nbf` with 60 s of skew, `cnf.jwk` an Ed25519 key **equal to
   the endpoint id iroh authenticated the connection as**, and the account:
-  this Drive's own `sub`, or a member of the space's org (the space's
-  name: a space is an org). Anything else is refused.
+  this Drive's own `sub`, or a member of the space's org. The org is the
+  one the node checks a signed-in person against for that space
+  (`auth::device::org_of_space`: the org of its registry document,
+  `<space>/drive:space`), so device trust and sign-in never disagree.
+  `--space-org cody=codywright` only renames old documents once; after it
+  the space is `codywright`. Anything else is refused.
 - **Revocation.** `drive device revoke NAME` (or an endpoint id) puts the
   device's key on the space's deny list (`denied` in the registry). A
   denied key is refused whatever it presents, and is no longer let in by

@@ -54,7 +54,7 @@ impl Drive {
         let space = LoroDoc::new();
         let verifier = Verifier::new(&issuer.url, Some(dir.path().join(super::KEYS_FILE)))
             .refetch_every(Duration::ZERO);
-        let door = Door::new(dir.path(), space.clone(), Some(org.into()), Some(verifier));
+        let door = Door::new(dir.path(), space.clone(), org, Some(verifier));
         Drive::on(dir, space, door).await
     }
 
@@ -230,12 +230,7 @@ async fn with_the_issuer_unreachable_a_still_valid_statement_works() {
     )
     .unwrap();
     let verifier = Verifier::new(&i.url, Some(dir.path().join(super::KEYS_FILE)));
-    let door = Door::new(
-        dir.path(),
-        LoroDoc::new(),
-        Some("church".into()),
-        Some(verifier),
-    );
+    let door = Door::new(dir.path(), LoroDoc::new(), "church", Some(verifier));
     let fresh = Drive::on(dir, LoroDoc::new(), door).await;
     let mine = i.statement(fresh.id().as_bytes(), "u-1", &[], 3600);
     fresh.door.hold(&fresh.id(), mine).await.unwrap();
@@ -340,4 +335,107 @@ fn what_decides() {
         f(Some(&other), false, false, true, 150),
         Verdict::Refused(_)
     ));
+}
+
+fn statement_of(sub: &str, orgs: &[&str]) -> drive_node::auth::device::Vouched {
+    drive_node::auth::device::Vouched {
+        sub: sub.into(),
+        orgs: orgs.iter().map(|o| o.to_string()).collect(),
+        key: [7; 32],
+        iat: 100,
+        exp: 200,
+    }
+}
+
+/// The node of a store at `dir`, checking nobody with an issuer (only the
+/// rules that decide who may use a space matter here).
+async fn node_rooms(dir: &std::path::Path) -> drive_node::rooms::Rooms {
+    let store = drive_node::store::Store::open(&dir.join("drive.db"))
+        .await
+        .unwrap();
+    drive_node::rooms::Rooms::new(store, drive_node::auth::Auth::new(None))
+}
+
+/// Device trust and sign-in can never disagree: for every space, another
+/// account's device is let in exactly when a person of the same orgs may
+/// read and change that space's registry on the node.
+#[tokio::test]
+async fn the_door_lets_in_whom_the_node_lets_use_the_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = node_rooms(dir.path()).await;
+    let orgs: [&[&str]; 5] = [
+        &["codywright"],
+        &["cody"],
+        &["church"],
+        &["church", "codywright"],
+        &[],
+    ];
+    for space in ["codywright", "cody", "church", "not:an-org"] {
+        let door = Door::new(dir.path(), LoroDoc::new(), space, None);
+        for o in orgs {
+            let person = drive_node::auth::Principal {
+                who: "someone".into(),
+                orgs: o.iter().map(|x| x.to_string()).collect(),
+                all: false,
+            };
+            let registry = drive_files::space_doc(space);
+            let node = rooms.may(&person, &registry).await;
+            assert_eq!(node, rooms.may_write(&person, &registry).await);
+            let device = door.policy().admits(&statement_of("u-other", o));
+            assert_eq!(
+                device, node,
+                "space {space}, orgs {o:?}: the door and the node disagree"
+            );
+        }
+    }
+}
+
+/// `--space-org cody=codywright`: the node renames the old space `cody`
+/// into the org `codywright`, so the Drive's space is `codywright` (the
+/// registry it opens). Its door admits members of that org, refuses
+/// anyone of only the old name or of no org, and its own account's
+/// devices whatever their orgs.
+#[tokio::test]
+async fn a_space_moved_into_another_org_admits_that_orgs_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = node_rooms(dir.path()).await;
+    let old = LoroDoc::new();
+    space::set_endpoint(&old, "laptop", "ab", "").unwrap();
+    old.commit();
+    rooms
+        .store
+        .save(
+            "drive:space:cody",
+            old.export(loro::ExportMode::Snapshot).unwrap(),
+        )
+        .await
+        .unwrap();
+    drive_node::migrate::to_org_ids(
+        &rooms.store,
+        "codywright",
+        &[("cody".into(), "codywright".into())],
+    )
+    .await
+    .unwrap();
+    let ids = rooms.store.ids().await.unwrap();
+    assert!(
+        ids.contains(&"codywright/drive:space".to_string()),
+        "{ids:?}"
+    );
+    let name = drive_proto::org_of("codywright/drive:space").unwrap();
+
+    let door = Door::new(dir.path(), LoroDoc::new(), name, None);
+    let p = door.policy();
+    assert_eq!(p.org.as_deref(), Some("codywright"));
+    assert!(p.admits(&statement_of("u-other", &["codywright"])));
+    assert!(p.admits(&statement_of("u-other", &["church", "codywright"])));
+    assert!(!p.admits(&statement_of("u-other", &["cody"])));
+    assert!(!p.admits(&statement_of("u-other", &["church"])));
+    assert!(!p.admits(&statement_of("u-other", &[])));
+
+    // The same account: in, with no orgs or only others.
+    let mine = drive_node::auth::device::Policy::of_space(Some("u-1".into()), name);
+    assert!(mine.admits(&statement_of("u-1", &[])));
+    assert!(mine.admits(&statement_of("u-1", &["church"])));
+    assert!(!mine.admits(&statement_of("u-2", &["cody"])));
 }

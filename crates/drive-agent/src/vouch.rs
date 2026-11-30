@@ -181,27 +181,23 @@ struct State {
 pub struct Door {
     dir: PathBuf,
     space: LoroDoc,
-    /// The space's org (its slug: a space is an org).
-    org: Option<String>,
+    /// The space's name ([`drive_node::auth::device::org_of_space`] is its
+    /// org).
+    name: String,
     verifier: Option<Verifier>,
     held: Mutex<Option<Held>>,
     state: Mutex<State>,
 }
 
 impl Door {
-    /// The door of the device in `dir`, letting in the space's (`space`,
-    /// the registry; `org`) devices, checking statements with `verifier`
+    /// The door of the device in `dir`, letting in the devices of the
+    /// space named `name` (`space`, its registry; its org's members), checking statements with `verifier`
     /// (none: no issuer, every peer by id as before).
-    pub fn new(
-        dir: &Path,
-        space: LoroDoc,
-        org: Option<String>,
-        verifier: Option<Verifier>,
-    ) -> Arc<Door> {
+    pub fn new(dir: &Path, space: LoroDoc, name: &str, verifier: Option<Verifier>) -> Arc<Door> {
         Arc::new(Door {
             dir: dir.to_path_buf(),
             space,
-            org,
+            name: name.to_string(),
             verifier,
             held: Mutex::new(Held::load(dir)),
             state: Mutex::new(State::default()),
@@ -243,10 +239,7 @@ impl Door {
     /// Whose devices are let in now.
     pub fn policy(&self) -> Policy {
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Policy {
-            sub: held.map(|h| h.sub),
-            org: self.org.clone(),
-        }
+        Policy::of_space(held.map(|h| h.sub), &self.name)
     }
 
     /// Take `statement` as this device's, once it verifies as one for `key`.

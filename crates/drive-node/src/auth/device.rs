@@ -47,6 +47,17 @@ impl Vouched {
     }
 }
 
+/// The org whose members may use `space`, decided exactly as the node
+/// decides it for a signed-in person ([`crate::rooms::Rooms::may`] on the
+/// space's registry): the org its registry document (`<space>/drive:space`)
+/// is in. A space is its org; `--space-org` (`cody` → `codywright`) only
+/// renames documents from before org-scoped ids once, so after it the
+/// space *is* `codywright` and nothing maps names at check time. None: the
+/// name is not an org slug, and the node lets nobody in by org either.
+pub fn org_of_space(space: &str) -> Option<String> {
+    drive_proto::org_of(&drive_files::space_doc(space)).map(str::to_string)
+}
+
 /// Whose devices a Drive lets in: its own account's, and the space's org's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -57,6 +68,15 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// The policy of a Drive of `space`, of account `sub`: the org is
+    /// [`org_of_space`], the one the node checks a token's holder against.
+    pub fn of_space(sub: Option<String>, space: &str) -> Policy {
+        Policy {
+            sub,
+            org: org_of_space(space),
+        }
+    }
+
     pub fn admits(&self, v: &Vouched) -> bool {
         self.sub.as_deref().is_some_and(|s| s == v.sub)
             || self

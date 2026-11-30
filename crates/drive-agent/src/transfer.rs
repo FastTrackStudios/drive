@@ -46,8 +46,8 @@ impl Agent {
         let verifier = issuer.as_deref().map(|i| {
             drive_node::auth::device::Verifier::new(i, Some(self.dir.join(crate::vouch::KEYS_FILE)))
         });
-        let org = Some(self.cfg.lock().expect("cfg").space.clone());
-        let door = crate::vouch::Door::new(&self.dir, self.space.clone(), org, verifier);
+        let name = self.cfg.lock().expect("cfg").space.clone();
+        let door = crate::vouch::Door::new(&self.dir, self.space.clone(), &name, verifier);
         let gate: Arc<dyn drive_transfer::Door> =
             Arc::new(crate::vouch::Gate { door: door.clone() });
         let p = Provider::start_door(&self.dir.join("transfer"), &settings, gate, extra).await?;
