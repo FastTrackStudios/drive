@@ -739,12 +739,13 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .unwrap_or(usize::MAX);
             let p = a.backfill_sidecars(&only, force, max).await;
             out(format!(
-                "{} files read ({}): {} sidecars made, {} with no generator, {} failed",
+                "{} files read ({}): {} sidecars made, {} with no generator, {} failed, {} that failed before left alone",
                 p.files,
                 human(p.bytes),
                 p.made,
                 p.no_generator,
-                p.failed
+                p.failed,
+                p.skipped
             ));
         }
         "serve" => {
