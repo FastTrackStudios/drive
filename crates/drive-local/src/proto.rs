@@ -175,6 +175,19 @@ pub enum IndexOp {
     Reindex { location: String },
     /// Download the indexes newer on the node than the agent's copies.
     Sync,
+    /// A search over every location's index (drive#215), answered as
+    /// `/search` answers (`{results, source, ...}`): names holding every
+    /// word of `q`, of one of `exts`, with one of the `sampled` contents.
+    Search {
+        #[serde(default)]
+        q: String,
+        #[serde(default)]
+        exts: Vec<String>,
+        #[serde(default)]
+        sampled: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<i64>,
+    },
 }
 
 /// One item of the Drive tree, as a file provider shows it.
@@ -585,6 +598,12 @@ mod tests {
                 location: "l".into(),
             },
             IndexOp::Sync,
+            IndexOp::Search {
+                q: "kick".into(),
+                exts: vec!["wav".into()],
+                sampled: Vec::new(),
+                limit: Some(5),
+            },
         ] {
             let req = Request {
                 id: 78,

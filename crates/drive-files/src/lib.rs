@@ -15,6 +15,8 @@
 //! - [`protect`]: copies across every index, and policies (3-2-1).
 //! - [`sites`]: static sites built from folders of the tree (their
 //!   settings, last build, and what the node serves).
+//! - [`search`]: search over every location's index, the same on a
+//!   server and on each Drive (drive#215).
 //! - [`space`]: the space's registry (`drive:space:<space>`): its devices,
 //!   storages, pairing invites, and which device holds which blob.
 //! - [`storage`]: a storage's full configuration, credentials included, as
@@ -29,6 +31,7 @@ pub mod index;
 pub mod placement;
 pub mod projects;
 pub mod protect;
+pub mod search;
 pub mod sites;
 pub mod space;
 #[cfg(feature = "storage")]

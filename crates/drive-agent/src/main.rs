@@ -161,6 +161,7 @@ mod placement;
 mod places;
 mod rules;
 mod rules_fs;
+mod search;
 mod server;
 mod sidecars;
 mod sites;
@@ -265,6 +266,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 kache: Default::default(),
                 apps: Default::default(),
                 server: Default::default(),
+                search: Default::default(),
             };
             cfg.save(dir)?;
             let a = Agent::start(dir, cfg.clone()).await;
@@ -300,6 +302,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     kache: Default::default(),
                     apps: Default::default(),
                     server: Default::default(),
+                    search: Default::default(),
                 },
                 (Err(e), _, _) => return Err(format!("{e} (before joining: sign-in --node URL --space NAME)")),
             };
@@ -411,6 +414,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 kache: Default::default(),
                 apps: Default::default(),
                 server: prior.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
+                search: prior.as_ref().map(|c| c.search.clone()).unwrap_or_default(),
             };
             let a = Agent::start(dir, cfg.clone()).await;
             let d = space::join(&a.space, &code, this_device(&cfg.device_id, &name))
@@ -702,6 +706,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             // The server first (drive#215): the agent connects to it.
             let (mut server, cfg) = server::start_for(dir, args).await?;
             let a = Arc::new(Agent::start(dir, cfg?).await);
+            server::attach(&server, &a);
             let view = Arc::new(RwLock::new(devices::View::default()));
             let space = a.cfg.lock().expect("cfg").space.clone();
             let rt = tokio::runtime::Handle::current();
@@ -786,7 +791,11 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             // The server first (drive#215): the agent connects to it.
             let (mut server, cfg) = server::start_for(dir, args).await?;
             let agent = match cfg {
-                Ok(cfg) => Some(Arc::new(Agent::start(dir, cfg).await)),
+                Ok(cfg) => {
+                    let a = Arc::new(Agent::start(dir, cfg).await);
+                    server::attach(&server, &a);
+                    Some(a)
+                }
                 // A machine that is only a server (no device set up yet).
                 Err(_) if server.is_some() => {
                     tracing::info!("no device is set up here (`drive init` or `join`): only the server runs");
@@ -1237,16 +1246,14 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
         "search" => {
             let words = args[1..].join(" ");
             let cfg = Config::load(dir)?;
-            let v = node_get(
-                &cfg,
-                "/search",
-                &[
-                    ("space", cfg.space.as_str()),
-                    ("q", words.as_str()),
-                    ("limit", "60"),
-                ],
-            )
-            .await?;
+            // This Drive's own catalog (with Drive down too), or a peer's
+            // when it keeps none (drive#215).
+            let ask = drive_files::search::Ask {
+                q: words,
+                limit: Some(60),
+                ..Default::default()
+            };
+            let v = search::answer_in(dir, &cfg, &ask).await?;
             for h in v["results"].as_array().into_iter().flatten() {
                 let dir_mark = if h["dir"].as_bool() == Some(true) {
                     "/"
@@ -1276,6 +1283,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     }
                 ));
             }
+            out(search::footer(&v));
         }
         "copies" => {
             let a = start(dir).await?;

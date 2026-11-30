@@ -88,6 +88,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         kache: Default::default(),
         apps: Default::default(),
         server: Default::default(),
+        search: Default::default(),
     };
     cfg.save(dir.path()).unwrap();
     #[cfg(unix)]

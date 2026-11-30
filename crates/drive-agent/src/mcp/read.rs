@@ -290,18 +290,23 @@ pub async fn search(ctx: &Ctx, args: &Value) -> Result<Value, String> {
     }
     let mut seen = HashSet::new();
     let adopted = ctx.a.adoptions();
-    let want = (offset + limit).clamp(100, 2000).to_string();
+    let want = (offset + limit).clamp(100, 2000) as i64;
+    // Answered by this Drive's own catalog when it keeps one (offline
+    // too), else by a peer that does (drive#215).
+    let mut source = None;
     for (key, val) in asks {
-        let v = ctx
-            .get(
-                "/search",
-                &[
-                    ("space", ctx.space.as_str()),
-                    ("limit", want.as_str()),
-                    (key, val.as_str()),
-                ],
-            )
-            .await?;
+        let mut ask = drive_files::search::Ask {
+            limit: Some(want),
+            ..Default::default()
+        };
+        let list = || val.split(',').map(str::to_string).collect::<Vec<_>>();
+        match key {
+            "q" => ask.q = val.clone(),
+            "exts" => ask.exts = list(),
+            _ => ask.sampled = list(),
+        }
+        let v = crate::search::answer(&ctx.a, &ask).await?;
+        source = source.or_else(|| v["source"].as_str().map(str::to_string));
         for h in v["results"].as_array().into_iter().flatten() {
             let path = h["path"].as_str().unwrap_or_default();
             let loc = h["location"].as_str().unwrap_or_default();
@@ -331,7 +336,8 @@ pub async fn search(ctx: &Ctx, args: &Value) -> Result<Value, String> {
                     "thing": format!("{lname}:{path}"), "in": "computer",
                     "device": h["device_name"], "location": lname, "online": h["online"],
                     "dir": dir, "kind": k.id, "size": h["size"], "mtime": h["mtime"],
-                    "copies": h["copies"], "tags": labels(&on)
+                    "copies": h["copies"], "tags": labels(&on),
+                    "index_built": h["index_built"]
                 }));
             }
         }
@@ -361,6 +367,9 @@ pub async fn search(ctx: &Ctx, args: &Value) -> Result<Value, String> {
         }
     }
     let mut v = page(found, offset, limit);
+    if let Some(source) = source {
+        v["computers_from"] = json!(source);
+    }
     if hints.open {
         v["note"] = json!(
             "NOT, special: and field searches see the Drive and tagged files, not every file on every computer"

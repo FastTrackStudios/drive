@@ -124,17 +124,9 @@ impl Stats {
     }
 }
 
-/// A file or folder found in some location's index.
-#[derive(Clone, Debug, Serialize)]
-pub struct Found {
-    pub location: String,
-    pub path: String,
-    pub name: String,
-    pub dir: bool,
-    pub size: i64,
-    pub mtime: i64,
-    pub sampled: String,
-}
+/// A file or folder found in some location's index (shared with every
+/// Drive's own search, drive#215).
+pub use drive_files::search::Found;
 
 fn text(v: Value) -> String {
     match v {
@@ -731,7 +723,6 @@ impl Store {
     /// As [`Store::search`], and (when `sampled` is not empty) only files
     /// with one of those contents (sampled hashes): every copy of the
     /// files a tag is on.
-    #[tracing::instrument(name = "drive.store.search", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn search_with(
         &self,
         space: &str,
@@ -740,127 +731,51 @@ impl Store {
         sampled: &[String],
         limit: i64,
     ) -> turso::Result<Vec<Found>> {
-        let mut sampled: Vec<&String> = sampled
-            .iter()
-            .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
-            // Bounds one search's work: 40 statements at most.
-            .take(20_000)
-            .collect();
-        sampled.sort_unstable();
-        sampled.dedup();
-        let words: Vec<String> = q
-            .split_whitespace()
-            .map(|w| w.to_lowercase())
-            .take(6)
-            .collect();
-        let exts: Vec<String> = exts
-            .iter()
-            .map(|e| {
-                e.trim()
-                    .trim_start_matches('.')
-                    .to_lowercase()
-                    .replace(['%', '_'], "")
-            })
-            .filter(|e| !e.is_empty())
-            .take(64)
-            .collect();
-        if words.is_empty() && exts.is_empty() && sampled.is_empty() {
-            return Ok(Vec::new());
+        let ask = drive_files::search::Ask {
+            q: q.to_string(),
+            exts: exts.to_vec(),
+            sampled: sampled.to_vec(),
+            limit: Some(limit),
+        };
+        match ask.plan() {
+            Some(plan) => self.search_plan(space, &plan).await,
+            None => Ok(Vec::new()),
         }
-        // Files of some kinds, nothing else asked: one index range per kind.
-        if words.is_empty() && sampled.is_empty() {
-            let conn = self.reader().await;
-            let mut out = Vec::new();
-            for e in &exts {
-                let mut rows = conn
-                    .query(
-                        "SELECT location, path, name, dir, size, mtime, sampled FROM entries \
-                         WHERE ext = ?1 AND space = ?2 AND dir = 0",
-                        vec![Value::Text(e.clone()), Value::Text(space.into())],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    out.push(Self::found(&row)?);
-                }
-            }
-            out.sort_by_key(|f| std::cmp::Reverse(f.mtime));
-            out.truncate(limit.clamp(1, 1000) as usize);
-            return Ok(out);
-        }
-        // A tag can be on thousands of contents: ask in bounded chunks
-        // (each one statement's worth of parameters), newest first overall.
-        const CHUNK: usize = 500;
-        if sampled.len() <= CHUNK {
-            return self
-                .query_entries(space, &words, &exts, &sampled, limit)
-                .await;
-        }
-        let mut out = Vec::new();
-        for chunk in sampled.chunks(CHUNK) {
-            out.extend(
-                self.query_entries(space, &words, &exts, chunk, limit)
-                    .await?,
-            );
-        }
-        out.sort_by(|a, b| b.dir.cmp(&a.dir).then(b.mtime.cmp(&a.mtime)));
-        out.truncate(limit.clamp(1, 1000) as usize);
-        Ok(out)
     }
 
-    /// One statement of [`Store::search_with`]: names holding every word,
-    /// with one of `exts`, with one of the `sampled` contents.
-    async fn query_entries(
+    /// A search ([`drive_files::search::Plan`]) over the space's rows: the
+    /// statements every catalog runs (a Drive's own `indexes.db` too).
+    #[tracing::instrument(name = "drive.store.search", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
+    pub async fn search_plan(
         &self,
         space: &str,
-        words: &[String],
-        exts: &[String],
-        sampled: &[&String],
-        limit: i64,
+        plan: &drive_files::search::Plan,
     ) -> turso::Result<Vec<Found>> {
-        let mut sql = String::from(
-            "SELECT location, path, name, dir, size, mtime, sampled FROM entries WHERE space = ?1",
-        );
-        let mut params = vec![Value::Text(space.into())];
-        for w in words {
-            params.push(Value::Text(format!("%{}%", w.replace(['%', '_'], ""))));
-            sql.push_str(&format!(" AND lname LIKE ?{}", params.len()));
-        }
-        if !exts.is_empty() {
-            sql.push_str(" AND dir = 0 AND ext IN (");
-            for (i, e) in exts.iter().enumerate() {
-                params.push(Value::Text(e.clone()));
-                sql.push_str(&format!(
-                    "{}?{}",
-                    if i > 0 { ", " } else { "" },
-                    params.len()
-                ));
-            }
-            sql.push(')');
-        }
-        if !sampled.is_empty() {
-            sql.push_str(" AND dir = 0 AND sampled IN (");
-            for (i, h) in sampled.iter().enumerate() {
-                params.push(Value::Text((*h).clone()));
-                sql.push_str(&format!(
-                    "{}?{}",
-                    if i > 0 { ", " } else { "" },
-                    params.len()
-                ));
-            }
-            sql.push(')');
-        }
-        params.push(Value::Integer(limit.clamp(1, 1000)));
-        sql.push_str(&format!(
-            " ORDER BY dir DESC, mtime DESC LIMIT ?{}",
-            params.len()
-        ));
+        use drive_files::search::{Param, Table};
         let conn = self.reader().await;
-        let mut rows = conn.query(&sql, params).await?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            out.push(Self::found(&row)?);
+        for st in plan.statements(Table::Server { space }) {
+            let params: Vec<Value> = st
+                .params
+                .into_iter()
+                .map(|p| match p {
+                    Param::Text(t) => Value::Text(t),
+                    Param::Int(n) => Value::Integer(n),
+                })
+                .collect();
+            let mut rows = conn.query(&st.sql, params).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(Found::from_row(
+                    text(row.get_value(0)?),
+                    text(row.get_value(1)?),
+                    int(row.get_value(2)?) != 0,
+                    int(row.get_value(3)?),
+                    int(row.get_value(4)?),
+                    text(row.get_value(5)?),
+                ));
+            }
         }
-        Ok(out)
+        Ok(plan.finish(out))
     }
 
     /// One entry of a location's index.

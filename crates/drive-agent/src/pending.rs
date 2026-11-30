@@ -371,6 +371,7 @@ pub(crate) mod agent_tests {
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),
+            search: Default::default(),
         }
     }
 

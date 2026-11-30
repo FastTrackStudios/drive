@@ -63,6 +63,10 @@ pub struct Options {
     /// none and fetches every file the old way.
     pub iroh: drive_transfer::Settings,
     pub no_iroh: bool,
+    /// Who answers `/search` (drive#215): None, the server's own rows; a
+    /// Drive running a server that is not its space's hub answers from
+    /// its own index database instead.
+    pub search: Option<Arc<dyn catalog::SearchSource>>,
 }
 
 type Remote = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
@@ -524,7 +528,13 @@ pub(crate) async fn build(
                     "/index/{space}/{location}",
                     axum::routing::put(catalog::put_index).delete(catalog::drop_index),
                 )
-                .route("/search", get(catalog::search).post(catalog::search_post))
+                .route(
+                    "/search",
+                    match opts.search.clone() {
+                        Some(source) => catalog::search_routes(source),
+                        None => get(catalog::search).post(catalog::search_post),
+                    },
+                )
                 .route("/list", get(catalog::list))
                 // The Drive tree with its adopted folders (docs/adopt.md).
                 .route("/tree", get(adopted::list))

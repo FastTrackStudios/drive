@@ -155,6 +155,7 @@ impl Settings {
                 local_only: self.iroh_local,
             },
             no_iroh: self.no_iroh,
+            search: None,
         })
     }
 

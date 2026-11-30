@@ -128,6 +128,15 @@ battleshipDrive = {
     };
   };
 
+  # A small laptop that keeps no catalog: it asks the server to search.
+  smallLaptop = hm pkgs {
+    services.drive = {
+      enable = true;
+      mount.enable = true;
+      search.catalog = "peer";
+    };
+  };
+
   vps = hm pkgs {
     services.drive = {
       enable = true;
@@ -264,6 +273,9 @@ battleshipDrive = {
     (expect "laptop: no server here" (
       has (svc laptop).drive.Service.ExecStart "drive drive mount /home/cody/Drive --no-server"
       && (envOf (svc laptop).drive-update).DRIVE_UPDATE_UNITS == "mount=drive.service"
+    ))
+    (expect "small laptop: searches asked of a peer" (
+      has (svc smallLaptop).drive.Service.ExecStart "drive drive mount /home/cody/Drive --no-server --search-catalog peer"
     ))
     (expect "vps: the server and web in drive serve, no mount, no tray" (
       has (svc vps).drive.Service.ExecStart "drive drive serve --server --server-listen 127.0.0.1:8096 --server-data /home/cody/.local/share/drive-node --server-org codywright --server-app '/=/srv/drive-web'"

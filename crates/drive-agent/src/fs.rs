@@ -877,6 +877,7 @@ mod tests {
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),
+            search: Default::default(),
         }
     }
 
