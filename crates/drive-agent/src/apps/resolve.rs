@@ -487,6 +487,49 @@ impl Apps {
         Ok(from)
     }
 
+    /// Ask `device` to make a file fetchable (`ask`), and say where it is:
+    /// its endpoint, the file's full BLAKE3 and size (drive#37).
+    pub(crate) async fn source_of(
+        &self,
+        device: &str,
+        ask: &Ask,
+    ) -> Result<drive_transfer::Source, String> {
+        let (addr, ans) = self.ask(device, ask).await?;
+        let hash = ans
+            .hash
+            .ok_or_else(|| ans.err.unwrap_or_else(|| "no answer".into()))?;
+        Ok(drive_transfer::Source {
+            addr,
+            hash: hash.parse().map_err(|_| "a bad hash")?,
+            size: ans.size,
+        })
+    }
+
+    /// Bytes `start..end` of `src` (fewer past its end), straight from the
+    /// device over iroh-blobs, each chunk verified as it comes.
+    #[cfg_attr(not(feature = "mount"), allow(dead_code))]
+    pub(crate) async fn read_range(
+        &self,
+        src: drive_transfer::Source,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, String> {
+        let end = end.min(src.size);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let fetcher = self.fetcher()?;
+        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut s = std::pin::pin!(fetcher.stream(src, start, end - 1));
+        while let Some(chunk) = s.next().await {
+            out.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        }
+        if out.len() as u64 != end - start {
+            return Err(format!("{} of {} bytes came", out.len(), end - start));
+        }
+        Ok(out)
+    }
+
     /// A file of another computer, in the app cache.
     async fn remote_file(
         &self,

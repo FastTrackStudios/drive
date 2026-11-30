@@ -2,12 +2,20 @@
 //! storage server fetches every file's bytes and mirrors other computers'
 //! locations while they are on; a workstation keeps its active folders
 //! and pins, and lets other bytes go once a storage holds them.
+//!
+//! A mirror copies each file by range into a partial kept outside the
+//! mirror (`<agent>/mirror-part/<location>/`), so a pass that stops (the
+//! computer went off, the network dropped) resumes the file where it
+//! stopped on the next: straight from that computer over iroh when it
+//! speaks protocol 4 with `provide` (drive#37), else from the node.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use drive_files::index::IndexEntry;
 use drive_files::placement::{self, Inputs, Role};
+use drive_files::space::Location;
 use drive_files::{space, tree};
 
 use crate::agent::Agent;
@@ -23,6 +31,8 @@ pub struct Done {
     pub evicted: usize,
     pub mirrored: usize,
     pub no_room: u64,
+    /// Bytes of mirrored files already here from a pass before (resumed).
+    pub resumed: u64,
 }
 
 /// Bytes this device may still fill on the disk holding `dir`.
@@ -151,7 +161,7 @@ impl Agent {
             }
         }
         if role == Role::StorageServer {
-            done.mirrored = self.mirror(&mut done.no_room).await;
+            self.mirror(&mut done).await;
         }
         if done.fetched + done.evicted > 0 {
             self.commit_space();
@@ -170,16 +180,17 @@ impl Agent {
 
     /// A storage server's copy of every other computer's locations (the
     /// ones whose computer is on now), each kept as a location of its own
-    /// so its files count as copies.
-    async fn mirror(&self, no_room: &mut u64) -> usize {
+    /// so its files count as copies. Adds what it copied, resumed and had
+    /// no room for to `done`.
+    async fn mirror(&self, done: &mut Done) {
+        self.mirror_with(done, || room(&self.dir)).await;
+    }
+
+    /// [`Agent::mirror`], with `room` saying how many bytes it may fill.
+    pub(crate) async fn mirror_with(&self, done: &mut Done, room: impl Fn() -> u64) {
         let me = self.device_id();
         let online = crate::daemon::online_devices(self);
         self.sync_indexes().await;
-        let (node, space_name) = {
-            let c = self.cfg.lock().expect("cfg");
-            (c.node_http(), c.space.clone())
-        };
-        let mut copied = 0;
         let all = space::locations(&self.space);
         for src in all
             .iter()
@@ -193,7 +204,8 @@ impl Agent {
                 continue;
             };
             let root = self.dir.join("mirror").join(id);
-            let mut room_left = room(&self.dir);
+            let parts = self.dir.join("mirror-part").join(id);
+            let mut room_left = room();
             let mut changed = false;
             let mut pages = self.index_pages(&src.id, "");
             'pages: while let Some(page) = pages.next().await {
@@ -204,39 +216,31 @@ impl Agent {
                     if std::fs::metadata(&dest).is_ok_and(|m| m.len() == e.size) {
                         continue;
                     }
-                    if e.size > room_left {
-                        *no_room += e.size;
+                    // One partial per version of the file: a file changed
+                    // since never resumes from bytes of the one before.
+                    let Some(part) = crate::places::inside(
+                        &parts,
+                        &format!("{}.{}-{}.part", e.path, e.size, e.mtime),
+                    ) else {
+                        continue;
+                    };
+                    let have = std::fs::metadata(&part).map_or(0, |m| m.len());
+                    if e.size.saturating_sub(have) > room_left {
+                        done.no_room += e.size;
                         continue;
                     }
-                    let got = async {
-                        let r = self
-                            .http
-                            .get(format!("{node}/fetch/{space_name}/{}", src.id))
-                            .query(&[("path", e.path.as_str())])
-                            .send()
-                            .await
-                            .map_err(|x| x.to_string())?;
-                        if !r.status().is_success() {
-                            return Err(r.status().to_string());
-                        }
-                        r.bytes().await.map_err(|x| x.to_string())
-                    }
-                    .await;
-                    match got {
-                        Ok(bytes) => {
+                    match self.mirror_copy(src, e, &part).await {
+                        Ok(from) => {
                             let _ = std::fs::create_dir_all(dest.parent().expect("a parent"));
-                            let tmp = dest.with_extension("drive-part");
-                            if std::fs::write(&tmp, &bytes)
-                                .and_then(|_| std::fs::rename(&tmp, &dest))
-                                .is_ok()
-                            {
-                                room_left = room_left.saturating_sub(e.size);
-                                copied += 1;
+                            if std::fs::rename(&part, &dest).is_ok() {
+                                room_left = room_left.saturating_sub(e.size - from);
+                                done.resumed += from;
+                                done.mirrored += 1;
                                 changed = true;
                             }
                         }
                         Err(why) => {
-                            tracing::debug!(location.name = %src.name, why = %why, "a mirror copy failed; next pass");
+                            tracing::debug!(location.name = %src.name, why = %why, "a mirror copy stopped; it resumes next pass");
                             break 'pages;
                         }
                     }
@@ -272,6 +276,93 @@ impl Agent {
                 tracing::warn!(location.name = %loc.name, error = %e, "a mirror did not index");
             }
         }
-        copied
+    }
+
+    /// File `e` of another computer's location `src` into `part`, whole,
+    /// resuming from what `part` already holds: straight from that computer
+    /// over iroh-blobs (verified against the file's full BLAKE3) when it
+    /// may be (`Agent::direct_to`), else from the node's `/fetch` by range.
+    /// Returns where it resumed from.
+    pub(crate) async fn mirror_copy(
+        &self,
+        src: &Location,
+        e: &IndexEntry,
+        part: &Path,
+    ) -> Result<u64, String> {
+        if let Some(apps) = self.direct_to(&src.device) {
+            let ask = crate::apps::peer::Ask::ProvideLocation {
+                location: src.id.clone(),
+                path: e.path.clone(),
+            };
+            let direct = async {
+                let s = apps.source_of(&src.device, &ask).await?;
+                apps.fetch_iroh(s, part, &|_| {}).await
+            }
+            .await;
+            match direct {
+                Ok(from) => return Ok(from),
+                Err(why) => {
+                    tracing::debug!(location.name = %src.name, why = %why, "a mirror copy came from the node instead of its computer");
+                }
+            }
+        }
+        self.mirror_from_node(src, e, part).await
+    }
+
+    /// File `e` of `src` into `part` from the node, from where `part`
+    /// stops (`Range`). Returns where it resumed from.
+    async fn mirror_from_node(
+        &self,
+        src: &Location,
+        e: &IndexEntry,
+        part: &Path,
+    ) -> Result<u64, String> {
+        use tokio::io::AsyncWriteExt;
+        let (node, space_name) = {
+            let c = self.cfg.lock().expect("cfg");
+            (c.node_http(), c.space.clone())
+        };
+        if let Some(d) = part.parent() {
+            tokio::fs::create_dir_all(d)
+                .await
+                .map_err(|x| x.to_string())?;
+        }
+        let mut have = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
+        if have > e.size {
+            let _ = tokio::fs::remove_file(part).await;
+            have = 0;
+        }
+        let mut req = self
+            .http
+            .get(format!("{node}/fetch/{space_name}/{}", src.id))
+            .query(&[("path", e.path.as_str())]);
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        }
+        let mut r = req.send().await.map_err(|x| x.to_string())?;
+        let from = match r.status().as_u16() {
+            206 => have,
+            200 => 0,
+            416 if have == e.size => return Ok(have),
+            s => return Err(format!("the node answered {s}")),
+        };
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(from > 0)
+            .truncate(from == 0)
+            .open(part)
+            .await
+            .map_err(|x| x.to_string())?;
+        let mut len = from;
+        while let Some(chunk) = r.chunk().await.map_err(|x| x.to_string())? {
+            f.write_all(&chunk).await.map_err(|x| x.to_string())?;
+            len += chunk.len() as u64;
+        }
+        f.sync_all().await.map_err(|x| x.to_string())?;
+        if len != e.size {
+            return Err(format!("stopped at {len} of {} bytes", e.size));
+        }
+        Ok(from)
     }
 }

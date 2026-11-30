@@ -9,7 +9,9 @@
 //! **Locations** are built from the location indexes this device keeps a
 //! copy of, so they list every file even while their computer is off.
 //! Reading a file of this device's reads it in place; another computer's
-//! is brought through the node from that computer, if it is on.
+//! is read a piece at a time straight from that computer over iroh when it
+//! speaks protocol 4 with `provide` (drive#37), else brought whole through
+//! the node, if it is on.
 //!
 //! **Disks** are the device's disks as browsing sees them
 //! (docs/browse.md): its home folder, its system disk and every disk
@@ -17,7 +19,10 @@
 //! read-only rules the node's browsing uses; another device's through the
 //! node's `/browse` routes, with short timeouts, so an off or slow device
 //! answers at once (its folders seen before, or "host is down") and never
-//! holds the mount. The mount points of Drive itself are never entered.
+//! holds the mount. A file's bytes come straight from that device over
+//! iroh-blobs, verified, when it can be reached that way (drive#37), and
+//! through the node's `/browse/.../file` otherwise. The mount points of
+//! Drive itself are never entered.
 //!
 //! Extended attributes: `user.drive.state` (`here`, `cached`, `remote`,
 //! `offline`) and, in locations, `user.drive.copies` (every location
@@ -65,6 +70,11 @@ const SLOW_REST: Duration = Duration::from_secs(60);
 /// Beyond a browse request's own timeout, for whatever reqwest's does not
 /// count (drive#217): the request is never waited on longer than both.
 const ASK_SLACK: Duration = Duration::from_secs(2);
+/// How long a piece straight from a device (over iroh) is waited on before
+/// the node's path is taken instead (drive#37).
+const DIRECT_WAIT: Duration = Duration::from_secs(10);
+/// The most files whose iroh source (endpoint, hash, size) is kept.
+const SOURCES_KEPT: usize = 256;
 
 pub const LOCATIONS: &str = "Locations";
 pub const DISKS: &str = "Disks";
@@ -155,6 +165,13 @@ pub struct DevicesFs {
     pieces: Pieces,
     /// Devices that last timed out, and when.
     slow: Mutex<HashMap<String, Instant>>,
+    /// Where each file read straight from its device is served (by the
+    /// same key as its pieces), so its device is asked once, not per piece.
+    sources: Mutex<HashMap<String, drive_transfer::Source>>,
+    /// Devices whose direct path last failed, and when: the node's path is
+    /// taken for them until [`SLOW_REST`] has passed.
+    no_direct: Mutex<HashMap<String, Instant>>,
+    direct_wait: Duration,
     uid: u32,
     gid: u32,
 }
@@ -185,9 +202,19 @@ impl DevicesFs {
             lists: Mutex::new(HashMap::new()),
             pieces: Pieces::default(),
             slow: Mutex::new(HashMap::new()),
+            sources: Mutex::new(HashMap::new()),
+            no_direct: Mutex::new(HashMap::new()),
+            direct_wait: DIRECT_WAIT,
             uid,
             gid,
         }
+    }
+
+    /// Wait at most `wait` on a device's direct path before the node's.
+    #[cfg(test)]
+    pub(crate) fn with_direct_wait(mut self, wait: Duration) -> DevicesFs {
+        self.direct_wait = wait;
+        self
     }
 
     /// The top folder's inode.
@@ -514,7 +541,7 @@ impl DevicesFs {
     }
 
     /// Up to `size` bytes of a disk's file from `offset`.
-    fn read_disk(
+    pub(crate) fn read_disk(
         &self,
         device: &str,
         root: &Root,
@@ -547,6 +574,13 @@ impl DevicesFs {
         let end = (offset + u64::from(size)).min(entry.size);
         let fetched = self.pieces.get_or_fetch(&key, offset, end, || {
             let start = offset - offset % CHUNK;
+            let file = Path::new(&root.mount).join(rel);
+            let ask = || crate::apps::peer::Ask::ProvidePath {
+                path: file.to_string_lossy().into_owned(),
+            };
+            if let Some(body) = self.direct_piece(device, &key, ask, start) {
+                return Ok(Some((start, body)));
+            }
             let range = format!("bytes={start}-{}", start + CHUNK - 1);
             let q = [("root", root.mount.as_str()), ("path", rel)];
             match self.ask(device, "file", &q, Some(range), CHUNK_WAIT)? {
@@ -562,6 +596,86 @@ impl DevicesFs {
         let from = (offset - piece.1) as usize;
         let to = ((end - piece.1) as usize).min(piece.2.len());
         Ok(piece.2.get(from..to).unwrap_or_default().to_vec())
+    }
+
+    /// Bytes `start..start + CHUNK` of another device's file straight from
+    /// it over iroh-blobs, verified (drive#37). `None` when it may not be
+    /// read that way (an agent of version 3 or without `provide`, no
+    /// endpoint, this device not serving over iroh) or it failed or took
+    /// longer than its wait: the caller takes the node's path, and the
+    /// device is not tried directly again for a while.
+    fn direct_piece(
+        &self,
+        device: &str,
+        key: &str,
+        ask: impl FnOnce() -> crate::apps::peer::Ask,
+        start: u64,
+    ) -> Option<Vec<u8>> {
+        if self
+            .no_direct
+            .lock()
+            .expect("no direct")
+            .get(device)
+            .is_some_and(|t| t.elapsed() < SLOW_REST)
+        {
+            return None;
+        }
+        let apps = self.agent.direct_to(device)?;
+        let span = tracing::info_span!(
+            "drive.devices.direct",
+            transfer.at = start,
+            transfer.bytes = tracing::field::Empty,
+            transfer.outcome = tracing::field::Empty,
+            transfer.why = tracing::field::Empty,
+        );
+        let _in = span.enter();
+        let known = self.sources.lock().expect("sources").get(key).cloned();
+        let wait = self.direct_wait;
+        let got = self.rt.block_on(async {
+            tokio::time::timeout(wait, async {
+                let src = match known {
+                    Some(s) => s,
+                    None => apps.source_of(device, &ask()).await?,
+                };
+                let body = apps.read_range(src.clone(), start, start + CHUNK).await?;
+                Ok::<_, String>((src, body))
+            })
+            .await
+            .unwrap_or_else(|_| Err("no answer in time".into()))
+        });
+        match got {
+            Ok((src, body)) => {
+                let mut sources = self.sources.lock().expect("sources");
+                if sources.len() >= SOURCES_KEPT {
+                    sources.clear();
+                }
+                sources.insert(key.to_string(), src);
+                span.record("transfer.bytes", body.len() as u64);
+                span.record("transfer.outcome", "direct");
+                Some(body)
+            }
+            Err(why) => {
+                self.sources.lock().expect("sources").remove(key);
+                self.no_direct
+                    .lock()
+                    .expect("no direct")
+                    .insert(device.to_string(), Instant::now());
+                span.record("transfer.outcome", "fell_back");
+                span.record("transfer.why", why.as_str());
+                None
+            }
+        }
+    }
+
+    /// Whether `device`'s files are read straight from it now.
+    fn direct(&self, device: &str) -> bool {
+        !self
+            .no_direct
+            .lock()
+            .expect("no direct")
+            .get(device)
+            .is_some_and(|t| t.elapsed() < SLOW_REST)
+            && self.agent.direct_to(device).is_some()
     }
 
     /// Ask the node about another device's disks: `GET /browse/{space}/
@@ -679,6 +793,58 @@ impl DevicesFs {
         } else {
             "offline"
         }
+    }
+
+    /// Up to `size` bytes of a location's file from `offset`: here, in the
+    /// copy kept from before, a piece at a time straight from its device
+    /// over iroh (drive#37), else from the copy brought whole through the
+    /// node.
+    pub(crate) fn read_entry(
+        &self,
+        loc: &Location,
+        e: &IndexEntry,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>, Errno> {
+        let read_file = |path: PathBuf| {
+            let mut buf = vec![0u8; size as usize];
+            let n = File::open(path)
+                .and_then(|f| f.read_at(&mut buf, offset))
+                .map_err(|_| Errno::EIO)?;
+            buf.truncate(n);
+            Ok(buf)
+        };
+        let theirs = loc.device != self.me() && loc.storage.is_empty();
+        if theirs
+            && self.online(&loc.device)
+            && !self.agent.remote_copy(loc, e).is_ok_and(|p| p.exists())
+            && self.direct(&loc.device)
+        {
+            if offset >= e.size {
+                return Ok(Vec::new());
+            }
+            let key = format!("{}\n{}\n{}\n{}", loc.id, e.path, e.size, e.mtime);
+            let end = (offset + u64::from(size)).min(e.size);
+            let got = self.pieces.get_or_fetch(&key, offset, end, || {
+                let start = offset - offset % CHUNK;
+                let ask = || crate::apps::peer::Ask::ProvideLocation {
+                    location: loc.id.clone(),
+                    path: e.path.clone(),
+                };
+                self.direct_piece(&loc.device, &key, ask, start)
+                    .map(|body| Some((start, body)))
+                    .ok_or(())
+            });
+            if let Ok(Some(piece)) = got {
+                let from = (offset - piece.1) as usize;
+                let to = ((end - piece.1) as usize).min(piece.2.len());
+                return Ok(piece.2.get(from..to).unwrap_or_default().to_vec());
+            }
+            if let Ok(None) = got {
+                return Ok(Vec::new());
+            }
+        }
+        read_file(self.local_file(loc, e)?)
     }
 
     /// The file's bytes on this disk: in place, or brought from its device.
@@ -901,6 +1067,17 @@ impl Filesystem for DevicesFs {
             return reply.error(Errno::EROFS);
         }
         match self.path(ino).and_then(|p| self.resolve(&p)) {
+            // Read a piece at a time straight from its device (drive#37):
+            // nothing to bring here first.
+            Ok(Node::Entry(loc, e))
+                if !e.dir
+                    && loc.device != self.me()
+                    && loc.storage.is_empty()
+                    && self.online(&loc.device)
+                    && self.direct(&loc.device) =>
+            {
+                reply.opened(FileHandle(0), FopenFlags::empty())
+            }
             Ok(Node::Entry(loc, e)) if !e.dir => match self.local_file(&loc, &e) {
                 Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
                 Err(err) => reply.error(err),
@@ -929,15 +1106,7 @@ impl Filesystem for DevicesFs {
         reply: ReplyData,
     ) {
         let r = (|| match self.resolve(&self.path(ino)?)? {
-            Node::Entry(loc, e) if !e.dir => {
-                let path = self.local_file(&loc, &e)?;
-                let mut buf = vec![0u8; size as usize];
-                let n = File::open(path)
-                    .and_then(|f| f.read_at(&mut buf, offset))
-                    .map_err(|_| Errno::EIO)?;
-                buf.truncate(n);
-                Ok(buf)
-            }
+            Node::Entry(loc, e) if !e.dir => self.read_entry(&loc, &e, offset, size),
             Node::DiskEntry {
                 device,
                 root,

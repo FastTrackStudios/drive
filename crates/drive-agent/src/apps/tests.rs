@@ -1277,3 +1277,279 @@ async fn a_blob_only_its_saving_device_has_comes_from_that_device() {
         }
     }
 }
+
+// ── drive#37: another device's files by range, straight from it ──────────
+
+/// Battleship's Devices folder, as the mount has it.
+#[cfg(feature = "mount")]
+fn devices_fs(w: &World, direct_wait: Duration) -> Arc<crate::devices::DevicesFs> {
+    let view = Arc::new(std::sync::RwLock::new(crate::view::View::default()));
+    crate::daemon::refresh_devices(&w.b.a, &view);
+    Arc::new(
+        crate::devices::DevicesFs::new(
+            w.b.a.clone(),
+            view,
+            tokio::runtime::Handle::current(),
+            0,
+            Vec::new(),
+        )
+        .with_direct_wait(direct_wait),
+    )
+}
+
+/// Voyager's disk holding `rel` of its scratch disk, as browsing names it,
+/// and `rel` under that disk.
+fn voyager_root(w: &World, rel: &str) -> (drive_proto::Root, String) {
+    let file = w.v.disk.path().join(rel);
+    let root =
+        w.v.a
+            .browse_roots()
+            .into_iter()
+            .filter(|r| file.starts_with(&r.mount))
+            .max_by_key(|r| r.mount.len())
+            .expect("a root over the temp folder");
+    let under = file
+        .strip_prefix(&root.mount)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    (root, under)
+}
+
+fn dir_entry(path: &Path) -> drive_proto::DirEntry {
+    let m = std::fs::metadata(path).unwrap();
+    drive_proto::DirEntry {
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        dir: false,
+        size: m.len(),
+        mtime: m
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        link: false,
+    }
+}
+
+/// Both devices as their daemons are to the node: each says it is here
+/// (its presence: protocol 4 with `provide`), and Voyager is the agent the
+/// node asks for its files (`/browse`, `/fetch`).
+async fn agents_on(w: &World) {
+    w.b.a.announce();
+    w.v.a.announce();
+    let a = w.v.a.clone();
+    let mut events = a.drive.events();
+    a.drive.register_agent("home", "voyager");
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(drive_native::Event::Fetch {
+                    req,
+                    location,
+                    path,
+                }) => {
+                    let r = a.answer_fetch(&location, &path).await;
+                    a.drive.fetched(req, r);
+                }
+                Ok(drive_native::Event::Browse { req, ask }) => {
+                    let r = a.answer_browse(ask).await;
+                    a.drive.browsed(req, r);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+        }
+    });
+    let b = w.b.a.clone();
+    wait_until(
+        "Battleship sees Voyager here, speaking 4 with provide",
+        move || b.direct_to("voyager").is_some(),
+    )
+    .await;
+}
+
+/// Voyager's agent says nothing of what it speaks (version 3), and
+/// Battleship sees it so.
+async fn voyager_speaks_version_3(w: &World) {
+    w.v.a.drive.set_presence(
+        &w.v.a.space_id,
+        serde_json::json!({ "hue": 175, "data": { "device": "voyager", "agent": true } })
+            .to_string(),
+    );
+    let b = w.b.a.clone();
+    wait_until("Battleship sees Voyager as version 3", move || {
+        b.speaking("voyager").is_some_and(|s| s.version == 3)
+    })
+    .await;
+    assert!(w.b.a.direct_to("voyager").is_none());
+}
+
+async fn hashed_on_voyager(w: &World, rel: &str) -> bool {
+    let file = std::fs::canonicalize(w.v.disk.path().join(rel)).unwrap();
+    w.v.a.provider.get().unwrap().hashed(&file).await
+}
+
+/// A ranged read of another device's disk file and of its location's
+/// file comes straight from that device over iroh: the node cannot even
+/// be reached.
+#[cfg(feature = "mount")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_s_file_is_read_by_range_straight_from_it() {
+    let w = world().await;
+    agents_on(&w).await;
+    w.b.a.sync_indexes().await;
+    let entry =
+        w.b.a
+            .index_entry(&w.loc.id, "Mixes/take.wav")
+            .await
+            .expect("Battleship knows Voyager's index");
+    // From here on the node is out of reach.
+    w.b.a.cfg.lock().unwrap().node = format!("ws://127.0.0.1:{}/sync", closed_port());
+    let fs = devices_fs(&w, Duration::from_secs(20));
+    let take = pattern(3_000_000, 1);
+    let (root, rel) = voyager_root(&w, "Mixes/take.wav");
+    let de = dir_entry(&w.v.disk.path().join("Mixes/take.wav"));
+    let (f, loc) = (fs.clone(), w.loc.clone());
+    let (disk_mid, disk_start, loc_mid, past) = tokio::task::spawn_blocking(move || {
+        (
+            f.read_disk("voyager", &root, &rel, &de, 1_500_000, 1 << 20),
+            f.read_disk("voyager", &root, &rel, &de, 0, 4096),
+            f.read_entry(&loc, &entry, 2_000_000, 1 << 20),
+            f.read_entry(&loc, &entry, 3_000_000, 4096),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(disk_mid.unwrap(), take[1_500_000..1_500_000 + (1 << 20)]);
+    assert_eq!(disk_start.unwrap(), take[..4096]);
+    assert_eq!(loc_mid.unwrap(), take[2_000_000..]);
+    assert_eq!(past.unwrap(), Vec::<u8>::new());
+    assert!(hashed_on_voyager(&w, "Mixes/take.wav").await);
+    // Nothing was brought here whole.
+    assert!(
+        !w.b.a
+            .remote_copy(
+                &w.loc,
+                &w.b.a
+                    .index_entry(&w.loc.id, "Mixes/take.wav")
+                    .await
+                    .unwrap()
+            )
+            .unwrap()
+            .exists()
+    );
+}
+
+/// Voyager says it can be read directly but its endpoint is gone: the
+/// read falls back to the node (which has Voyager's websocket) in time.
+#[cfg(feature = "mount")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_cannot_be_reached_directly_is_read_through_the_node() {
+    let w = world().await;
+    agents_on(&w).await;
+    w.v.a.provider.get().unwrap().shutdown().await;
+    let fs = devices_fs(&w, Duration::from_secs(3));
+    let take = pattern(3_000_000, 1);
+    let (root, rel) = voyager_root(&w, "Mixes/take.wav");
+    let de = dir_entry(&w.v.disk.path().join("Mixes/take.wav"));
+    let f = fs.clone();
+    let started = Instant::now();
+    let (first, again) = tokio::task::spawn_blocking(move || {
+        (
+            f.read_disk("voyager", &root, &rel, &de, 1_000_000, 65536),
+            // The direct path is not tried again for a while.
+            f.read_disk("voyager", &root, &rel, &de, 2_900_000, 200_000),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.unwrap(), take[1_000_000..1_065_536]);
+    assert_eq!(again.unwrap(), take[2_900_000..]);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// An agent of version 3 (it never said what it speaks) is read through
+/// the node, never asked directly.
+#[cfg(feature = "mount")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_3_device_is_read_through_the_node() {
+    let w = world().await;
+    agents_on(&w).await;
+    voyager_speaks_version_3(&w).await;
+    let fs = devices_fs(&w, Duration::from_secs(20));
+    let take = pattern(3_000_000, 1);
+    let (root, rel) = voyager_root(&w, "Mixes/take.wav");
+    let de = dir_entry(&w.v.disk.path().join("Mixes/take.wav"));
+    let f = fs.clone();
+    let got = tokio::task::spawn_blocking(move || {
+        f.read_disk("voyager", &root, &rel, &de, 500_000, 100_000)
+    })
+    .await
+    .unwrap();
+    assert_eq!(got.unwrap(), take[500_000..600_000]);
+    assert!(
+        !hashed_on_voyager(&w, "Mixes/take.wav").await,
+        "never asked over iroh"
+    );
+}
+
+/// Battleship, a storage server, mirrors Scratch: a take left part-copied
+/// by a pass before is resumed where it stopped, not copied again.
+async fn mirror_resumes(w: &World) -> Done {
+    w.b.a.sync_indexes().await;
+    let e =
+        w.b.a
+            .index_entry(&w.loc.id, "Mixes/take.wav")
+            .await
+            .unwrap();
+    let take = pattern(3_000_000, 1);
+    let part =
+        w.b.a
+            .dir
+            .join("mirror-part")
+            .join(&w.loc.id)
+            .join(format!("Mixes/take.wav.{}-{}.part", e.size, e.mtime));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &take[..1_200_000]).unwrap();
+    let mut done = crate::placement::Done::default();
+    // Whatever room this machine's temp folder has.
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    let mirror = w.b.a.dir.join("mirror").join(&w.loc.id);
+    assert_eq!(std::fs::read(mirror.join("Mixes/take.wav")).unwrap(), take);
+    assert_eq!(
+        std::fs::read(mirror.join("Kits/kick.wav")).unwrap(),
+        pattern(40_000, 2)
+    );
+    assert_eq!(
+        std::fs::read(mirror.join("notes.txt")).unwrap(),
+        b"bridge twice"
+    );
+    assert!(!part.exists(), "the partial became the copy");
+    assert_eq!(done.mirrored, 4);
+    assert_eq!(done.resumed, 1_200_000);
+    done
+}
+
+type Done = crate::placement::Done;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_resumes_a_partial_file_straight_from_its_computer() {
+    let w = world().await;
+    agents_on(&w).await;
+    mirror_resumes(&w).await;
+    assert!(hashed_on_voyager(&w, "Mixes/take.wav").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_resumes_a_partial_file_from_the_node_for_a_version_3_device() {
+    let w = world().await;
+    agents_on(&w).await;
+    voyager_speaks_version_3(&w).await;
+    mirror_resumes(&w).await;
+    assert!(!hashed_on_voyager(&w, "Mixes/take.wav").await);
+}
