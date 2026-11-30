@@ -117,7 +117,7 @@ release, a switch no longer copies `appPackage` over a newer Drive.app.
 | `autoUpdate.restart` | `"immediate"` | `immediate`, `window` (stage now, switch inside `window`), `manual` (`drive-update apply`) |
 | `autoUpdate.window` | `"03:00-05:00"` | local time, may wrap midnight |
 | `autoUpdate.keep` | 2 | previous versions kept for rollback |
-| `autoUpdate.tokenFile` | null | a GitHub token, for the API rate limit |
+| `autoUpdate.tokenFile` | null | a GitHub token for the API. Optional: without one, a rate-limited API falls back to github.com's own redirect, and sources come from the tag's tarball |
 | `autoUpdate.tarballFallback` | macOS only | use the release tarball when the cache lacks a package |
 | `stateDir` | `~/.local/state/drive` (darwin: `/Library/Application Support/Drive/updates`) | |
 
