@@ -117,6 +117,89 @@ impl Agent {
     }
 }
 
+/// The smallest media file hashed ahead: below it, hashing on first ask
+/// takes a moment anyway.
+const AHEAD_MIN: u64 = 8 << 20;
+
+/// The most one [`Agent::hash_ahead`] pass reads.
+const AHEAD_BYTES: u64 = 16 << 30;
+
+/// What one [`Agent::hash_ahead`] pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ahead {
+    /// Files hashed now.
+    pub files: usize,
+    pub bytes: u64,
+    /// Files that could not be (changed while read, unreadable).
+    pub failed: usize,
+}
+
+impl Agent {
+    /// Hash ahead, so the node's first ask for it doesn't wait on the
+    /// disk: this device's audio and video of at least [`AHEAD_MIN`] in its
+    /// locations on its own disks, at most `max_files` not hashed before
+    /// in a pass. Read only, confined as an asked-for file is.
+    #[tracing::instrument(name = "drive.transfer.hash_ahead", skip_all, fields(ahead.files = tracing::field::Empty, ahead.bytes = tracing::field::Empty, ahead.failed = tracing::field::Empty))]
+    pub async fn hash_ahead(&self, max_files: usize) -> Ahead {
+        use drive_sidecars::Generator;
+        let mut ahead = Ahead::default();
+        let Ok(p) = self.provider() else {
+            return ahead;
+        };
+        'pass: for loc in self.my_locations() {
+            if !loc.storage.is_empty() {
+                continue;
+            }
+            let rules = location_rules(&loc.path, &self.dir);
+            let mut pages = self.index_pages(&loc.id, "");
+            while let Some(page) = pages.next().await {
+                for e in page.iter().filter(|e| {
+                    !e.dir
+                        && e.size >= AHEAD_MIN
+                        && matches!(
+                            drive_sidecars::generator_for(e.name()),
+                            Some(Generator::Audio | Generator::Video)
+                        )
+                }) {
+                    if ahead.files + ahead.failed >= max_files || ahead.bytes >= AHEAD_BYTES {
+                        break 'pass;
+                    }
+                    let Ok(file) = rules.resolve(&loc.path, &e.path) else {
+                        continue;
+                    };
+                    if p.hashed(&file).await {
+                        continue;
+                    }
+                    match p.provide(&file).await {
+                        Ok(got) => {
+                            ahead.files += 1;
+                            ahead.bytes += got.size;
+                        }
+                        Err(why) => {
+                            tracing::debug!(error = %why, "a file was not hashed ahead");
+                            ahead.failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let span = tracing::Span::current();
+        span.record("ahead.files", ahead.files);
+        span.record("ahead.bytes", ahead.bytes);
+        span.record("ahead.failed", ahead.failed);
+        ahead
+    }
+
+    /// Let go of served files that are gone or changed (their outboards
+    /// go with the store's next sweep) and compact the served list.
+    pub async fn prune_served(&self) -> drive_transfer::Pruned {
+        match self.provider() {
+            Ok(p) => p.prune().await,
+            Err(_) => Default::default(),
+        }
+    }
+}
+
 /// A location's folder as the one root requests may reach.
 pub fn location_rules(folder: &str, agent_dir: &Path) -> Rules {
     let mut rules = Rules::new(
