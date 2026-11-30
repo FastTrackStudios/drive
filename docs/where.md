@@ -23,10 +23,11 @@ Starcommand · Task:fasttrackaudio/session/drive-to-la/Drive To LA.session
 
 Only this computer's own copies, and it never writes:
 
-- **The tree and the registry:** the snapshots in `<agent dir>/state/docs/`
-  (`<space>/drive:files`, `<space>/drive:space`). The agent writes each one
-  whole and then renames it into place, so reading them beside a running
-  agent is safe. The registry has the devices, locations, storages,
+- **The tree and the registry:** the copies in `<agent dir>/state/docs/`
+  (`<space>/drive:files`, `<space>/drive:space`): a snapshot (`x.loro`),
+  written whole and renamed into place, and the changes saved since it
+  (`x.loro.log`, each one framed and checksummed; a torn last one is
+  ignored), so reading them beside a running agent is safe. The registry has the devices, locations, storages,
   adoptions and holdings (who keeps which blob).
 - **The location indexes**, for `--find`: asked of the running agent over
   its app socket, or, with no agent running, `<agent dir>/indexes.db`,

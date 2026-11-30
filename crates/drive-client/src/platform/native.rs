@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -149,84 +149,117 @@ pub(crate) fn save_me(json: &str) {
     }
 }
 
-pub(crate) async fn load_doc(id: &str) -> Option<Vec<u8>> {
+/// This device's copy of `id`: its snapshot, then the changes saved
+/// after it ([`drive_native::copies`]).
+pub(crate) async fn load_doc(id: &str) -> Option<Vec<Vec<u8>>> {
     let path = drive_native::copy_path(&dir()?.join("docs"), id);
-    tokio::fs::read(path).await.ok()
+    tokio::task::spawn_blocking(move || drive_native::copies::read(&path).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
-/// Each document's newest save written so far, so saves of one document
-/// are written one at a time and an older one never replaces a newer.
-fn saves(id: &str) -> Arc<tokio::sync::Mutex<u64>> {
-    static SAVES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>> = OnceLock::new();
-    let mut saves = SAVES
+/// A copy's saves here can be what changed since the last one.
+pub(crate) const APPENDS: bool = true;
+
+enum Save {
+    Snapshot(Vec<u8>),
+    Append(Vec<u8>),
+}
+
+/// One copy's saves waiting to be written, in the order asked, and its
+/// writer.
+struct Copy {
+    queue: Mutex<std::collections::VecDeque<Save>>,
+    writer: Mutex<drive_native::copies::Writer>,
+    /// The writer's [`drive_native::copies::Writer::wants_snapshot`] after
+    /// its last write, read without waiting for one being written.
+    wants_snapshot: AtomicBool,
+}
+
+/// Each copy's writer, by its file (an app may point its copies elsewhere
+/// as it runs).
+fn copy_at(path: PathBuf) -> Arc<Copy> {
+    static COPIES: OnceLock<Mutex<HashMap<PathBuf, Arc<Copy>>>> = OnceLock::new();
+    let mut copies = COPIES
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    saves.entry(id.to_string()).or_default().clone()
+    copies
+        .entry(path.clone())
+        .or_insert_with(|| {
+            Arc::new(Copy {
+                queue: Mutex::new(Default::default()),
+                writer: Mutex::new(drive_native::copies::Writer::new(path)),
+                wants_snapshot: AtomicBool::new(true),
+            })
+        })
+        .clone()
 }
 
-/// Save a document's copy soon, in the order the saves are asked for;
-/// while the process exits, now (its runtime's tasks will not run again).
+fn copy_path_of(id: &str) -> Option<PathBuf> {
+    Some(dir()?.join("docs").join(drive_native::file_name(id)))
+}
+
+/// Whether the next save of `id` should be a whole snapshot: none written
+/// by this process yet, an append failed, or its log has grown enough.
+pub(crate) fn wants_snapshot(id: &str) -> bool {
+    copy_path_of(id).is_none_or(|p| copy_at(p).wants_snapshot.load(Ordering::SeqCst))
+}
+
+/// Save a document's whole copy soon, in the order the saves are asked
+/// for; while the process exits, now (its runtime's tasks will not run
+/// again).
 pub(crate) fn save_doc(id: &str, bytes: Vec<u8>) {
-    static STAMP: AtomicU64 = AtomicU64::new(0);
-    let Some(d) = dir() else { return };
-    let path = d.join("docs").join(drive_native::file_name(id));
-    if EXITING.load(Ordering::SeqCst) {
-        if let Err(e) = write_whole_now(&path, &bytes) {
-            tracing::warn!(path = %path.display(), error = %e, "a document's copy was not saved");
+    queue(id, Save::Snapshot(bytes));
+}
+
+/// Save what changed in a document since its last save, after it.
+pub(crate) fn append_doc(id: &str, bytes: Vec<u8>) {
+    queue(id, Save::Append(bytes));
+}
+
+fn queue(id: &str, save: Save) {
+    let Some(path) = copy_path_of(id) else { return };
+    let copy = copy_at(path);
+    {
+        let mut q = copy.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // A snapshot holds everything asked before it.
+        if matches!(save, Save::Snapshot(_)) {
+            q.clear();
         }
+        q.push_back(save);
+    }
+    if EXITING.load(Ordering::SeqCst) {
+        write_queued(&copy);
         return;
     }
-    let stamp = STAMP.fetch_add(1, Ordering::SeqCst) + 1;
-    let newest = saves(id);
     spawn(async move {
-        let mut newest = newest.lock().await;
-        if *newest > stamp {
-            return;
-        }
-        match write_whole(&path, &bytes).await {
-            Ok(()) => *newest = stamp,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "a document's copy was not saved")
-            }
-        }
+        let _ = tokio::task::spawn_blocking(move || write_queued(&copy)).await;
     });
 }
 
-/// Write `path` whole or not at all: to a temporary file of this write's
-/// own (other apps on this machine keep their copies here too), then
-/// renamed over it.
-async fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+/// Write every save waiting for `copy`, oldest first. Whoever holds the
+/// writer writes them all, so they are written in the order asked.
+fn write_queued(copy: &Copy) {
+    let mut w = copy.writer.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let next = copy
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some(save) = next else { break };
+        let written = match &save {
+            Save::Snapshot(b) => w.snapshot(b),
+            Save::Append(b) => w.append(b),
+        };
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "a document's copy was not saved");
+        }
+        copy.wants_snapshot
+            .store(w.wants_snapshot(), Ordering::SeqCst);
     }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{:016x}.tmp", (random() * u64::MAX as f64) as u64));
-    let tmp = path.with_file_name(name);
-    let written = async {
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, path).await
-    }
-    .await;
-    if written.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    written
-}
-
-/// [`write_whole`], blocking: for the exit hook.
-fn write_whole_now(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{:016x}.tmp", (random() * u64::MAX as f64) as u64));
-    let tmp = path.with_file_name(name);
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// Set once the process is exiting: saves are written at once.

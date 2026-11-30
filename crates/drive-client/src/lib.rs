@@ -141,6 +141,10 @@ struct OpenDoc {
     /// latest).
     holders: u32,
     released: u64,
+    /// What this device's copy had when it was last saved from here: the
+    /// next save is what changed since (when the platform keeps copies as
+    /// changes), not the whole document again.
+    saved: Option<VersionVector>,
 }
 
 /// How long a document nobody holds stays open: moving between views
@@ -347,6 +351,7 @@ impl Drive {
                 restored: false,
                 holders: 0,
                 released: 0,
+                saved: None,
             },
         );
         // This device's copy arrives a moment later (storage is async); it
@@ -361,7 +366,17 @@ impl Drive {
                     let mut docs = lock(&me.0.docs);
                     let Some(d) = docs.get_mut(&id) else { return };
                     d.restored = true;
-                    bytes.is_some_and(|b| d.doc.import(&b).is_ok())
+                    // Its snapshot, then each change saved after it.
+                    bytes.is_some_and(|pieces| {
+                        let mut pieces = pieces.iter();
+                        let read = pieces.next().is_some_and(|s| d.doc.import(s).is_ok());
+                        if read {
+                            for update in pieces {
+                                let _ = d.doc.import(update);
+                            }
+                        }
+                        read
+                    })
                 };
                 // Edits made offline last time: join again so the node
                 // says what it lacks and they are sent.
@@ -673,18 +688,36 @@ impl Drive {
         }
     }
 
+    /// Save this device's copy: what changed since its last save from
+    /// here, after it, or (the first time, on a platform that keeps copies
+    /// whole, or once the changes have grown) the whole document.
     fn save_local(&self, id: &str) {
-        let snapshot = {
+        let save = {
             let mut docs = lock(&self.0.docs);
             let Some(d) = docs.get_mut(id) else { return };
             if !d.save_pending {
                 return;
             }
             d.save_pending = false;
-            d.doc.export(ExportMode::Snapshot).ok()
+            let now = d.doc.oplog_vv();
+            let save = match &d.saved {
+                Some(vv) if *vv == now => return,
+                Some(vv) if platform::APPENDS && !platform::wants_snapshot(id) => d
+                    .doc
+                    .export(ExportMode::updates(vv))
+                    .ok()
+                    .map(|b| (false, b)),
+                _ => d.doc.export(ExportMode::Snapshot).ok().map(|b| (true, b)),
+            };
+            if save.is_some() {
+                d.saved = Some(now);
+            }
+            save
         };
-        if let Some(bytes) = snapshot {
-            platform::save_doc(id, bytes);
+        match save {
+            Some((true, bytes)) => platform::save_doc(id, bytes),
+            Some((false, bytes)) => platform::append_doc(id, bytes),
+            None => {}
         }
     }
 
@@ -1006,6 +1039,52 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(stray.is_empty(), "no temporary files are left");
+    }
+
+    /// After the first save, each save is what changed, appended to the
+    /// copy's log; a new connection reads the snapshot and every change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saves_after_the_first_are_the_changes_and_reload_whole() {
+        let copies = copies();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("ws://127.0.0.1:{port}/sync");
+        let id = "home/test:incremental";
+        let file = copies.join("docs").join(drive_native::file_name(id));
+        let (drive, _events) = Drive::connect(Some(url.clone()));
+        let doc = drive.open(id);
+        restored(&drive, id).await;
+        let pieces = || drive_native::copies::read(&file).map_or(0, |p| p.len());
+        for i in 0..30i64 {
+            doc.get_map("held").insert(&format!("blob{i}"), i).unwrap();
+            drive.commit(id);
+            drive.save_now();
+            // The first save (a snapshot) is written before the next is
+            // asked, so the next can be a change after it.
+            for _ in 0..100 {
+                if pieces() == i as usize + 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(pieces(), 30, "a snapshot and 29 changes");
+        let snapshot = std::fs::metadata(&file).unwrap().len();
+        let log = drive_native::copies::read_log(&file).unwrap().len() as u64;
+        assert!(log / 29 < snapshot, "a change is smaller than the whole");
+        // Saving with nothing changed writes nothing.
+        drive.save_now();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(pieces(), 30);
+
+        let (again, _events) = Drive::connect(Some(url));
+        let back = again.open("home/test:incremental");
+        restored(&again, id).await;
+        assert_eq!(back.get_map("held").len(), 30);
+        assert_eq!(back.oplog_vv(), doc.oplog_vv());
     }
 
     #[test]
