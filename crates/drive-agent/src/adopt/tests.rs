@@ -48,6 +48,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         relay: None,
         allow_rule_moves: false,
         issuer: None,
+        peers: Vec::new(),
         kache: Default::default(),
         apps: Default::default(),
         server: Default::default(),

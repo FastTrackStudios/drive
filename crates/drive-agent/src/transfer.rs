@@ -96,15 +96,21 @@ impl Agent {
         Some(found)
     }
 
-    /// Say in the registry what this device speaks; `device-statement`
-    /// only while it holds a statement (its peers then let it in only with
-    /// one). Written only when it changed.
-    pub fn publish_capabilities(&self, holds_statement: bool) {
-        let caps: Vec<&str> = drive_proto::CAPABILITIES
+    /// Say in the registry what this device speaks: the build's
+    /// capabilities, `device-statement` only while it holds a statement
+    /// (its peers then let it in only with one), `peer-sync` while it
+    /// shares its documents. Written only when it changed.
+    pub fn publish_capabilities(&self) {
+        use std::sync::atomic::Ordering;
+        let statement = self.holds_statement.load(Ordering::Relaxed);
+        let mut caps: Vec<&str> = drive_proto::CAPABILITIES
             .iter()
             .copied()
-            .filter(|c| holds_statement || *c != drive_proto::cap::DEVICE_STATEMENT)
+            .filter(|c| statement || *c != drive_proto::cap::DEVICE_STATEMENT)
             .collect();
+        if self.peer_sync.load(Ordering::Relaxed) {
+            caps.push(drive_proto::cap::PEER_SYNC);
+        }
         let me = self.device_id();
         if space::set_capabilities(&self.space, &me, &caps).unwrap_or(false) {
             self.commit_space();

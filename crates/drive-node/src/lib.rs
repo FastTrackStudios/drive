@@ -67,7 +67,14 @@ pub struct Options {
     /// Drive running a server that is not its space's hub answers from
     /// its own index database instead.
     pub search: Option<Arc<dyn catalog::SearchSource>>,
+    /// Told the server's document rooms once they are open (drive#215
+    /// phase 3): the Drive running this server shares them with its peers
+    /// over iroh, so the node path and the peer path are the same rooms.
+    pub on_rooms: Option<OnRooms>,
 }
+
+/// See [`Options::on_rooms`].
+pub type OnRooms = Arc<dyn Fn(Arc<drive_sync::Rooms>) + Send + Sync>;
 
 type Remote = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
 
@@ -433,6 +440,9 @@ pub(crate) async fn build(
     // checked after a restart with the issuer unreachable (docs/auth.md).
     let auth = auth::Auth::keys_at(opts.issuer.clone(), data.join("issuer-keys.json"));
     let rooms = Arc::new(Rooms::new(store, auth));
+    if let Some(tell) = &opts.on_rooms {
+        tell(rooms.sync.clone());
+    }
     if !opts.no_iroh {
         match transfer::Transfer::start(data, &opts.iroh).await {
             Ok(t) => {

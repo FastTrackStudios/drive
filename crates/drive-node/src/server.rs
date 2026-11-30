@@ -156,6 +156,7 @@ impl Settings {
             },
             no_iroh: self.no_iroh,
             search: None,
+            on_rooms: None,
         })
     }
 

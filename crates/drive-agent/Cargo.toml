@@ -43,6 +43,8 @@ drive-proto = { path = "../drive-proto" }
 # The server, run in this process by `drive serve` / `drive mount` (drive#215).
 drive-node = { path = "../drive-node" }
 drive-transfer = { path = "../drive-transfer" }
+# The space's documents with the account's other Drives over iroh (drive#215).
+drive-sync = { path = "../drive-sync", features = ["iroh"] }
 drive-kache = { path = "../drive-kache" }
 drive-local = { path = "../drive-local" }
 # No metrics (unused) and one TLS backend, aws-lc-rs, as rustls uses here

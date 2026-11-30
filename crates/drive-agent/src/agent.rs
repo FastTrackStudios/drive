@@ -51,6 +51,12 @@ pub struct Config {
     /// (drive#183). None: the server's `--issuer`, else the node's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    /// Other Drives to sync the space's documents with over iroh, by
+    /// address (a ticket, or an endpoint id): for a fresh device that
+    /// doesn't have the registry yet (drive#215). Those in the registry
+    /// are found there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
     /// Whether this device may let go of its copies of Drive files once a
     /// storage holds them (eviction, unpinning). Off unless turned on by
     /// hand: until there are verified second copies, Drive keeps every
@@ -203,6 +209,13 @@ pub struct Agent {
     pub provider: std::sync::OnceLock<drive_transfer::Provider>,
     /// Who that endpoint lets in (drive#183: device statements).
     pub door: std::sync::OnceLock<std::sync::Arc<crate::vouch::Door>>,
+    /// The rooms of the server this process runs, once open: shared with
+    /// the account's other Drives (crate::mesh).
+    pub server_rooms: std::sync::OnceLock<crate::server::RoomsCell>,
+    /// What this device says it speaks in the registry, beyond the build's
+    /// own: it holds a device statement; it shares its documents.
+    pub holds_statement: std::sync::atomic::AtomicBool,
+    pub peer_sync: std::sync::atomic::AtomicBool,
     /// What apps hold pinned here (docs/app-files.md): never evicted.
     pub leases: crate::apps::Leases,
     /// Every location's index, decoded once and shared until its file
@@ -283,6 +296,9 @@ impl Agent {
             busy: Mutex::new(HashSet::new()),
             provider: std::sync::OnceLock::new(),
             door: std::sync::OnceLock::new(),
+            server_rooms: std::sync::OnceLock::new(),
+            holds_statement: Default::default(),
+            peer_sync: Default::default(),
             leases: Default::default(),
             unpublished: Default::default(),
             index_db,
@@ -1077,6 +1093,7 @@ pub(crate) mod fetch_tests {
             relay: None,
             allow_rule_moves: false,
             issuer: None,
+            peers: Vec::new(),
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),

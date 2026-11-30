@@ -70,6 +70,10 @@ pub mod cap {
     /// (a device's `capabilities`), it also says the device holds one, so
     /// its peers let it in only with a statement from then on.
     pub const DEVICE_STATEMENT: &str = "device-statement";
+    /// In the registry: this device runs a Drive server whose documents
+    /// sync with its peers over iroh (`drive/sync/1` on its endpoint,
+    /// drive#215 phase 3): the others dial it.
+    pub const PEER_SYNC: &str = "peer-sync";
 }
 
 /// What an agent of this build can do: it says so in [`ToNode::Speaks`].

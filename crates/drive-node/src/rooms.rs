@@ -56,7 +56,7 @@ impl drive_sync::Store for Docs {
 
 pub struct Rooms {
     /// The documents, their peers and presence.
-    pub sync: drive_sync::Rooms,
+    pub sync: Arc<drive_sync::Rooms>,
     pub store: Arc<Store>,
     /// Connected agents, by (space, device): their peer, outbox, and the
     /// version and capabilities they said (protocol 4; version 3 until).
@@ -94,7 +94,7 @@ impl Rooms {
         let store = Arc::new(store);
         Rooms {
             auth,
-            sync: drive_sync::Rooms::new(Arc::new(Docs(store.clone()))),
+            sync: Arc::new(drive_sync::Rooms::new(Arc::new(Docs(store.clone())))),
             store,
             agents: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),

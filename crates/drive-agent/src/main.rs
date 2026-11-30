@@ -156,6 +156,7 @@ mod locate;
 mod location_ignore;
 mod location_rm;
 mod mcp;
+mod mesh;
 #[cfg(feature = "mount")]
 mod one;
 mod placement;
@@ -266,6 +267,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 relay: None,
                 allow_rule_moves: false,
                 issuer: None,
+                peers: Vec::new(),
                 kache: Default::default(),
                 apps: Default::default(),
                 server: Default::default(),
@@ -303,6 +305,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     relay: None,
                     allow_rule_moves: false,
                     issuer: None,
+                    peers: Vec::new(),
                     kache: Default::default(),
                     apps: Default::default(),
                     server: Default::default(),
@@ -420,6 +423,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 relay: prior.as_ref().and_then(|c| c.relay.clone()),
                 allow_rule_moves: false,
                 issuer: None,
+                peers: Vec::new(),
                 kache: Default::default(),
                 apps: Default::default(),
                 server: prior.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
