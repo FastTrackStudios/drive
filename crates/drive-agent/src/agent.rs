@@ -197,7 +197,13 @@ pub struct Agent {
     pub(crate) fetched: Mutex<std::collections::HashMap<String, i64>>,
     /// Blobs written here still to be sent to the node (write-back).
     pub pending: crate::pending::Pending,
+    /// Downloads under way for [`Agent::fetch_once`], by hash.
+    in_flight: Mutex<std::collections::HashMap<String, InFlight>>,
 }
+
+/// One download of [`Agent::fetch_once`], awaited by everyone asking.
+type InFlight =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<PathBuf, String>>>;
 
 impl Agent {
     /// Connect, open the space's documents, and wait for the node's copy
@@ -255,6 +261,7 @@ impl Agent {
             index_db,
             fetched: Default::default(),
             pending: crate::pending::Pending::new(dir),
+            in_flight: Default::default(),
         }
     }
 
@@ -411,6 +418,41 @@ impl Agent {
         let _ = space::set_held(&self.space, &self.device_id(), hash, Some("local"));
         self.commit_space();
         Ok(path)
+    }
+
+    /// [`Agent::fetch`] once per blob, however many ask at once: the
+    /// first to ask starts the download on its own task, and everyone
+    /// asking while it runs waits on that same one. One who gives up
+    /// waiting (a mount request past its deadline) leaves it running, so
+    /// the next to ask picks it up rather than starting over.
+    pub async fn fetch_once(self: &std::sync::Arc<Self>, hash: &str) -> Result<PathBuf, String> {
+        use futures::FutureExt;
+        let path = self.cache_path(hash)?;
+        if path.exists() {
+            return Ok(path);
+        }
+        let download = {
+            let mut m = self.in_flight.lock().expect("in flight");
+            match m.get(hash) {
+                Some(d) => d.clone(),
+                None => {
+                    let (a, h) = (self.clone(), hash.to_string());
+                    // Taken off once done: under the same lock, so never
+                    // before it was put in.
+                    let task = tokio::spawn(async move {
+                        let r = a.fetch(&h).await;
+                        a.in_flight.lock().expect("in flight").remove(&h);
+                        r
+                    });
+                    let d = async move { task.await.map_err(|e| e.to_string())? }
+                        .boxed()
+                        .shared();
+                    m.insert(hash.to_string(), d.clone());
+                    d
+                }
+            }
+        };
+        download.await
     }
 
     /// Blob `hash` into `tmp`, a piece at a time: from this device's
@@ -842,4 +884,106 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
         .default_headers(headers)
         .build()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) mod fetch_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A node serving `/blobs/<hash>` from memory, counting its `GET`s,
+    /// each answered after `delay`.
+    pub(crate) struct CountingNode {
+        pub blobs: Mutex<HashMap<String, Vec<u8>>>,
+        pub gets: AtomicUsize,
+        delay: Duration,
+    }
+
+    /// The node, serving; its sync address (`ws://…/sync`).
+    pub(crate) async fn counting_node(delay: Duration) -> (String, Arc<CountingNode>) {
+        use axum::extract::{Path as P, State as S};
+        let node = Arc::new(CountingNode {
+            blobs: Mutex::default(),
+            gets: AtomicUsize::new(0),
+            delay,
+        });
+        let app = axum::Router::new()
+            .route(
+                "/blobs/{hash}",
+                axum::routing::get(|S(n): S<Arc<CountingNode>>, P(h): P<String>| async move {
+                    n.gets.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(n.delay).await;
+                    let b = n.blobs.lock().unwrap().get(&h).cloned();
+                    b.ok_or(axum::http::StatusCode::NOT_FOUND)
+                }),
+            )
+            .with_state(node.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("ws://{addr}/sync"), node)
+    }
+
+    pub(crate) fn config(node: &str) -> Config {
+        Config {
+            node: node.into(),
+            space: "home".into(),
+            device_id: "dev-1".into(),
+            device_name: "Voyager".into(),
+            storages: Vec::new(),
+            pins: Vec::new(),
+            token: None,
+            token_expires: None,
+            signed_in_as: None,
+            allow_evict: false,
+            relay: None,
+            allow_rule_moves: false,
+            kache: Default::default(),
+            apps: Default::default(),
+        }
+    }
+
+    /// Eight at once ask for a blob only the node has: one download.
+    /// One who gives up midway leaves it running for the next.
+    #[tokio::test]
+    async fn a_blob_asked_for_at_once_is_fetched_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, node) = counting_node(Duration::from_millis(300)).await;
+        let bytes = b"only on the node".to_vec();
+        let h = hash::of_bytes(&bytes);
+        node.blobs.lock().unwrap().insert(h.clone(), bytes.clone());
+        let a = Arc::new(
+            Agent::start_with(
+                dir.path(),
+                config(&url),
+                "Voyager",
+                dir.path().join("state"),
+            )
+            .await,
+        );
+
+        // Given up on before the node answers...
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), a.fetch_once(&h)).await;
+        assert!(gave_up.is_err());
+        // ...and asked for again by eight at once.
+        let asks: Vec<_> = (0..8)
+            .map(|_| {
+                let (a, h) = (a.clone(), h.clone());
+                tokio::spawn(async move { a.fetch_once(&h).await })
+            })
+            .collect();
+        for t in asks {
+            let p = t.await.unwrap().unwrap();
+            assert_eq!(std::fs::read(p).unwrap(), bytes);
+        }
+        assert_eq!(node.gets.load(Ordering::SeqCst), 1, "one download");
+        assert!(a.in_flight.lock().unwrap().is_empty(), "let go once done");
+        // Here now: no download at all.
+        a.fetch_once(&h).await.unwrap();
+        assert_eq!(node.gets.load(Ordering::SeqCst), 1);
+    }
 }
