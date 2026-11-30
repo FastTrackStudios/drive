@@ -407,6 +407,8 @@ impl Agent {
         last: Option<crate::index_db::Previous>,
     ) -> Result<(WalkStats, i64), String> {
         let root = PathBuf::from(&loc.path);
+        // The location's ignore list (the registry's, set from anywhere).
+        let ignores = index::Ignores::new(&space::ignores(&self.space, &loc.id));
         let (found, batches) = tokio::sync::mpsc::channel::<Vec<IndexEntry>>(8);
         let walking = tokio::task::spawn_blocking(move || {
             // A refused send (the database failed and stopped taking them)
@@ -415,6 +417,7 @@ impl Agent {
             index::walk_streamed(
                 &root,
                 last.as_ref().map(|p| p as &dyn index::Previous),
+                &ignores,
                 &emit,
             )
         });
@@ -442,7 +445,8 @@ impl Agent {
             .cloned();
         let own = own.ok_or("this device does not run that location's storage")?;
         let op = own.config.operator().map_err(|e| e.to_string())?;
-        let (idx, stats) = index::walk_storage(&loc.id, &op, &loc.path, last)
+        let ignores = index::Ignores::new(&space::ignores(&self.space, &loc.id));
+        let (idx, stats) = index::walk_storage(&loc.id, &op, &loc.path, last, &ignores)
             .await
             .map_err(|e| e.to_string())?;
         db.walk_put(walk, &idx.entries)

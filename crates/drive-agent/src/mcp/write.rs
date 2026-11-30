@@ -347,6 +347,52 @@ pub async fn index_folder(ctx: &Ctx, args: &Value) -> Result<Value, String> {
     }
 }
 
+/// Leave a folder of a location out of its index: only its ignore list
+/// in the registry changes (the location's device walks it again);
+/// nothing on disk is touched, and a person takes it back.
+pub async fn ignore_folder(ctx: &Ctx, args: &Value) -> Result<Value, String> {
+    let loc = ctx.location(opt_str(args, "location").ok_or("ignore_folder needs a location")?)?;
+    let path = opt_str(args, "path")
+        .unwrap_or("")
+        .trim_matches('/')
+        .to_string();
+    if path.is_empty() {
+        return Err("refused: that is the whole location (a person can pause it instead)".into());
+    }
+    if path
+        .split('/')
+        .any(|x| x == ".." || x == "." || x.is_empty())
+    {
+        return Err("refused: a path may hold only plain names".into());
+    }
+    let pattern = space::folder_pattern(&path);
+    let undo = format!("drive location unignore {} {pattern}", loc.name);
+    if space::ignores(&ctx.a.space, &loc.id).contains(&pattern) {
+        return Ok(json!({ "already_ignored": pattern, "location": loc.name, "undo": undo }));
+    }
+    ctx.has_index(&loc).await?;
+    let Some(e) = ctx.a.index_entry(&loc.id, &path).await.filter(|e| e.dir) else {
+        return Err(format!(
+            "{path} is not a folder of {} (as of its last index)",
+            loc.name
+        ));
+    };
+    let what = json!({ "location": loc.name, "path": e.path, "pattern": pattern });
+    if dry(args) {
+        return Ok(json!({
+            "dry_run": true, "would_ignore": what, "undo": undo,
+            "note": "only the location's ignore list changes; nothing on disk is touched"
+        }));
+    }
+    ctx.charge(1)?;
+    ctx.a
+        .set_location_ignores(&loc.id, std::slice::from_ref(&pattern), true)?;
+    Ok(json!({
+        "ignored": what, "undo": undo,
+        "note": "its device walks the location again and the folder leaves the index; its files stay as they are"
+    }))
+}
+
 /// A folder of this computer, confined to one of its roots as browsing is.
 fn local_folder(ctx: &Ctx, root: &str, path: &str) -> Result<std::path::PathBuf, String> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);

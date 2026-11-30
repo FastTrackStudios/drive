@@ -477,6 +477,66 @@ pub fn remove_location(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
     doc.get_map("locations").delete(id)
 }
 
+// ── a location's ignores ────────────────────────────────────────────────
+//
+// Folders and files a location's walk leaves out, on top of the ignore
+// files in the folder itself (`.gitignore`, `.ignore`, `.driveignore`) and
+// the defaults (docs/files.md): gitignore lines, relative to the
+// location's root, kept in the registry (`locations.<id>.ignores`:
+// pattern → true, a map so two devices adding and removing at once
+// merge). Set from anywhere (the app, `drive location ignore`, the MCP);
+// the device that walks the location re-indexes it when they change.
+// Nothing on disk is touched. Agents from before read the location as
+// they always did: they read only the keys they know.
+
+/// A pattern as kept: trimmed; `None` when it is no pattern (empty, a
+/// comment, more than one line).
+pub fn ignore_pattern(raw: &str) -> Option<String> {
+    let p = raw.trim();
+    (!p.is_empty() && !p.starts_with('#') && !p.contains(['\n', '\r'])).then(|| p.to_string())
+}
+
+/// The pattern that leaves out one folder of a location (`a/b` →
+/// `/a/b/`: that folder only, not others of the same name deeper down).
+pub fn folder_pattern(path: &str) -> String {
+    format!("/{}/", path.trim_matches('/'))
+}
+
+/// A location's ignore patterns, sorted (empty: none, or no such location).
+pub fn ignores(doc: &LoroDoc, location: &str) -> Vec<String> {
+    let mut out: Vec<String> = child(&doc.get_map("locations"), location)
+        .and_then(|m| child(&m, "ignores"))
+        .map(|m| m.keys().map(|k| k.to_string()).collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Add (`on`) or take back one ignore pattern of a location. Returns
+/// whether the list changed; a location not in the registry is left out
+/// (not brought back with only its ignores).
+pub fn set_ignored(
+    doc: &LoroDoc,
+    location: &str,
+    pattern: &str,
+    on: bool,
+) -> loro::LoroResult<bool> {
+    let Some(loc) = child(&doc.get_map("locations"), location) else {
+        return Ok(false);
+    };
+    let Some(pattern) = ignore_pattern(pattern) else {
+        return Ok(false);
+    };
+    let m = loc.ensure_mergeable_map("ignores")?;
+    let has = m.get(&pattern).is_some();
+    if on && !has {
+        m.insert(&pattern, true)?;
+    } else if !on && has {
+        m.delete(&pattern)?;
+    }
+    Ok(on != has)
+}
+
 impl Location {
     /// The medium its bytes are on: the storage, or the device's disk. Two
     /// locations on one medium are one copy's worth of safety.
@@ -775,6 +835,81 @@ mod tests {
         assert!(!build_groups(&d).contains_key("vps"));
         // The endpoint stays as it was.
         assert_eq!(endpoints(&d)["pc"].0, "e1");
+    }
+
+    fn loc(id: &str) -> Location {
+        Location {
+            id: id.into(),
+            name: format!("Loc {id}"),
+            device: "nas".into(),
+            path: "/mnt/storage/k8s".into(),
+            volume: "/mnt/storage".into(),
+            storage: String::new(),
+            mirror_of: String::new(),
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+        }
+    }
+
+    #[test]
+    fn a_locations_ignores_merge_and_leave_it_as_it_was() {
+        let a = LoroDoc::new();
+        add_location(&a, &loc("k8s")).unwrap();
+        set_index(&a, "k8s", "h1", 10, 20).unwrap();
+        let before = locations(&a);
+        assert!(ignores(&a, "k8s").is_empty());
+
+        assert!(set_ignored(&a, "k8s", "  hermes-hermes-backups/ ", true).unwrap());
+        assert!(!set_ignored(&a, "k8s", "hermes-hermes-backups/", true).unwrap());
+        assert!(!set_ignored(&a, "k8s", "# a comment", true).unwrap());
+        assert!(!set_ignored(&a, "k8s", "", true).unwrap());
+        assert!(!set_ignored(&a, "gone", "x/", true).unwrap());
+        assert!(
+            locations(&a).iter().all(|l| l.id != "gone"),
+            "not brought back"
+        );
+        assert_eq!(ignores(&a, "k8s"), ["hermes-hermes-backups/"]);
+        // The location itself reads exactly as before (what older agents see).
+        assert_eq!(locations(&a), before);
+
+        // Another device adds one while this one takes the first back: both hold.
+        let b = LoroDoc::new();
+        b.import(&a.export(loro::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        set_ignored(&b, "k8s", &folder_pattern("cache/tmp"), true).unwrap();
+        assert!(set_ignored(&a, "k8s", "hermes-hermes-backups/", false).unwrap());
+        a.import(&b.export(loro::ExportMode::all_updates()).unwrap())
+            .unwrap();
+        assert_eq!(ignores(&a, "k8s"), ["/cache/tmp/"]);
+        assert_eq!(folder_pattern("/a/b/"), "/a/b/");
+    }
+
+    /// A registry written before ignores existed reads with none; one
+    /// written with them reads, at every other key, as one without.
+    #[test]
+    fn registries_from_before_and_after_ignores() {
+        let old = LoroDoc::new();
+        add_location(&old, &loc("k8s")).unwrap();
+        set_paused(&old, "k8s", true).unwrap();
+        let bytes = old.export(loro::ExportMode::Snapshot).unwrap();
+        let now = LoroDoc::new();
+        now.import(&bytes).unwrap();
+        assert!(ignores(&now, "k8s").is_empty());
+        set_ignored(&now, "k8s", "/hermes-hermes-backups/", true).unwrap();
+        // Back to a reader that only knows the old keys.
+        let back = LoroDoc::new();
+        back.import(&now.export(loro::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        assert_eq!(locations(&back), locations(&old));
+        assert!(is_paused(&back, "k8s"));
+        let raw = back.get_map("locations").get_deep_value();
+        let LoroValue::Map(m) = raw else { panic!() };
+        let LoroValue::Map(k) = &m["k8s"] else {
+            panic!()
+        };
+        assert_eq!(k["path"], LoroValue::from("/mnt/storage/k8s"));
     }
 
     #[test]

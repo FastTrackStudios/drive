@@ -141,11 +141,30 @@ Voyager while it is off.
   are never touched. Refused while a folder is adopted from it (`drive
   unadopt` first), and for another device's location without `--force`
   (the registry is shared).
+- **A location's ignore list** (`locations.<id>.ignores` in the registry,
+  so it is set from any device and shown everywhere): gitignore lines,
+  relative to the location's root, for folders that are no use as an
+  index (backups of checkouts, VM images, caches). `/backups/` is that
+  folder only; `backups/` any folder of that name; `*.iso` files; `!`
+  takes a match back. Set it with `drive location ignore NAME PATTERN…`,
+  `drive location unignore NAME PATTERN…` and `drive location ignores
+  NAME`; in the app, a location's root has its list ("Not indexed") with
+  add and remove, and a folder of it has "Don't index this folder"; an
+  agent can ask with the MCP's `ignore_folder` ([agents.md](agents.md)).
+  The device that walks the location sees the list change and walks it
+  again: what matches leaves the index, the node's copy of it (search,
+  copies, duplicates), what is kept available, and everything that reads
+  the index (sidecars, hashing ahead, rules); a live watch drops changes
+  under it. Taken back, the files come back on that walk. Nothing on disk
+  is ever touched: unlike a `.driveignore`, nothing is written into the
+  folder. A storage's walk applies it too (it reads no ignore files).
+  Older agents keep reading the location as before and walk it whole.
 - **Volumes**: each device's disks (sysinfo), with size and free space;
   an unplugged drive keeps its last report and its locations' indexes.
 - **The index**: every file and folder, its size, time and sampled BLAKE3
   hash. Ignore rules: `.gitignore`, `.ignore`, `.driveignore`, hidden
-  files, caches and build output. Re-walks read only new or changed files.
+  files, caches and build output, and the location's own ignore list
+  (below). Re-walks read only new or changed files.
   Published as one blob (postcard + zstd) and as rows in the node's Turso
   database. A watcher re-indexes a location a few seconds after it
   changes; a full pass runs every ten minutes.

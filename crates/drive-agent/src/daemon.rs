@@ -170,6 +170,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         .into_iter()
         .map(|l| l.id)
         .collect();
+    // This device's locations' ignore lists as last seen: one changed
+    // (here or from another device) is walked again soon.
+    let mut ignored = my_ignores(&a);
 
     // File rules (crate::rules): after a location is indexed, on their
     // schedules and when asked; the first pass catches what changed while
@@ -281,6 +284,17 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                             a.forget_index(id);
                         }
                         tracing::info!(locations.gone = gone.len(), "locations removed from the registry are no longer watched");
+                    }
+                    // An ignore list changed (`drive location ignore`, the
+                    // app, the MCP): walked again, and watched anew so its
+                    // watch drops what is now ignored.
+                    let now_ignored = my_ignores(&a);
+                    let re = ignores_changed(&ignored, &now_ignored);
+                    ignored = now_ignored;
+                    for id in re {
+                        watchers.by_location.remove(&id);
+                        tracing::info!(location.id = %id, "a location's ignores changed: it is walked again");
+                        pending.insert(id, tokio::time::Instant::now() + Duration::from_secs(2));
                     }
                     // A location made here by another process (`drive
                     // adopt`, `drive location add`): watched from now on.
@@ -557,8 +571,13 @@ impl Watchers {
                 continue;
             }
             let (tx, id) = (tx.clone(), loc.id.clone());
+            // Changes only under what the walk leaves out (the location's
+            // ignores, `target/` and the like) change nothing it keeps.
+            let ignores =
+                drive_files::index::Ignores::with_defaults(&space::ignores(&a.space, &loc.id));
+            let root = std::path::PathBuf::from(&loc.path);
             match notify::recommended_watcher(move |r: notify::Result<notify::Event>| {
-                if r.is_ok_and(|e| !e.kind.is_access()) {
+                if r.is_ok_and(|e| !e.kind.is_access() && !all_ignored(&root, &ignores, &e.paths)) {
                     let _ = tx.send(id.clone());
                 }
             }) {
@@ -579,6 +598,48 @@ impl Watchers {
             }
         }
     }
+}
+
+/// Whether every path of a watch event is one the walk leaves out (an
+/// event naming none, or a path outside the root, is not).
+fn all_ignored(
+    root: &std::path::Path,
+    ignores: &drive_files::index::Ignores,
+    paths: &[std::path::PathBuf],
+) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|p| {
+            p.strip_prefix(root)
+                .ok()
+                .and_then(|r| r.to_str())
+                .is_some_and(|r| ignores.ignored(&r.replace('\\', "/"), p.is_dir()))
+        })
+}
+
+/// This device's locations' ignore lists, by location id.
+fn my_ignores(a: &Agent) -> HashMap<String, Vec<String>> {
+    a.my_locations()
+        .into_iter()
+        .map(|l| {
+            let ig = space::ignores(&a.space, &l.id);
+            (l.id, ig)
+        })
+        .collect()
+}
+
+/// Locations whose ignore list is not what it was: each is walked again
+/// (what is now ignored leaves its index, what no longer is comes back).
+fn ignores_changed(
+    was: &HashMap<String, Vec<String>>,
+    now: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = now
+        .iter()
+        .filter(|(id, ig)| was.get(*id).is_some_and(|w| w != *ig))
+        .map(|(id, _)| id.clone())
+        .collect();
+    out.sort();
+    out
 }
 
 /// Hash this device's media ahead of the node's first ask, a pass every
@@ -666,5 +727,62 @@ mod busy_tests {
         std::fs::write(disk.path().join("take 2.wav"), b"RIFF").unwrap();
         let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
         assert_eq!(got.ok().flatten(), Some(loc.id), "a change is seen live");
+    }
+
+    #[test]
+    fn ignore_lists_that_changed() {
+        let was: HashMap<String, Vec<String>> =
+            [("a".into(), vec![]), ("b".into(), vec!["/x/".into()])].into();
+        let mut now = was.clone();
+        assert!(ignores_changed(&was, &now).is_empty());
+        now.insert("b".into(), vec![]);
+        now.insert("c".into(), vec!["/y/".into()]);
+        assert_eq!(
+            ignores_changed(&was, &now),
+            ["b"],
+            "a new location is walked anyway"
+        );
+    }
+
+    /// Changes under an ignored folder (or `target/`) are dropped; others
+    /// still reach the reindex.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_drops_changes_under_ignored_folders() {
+        let (url, _node_dir) = crate::adopt::tests::node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::adopt::tests::device(&url, dir.path(), "nas", "NAS").await;
+        let root = disk.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("backups/2026")).unwrap();
+        std::fs::create_dir_all(root.join("crate/target")).unwrap();
+        std::fs::write(root.join("keep.txt"), b"k").unwrap();
+        let loc = a.add_location("k8s", &root).unwrap();
+        space::set_ignored(&a.space, &loc.id, "/backups/", true).unwrap();
+        a.commit_space();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "backups").await.is_none());
+
+        let ig = drive_files::index::Ignores::with_defaults(&space::ignores(&a.space, &loc.id));
+        let under = |p: &str| vec![root.join(p)];
+        assert!(all_ignored(&root, &ig, &under("backups/2026/x")));
+        assert!(all_ignored(&root, &ig, &under("crate/target/debug")));
+        assert!(!all_ignored(&root, &ig, &under("keep.txt")));
+        assert!(!all_ignored(&root, &ig, &[]));
+        assert!(!all_ignored(
+            &root,
+            &ig,
+            &[root.join("backups/a"), root.join("keep.txt")]
+        ));
+
+        let (tx, mut changed) = mpsc::unbounded_channel::<String>();
+        let mut watchers = Watchers::default();
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.contains_key(&loc.id));
+        std::fs::write(root.join("backups/2026/dump.tar"), b"big").unwrap();
+        std::fs::write(root.join("crate/target/out.o"), b"o").unwrap();
+        let quiet = tokio::time::timeout(Duration::from_secs(2), changed.recv()).await;
+        assert!(quiet.is_err(), "nothing under ignored folders is seen");
+        std::fs::write(root.join("new.txt"), b"n").unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
+        assert_eq!(got.ok().flatten(), Some(loc.id), "the rest still is");
     }
 }

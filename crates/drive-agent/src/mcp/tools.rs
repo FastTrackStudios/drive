@@ -438,6 +438,19 @@ pub fn defs() -> Vec<Def> {
             ),
         },
         Def {
+            name: "ignore_folder",
+            title: "Don't index a folder",
+            description: "Hide a folder of a location from Drive's index (backups of backups, caches, copies of checkouts that are no use to find): its device walks the location again and the folder leaves its index, search, duplicates and what is kept available. Nothing on disk is touched: the folder and its files stay exactly as they are. Reversible: a person takes it back with `drive location unignore LOCATION PATTERN` or in the Drive app (the pattern is in `locations` / `folder_summary` under `ignores`).",
+            write: true,
+            schema: props(
+                json!({
+                    "location": { "type": "string" },
+                    "path": { "type": "string", "description": "The folder, from the location's root (as `browse` shows it)." }
+                }),
+                &["location", "path"],
+            ),
+        },
+        Def {
             name: "propose_rule",
             title: "Propose a file rule",
             description: "Make a file rule (docs/rules.md's JSON: name, scope, trigger, when, actions; locations, devices, tags and projects by name). It is ALWAYS created off and as a dry run, and its dry run is returned. Only a person can switch it on and live, in the Drive app or with `drive rules on|live NAME`: ask them to. Trash actions are refused.",
@@ -561,6 +574,7 @@ pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "add_to_project" => write::add_to_project(ctx, args).await,
         "create_project" => write::create_project(ctx, args).await,
         "index_folder" => write::index_folder(ctx, args).await,
+        "ignore_folder" => write::ignore_folder(ctx, args).await,
         "propose_rule" => write::propose_rule(ctx, args).await,
         "plan" => plan::plan(ctx, args).await,
         "apply_plan" => plan::apply(ctx, args).await,
