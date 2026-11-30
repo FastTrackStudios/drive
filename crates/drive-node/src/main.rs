@@ -158,11 +158,18 @@ async fn main() {
         }
         _ => {}
     }
-    let app = drive_node::router(&args.data, args.apps, args.opts).await;
+    // Bound before the store opens: an agent that connects while the node
+    // starts waits in the backlog instead of being refused.
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .expect("the address is free");
-    tracing::info!(node.listen = %args.listen, "drive-node listening");
+    let started = std::time::Instant::now();
+    let app = drive_node::router(&args.data, args.apps, args.opts).await;
+    tracing::info!(
+        node.listen = %args.listen,
+        node.start_ms = started.elapsed().as_millis() as u64,
+        "drive-node listening"
+    );
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

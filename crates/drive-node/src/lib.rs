@@ -394,10 +394,11 @@ pub async fn router(data: &Path, apps: Vec<(String, PathBuf)>, opts: Options) ->
         .expect("the document store opens");
     // Documents from before org-scoped ids: back up, then rename them.
     if let Some(org) = &opts.org {
+        // Ids only: `list` reads every snapshot's length.
         let old = store
-            .list()
+            .ids()
             .await
-            .map(|l| l.iter().any(|(id, _)| !id.contains('/')))
+            .map(|ids| ids.iter().any(|id| !id.contains('/')))
             .unwrap_or(false);
         if old {
             backup::write(&store, &data.join("backups"), 14, None)
