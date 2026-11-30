@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
@@ -950,12 +949,21 @@ async fn head_blob(UrlPath(hash): UrlPath<String>, State(blobs): State<BlobStore
 }
 
 /// Keep a blob; refused unless the bytes match the hash in the path.
+/// Written as it arrives (drive#218), so a big file never sits in memory
+/// whole; it becomes the blob only once its hash checks out.
 async fn put_blob(
     UrlPath(hash): UrlPath<String>,
     State(blobs): State<BlobStore>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> StatusCode {
-    match blobs.put_checked(&hash, body.to_vec()).await {
+    let put = match put_streamed(&blobs, &hash, body).await {
+        Ok(r) => r,
+        Err(why) => {
+            tracing::info!(blob.hash = %hash, blob.why = %why, "a blob upload stopped before its end");
+            return StatusCode::BAD_REQUEST;
+        }
+    };
+    match put {
         Ok(()) => StatusCode::CREATED,
         Err(drive_files::blob::Error::Corrupt(_)) | Err(drive_files::blob::Error::BadHash(_)) => {
             tracing::warn!(blob.hash = %hash, "a blob upload did not match its hash");
@@ -966,6 +974,42 @@ async fn put_blob(
             StatusCode::INSUFFICIENT_STORAGE
         }
     }
+}
+
+/// A body into the store as blob `hash`, a piece at a time. `Err`: the
+/// body stopped coming (nothing kept); `Ok(store's answer)` otherwise.
+async fn put_streamed(
+    blobs: &BlobStore,
+    hash: &str,
+    body: axum::body::Body,
+) -> Result<Result<(), drive_files::blob::Error>, String> {
+    use futures::StreamExt;
+    match blobs.has(hash).await {
+        // Already kept: the bytes are not needed (dropping the body ends
+        // the upload).
+        Ok(true) => return Ok(Ok(())),
+        Ok(false) => {}
+        Err(e) => return Ok(Err(e)),
+    }
+    let mut w = match blobs.writer(hash).await {
+        Ok(w) => w,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut s = body.into_data_stream();
+    while let Some(piece) = s.next().await {
+        let piece = match piece {
+            Ok(p) => p,
+            Err(e) => {
+                w.abandon().await;
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = w.write(piece).await {
+            w.abandon().await;
+            return Ok(Err(e));
+        }
+    }
+    Ok(w.finish().await)
 }
 
 #[cfg(test)]
@@ -1135,5 +1179,51 @@ mod inline_tests {
             );
             assert_eq!(h["content-security-policy"], "sandbox");
         }
+    }
+
+    /// A `PUT` arriving in pieces is kept as the blob only when its bytes
+    /// are the hash's; a wrong or broken one leaves nothing behind
+    /// (drive#218: it was read whole into memory first).
+    #[tokio::test]
+    async fn a_blob_put_is_written_as_it_arrives_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into_owned(),
+        }
+        .blobs()
+        .unwrap();
+        let app = Router::new()
+            .route("/blobs/{hash}", get(get_blob_ranged).put(put_blob))
+            .with_state(blobs.clone());
+        let pieces: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 3 << 20]).collect();
+        let whole = pieces.concat();
+        let hash = drive_files::hash::of_bytes(&whole);
+        let put = |hash: String, pieces: Vec<Result<Vec<u8>, std::io::Error>>| {
+            let body = axum::body::Body::from_stream(futures::stream::iter(pieces));
+            app.clone().oneshot(
+                axum::http::Request::put(format!("/blobs/{hash}"))
+                    .body(body)
+                    .unwrap(),
+            )
+        };
+        let r = put("0".repeat(64), pieces.iter().cloned().map(Ok).collect())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "not the hash's bytes");
+        let mut broken: Vec<_> = pieces.iter().take(2).cloned().map(Ok).collect();
+        broken.push(Err(std::io::Error::other("the connection dropped")));
+        let r = put(hash.clone(), broken).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "stopped half way");
+        assert!(!blobs.has(&hash).await.unwrap());
+
+        let r = put(hash.clone(), pieces.iter().cloned().map(Ok).collect())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert_eq!(blobs.get(&hash).await.unwrap(), whole);
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("tmp"))
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "no half-written upload stays: {left:?}");
     }
 }

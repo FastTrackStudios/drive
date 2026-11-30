@@ -534,13 +534,26 @@ impl Agent {
             .into_iter()
             .find(|l| l.id == location)
             .ok_or("not one of this device's locations")?;
-        let bytes = if loc.storage.is_empty() {
+        if loc.storage.is_empty() {
+            // From the disk a piece at a time (drive#218): hashed, then sent
+            // as it is read; never the whole file in memory.
             let p = confined(Path::new(&loc.path), path, &self.dir)
                 .ok_or("a path outside the location")?;
-            tokio::fs::read(&p)
+            let size = tokio::fs::metadata(&p)
                 .await
                 .map_err(|e| format!("{path}: {e}"))?
-        } else {
+                .len();
+            tracing::Span::current().record("fetch.bytes", size);
+            let h = crate::stream::hash_file(&p).await?;
+            let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
+            let r = crate::stream::put_file(&self.http, &url, &p).await?;
+            crate::telemetry::mark_rss();
+            if !r.status().is_success() {
+                return Err(format!("the node refused the bytes ({})", r.status()));
+            }
+            return Ok(h);
+        }
+        let bytes = {
             let own = self
                 .cfg
                 .lock()
