@@ -49,6 +49,28 @@ impl From<turso::Error> for IndexError {
 
 pub type Result<T> = std::result::Result<T, IndexError>;
 
+/// The longest the running agent's answer to a look-up is waited for (an
+/// entry, a folder or a page of an index: it takes milliseconds). The
+/// mount asks these from its FUSE workers, and a worker waiting on an
+/// answer that never comes holds the mount (drive#217). A walk or a
+/// download (`Reindex`, `Sync`) and a whole-index question take what they
+/// take, for the commands that ask them.
+const DAEMON_ANSWER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the running agent's answer to `op` is waited for.
+fn answer_wait(op: &IndexOp) -> Option<std::time::Duration> {
+    match op {
+        IndexOp::Meta { .. }
+        | IndexOp::Get { .. }
+        | IndexOp::List { .. }
+        | IndexOp::Page { .. }
+        | IndexOp::LocationsOf { .. }
+        | IndexOp::Copies { .. }
+        | IndexOp::Find { .. } => Some(DAEMON_ANSWER),
+        _ => None,
+    }
+}
+
 /// This process's way to the location indexes. Cheap to clone.
 #[derive(Clone)]
 pub struct Indexes(Arc<Inner>);
@@ -135,7 +157,9 @@ impl Indexes {
     /// meanwhile): the caller then uses its own database.
     async fn ask<T: DeserializeOwned + Send + 'static>(&self, op: IndexOp) -> Option<Result<T>> {
         let client = self.daemon().await?;
-        let answer = tokio::task::spawn_blocking(move || client.call_op(Op::Index(op))).await;
+        let wait = answer_wait(&op);
+        let answer =
+            tokio::task::spawn_blocking(move || client.call_op_within(Op::Index(op), wait)).await;
         let value = match answer {
             Ok(Ok(v)) => v,
             Ok(Err(drive_local::Error::Failed(why))) => return Some(Err(IndexError::Daemon(why))),

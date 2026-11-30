@@ -108,6 +108,19 @@ impl Config {
     }
 }
 
+/// A busy mark of [`Agent::busy_while`], taken off when dropped.
+struct Busy<'a> {
+    agent: &'a Agent,
+    key: String,
+    state: State,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.agent.mark(&self.key, self.state, false);
+    }
+}
+
 /// A file's sync state on this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
@@ -299,6 +312,19 @@ impl Agent {
         }
     }
 
+    /// `key` marked `state` until the returned guard is dropped: also when
+    /// the work is given up on midway (a mount request past its deadline
+    /// drops the fetch it waited on, drive#217), so it never stays shown
+    /// as under way.
+    fn busy_while(&self, key: &str, state: State) -> Busy<'_> {
+        self.mark(key, state, true);
+        Busy {
+            agent: self,
+            key: key.to_string(),
+            state,
+        }
+    }
+
     fn is_busy(&self, key: &str, state: State) -> bool {
         self.busy
             .lock()
@@ -357,9 +383,9 @@ impl Agent {
         if path.exists() {
             return Ok(path);
         }
-        self.mark(hash, State::Downloading, true);
+        let busy = self.busy_while(hash, State::Downloading);
         let result = self.fetch_bytes(hash).await;
-        self.mark(hash, State::Downloading, false);
+        drop(busy);
         write_atomic_async(path.clone(), result?).await?;
         let _ = space::set_held(&self.space, &self.device_id(), hash, Some("local"));
         self.commit_space();
@@ -394,10 +420,8 @@ impl Agent {
     /// then commits the tree (the upload's commit point).
     pub async fn upload(&self, file_id: TreeID, src: &Path) -> Result<(String, u64), String> {
         let id = tree::id_string(file_id);
-        self.mark(&id, State::Uploading, true);
-        let result = self.upload_inner(src).await;
-        self.mark(&id, State::Uploading, false);
-        result
+        let _busy = self.busy_while(&id, State::Uploading);
+        self.upload_inner(src).await
     }
 
     async fn upload_inner(&self, src: &Path) -> Result<(String, u64), String> {

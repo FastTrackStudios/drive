@@ -24,6 +24,7 @@ use loro::TreeID;
 use tokio::runtime::Handle;
 
 use crate::agent::Agent;
+use crate::deadline::{Deadlines, within};
 
 /// Attributes are re-read often: others change the tree.
 const TTL: Duration = Duration::from_secs(1);
@@ -44,6 +45,8 @@ struct Open {
 pub struct DriveFs {
     agent: Arc<Agent>,
     rt: Handle,
+    /// How long a request waits on the node or a storage (drive#217).
+    deadlines: Deadlines,
     inodes: Mutex<Inodes>,
     open: Mutex<HashMap<u64, Open>>,
     next_fh: AtomicU64,
@@ -121,6 +124,7 @@ impl DriveFs {
         DriveFs {
             agent,
             rt,
+            deadlines: Deadlines::default(),
             inodes: Mutex::new(Inodes::default()),
             open: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
@@ -128,6 +132,44 @@ impl DriveFs {
             uid,
             gid,
         }
+    }
+
+    /// The same, waiting on the node and storages at most `deadlines`.
+    #[cfg(test)]
+    pub(crate) fn with_deadlines(mut self, deadlines: Deadlines) -> DriveFs {
+        self.deadlines = deadlines;
+        self
+    }
+
+    /// A blob's bytes on this disk, brought here if they are not: within
+    /// the data deadline. A file whose bytes are here already never waits
+    /// on the network ([`Agent::fetch`] finds them first).
+    fn fetch(&self, hash: &str) -> Result<PathBuf, Errno> {
+        within(
+            &self.rt,
+            self.deadlines.data,
+            "fetch",
+            self.agent.fetch(hash),
+        )?
+        .map_err(|err| {
+            tracing::warn!(error = %err, "a download failed");
+            Errno::EIO
+        })
+    }
+
+    /// A written file's bytes kept (cache, storages, node), within the
+    /// keep deadline.
+    fn upload(&self, id: TreeID, path: &std::path::Path) -> Result<(String, u64), Errno> {
+        within(
+            &self.rt,
+            self.deadlines.keep,
+            "upload",
+            self.agent.upload(id, path),
+        )?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "an upload failed");
+            Errno::EIO
+        })
     }
 
     /// The tree id behind an inode; `Ok(None)` is the top folder.
@@ -267,10 +309,7 @@ impl DriveFs {
     fn scratch_for(&self, e: &Entry, truncate: bool) -> Result<(PathBuf, File), Errno> {
         let path = self.scratch_path(e.id)?;
         if !truncate && !e.hash.is_empty() {
-            let src = self
-                .rt
-                .block_on(self.agent.fetch(&e.hash))
-                .map_err(|_| Errno::EIO)?;
+            let src = self.fetch(&e.hash)?;
             std::fs::copy(src, &path).map_err(|_| Errno::EIO)?;
         }
         let f = OpenOptions::new()
@@ -296,10 +335,7 @@ impl DriveFs {
     /// The scratch copy's bytes, as the file's content (the copy stays).
     fn upload_scratch(&self, id: TreeID, path: &std::path::Path, f: &File) -> Result<(), Errno> {
         let _ = f.sync_all();
-        let (hash, size) = self.rt.block_on(self.agent.upload(id, path)).map_err(|e| {
-            tracing::warn!(error = %e, "an upload failed");
-            Errno::EIO
-        })?;
+        let (hash, size) = self.upload(id, path)?;
         tree::set_content(&self.agent.files, id, size, &hash).map_err(|_| Errno::EIO)?;
         self.agent.commit_files();
         Ok(())
@@ -398,9 +434,9 @@ impl Filesystem for DriveFs {
                     drop(open);
                     let tmp = self.scratch_path(e.id)?;
                     std::fs::write(&tmp, b"").map_err(|_| Errno::EIO)?;
-                    let uploaded = self.rt.block_on(self.agent.upload(e.id, &tmp));
+                    let uploaded = self.upload(e.id, &tmp);
                     let _ = std::fs::remove_file(&tmp);
-                    let (hash, _) = uploaded.map_err(|_| Errno::EIO)?;
+                    let (hash, _) = uploaded?;
                     tree::set_content(&self.agent.files, e.id, 0, &hash).map_err(|_| Errno::EIO)?;
                     self.agent.commit_files();
                 } else {
@@ -533,10 +569,7 @@ impl Filesystem for DriveFs {
             } else {
                 // Reading fetches the bytes now (a placeholder becomes local).
                 if !e.hash.is_empty() {
-                    self.rt.block_on(self.agent.fetch(&e.hash)).map_err(|err| {
-                        tracing::warn!(error = %err, "a download failed");
-                        Errno::EIO
-                    })?;
+                    self.fetch(&e.hash)?;
                 }
                 None
             };
@@ -583,10 +616,7 @@ impl Filesystem for DriveFs {
                         if e.hash.is_empty() {
                             0
                         } else {
-                            let path = self
-                                .rt
-                                .block_on(self.agent.fetch(&e.hash))
-                                .map_err(|_| Errno::EIO)?;
+                            let path = self.fetch(&e.hash)?;
                             File::open(path)
                                 .and_then(|f| f.read_at(&mut buf, offset))
                                 .map_err(|_| Errno::EIO)?
@@ -793,11 +823,9 @@ mod tests {
     use super::*;
     use crate::agent::Config;
 
-    #[test]
-    fn writers_of_one_file_get_scratch_files_of_their_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let cfg = Config {
+    /// A device of the space `home` whose node refuses every connection.
+    fn config() -> Config {
+        Config {
             node: "ws://127.0.0.1:1/sync".into(),
             space: "home".into(),
             device_id: "dev-1".into(),
@@ -812,7 +840,14 @@ mod tests {
             allow_rule_moves: false,
             kache: Default::default(),
             apps: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn writers_of_one_file_get_scratch_files_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = config();
         let a = rt.block_on(Agent::start_with(
             dir.path(),
             cfg,
@@ -853,5 +888,105 @@ mod tests {
         assert!(t.by_ino.len() <= UNHELD_MAX + 1);
         assert_eq!(t.by_ino.get(&kept), Some(&id(0)));
         assert_eq!(t.by_id.len(), t.by_ino.len());
+    }
+
+    /// drive#217: with a node that takes connections and never answers,
+    /// the mount still answers. Listings and stats never ask the network,
+    /// a file whose bytes are here reads at once, and a file whose bytes
+    /// would come from the node is answered `ETIMEDOUT` at its deadline,
+    /// while the other worker keeps answering.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_node_that_never_answers_does_not_hold_the_mount() {
+        use std::time::Instant;
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, mnt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = Arc::new(rt.block_on(Agent::start_with(
+            dir.path(),
+            config(),
+            "Voyager",
+            dir.path().join("state"),
+        )));
+        // Kept while the node refuses: its bytes are in this device's cache.
+        let here = tree::create_file(&a.files, None, "here.txt").unwrap();
+        let src = dir.path().join("src.txt");
+        std::fs::write(&src, b"kept here").unwrap();
+        let (h, size) = rt.block_on(a.upload(here, &src)).unwrap();
+        tree::set_content(&a.files, here, size, &h).unwrap();
+        // Known to the tree, its bytes only on the node.
+        let far = tree::create_file(&a.files, None, "far.wav").unwrap();
+        tree::set_content(&a.files, far, 4, &drive_files::hash::of_bytes(b"far away")).unwrap();
+
+        // From now on the node takes connections and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        a.cfg.lock().unwrap().node = format!("ws://{}/sync", silent.local_addr().unwrap());
+
+        let wait = Duration::from_secs(1);
+        let fs = DriveFs::new(a.clone(), rt.handle().clone()).with_deadlines(Deadlines {
+            look: wait,
+            data: wait,
+            keep: wait,
+        });
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-217-test".into())];
+        config.n_threads = Some(2);
+        let session = match fuser::spawn_mount(fs, mnt.path(), &config) {
+            Ok(s) => s,
+            Err(_) => return, // no FUSE here (a CI container)
+        };
+
+        let m = mnt.path().to_path_buf();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut names: Vec<String> = std::fs::read_dir(&m)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let far_len = std::fs::metadata(m.join("far.wav")).unwrap().len();
+
+            // A read of the far file waits on one worker...
+            let far_path = m.join("far.wav");
+            let far_read = std::thread::spawn(move || {
+                let t = Instant::now();
+                let r = std::fs::read(far_path).map_err(|e| e.raw_os_error());
+                (r, t.elapsed())
+            });
+            // ...while the other answers a file that is here.
+            let t = Instant::now();
+            let here = std::fs::read(m.join("here.txt")).unwrap();
+            let here_took = t.elapsed();
+            let (far, far_took) = far_read.join().unwrap();
+
+            // Writing: the upload's wait on the node is bounded too.
+            let t = Instant::now();
+            let _ = std::fs::write(m.join("new.txt"), b"written");
+            let write_took = t.elapsed();
+            let _ = done.send((names, far_len, here, here_took, far, far_took, write_took));
+        });
+        let got = outcome.recv_timeout(Duration::from_secs(30));
+        drop(session);
+        drop(silent);
+        let (names, far_len, here, here_took, far, far_took, write_took) =
+            got.expect("the mount was still waiting after 30 s");
+        assert_eq!(names, ["far.wav", "here.txt"]);
+        assert_eq!(far_len, 4, "a stat never asks the node");
+        assert_eq!(here, b"kept here");
+        assert!(
+            here_took < Duration::from_secs(1),
+            "a local read waited {here_took:?}"
+        );
+        assert_eq!(far, Err(Some(libc::ETIMEDOUT)));
+        assert!(
+            far_took < Duration::from_secs(5),
+            "the far read took {far_took:?}"
+        );
+        assert!(
+            write_took < Duration::from_secs(10),
+            "the write took {write_took:?}"
+        );
     }
 }
