@@ -10,17 +10,28 @@
 //! minute. A person may read and write the documents of their orgs, and of
 //! projects other orgs shared with one of them.
 //!
+//! An access token the issuer signed with Ed25519 is checked here instead
+//! ([`local`]): its signature against the issuer's published keys (kept on
+//! disk, so it works offline), and its `orgs` claim gives the same answer
+//! `organization/list` would. Only a token that can't be decided that way
+//! (signed HS256, an unknown key, no `orgs`) is asked about; one it refuses
+//! is refused without asking. `docs/auth.md` has the whole of it.
+//!
 //! Without an issuer the node is open (development). A connection from
 //! this computer itself (loopback, not forwarded by a proxy) is trusted
 //! either way: it is this machine's own agent, or someone at its keyboard.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::HeaderMap;
 use tokio::sync::Mutex;
+
+mod local;
 
 /// How long an answer from the issuer is kept.
 const KEEP: Duration = Duration::from_secs(60);
@@ -84,12 +95,29 @@ pub struct Auth {
     grace: Duration,
     /// An org's members, by its slug, as the issuer last said.
     members: Mutex<HashMap<String, (Instant, Vec<drive_proto::OrgMember>)>>,
+    /// The issuer's published keys, for the tokens checked here.
+    keys: Option<Arc<local::Keys>>,
 }
 
 impl Auth {
+    /// Keys fetched from the issuer are kept in memory only: see
+    /// [`Auth::keys_at`].
     pub fn new(issuer: Option<String>) -> Auth {
+        Auth::with_keys(issuer, None)
+    }
+
+    /// As [`Auth::new`], keeping the issuer's signing keys at `file` (in
+    /// the server's data folder) so a node restarted offline still checks
+    /// tokens.
+    pub fn keys_at(issuer: Option<String>, file: PathBuf) -> Auth {
+        Auth::with_keys(issuer, Some(file))
+    }
+
+    fn with_keys(issuer: Option<String>, file: Option<PathBuf>) -> Auth {
+        let issuer = issuer.map(|i| i.trim_end_matches('/').to_string());
         Auth {
-            issuer: issuer.map(|i| i.trim_end_matches('/').to_string()),
+            keys: issuer.clone().map(|i| Arc::new(local::Keys::new(i, file))),
+            issuer,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -141,6 +169,25 @@ impl Auth {
             return Recheck::Refused;
         };
         let key: [u8; 32] = *blake3::hash(token.as_bytes()).as_bytes();
+        // Checked here when it can be: no issuer needed.
+        if let Some(keys) = &self.keys {
+            match keys.check(token).await {
+                local::Local::Accepted(p) => return Recheck::Still(p),
+                local::Local::Refused(why) => {
+                    self.cache.lock().await.remove(&key);
+                    let mut refused = self.refused.lock().await;
+                    let keep = self.keep;
+                    refused.retain(|_, at| at.elapsed() < keep);
+                    // Said once a minute per token, not on every request.
+                    if let std::collections::hash_map::Entry::Vacant(e) = refused.entry(key) {
+                        e.insert(Instant::now());
+                        tracing::warn!(auth.outcome = "refused", auth.why = %why, auth.checked = "here", "a token was refused");
+                    }
+                    return Recheck::Refused;
+                }
+                local::Local::Undecided(_) => {}
+            }
+        }
         // What the issuer said is never taken for a token past its `exp`:
         // it is asked (and says no).
         let expired = token_expiry(token).is_some_and(|exp| exp <= SystemTime::now());
@@ -478,13 +525,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A JWT (unsigned: only its payload is read) with these claims.
+    /// A JWT with these claims, as the issuer signed them before Ed25519
+    /// (HS256 with its own secret: only it can check one, so only its
+    /// payload is read here; the signature is a stand-in).
     pub(crate) fn jwt(claims: &serde_json::Value) -> String {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         format!(
             "{}.{}.sig",
-            b64.encode(br#"{"alg":"none"}"#),
+            b64.encode(br#"{"alg":"HS256","kid":"primary","typ":"JWT"}"#),
             b64.encode(claims.to_string())
         )
     }

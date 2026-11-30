@@ -425,7 +425,10 @@ pub(crate) async fn build(
             }
         }
     }
-    let rooms = Arc::new(Rooms::new(store, auth::Auth::new(opts.issuer.clone())));
+    // The issuer's signing keys are kept with the data, so sign-ins are
+    // checked after a restart with the issuer unreachable (docs/auth.md).
+    let auth = auth::Auth::keys_at(opts.issuer.clone(), data.join("issuer-keys.json"));
+    let rooms = Arc::new(Rooms::new(store, auth));
     if !opts.no_iroh {
         match transfer::Transfer::start(data, &opts.iroh).await {
             Ok(t) => {
