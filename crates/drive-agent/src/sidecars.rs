@@ -4,6 +4,7 @@
 //! missing in the background ([`Agent::backfill_sidecars`]), a file at a
 //! time on a low-priority thread, after indexing, never in its way.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use drive_files::space::Location;
@@ -27,7 +28,108 @@ pub struct Pass {
     pub made: usize,
     pub no_generator: usize,
     pub failed: usize,
+    /// Files whose sidecars failed before with the generators there are
+    /// now, left alone (drive#219).
+    pub skipped: usize,
     pub bytes: u64,
+}
+
+/// Where the files whose sidecars could not be made are remembered.
+const FAILED_FILE: &str = "sidecars-failed.json";
+/// The most remembered (beyond it, some are forgotten and tried again).
+const FAILED_MAX: usize = 20_000;
+
+/// Files whose sidecars could not be made, by content key (drive#219):
+/// one is not tried again until its content changes (a new key) or the
+/// generator of a kind it needs does (a new version). Without this the
+/// same damaged files failed on every background pass, forever.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Failed {
+    #[serde(default)]
+    files: BTreeMap<String, FailedFile>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FailedFile {
+    /// The kinds tried, each with its generator's version (`peaks@1`).
+    tried: Vec<String>,
+    /// Where it was, and why it failed (for a person reading the file).
+    path: String,
+    why: String,
+}
+
+/// Each kind with the version of the generator that makes it now.
+fn tried(kinds: &[Kind]) -> Vec<String> {
+    kinds
+        .iter()
+        .map(|k| format!("{}@{}", k.as_str(), k.version()))
+        .collect()
+}
+
+impl Failed {
+    /// The record in `dir` (none, or unreadable: empty).
+    fn load(dir: &Path) -> Failed {
+        std::fs::read(dir.join(FAILED_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        crate::agent::write_atomic(&dir.join(FAILED_FILE), &bytes)
+    }
+
+    /// Whether every one of `kinds` already failed for `key`, with the
+    /// generator there is now.
+    fn known(&self, key: &str, kinds: &[Kind]) -> bool {
+        self.files
+            .get(key)
+            .is_some_and(|f| tried(kinds).iter().all(|t| f.tried.contains(t)))
+    }
+
+    /// Say once why `path`'s sidecars failed, and remember it.
+    fn gave_up(&mut self, loc: &Location, path: &str, key: &str, kinds: &[Kind], why: &str) {
+        tracing::warn!(
+            sidecar.location = %loc.name,
+            sidecar.path = %path,
+            sidecar.source = %key,
+            error = %why,
+            "a file's sidecars could not be made; it is not tried again until it or its generator changes"
+        );
+        self.record(key, kinds, path, why);
+    }
+
+    fn record(&mut self, key: &str, kinds: &[Kind], path: &str, why: &str) {
+        if !self.files.contains_key(key) && self.files.len() >= FAILED_MAX {
+            self.files.pop_first();
+        }
+        self.files.insert(
+            key.to_string(),
+            FailedFile {
+                tried: tried(kinds),
+                path: path.to_string(),
+                why: why.to_string(),
+            },
+        );
+    }
+}
+
+/// Why a job made nothing: the file itself (unreadable, or its generator
+/// failed on it, which trying again won't change), or the node (which a
+/// later pass may find answering).
+#[derive(Debug)]
+enum JobError {
+    File(String),
+    Node(String),
+}
+
+impl From<JobError> for String {
+    fn from(e: JobError) -> String {
+        match e {
+            JobError::File(w) | JobError::Node(w) => w,
+        }
+    }
 }
 
 /// A file to make sidecars of: where it is here, and its content key.
@@ -175,7 +277,7 @@ impl Agent {
 
     /// Make a job's sidecars and put them on the node. `Err` starts with
     /// `no generator` when nothing here reads the file.
-    async fn run_job(&self, job: Job) -> Result<Vec<Kind>, String> {
+    async fn run_job(&self, job: Job) -> Result<Vec<Kind>, JobError> {
         let limits = Limits::default();
         let (path, name, kinds, size) = (
             job.path.clone(),
@@ -190,16 +292,19 @@ impl Agent {
                 .flatten();
             produce::produce(&path, &name, &kinds, &limits).map(|m| (m, full))
         })
-        .await
-        .ok_or("the producer stopped")?;
+        .await;
         if job.temp {
             let _ = std::fs::remove_file(&job.path);
         }
-        let (made, full) = made.map_err(|e| e.to_string())?;
+        let (made, full) = made
+            .ok_or_else(|| JobError::File("the producer stopped".into()))?
+            .map_err(|e| JobError::File(e.to_string()))?;
         let mut out = Vec::new();
         for m in made {
             let kind = m.kind;
-            self.upload_sidecar(&job.key, full.as_deref(), m).await?;
+            self.upload_sidecar(&job.key, full.as_deref(), m)
+                .await
+                .map_err(JobError::Node)?;
             out.push(kind);
         }
         tracing::info!(
@@ -342,7 +447,9 @@ impl Agent {
     pub async fn backfill_sidecars(&self, only: &[Kind], force: bool, max_files: usize) -> Pass {
         let _rss = crate::telemetry::RssOnDrop;
         let mut pass = Pass::default();
-        for loc in self.my_locations() {
+        let mut failed = Failed::load(&self.dir);
+        let mut learned = false;
+        'pass: for loc in self.my_locations() {
             // Buckets are read by downloading: not in the background.
             if !loc.storage.is_empty() && !force {
                 continue;
@@ -375,7 +482,7 @@ impl Agent {
                             only.to_vec()
                         };
                         let Ok(missing) = self.missing(&keys, &kinds).await else {
-                            return pass;
+                            break 'pass;
                         };
                         chunk
                             .iter()
@@ -388,7 +495,13 @@ impl Agent {
                     };
                     for (key, kinds) in wanted {
                         if pass.files >= max_files {
-                            return pass;
+                            break 'pass;
+                        }
+                        // Failed before, and nothing has changed since: the
+                        // pass's count is for the files it tries.
+                        if !force && failed.known(&key, &kinds) {
+                            pass.skipped += 1;
+                            continue;
                         }
                         let Some((e, _)) =
                             chunk.iter().find(|(e, _)| sampled_key(&e.sampled) == key)
@@ -396,34 +509,53 @@ impl Agent {
                             continue;
                         };
                         pass.files += 1;
-                        let job = match self.job_for(&loc, &e.path, kinds).await {
+                        let job = match self.job_for(&loc, &e.path, kinds.clone()).await {
                             Ok(j) => j,
                             Err(w) if w.starts_with("no generator") => {
                                 pass.no_generator += 1;
                                 continue;
                             }
-                            Err(w) => {
-                                tracing::debug!(sidecar.path_len = e.path.len(), error = %w, "a file could not be read for its sidecars");
+                            Err(w) if !loc.storage.is_empty() => {
+                                // A storage that didn't answer may next time.
+                                tracing::debug!(error = %w, "a file could not be brought from its storage for its sidecars");
                                 pass.failed += 1;
                                 continue;
                             }
+                            Err(w) => {
+                                failed.gave_up(&loc, &e.path, &key, &kinds, &w);
+                                (learned, pass.failed) = (true, pass.failed + 1);
+                                continue;
+                            }
                         };
-                        pass.bytes += job.size;
+                        let size = job.size;
                         match self.run_job(job).await {
-                            Ok(k) => pass.made += k.len(),
-                            Err(w) if w.starts_with("no generator") => {
+                            Ok(k) => {
+                                pass.made += k.len();
+                                // Made at last (forced, say): forgotten.
+                                learned |= failed.files.remove(&key).is_some();
+                            }
+                            Err(JobError::File(w)) if w.starts_with("no generator") => {
                                 // Tell the node, so it does not ask again.
                                 pass.no_generator += 1;
                                 self.report_miss(&key, &w).await;
                             }
-                            Err(w) => {
-                                tracing::debug!(error = %w, "a sidecar could not be made");
+                            Err(JobError::File(w)) => {
+                                failed.gave_up(&loc, &e.path, &key, &kinds, &w);
+                                (learned, pass.failed) = (true, pass.failed + 1);
+                            }
+                            Err(JobError::Node(w)) => {
+                                // The node may answer next time: not remembered.
+                                tracing::debug!(error = %w, "a sidecar could not be put on the node");
                                 pass.failed += 1;
                             }
                         }
+                        pass.bytes += size;
                     }
                 }
             }
+        }
+        if learned && let Err(e) = failed.save(&self.dir) {
+            tracing::warn!(error = %e, "the sidecars that failed could not be remembered");
         }
         pass
     }
@@ -516,5 +648,82 @@ mod tests {
             Some(held),
             "forced, it is made again"
         );
+    }
+
+    #[test]
+    fn a_failure_is_known_until_its_generator_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Failed::default();
+        f.record(
+            "k1",
+            &[Kind::Thumb256, Kind::Thumb1024],
+            "a/broken.png",
+            "failed: bad",
+        );
+        assert!(f.known("k1", &[Kind::Thumb256, Kind::Thumb1024]));
+        assert!(f.known("k1", &[Kind::Thumb1024]), "a kind it tried");
+        assert!(!f.known("k1", &[Kind::Peaks]), "a kind it never tried");
+        assert!(!f.known("k2", &[Kind::Thumb256]), "another content");
+        // A new generator version is a kind@version it never tried.
+        f.files.get_mut("k1").unwrap().tried = vec!["thumb-256@0".into(), "thumb-1024@0".into()];
+        assert!(!f.known("k1", &[Kind::Thumb256]));
+
+        f.record("k1", &[Kind::Thumb256], "a/broken.png", "failed: bad");
+        f.save(dir.path()).unwrap();
+        let back = Failed::load(dir.path());
+        assert!(back.known("k1", &[Kind::Thumb256]));
+        assert_eq!(back.files["k1"].path, "a/broken.png");
+        std::fs::write(dir.path().join(FAILED_FILE), b"not json").unwrap();
+        assert!(
+            Failed::load(dir.path()).files.is_empty(),
+            "unreadable: forgotten"
+        );
+    }
+
+    /// drive#219: a file its generator fails on is tried once, then left
+    /// alone by the passes after, until its content changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_fails_is_not_tried_again_until_it_changes() {
+        let (url, _node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        let broken = disk.path().join("broken.png");
+        std::fs::write(&broken, b"not a picture at all, just words").unwrap();
+        std::fs::write(disk.path().join("notes.txt"), "bridge twice\n".repeat(40)).unwrap();
+        let loc = a.add_location("Pictures", disk.path()).unwrap();
+        a.index_location(&loc).await.unwrap();
+
+        let first = a.backfill_sidecars(&[], false, 200).await;
+        assert_eq!(
+            (first.files, first.failed, first.skipped),
+            (2, 1, 0),
+            "{first:?}"
+        );
+        assert!(first.made > 0, "the readable file's sidecars are made");
+        let key = sampled_key(&drive_files::hash::sampled(&broken).unwrap());
+        let kept = Failed::load(dir.path());
+        assert_eq!(kept.files[&key].path, "broken.png");
+        assert!(
+            kept.files[&key].why.contains("failed"),
+            "{:?}",
+            kept.files[&key]
+        );
+
+        let again = a.backfill_sidecars(&[], false, 200).await;
+        assert_eq!(
+            (again.files, again.failed, again.skipped),
+            (0, 0, 1),
+            "{again:?}"
+        );
+
+        // Changed: a new content key, tried again.
+        std::fs::write(&broken, b"still not a picture, other words").unwrap();
+        a.index_location(&loc).await.unwrap();
+        let changed = a.backfill_sidecars(&[], false, 200).await;
+        assert_eq!((changed.files, changed.failed), (1, 1), "{changed:?}");
+
+        // Forced, every file is tried.
+        let forced = a.backfill_sidecars(&[], true, 200).await;
+        assert_eq!((forced.skipped, forced.failed), (0, 1), "{forced:?}");
     }
 }

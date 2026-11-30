@@ -425,6 +425,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                                 sidecars.made = p.made,
                                 sidecars.no_generator = p.no_generator,
                                 sidecars.failed = p.failed,
+                                sidecars.skipped = p.skipped,
                                 "sidecars made in the background"
                             );
                         }
