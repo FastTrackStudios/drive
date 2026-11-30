@@ -27,7 +27,14 @@ set -euo pipefail
 
 repo="${DRIVE_UPDATE_REPO:-FastTrackStudios/drive}"
 api="${DRIVE_UPDATE_API:-https://api.github.com/repos/$repo/releases/latest}"
-flake="${DRIVE_UPDATE_FLAKE:-github:$repo}"
+# The release's packages are named by its source. Empty (the default): the
+# tag's tarball from github.com, which GitHub's API rate limit (60 an hour
+# per address, unauthenticated) doesn't apply to, unlike a github: flake
+# ref; both give the same store paths, which the binary cache holds.
+flake="${DRIVE_UPDATE_FLAKE:-}"
+# When the API refuses (rate-limited), github.com's own redirect names the
+# latest published release (never a draft or pre-release).
+web="${DRIVE_UPDATE_WEB:-https://github.com/$repo/releases/latest}"
 download="${DRIVE_UPDATE_DOWNLOAD_BASE:-https://github.com/$repo/releases/download}"
 state="${DRIVE_UPDATE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/drive}"
 pin="${DRIVE_UPDATE_VERSION:-}"
@@ -128,17 +135,35 @@ latest_release() {
   tok="$(token)"
   local args=(-fsSL --max-time 30 -H "Accept: application/vnd.github+json")
   [ -n "$tok" ] && args+=(-H "Authorization: Bearer $tok")
-  json="$(curl "${args[@]}" "$api")" || die "could not ask GitHub for the latest release ($api)"
-  tag="$(jq -r 'select((.draft // false) == false and (.prerelease // false) == false) | .tag_name // empty' <<<"$json")"
-  [ -n "$tag" ] || die "the latest release has no tag (or is a draft or pre-release): $api"
+  if json="$(curl "${args[@]}" "$api" 2>/dev/null)"; then
+    tag="$(jq -r 'select((.draft // false) == false and (.prerelease // false) == false) | .tag_name // empty' <<<"$json")"
+    [ -n "$tag" ] || die "the latest release has no tag (or is a draft or pre-release): $api"
+  else
+    log warn "GitHub's API did not answer ($api; rate-limited?); asking $web"
+    local loc
+    loc="$(curl -fsSL --max-time 30 -o /dev/null -w '%{url_effective}' "$web" 2>/dev/null)" ||
+      die "could not ask GitHub for the latest release ($api, $web)"
+    tag="${loc##*/tag/}"
+    [ "$tag" != "$loc" ] || die "github.com did not name the latest release ($web led to $loc)"
+  fi
   valid_tag "$tag" || die "the latest release's tag is not vYY.M.MICRO: $tag"
   echo "$tag"
+}
+
+# The flake ref of TAG's source.
+source_ref() {
+  if [ -n "$flake" ]; then
+    echo "$flake/$1"
+  else
+    echo "tarball+https://github.com/$repo/archive/refs/tags/$1.tar.gz"
+  fi
 }
 
 # The binary cache's packages for TAG into DIR, as GC roots. Never builds.
 fetch_nix() {
   local tag="$1" dir="$2" p tok
-  local ref="$flake/$tag"
+  local ref
+  ref="$(source_ref "$tag")"
   local refs=()
   for p in $packages; do refs+=("$ref#$p"); done
   tok="$(token)"

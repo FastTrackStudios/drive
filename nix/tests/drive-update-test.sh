@@ -30,7 +30,8 @@ for a in "$@"; do
   --max-jobs) seen_jobs=1 ;;
   *'#'*)
     [ "${seen_jobs:-}" = 1 ] || { echo "fake nix: built without --max-jobs 0" >&2; exit 1; }
-    ref="${a%%#*}" pkg="${a#*#}" tag="${ref##*/}"
+    ref="${a%%#*}" pkg="${a#*#}" tag="${ref##*/}" tag="${tag%.tar.gz}"
+    case "$ref" in tarball+https://github.com/*/archive/refs/tags/*) ;; *) echo "fake nix: unexpected ref $ref" >&2; exit 1 ;; esac
     [ -e "$FAKE_STORE/$tag/.uncached" ] && { echo "error: $tag is not in the cache and --max-jobs is 0" >&2; exit 1; }
     [ -d "$FAKE_STORE/$tag/$pkg" ] || { echo "error: no $pkg" >&2; exit 1; }
     echo "$FAKE_STORE/$tag/$pkg"
@@ -94,6 +95,7 @@ export PATH="$fakes:$PATH"
 unset JOURNAL_STREAM
 base_env=(
   DRIVE_UPDATE_API="file://$gh/latest.json"
+  DRIVE_UPDATE_WEB="file://$gh/web/none"
   DRIVE_UPDATE_DOWNLOAD_BASE="file://$gh/download"
   DRIVE_UPDATE_STATE="$state"
   DRIVE_UPDATE_PACKAGES="drive drive-node drive-desktop"
@@ -269,6 +271,14 @@ expect "the tarball is used" 0 "now at v26.12.1" "${tenv[@]}"
 
 echo "# status"
 CMD=status expect "status" 0 "running:  v26.12.1"
+
+echo "# GitHub's API rate-limited: github.com's redirect names the release"
+release v26.12.2
+mkdir -p "$gh/web/releases/tag" && touch "$gh/web/releases/tag/v26.12.2"
+expect "the API refused, github.com named it" 0 "asking file://.*now at v26.12.2|now at v26.12.2" DRIVE_UPDATE_API="file://$root/nope" DRIVE_UPDATE_WEB="file://$gh/web/releases/tag/v26.12.2"
+grep -q "rate-limited" "$root/out" && ok "the fallback is said" || bad "the fallback is said"
+touch "$gh/web/releases.html"
+expect "a page that names no release" 1 "did not name the latest release" DRIVE_UPDATE_API="file://$root/nope" DRIVE_UPDATE_WEB="file://$gh/web/releases.html"
 
 if [ "$fails" -gt 0 ]; then
   echo "$fails failed"
