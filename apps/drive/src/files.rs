@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
 use drive_files::{space, space_doc};
 
-use crate::browser::online;
+use crate::browser::{needs_update, online, speaking};
 
 /// Devices and storages, with the debug switch for raw documents.
 #[component]
@@ -59,12 +59,14 @@ fn Devices(space: String) -> Element {
     let mut code = use_signal(|| None::<String>);
     let r = reg.loro();
     let up = online(&reg);
+    let speaks = speaking(&reg);
     let devices = space::devices(&r);
     rsx! {
         div { class: "devices",
             for d in devices.iter() {
                 {
                     let live = up.contains(&d.id);
+                    let update = needs_update(&speaks, &d.id, None);
                     let held = r
                         .get_map("holdings")
                         .get(&d.id)
@@ -88,8 +90,14 @@ fn Devices(space: String) -> Element {
                                 b { "{d.name}" }
                                 span { class: "s1", "{d.kind} · {d.os} · approved by {by}" }
                                 span { class: if server { "s1 role server" } else { "s1 role" }, "{keeps}" }
+                                if let Some(why) = &update {
+                                    span { class: "s1", "Update Drive on {d.name}: {why}." }
+                                }
                             }
                             span { class: "count", "{held} blobs here" }
+                            if let Some(why) = &update {
+                                span { class: "badge warn", title: "{why}", "update Drive" }
+                            }
                             span { class: if live { "badge on" } else { "badge" },
                                 if live { "online" } else { "offline" }
                             }

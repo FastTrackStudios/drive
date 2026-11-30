@@ -15,7 +15,9 @@ use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 use serde_json::Value;
 
-use crate::browser::{Crumbs, Item, Items, Place, Src, enc, human, s, use_nav};
+use crate::browser::{
+    Crumbs, Item, Items, Place, Src, enc, human, needs_update, s, speaking, use_nav,
+};
 
 const STYLE: Asset = asset!("/assets/browse.css");
 
@@ -336,6 +338,20 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
         }
     };
     let offline_state = !ok && s(&v, "state") == "offline";
+    // Older than this space's other computers, or refused as too old to
+    // browse (`outdated`, docs/protocol.md): "update Drive on it".
+    let update = needs_update(&speaking(&reg), &device, Some("browse")).or_else(|| {
+        (!ok && s(&v, "state") == "outdated")
+            .then(|| "its Drive is older than browsing needs".to_string())
+    });
+    let why = match (&update, ok) {
+        (Some(u), false) if !why.contains("update Drive") => format!(
+            "{}{}Update Drive on {dname}: {u}.",
+            why,
+            if why.is_empty() { "" } else { " " }
+        ),
+        _ => why,
+    };
     let empty = if !ok {
         if offline_state {
             format!("{dname} is offline. Folders seen before show here while it is off.")
@@ -363,6 +379,9 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
                     span { class: "badge warn", title: "{why}",
                         if ok { "{dname} is offline · last seen" } else if offline_state { "{dname} is offline" } else { "unreadable" }
                     }
+                }
+                if let Some(u) = &update {
+                    span { class: "badge warn", title: "{u}", "update Drive on {dname}" }
                 }
                 if ok {
                     span { class: "count",

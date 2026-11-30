@@ -50,7 +50,11 @@ registry says the same (`data.protocol`, `data.capabilities`). The node
 keeps it with the agent's connection (`Rooms::agent_speaks`,
 `agents_speaking`); MCP `devices` shows each online device's `protocol`,
 `capabilities`, and `update: "update Drive on <name>"` when it is older
-than this build.
+than this build. The app's devices page shows "update Drive" on a
+device whose agent is older than this space's other connected devices,
+and a browse of a device's disk says "Update Drive on <name>" (in its
+header, and in the error when the folder cannot be read) when it is older
+or said it cannot `browse` (`browser::needs_update`).
 
 An agent that never says is **version 3, capabilities unknown**
 (`Speaking::default()`): it is still sent everything version 3 had
@@ -93,4 +97,5 @@ Any order works:
 | `drive-proto` `tests::version_4_leaves_version_3_alone` | a version-3 node decodes a new agent's Hello (3, let in) and `Agent`, fails only `Speaks`; a version-3 agent decodes the old provides and fails only the fresh ones |
 | `drive-proto` `tests::what_may_be_asked_of_whom` | `Speaking::may_ask` for version 3, a full version 4, and one lacking a capability |
 | `drive-node` `rooms::session_tests::agents_of_both_versions_and_what_each_is_sent` | an agent without `Speaks` is version 3, is refused `ProvideLocationFresh` without it being sent, and is still asked `Roots`; one with `Speaks` is recorded and sent it |
+| `drive-app` `browser::tests::an_older_device_or_one_lacking_a_capability_wants_updating` | the app's hint: older than the space's others, or lacking a capability an action needs; never for a device not connected or alone |
 | `drive-native` `tests/transfer.rs` `a_file_changed_in_place_is_hashed_again` | end to end: a file rewritten in place with its time restored fails once, is re-hashed on the next ask (once), then streams as it is now |
