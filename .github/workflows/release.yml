@@ -193,7 +193,11 @@ jobs:
   publish:
     name: GitHub Release
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [dist, dist-macos, nix]
+    # Not dist-macos: a release must not wait on airlock (one Mac, often
+    # asleep, short of disk). The Linux machines update as soon as this
+    # publishes; publish-macos adds the macOS tarball and Drive.app later,
+    # and the Macs' drive-update retries until they are there.
+    needs: [dist, nix]
     runs-on: [self-hosted, thebattleship-release]
     timeout-minutes: 10
     permissions:
@@ -211,7 +215,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cd dist
+          shopt -s nullglob
+          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -219,3 +227,38 @@ jobs:
           # The tag's annotation (its notes) is not fetched by a plain checkout.
           git fetch -f origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           bash scripts/release.sh publish dist
+
+  publish-macos:
+    name: GitHub Release (macOS files)
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [publish, dist-macos]
+    runs-on: [self-hosted, thebattleship-release]
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos
+          path: dist
+      - name: Add them to the release, and to its SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.zip)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no macOS files"; exit 1; }
+          gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -O published.sums
+          # Keep every published line except these files', then add theirs.
+          names=$(printf '%s\n' "${files[@]}" | sed 's|^\./||')
+          grep -vF -f <(printf '%s\n' $names) published.sums > SHA256SUMS || true
+          sha256sum "${files[@]}" >> SHA256SUMS
+          rm published.sums
+          cat SHA256SUMS
+          git fetch -f origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          cd .. && bash scripts/release.sh publish dist
