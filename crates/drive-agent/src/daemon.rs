@@ -292,7 +292,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let re = ignores_changed(&ignored, &now_ignored);
                     ignored = now_ignored;
                     for id in re {
-                        watchers.by_location.remove(&id);
+                        watchers.forget(&id);
                         tracing::info!(location.id = %id, "a location's ignores changed: it is walked again");
                         pending.insert(id, tokio::time::Instant::now() + Duration::from_secs(2));
                     }
@@ -328,6 +328,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
             },
             Some(id) = indexed.recv() => {
                 rules_due.push(id);
+                // A walk may have made a location small enough to watch
+                // (its ignore list changed, a big folder went).
+                watchers.add_new(&a, &changed_tx).await;
             }
             Some(_) = fresh.recv() => {
                 watchers.add_new(&a, &changed_tx).await;
@@ -517,12 +520,23 @@ impl Drop for Claim {
 }
 
 /// The live watches on this device's locations, by location id, and the
-/// locations refused one for good (too big, a network disk). One refused
-/// only because it is not indexed yet is asked again on the next change.
+/// locations refused one. A refusal for size is decided again from the
+/// location's index on every [`Watchers::add_new`] (an ignore list or a
+/// deleted folder may have made it small); one for its disk or a failed
+/// watch stands until [`Watchers::forget`]. One refused only because it is
+/// not indexed yet is not recorded: it is asked again on the next change.
 #[derive(Default)]
 struct Watchers {
     by_location: HashMap<String, notify::RecommendedWatcher>,
-    refused: HashSet<String>,
+    refused: HashMap<String, Refused>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// Too many folders at the index last read.
+    TooBig,
+    /// A network disk, or the watch failed.
+    ForGood,
 }
 
 impl Watchers {
@@ -536,7 +550,14 @@ impl Watchers {
             .map(|l| l.id)
             .collect();
         self.by_location.retain(|id, _| keep.contains(id));
-        self.refused.retain(|id| keep.contains(id));
+        self.refused.retain(|id, _| keep.contains(id));
+    }
+
+    /// Stop watching a location and forget any refusal: the next
+    /// [`Watchers::add_new`] decides again (its ignore list changed).
+    fn forget(&mut self, id: &str) {
+        self.by_location.remove(id);
+        self.refused.remove(id);
     }
 
     /// Watch every local location of this device not watched yet. Only
@@ -549,7 +570,7 @@ impl Watchers {
             .filter(|l| {
                 l.storage.is_empty()
                     && !self.by_location.contains_key(&l.id)
-                    && !self.refused.contains(&l.id)
+                    && self.refused.get(&l.id) != Some(&Refused::ForGood)
             })
             .collect();
         for loc in new {
@@ -563,12 +584,28 @@ impl Watchers {
                 .ok()
                 .flatten()
                 .map(|m| m.dirs as usize);
-            if let Some(why) = crate::places::watch_refusal(std::path::Path::new(&loc.path), dirs) {
-                if dirs.is_some() {
-                    self.refused.insert(loc.id.clone());
+            match crate::places::watch_refusal(std::path::Path::new(&loc.path), dirs) {
+                Some(why) => {
+                    let was = self.refused.get(&loc.id).copied();
+                    if let Some(n) = dirs {
+                        let r = if n > crate::places::WATCH_MAX_DIRS {
+                            Refused::TooBig
+                        } else {
+                            Refused::ForGood
+                        };
+                        self.refused.insert(loc.id.clone(), r);
+                    }
+                    // Said once, not on every look at a big location.
+                    if was.is_none() {
+                        tracing::info!(location.name = %loc.name, watch.skipped = %why, "a location is rescanned every ten minutes instead of watched");
+                    }
+                    continue;
                 }
-                tracing::info!(location.name = %loc.name, watch.skipped = %why, "a location is rescanned every ten minutes instead of watched");
-                continue;
+                None => {
+                    if self.refused.remove(&loc.id).is_some() {
+                        tracing::info!(location.name = %loc.name, location.dirs = dirs.unwrap_or(0), "a location refused a watch is small enough now");
+                    }
+                }
             }
             let (tx, id) = (tx.clone(), loc.id.clone());
             // Changes only under what the walk leaves out (the location's
@@ -590,7 +627,7 @@ impl Watchers {
                         self.by_location.insert(loc.id.clone(), w);
                     }
                     Err(e) => {
-                        self.refused.insert(loc.id.clone());
+                        self.refused.insert(loc.id.clone(), Refused::ForGood);
                         tracing::warn!(location.name = %loc.name, error = %e, "a location cannot be watched; it is rescanned every ten minutes")
                     }
                 },
@@ -727,6 +764,38 @@ mod busy_tests {
         std::fs::write(disk.path().join("take 2.wav"), b"RIFF").unwrap();
         let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
         assert_eq!(got.ok().flatten(), Some(loc.id), "a change is seen live");
+    }
+
+    /// A location refused a watch for its size is decided again from its
+    /// index (an ignore list made it small); one refused for good stays
+    /// refused until its ignore list changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_is_decided_again() {
+        let (url, _node_dir) = crate::adopt::tests::node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::adopt::tests::device(&url, dir.path(), "nas", "NAS").await;
+        std::fs::write(disk.path().join("keep.txt"), b"k").unwrap();
+        let loc = a.add_location("k8s", disk.path()).unwrap();
+        a.index_location(&loc).await.unwrap();
+        let (tx, _changed) = mpsc::unbounded_channel::<String>();
+        let mut watchers = Watchers::default();
+
+        // Refused when it had too many folders; its index is small now.
+        watchers.refused.insert(loc.id.clone(), Refused::TooBig);
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.contains_key(&loc.id), "watched now");
+        assert!(watchers.refused.is_empty());
+
+        // A failed watch is not tried on every change ...
+        watchers.by_location.clear();
+        watchers.refused.insert(loc.id.clone(), Refused::ForGood);
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.is_empty(), "still refused");
+        // ... but its ignore list changing asks again.
+        watchers.forget(&loc.id);
+        watchers.add_new(&a, &tx).await;
+        assert!(watchers.by_location.contains_key(&loc.id));
+        assert!(watchers.refused.is_empty());
     }
 
     #[test]
