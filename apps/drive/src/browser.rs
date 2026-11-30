@@ -845,17 +845,115 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
         div { class: "viewhead",
             div { class: "actions",
                 crate::projects::AddToProject { reg: reg.clone(), location: loc.clone(), path: path.clone(), label: folder_name }
+                if !path.trim_matches('/').is_empty() {
+                    DontIndex { reg: reg.clone(), loc: loc.clone(), path: path.clone() }
+                }
                 span { class: if holder_up { "badge on" } else { "badge" },
                     if holder_up { "online" } else { "offline · browsing its index" }
                 }
                 span { class: "count", "{l.files} files · {human(l.bytes.max(0) as u64)}" }
             }
         }
+        if path.trim_matches('/').is_empty() {
+            LocationIgnores { reg: reg.clone(), loc: loc.clone() }
+        }
         Items {
             items,
             show_at: false,
             empty: if l.index.is_empty() { "Not indexed yet." } else { "Empty." },
             loading: rows().is_none(),
+        }
+    }
+}
+
+/// "Don't index this folder", on a folder of a location: its pattern goes
+/// into the location's ignore list (the registry); its computer walks it
+/// again and the folder leaves the index. Nothing on disk is touched.
+#[component]
+fn DontIndex(reg: Doc, loc: String, path: String) -> Element {
+    let pattern = space::folder_pattern(&path);
+    let on = space::ignores(&reg.loro(), &loc).contains(&pattern);
+    rsx! {
+        button {
+            class: "primary ghost",
+            title: if on {
+                "Index this folder again (its computer walks the location again)"
+            } else {
+                "Leave this folder out of the index, search and duplicates. Its files stay as they are; the location's ignore list takes it back."
+            },
+            onclick: move |_| {
+                reg.edit(|d| {
+                    let _ = space::set_ignored(d, &loc, &pattern, !on);
+                });
+            },
+            if on { "Index this folder again" } else { "Don't index this folder" }
+        }
+    }
+}
+
+/// A location's ignore list, at its root: gitignore lines from the root
+/// that its index leaves out, each with a way to take it back, and a
+/// field to add one.
+#[component]
+fn LocationIgnores(reg: Doc, loc: String) -> Element {
+    let ignores = space::ignores(&reg.loro(), &loc);
+    let mut draft = use_signal(String::new);
+    let add = {
+        let (reg, loc) = (reg.clone(), loc.clone());
+        move || {
+            if let Some(p) = space::ignore_pattern(&draft()) {
+                reg.edit(|d| {
+                    let _ = space::set_ignored(d, &loc, &p, true);
+                });
+                draft.set(String::new());
+            }
+        }
+    };
+    rsx! {
+        details { class: "siteissues ignores",
+            summary {
+                if ignores.is_empty() { "Not indexed: nothing of its own" } else { "Not indexed: {ignores.len()}" }
+            }
+            div { class: "chips",
+                for p in ignores.iter() {
+                    {
+                        let (reg, loc, pat) = (reg.clone(), loc.clone(), p.clone());
+                        rsx! {
+                            span { key: "{p}", class: "chip",
+                                "{p} "
+                                button {
+                                    class: "x",
+                                    title: "Index it again",
+                                    onclick: move |_| {
+                                        reg.edit(|d| {
+                                            let _ = space::set_ignored(d, &loc, &pat, false);
+                                        });
+                                    },
+                                    "✕"
+                                }
+                            }
+                        }
+                    }
+                }
+                input {
+                    class: "taginput",
+                    placeholder: "/backups/ or *.log",
+                    value: "{draft}",
+                    oninput: move |e| draft.set(e.value()),
+                    onkeydown: {
+                        let mut add = add.clone();
+                        move |e: KeyboardEvent| {
+                            if e.key().to_string() == "Enter" {
+                                add();
+                            }
+                        }
+                    },
+                }
+                button { class: "primary ghost", onclick: move |_| { let mut add = add.clone(); add() }, "Add" }
+            }
+            p { class: "hint",
+                "Gitignore lines from the location's root (/backups/ is that folder only, backups/ any folder of that name). Its computer walks it again: what matches leaves the index and search. Nothing on disk is touched."
+            }
         }
     }
 }

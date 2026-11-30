@@ -354,6 +354,9 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
 .siteissues { font-size: 13px; color: var(--ink-2); }
 .siteissues summary { cursor: pointer; color: var(--live); }
 .siteissues ul { margin: 6px 0 0; padding-left: 18px; }
+.ignores { padding: 2px 18px 6px; }
+.ignores .chips { align-items: center; margin-top: 6px; }
+.ignores .chip .x { width: 16px; height: 16px; border-radius: 8px; font-size: 11px; background: none; }
 .siterows { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
 .siterow { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .siterow .ik { width: 84px; flex: none; color: var(--ink-3); font-size: 13px; }
