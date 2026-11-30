@@ -43,6 +43,9 @@ struct Open {
     /// table's lock: one slow disk never stalls every other file
     /// (drive#63).
     scratch: Option<(PathBuf, Arc<File>)>,
+    /// Reading: the blob's file in the cache, opened once (on open or the
+    /// first read) and read by offset from then on.
+    cached: Option<Arc<File>>,
     dirty: bool,
 }
 
@@ -153,12 +156,19 @@ impl DriveFs {
             &self.rt,
             self.deadlines.data,
             "fetch",
-            self.agent.fetch(hash),
+            self.agent.fetch_once(hash),
         )?
         .map_err(|err| {
             tracing::warn!(error = %err, "a download failed");
             Errno::EIO
         })
+    }
+
+    /// A blob's cached file, opened for reading (fetched first, once, if
+    /// it is not here).
+    fn cached_file(&self, hash: &str) -> Result<Arc<File>, Errno> {
+        let path = self.fetch(hash)?;
+        File::open(path).map(Arc::new).map_err(|_| Errno::EIO)
     }
 
     /// A written file's bytes kept: committed to this device's cache (on
@@ -575,21 +585,22 @@ impl Filesystem for DriveFs {
             let write = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
             let truncate = flags.0 & libc::O_TRUNC != 0;
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            let scratch = if write {
+            let (scratch, cached) = if write {
                 let (path, f) = self.scratch_for(&e, truncate)?;
-                Some((path, Arc::new(f)))
+                (Some((path, Arc::new(f))), None)
+            } else if e.hash.is_empty() {
+                (None, None)
             } else {
-                // Reading fetches the bytes now (a placeholder becomes local).
-                if !e.hash.is_empty() {
-                    self.fetch(&e.hash)?;
-                }
-                None
+                // Reading fetches the bytes now, once (a placeholder
+                // becomes local), and keeps the cached file open.
+                (None, Some(self.cached_file(&e.hash)?))
             };
             self.open.lock().expect("open").insert(
                 fh,
                 Open {
                     id: e.id,
                     scratch,
+                    cached,
                     dirty: write && truncate,
                 },
             );
@@ -615,25 +626,32 @@ impl Filesystem for DriveFs {
         let r = (|| {
             let mut buf = vec![0u8; size as usize];
             let n = {
-                let scratch = self
-                    .open
-                    .lock()
-                    .expect("open")
-                    .get(&fh.0)
-                    .and_then(|o| o.scratch.as_ref().map(|(_, f)| f.clone()));
-                match scratch {
-                    Some(f) => f.read_at(&mut buf, offset).map_err(|_| Errno::EIO)?,
+                let file = self.open.lock().expect("open").get(&fh.0).and_then(|o| {
+                    o.scratch
+                        .as_ref()
+                        .map(|(_, f)| f.clone())
+                        .or_else(|| o.cached.clone())
+                });
+                let file = match file {
+                    Some(f) => Some(f),
                     None => {
                         let e = self.entry_of(ino)?.ok_or(Errno::EISDIR)?;
                         if e.hash.is_empty() {
-                            0
+                            None
                         } else {
-                            let path = self.fetch(&e.hash)?;
-                            File::open(path)
-                                .and_then(|f| f.read_at(&mut buf, offset))
-                                .map_err(|_| Errno::EIO)?
+                            // Opened before its bytes came: fetched once,
+                            // kept for the handle's next reads.
+                            let f = self.cached_file(&e.hash)?;
+                            if let Some(o) = self.open.lock().expect("open").get_mut(&fh.0) {
+                                o.cached.get_or_insert_with(|| f.clone());
+                            }
+                            Some(f)
                         }
                     }
+                };
+                match file {
+                    Some(f) => f.read_at(&mut buf, offset).map_err(|_| Errno::EIO)?,
+                    None => 0,
                 }
             };
             buf.truncate(n);
@@ -799,6 +817,7 @@ impl Filesystem for DriveFs {
                 Open {
                     id,
                     scratch: Some(scratch),
+                    cached: None,
                     dirty: true,
                 },
             );
@@ -1115,5 +1134,76 @@ mod tests {
         }
         buf.truncate(len as usize);
         String::from_utf8(buf).ok()
+    }
+
+    /// A file only the node has, read through the mount by eight readers
+    /// at once (and by one before, who gave up at its deadline): the node
+    /// is asked for it once, and every reader gets its bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_only_the_node_has_is_fetched_once() {
+        use std::sync::atomic::Ordering as O;
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, mnt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (url, node) = rt.block_on(crate::agent::fetch_tests::counting_node(
+            Duration::from_millis(1500),
+        ));
+        // Big enough to take many reads.
+        let bytes: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 251) as u8).collect();
+        let h = drive_files::hash::of_bytes(&bytes);
+        node.blobs.lock().unwrap().insert(h.clone(), bytes.clone());
+        let a = Arc::new(rt.block_on(Agent::start_with(
+            dir.path(),
+            crate::agent::fetch_tests::config(&url),
+            "Voyager",
+            dir.path().join("state"),
+        )));
+        let far = tree::create_file(&a.files, None, "far.wav").unwrap();
+        tree::set_content(&a.files, far, bytes.len() as u64, &h).unwrap();
+
+        let fs = DriveFs::new(a.clone(), rt.handle().clone()).with_deadlines(Deadlines {
+            look: Duration::from_secs(1),
+            data: Duration::from_millis(1000),
+            keep: Duration::from_secs(1),
+        });
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-read-once-test".into())];
+        config.n_threads = Some(4);
+        let session = match fuser::spawn_mount(fs, mnt.path(), &config) {
+            Ok(s) => s,
+            Err(_) => return, // no FUSE here (a CI container)
+        };
+
+        let m = mnt.path().to_path_buf();
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = m.join("far.wav");
+            // Past its deadline (1 s of the node's 1.5 s): the download goes on
+            // without it, and the eight that come next wait on that one.
+            let first = std::fs::read(&path).map_err(|e| e.raw_os_error());
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    let p = path.clone();
+                    std::thread::spawn(move || std::fs::read(p).map_err(|e| e.raw_os_error()))
+                })
+                .collect();
+            let got: Vec<_> = readers.into_iter().map(|t| t.join().unwrap()).collect();
+            let _ = done.send((first, got));
+        });
+        let res = outcome.recv_timeout(Duration::from_secs(30));
+        drop(session);
+        let (first, got) = res.expect("the mount was still waiting after 30 s");
+        assert_eq!(first, Err(Some(libc::ETIMEDOUT)));
+        for g in got {
+            assert!(
+                g.as_ref().is_ok_and(|b| *b == bytes),
+                "a reader got {:?}",
+                g.map(|b| b.len())
+            );
+        }
+        assert_eq!(node.gets.load(O::SeqCst), 1, "the node was asked once");
     }
 }
