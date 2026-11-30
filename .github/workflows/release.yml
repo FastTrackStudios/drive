@@ -150,19 +150,29 @@ jobs:
     # machine would miss the cache and build it again). Pushed to
     # fasttrackstudio.cachix.org, which every fleet machine trusts.
     #
-    # Linux only. The Macs install the release's own macOS tarballs through
-    # Nix instead (a fetchurl package in the fleet config, pinned to the
-    # tarball's SHA-256): airlock's internal disk, where its Nix store is,
-    # cannot hold this build (over 2,000 derivations; 1.5 GB free,
-    # 2026-11-24), and the Mac Pro would build another store path anyway
-    # (its own darwin nixpkgs).
+    # drive-update (nix/drive-update.sh) on each machine fetches exactly
+    # these, from the cache only, once the Release is published.
+    #
+    # aarch64-darwin is built on airlock and is optional: its internal disk,
+    # where its Nix store is, was too small for this build on 2026-11-24
+    # (1.5 GB free), so a failure there does not hold the release back, and
+    # the Macs' drive-update falls back to the release's macOS tarball
+    # (checked against SHA256SUMS) when the cache lacks a package. The Mac
+    # Pro (x86_64-darwin, its own nixpkgs) always uses the tarball.
     strategy:
       fail-fast: false
       matrix:
         include:
           - system: x86_64-linux
             runner: [self-hosted, thebattleship-release]
+            packages: drive drive-node drive-desktop
+            optional: false
+          - system: aarch64-darwin
+            runner: [self-hosted, airlock]
+            packages: drive drive-node
+            optional: true
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
     timeout-minutes: 90
     defaults:
       run:
@@ -177,7 +187,9 @@ jobs:
         run: |
           export PATH="/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$PATH"
           ref="github:FastTrackStudios/drive/$GITHUB_REF_NAME"
-          paths=$(nix build --no-link --print-out-paths "$ref#drive" "$ref#drive-node" "$ref#drive-desktop")
+          refs=()
+          for p in ${{ matrix.packages }}; do refs+=("$ref#$p"); done
+          paths=$(nix build --no-link --print-out-paths "${refs[@]}")
           echo "$paths"
           # cachix from the nixpkgs Drive's flake pins.
           nix run github:NixOS/nixpkgs/8ce4ef6cb6f871616146b9fe26d2a5ae594e94fe#cachix -- \
