@@ -20,6 +20,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 blake3 = "1"
 # A sign-in token's `exp`, read from a JWT's payload (auth::token_expiry).
 base64 = "0.22"
+# Ed25519 signatures of access tokens, checked against the issuer's JWKS
+# (auth::local). Already built for rustls.
+ring = "0.17"
 loro.workspace = true
 serde.workspace = true
 serde_json.workspace = true
