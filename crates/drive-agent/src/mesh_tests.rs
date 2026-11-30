@@ -35,12 +35,7 @@ impl Drive {
         let dir = tempfile::tempdir().unwrap();
         let verifier = Verifier::new(&issuer.url, Some(dir.path().join(crate::vouch::KEYS_FILE)))
             .refetch_every(Duration::ZERO);
-        let door = Door::new(
-            dir.path(),
-            LoroDoc::new(),
-            Some(SPACE.into()),
-            Some(verifier),
-        );
+        let door = Door::new(dir.path(), LoroDoc::new(), SPACE, Some(verifier));
         let slot = Slot::default();
         let gate: Arc<dyn drive_transfer::Door> = Arc::new(Gate { door: door.clone() });
         let p = Provider::start_door(
@@ -213,4 +208,8 @@ fn peers_come_from_the_registry() {
     let access = super::access(SPACE);
     assert!(access(NOTES, true));
     assert!(!access("band/test:notes", false));
+    // A space whose name is no org opens nothing, not even unscoped ids.
+    let none = super::access("not:an-org");
+    assert!(!none("not:an-org/test:notes", false));
+    assert!(!none("test:notes", false));
 }

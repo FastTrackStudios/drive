@@ -54,11 +54,13 @@ pub fn from_registry(doc: &LoroDoc, me: &str) -> Vec<EndpointAddr> {
     out
 }
 
-/// What a connected Drive may open and change: the space's documents (the
-/// door let in only the account's and the space's org's devices).
+/// What a connected Drive may open and change: the documents of the
+/// space's org ([`drive_node::auth::device::org_of_space`], the org the
+/// door and the node check people against; the door let in only the
+/// account's and that org's devices). A space whose name is no org: none.
 pub fn access(space: &str) -> Access {
-    let space = space.to_string();
-    Arc::new(move |doc, _| drive_proto::org_of(doc) == Some(space.as_str()))
+    let org = drive_node::auth::device::org_of_space(space);
+    Arc::new(move |doc, _| org.is_some() && drive_proto::org_of(doc) == org.as_deref())
 }
 
 /// Share `rooms` on the device's endpoint (which routes `drive/sync/1` to
