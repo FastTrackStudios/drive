@@ -46,17 +46,21 @@ Other.
    - `x86_64-unknown-linux-gnu` on a `thebattleship-release` runner;
    - `aarch64-apple-darwin` and `x86_64-apple-darwin` on airlock (`airlock`
      runner), with the agent built without the FUSE mount.
-3. **Nix packages** for Linux, built on THEBATTLESHIP from
-   `github:FastTrackStudios/drive/<tag>` (`#drive`, `#drive-node`) exactly as
-   a machine evaluates them, unstamped, and pushed to
-   `fasttrackstudio.cachix.org`. The Macs install the release's macOS
-   tarballs through Nix instead: a package in the fleet config that fetches
-   the tarball, pinned to its SHA-256. airlock's Nix store has no room for
-   Drive's build.
+3. **Nix packages**, built from `github:FastTrackStudios/drive/<tag>`
+   exactly as a machine evaluates them, unstamped, and pushed to
+   `fasttrackstudio.cachix.org`. For x86_64-linux they are built on
+   THEBATTLESHIP (`#drive`, `#drive-node`, `#drive-desktop`). For
+   aarch64-darwin they are built on airlock (`#drive`, `#drive-node`); this
+   job is optional, since airlock's Nix store is short of room, so a failure
+   there does not block the release. A Mac whose cache lacks the package
+   uses the release's macOS tarball, checked against `SHA256SUMS`.
 4. **GitHub Release**: the tag's notes, every tarball, and one `SHA256SUMS`.
 
-Machines run the release from Nix, pinned to its tag (the fleet's Drive
-modules). Development builds stay in dev checkouts.
+Machines run the release from Nix through `services.drive`
+([nix.md](nix.md)). Its drive-update follows the latest published Release:
+within 15 minutes of the Release, every machine fetches it from the cache,
+switches, checks it is healthy, and rolls back if not, with no flake update.
+Development builds stay in dev checkouts.
 
 If any check fails, the tag gets no Release. Fix forward on `main` and
 release the next version. A tag is never moved, deleted or reused.

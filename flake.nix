@@ -20,7 +20,7 @@
 # nothing private is ever fetched; cargo drops the entries only the app used
 # (the build runs offline, without --locked).
 {
-  description = "Drive: the agent and the node";
+  description = "Drive: the agent and the node, and modules that keep them on the latest release";
 
   inputs = {
     # The pins in devenv.yaml.
@@ -292,6 +292,54 @@
         // {
           drive-agent = p.drive;
           default = p.drive;
+        }
+      );
+
+      # services.drive: Drive installed and kept on the latest release
+      # (drive-update), configured through Nix (docs/nix.md).
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+      darwinModules.default = import ./nix/darwin-module.nix self;
+
+      checks = forAll (
+        system:
+        let
+          pkgs =
+            (if system == "x86_64-darwin" then nixpkgs-x86_64-darwin else nixpkgs).legacyPackages.${system};
+        in
+        {
+          # drive-update's logic against a fake GitHub, Nix and systemctl,
+          # and shellcheck.
+          drive-update =
+            pkgs.runCommand "drive-update-test"
+              {
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.coreutils
+                  pkgs.curl
+                  pkgs.jq
+                  pkgs.gnused
+                  pkgs.gnugrep
+                  pkgs.gawk
+                  pkgs.findutils
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.shellcheck
+                ];
+              }
+              ''
+                shellcheck -x ${./nix/drive-update.sh} ${./nix/tests/drive-update-test.sh}
+                bash ${./nix/tests/drive-update-test.sh} ${./nix/drive-update.sh}
+                touch $out
+              '';
+        }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # The modules evaluated for Linux and macOS (home-manager and
+          # nix-darwin stubbed), against today's setups.
+          modules = import ./nix/tests/modules.nix {
+            inherit self pkgs;
+            inherit (nixpkgs) lib;
+            darwinPkgs = nixpkgs.legacyPackages.aarch64-darwin;
+          };
         }
       );
     };
