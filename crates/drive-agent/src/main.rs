@@ -20,6 +20,14 @@
 //!                                   # alone at PATH too (runs until stopped)
 //! drive [--dir DIR] serve     # no mount: index, answer the node, watch
 //!
+//! The server runs in the same process (drive#215), on by default when the
+//! device's node is on this machine (`ws://127.0.0.1:PORT/sync`: it listens
+//! there); with no device set up, `serve --server` runs the server alone:
+//! drive [--dir DIR] serve|mount … [--server | --no-server]
+//!     [--server-listen ADDR] [--server-data DIR]   # default: DIR/server
+//!     [--server-org ORG] [--server-issuer URL] [--server-relay URL]
+//!     [--server-app PREFIX=DIR]… [--server-<any other drive-node flag>]
+//!
 //! Every computer's files (indexed in place, searchable while it is off):
 //! drive [--dir DIR] location add NAME PATH        # a folder on this device
 //! drive [--dir DIR] location pause|resume NAME    # keep its last index, stop walking it
@@ -153,6 +161,7 @@ mod placement;
 mod places;
 mod rules;
 mod rules_fs;
+mod server;
 mod sidecars;
 mod sites;
 mod stream;
@@ -255,6 +264,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 allow_rule_moves: false,
                 kache: Default::default(),
                 apps: Default::default(),
+                server: Default::default(),
             };
             cfg.save(dir)?;
             let a = Agent::start(dir, cfg.clone()).await;
@@ -289,6 +299,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     allow_rule_moves: false,
                     kache: Default::default(),
                     apps: Default::default(),
+                    server: Default::default(),
                 },
                 (Err(e), _, _) => return Err(format!("{e} (before joining: sign-in --node URL --space NAME)")),
             };
@@ -399,6 +410,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 allow_rule_moves: false,
                 kache: Default::default(),
                 apps: Default::default(),
+                server: prior.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
             };
             let a = Agent::start(dir, cfg.clone()).await;
             let d = space::join(&a.space, &code, this_device(&cfg.device_id, &name))
@@ -687,7 +699,9 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let alone = flag(args, "--computers")
                 .map(|p| std::path::absolute(p).map_err(|e| e.to_string()))
                 .transpose()?;
-            let a = Arc::new(start(dir).await?);
+            // The server first (drive#215): the agent connects to it.
+            let (mut server, cfg) = server::start_for(dir, args).await?;
+            let a = Arc::new(Agent::start(dir, cfg?).await);
             let view = Arc::new(RwLock::new(devices::View::default()));
             let space = a.cfg.lock().expect("cfg").space.clone();
             let rt = tokio::runtime::Handle::current();
@@ -724,13 +738,26 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             for m in std::iter::once(&at).chain(alone.as_ref()) {
                 fuse_watch::watch(m.clone());
             }
-            run_until_stopped(daemon::serve(a.clone(), view)).await?;
-            // Unmounting joins the FUSE workers: one stuck in a handler
-            // would keep the agent from stopping until systemd kills it.
+            let mut failed = None;
+            run_until_stopped(async {
+                tokio::select! {
+                    _ = daemon::serve(a.clone(), view) => {}
+                    why = server::failed(&mut server) => failed = Some(why),
+                }
+            })
+            .await?;
+            // One stop for the whole process, within one deadline: the
+            // mount first (unmounting joins the FUSE workers: one stuck in
+            // a handler would keep it from stopping until systemd kills
+            // it), then the server, which saves its documents.
             stop_within(UNMOUNT_WAIT);
             drop(others);
             drop(main);
             tracing::info!(mount.at = %at.display(), "unmounted");
+            server::stop(server).await;
+            if let Some(why) = failed {
+                return Err(why);
+            }
         }
         "sidecars" => {
             let a = start(dir).await?;
@@ -756,9 +783,37 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             ));
         }
         "serve" => {
-            let a = Arc::new(start(dir).await?);
-            let view = Arc::new(RwLock::new(view::View::default()));
-            run_until_stopped(daemon::serve(a, view)).await?;
+            // The server first (drive#215): the agent connects to it.
+            let (mut server, cfg) = server::start_for(dir, args).await?;
+            let agent = match cfg {
+                Ok(cfg) => Some(Arc::new(Agent::start(dir, cfg).await)),
+                // A machine that is only a server (no device set up yet).
+                Err(_) if server.is_some() => {
+                    tracing::info!("no device is set up here (`drive init` or `join`): only the server runs");
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            let mut failed = None;
+            run_until_stopped(async {
+                let work = async {
+                    match agent {
+                        Some(a) => {
+                            daemon::serve(a, Arc::new(RwLock::new(view::View::default()))).await
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = work => {}
+                    why = server::failed(&mut server) => failed = Some(why),
+                }
+            })
+            .await?;
+            server::stop(server).await;
+            if let Some(why) = failed {
+                return Err(why);
+            }
         }
         "location"
             if matches!(args.get(1).map(String::as_str), Some("pause" | "resume")) =>

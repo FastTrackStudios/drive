@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod migrate;
 pub mod rooms;
 pub mod rules;
+pub mod server;
 pub mod share;
 pub mod sidecars;
 pub mod sites;
@@ -388,6 +389,16 @@ async fn guard_sidecars(
 /// reaches the node under `<prefix>/api` as well (drive-dioxus `mount`),
 /// so a site can hand the node that one path.
 pub async fn router(data: &Path, apps: Vec<(String, PathBuf)>, opts: Options) -> Router {
+    build(data, apps, opts).await.0
+}
+
+/// [`router`], and the rooms behind it (saved once more when a node stops,
+/// [`server::run`]).
+pub(crate) async fn build(
+    data: &Path,
+    apps: Vec<(String, PathBuf)>,
+    opts: Options,
+) -> (Router, Arc<Rooms>) {
     std::fs::create_dir_all(data).expect("the data folder can be made");
     let store = store::Store::open(&data.join("drive.db"))
         .await
@@ -602,7 +613,7 @@ pub async fn router(data: &Path, apps: Vec<(String, PathBuf)>, opts: Options) ->
                 .layer(axum::extract::DefaultBodyLimit::max(2 << 30))
                 .with_state(blobs),
         );
-    mount(api, apps)
+    (mount(api, apps), rooms)
 }
 
 /// The node's routes with each app mounted: its web build under its

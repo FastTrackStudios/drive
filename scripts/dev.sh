@@ -164,7 +164,9 @@ cmd_up() {
         "$AGENT_BIN" --dir "$AGENT_DIR" location add sample "$SAMPLE_DIR"
     fi
 
-    # Start isolated drive-agent (serve, or mount at .dev/mount).
+    # Start isolated drive-agent (serve, or mount at .dev/mount). The node
+    # runs as its own process above (its log apart), so the agent runs none
+    # in its own (drive#215).
     if ! pid_alive "$AGENT_PID"; then
         if [[ "$want_mount" -eq 1 ]]; then
             mkdir -p "$MOUNT_DIR"
@@ -172,9 +174,9 @@ cmd_up() {
             if [[ -z "${FUSERMOUNT_PATH:-}" && -x /run/wrappers/bin/fusermount3 ]]; then
                 export FUSERMOUNT_PATH=/run/wrappers/bin/fusermount3
             fi
-            nohup "$AGENT_BIN" --dir "$AGENT_DIR" mount "$MOUNT_DIR" >"$LOG_DIR/agent.log" 2>&1 &
+            nohup "$AGENT_BIN" --dir "$AGENT_DIR" mount "$MOUNT_DIR" --no-server >"$LOG_DIR/agent.log" 2>&1 &
         else
-            nohup "$AGENT_BIN" --dir "$AGENT_DIR" serve >"$LOG_DIR/agent.log" 2>&1 &
+            nohup "$AGENT_BIN" --dir "$AGENT_DIR" serve --no-server >"$LOG_DIR/agent.log" 2>&1 &
         fi
         echo $! >"$AGENT_PID"
         if [[ "$want_mount" -eq 1 ]]; then

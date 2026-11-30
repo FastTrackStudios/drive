@@ -46,6 +46,21 @@ rec {
         description = "drive-update's state: `versions/<tag>` (GC roots) and `current`.";
       };
 
+      layout = mkOption {
+        type = types.enum [
+          "one"
+          "split"
+        ];
+        default = "one";
+        description = ''
+          one: one background process, `drive mount <path>` (or `drive
+          serve`), with the server in it when `server.enable` (drive#215):
+          a single unit (`drive`). split (deprecated, for one release, to
+          stage a cutover): the layout before it, `drive-server`
+          (drive-node) and `drive-mount` (`drive … --no-server`).
+        '';
+      };
+
       mount = {
         enable = mkEnableOption (
           if defaults.isDarwin then
@@ -78,7 +93,7 @@ rec {
       };
 
       server = {
-        enable = mkEnableOption "the server (`drive-node`): the space's sync and HTTP API";
+        enable = mkEnableOption "the server: the space's sync and HTTP API (in Drive's own process; `layout = \"split\"`: drive-node)";
         listen = mkOption {
           type = types.str;
           default = "127.0.0.1:8096";
@@ -109,7 +124,7 @@ rec {
         extraArgs = mkOption {
           type = types.listOf types.str;
           default = [ ];
-          description = "More `drive-node` flags.";
+          description = "More server flags, as drive-node's (`--no-iroh`, `--relay URL`); in Drive's process each `--flag` is passed as `--server-flag`.";
         };
         environment = mkOption {
           type = types.attrsOf types.str;
@@ -226,7 +241,53 @@ rec {
     )
     ++ cfg.server.extraArgs;
 
-  # The background process's command line, after the launcher.
+  # The server's flags as Drive's process takes them: `--flag` becomes
+  # `--server-flag`, values unchanged.
+  serverFlags =
+    cfg:
+    map (
+      a: if lib.hasPrefix "--" a then "--server-${lib.removePrefix "--" a}" else a
+    ) (serverArgs cfg);
+
+  # Whether Drive runs as one process with the server in it (drive#215).
+  one = cfg: cfg.layout == "one";
+
+  # The one background process (layout one): runs when there is a mount or
+  # a server to run.
+  oneOn = cfg: one cfg && (cfg.mount.enable || cfg.server.enable);
+
+  # Its command line, after the launcher: `drive mount <path>` (or `drive
+  # serve`, also on a machine that is only a server) with the server's
+  # settings, or `--no-server`.
+  driveArgs =
+    { cfg, isDarwin }:
+    lib.optionals (cfg.mount.dir != null) [
+      "--dir"
+      cfg.mount.dir
+    ]
+    ++ (
+      if cfg.mount.enable && !isDarwin && cfg.mount.path != null then
+        [
+          "mount"
+          cfg.mount.path
+        ]
+      else
+        [ "serve" ]
+    )
+    ++ (if cfg.server.enable then [ "--server" ] ++ serverFlags cfg else [ "--no-server" ]);
+
+  # Its units for drive-update, as "kinds=unit": checked as the server
+  # (`/health`) and as the agent (`drive status`) when it is each.
+  oneUnit =
+    cfg: unit:
+    "${
+      lib.concatStringsSep "+" (
+        lib.optional cfg.server.enable "server" ++ lib.optional cfg.mount.enable "mount"
+      )
+    }=${unit}";
+
+  # The background process's command line, after the launcher (layout
+  # split: the server runs on its own, so none in this process).
   mountArgs =
     { cfg, isDarwin }:
     lib.optionals (cfg.mount.dir != null) [
@@ -241,7 +302,8 @@ rec {
           "mount"
           cfg.mount.path
         ]
-    );
+    )
+    ++ [ "--no-server" ];
 
   # The packages drive-update fetches, and what each is pinned to.
   pinned =
@@ -275,7 +337,14 @@ rec {
       shift 2
       current=${lib.escapeShellArg "${cfg.stateDir}/current"}
       if [ ${on} = 1 ] && [ -x "$current/$pkg/bin/$bin" ]; then
-        exec "$current/$pkg/bin/$bin" "$@"
+        # The one process (drive#215) needs a release that runs the server
+        # in it: one from before would run without a server.
+        if [ ${if one cfg then "1" else "0"} = 1 ] && [ "$pkg" = drive ] && [ "$bin" = drive ] \
+          && ! ${pkgs.gnugrep}/bin/grep -qa -- --server-listen "$current/$pkg/bin/$bin"; then
+          echo "drive-exec: $current/$pkg runs no server in its process (from before drive#215); running the pinned package" >&2
+        else
+          exec "$current/$pkg/bin/$bin" "$@"
+        fi
       fi
       case "$pkg" in
       ${lib.concatStrings (lib.mapAttrsToList (n: p: "${n}) exec ${p}/bin/\"$bin\" \"$@\" ;;\n") pins)}
@@ -406,6 +475,12 @@ rec {
       throw "services.drive.autoUpdate.interval: not a simple time span: ${span}"
     else
       n * mult;
+
+  warnings =
+    cfg:
+    lib.optional (cfg.enable && cfg.layout == "split") ''
+      services.drive.layout = "split" is deprecated: the server runs in Drive's own process now (one `drive` unit, drive#215). Kept for one release to stage a cutover; remove the setting once this machine runs the one unit (docs/nix.md).
+    '';
 
   assertions = cfg: [
     {

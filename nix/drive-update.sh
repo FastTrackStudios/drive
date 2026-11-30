@@ -39,7 +39,8 @@ download="${DRIVE_UPDATE_DOWNLOAD_BASE:-https://github.com/$repo/releases/downlo
 state="${DRIVE_UPDATE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/drive}"
 pin="${DRIVE_UPDATE_VERSION:-}"
 packages="${DRIVE_UPDATE_PACKAGES:-drive}"
-# Restart order: "kind=unit" words, kind one of server, mount, desktop.
+# Restart order: "kind=unit" words, kind one of server, mount, desktop, or
+# several joined by + (server+mount: the one process, drive#215).
 units="${DRIVE_UPDATE_UNITS:-}"
 manager="${DRIVE_UPDATE_MANAGER:-systemd-user}" # systemd-user | launchd-gui | launchd-system
 policy="${DRIVE_UPDATE_RESTART:-immediate}"     # immediate | window | manual
@@ -383,9 +384,14 @@ drive_bin() {
   fi
 }
 
-# probe KIND: the service answers, not just runs.
+# probe KIND: the service answers, not just runs. KIND may name several,
+# joined by + (server+mount: one process that is both, drive#215).
 probe() {
   case "$1" in
+  *+*)
+    local k
+    for k in ${1//+/ }; do probe "$k" || return 1; done
+    ;;
   server)
     [ -z "$server_url" ] && return 0
     [ "$(curl -fsS --max-time 5 "$server_url/health" 2>/dev/null)" = ok ]
@@ -440,6 +446,13 @@ restart_all() {
       case "$kind" in
       server) echo "$unit is not answering at $server_url/health" ;;
       mount) echo "$unit's agent is not answering (drive status)" ;;
+      *+*)
+        if ! probe server; then
+          echo "$unit is not answering at $server_url/health"
+        else
+          echo "$unit's agent is not answering (drive status)"
+        fi
+        ;;
       *) echo "$unit is not running" ;;
       esac
       return 1

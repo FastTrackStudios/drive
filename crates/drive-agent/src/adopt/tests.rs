@@ -49,6 +49,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         allow_rule_moves: false,
         kache: Default::default(),
         apps: Default::default(),
+        server: Default::default(),
     }
 }
 

@@ -1,6 +1,7 @@
 # nix-darwin: services.drive, as the Macs run Drive today. The background
-# process (`drive serve`) and, if wanted, the server are LaunchDaemons run as
-# `user` (from boot, whoever is logged in); Drive.app is copied into
+# process (`drive serve`, with the server in it if wanted, drive#215; layout
+# split, deprecated: the server a LaunchDaemon of its own) is a LaunchDaemon
+# run as `user` (from boot, whoever is logged in); Drive.app is copied into
 # /Applications (the system takes an app's File Provider extension from a
 # real install) and opened in the menu bar at login; drive-update is a root
 # LaunchDaemon, so it can restart the daemons and replace Drive.app.
@@ -23,6 +24,8 @@ let
   exec = drive.launcher { inherit pkgs cfg isDarwin; };
   updater = drive.updater pkgs;
   updaterOn = drive.updaterOn cfg;
+  one = drive.one cfg;
+  oneOn = drive.oneOn cfg;
 
   label = {
     server = "app.fasttrackstudio.drive.server";
@@ -69,6 +72,7 @@ in
     };
 
   config = lib.mkIf cfg.enable {
+    warnings = drive.warnings cfg;
     assertions = drive.assertions cfg ++ [
       {
         assertion = cfg.desktop.enable -> cfg.appPackage != null;
@@ -82,7 +86,7 @@ in
     ++ lib.optional updaterOn updater;
 
     launchd.daemons = lib.mkMerge [
-      (lib.mkIf cfg.server.enable {
+      (lib.mkIf (!one && cfg.server.enable) {
         drive-server.serviceConfig = {
           Label = label.server;
           ProgramArguments = [
@@ -109,7 +113,7 @@ in
 
       # The background process from boot, whoever is logged in. Finder's
       # Drive (the File Provider extension) reaches it in its own folder.
-      (lib.mkIf cfg.mount.enable {
+      (lib.mkIf (if one then oneOn else cfg.mount.enable) {
         drive-agent.serviceConfig = {
           Label = label.mount;
           ProgramArguments = [
@@ -117,18 +121,27 @@ in
             "drive"
             "drive"
           ]
-          ++ drive.mountArgs { inherit cfg isDarwin; };
+          ++ (
+            if one then
+              drive.driveArgs { inherit cfg isDarwin; }
+            else
+              drive.mountArgs { inherit cfg isDarwin; }
+          );
           UserName = cfg.user;
           RunAtLoad = true;
           KeepAlive = true;
           ThrottleInterval = 10;
           EnvironmentVariables = {
             HOME = home;
-            RUST_LOG = "drive_agent=info,drive=info,drive_native=warn";
+            RUST_LOG = "drive_agent=info,drive=info,drive_native=warn,drive_node=info,tower_http=warn";
           }
+          // lib.optionalAttrs (one && cfg.server.enable) cfg.server.environment
           // cfg.mount.environment;
           StandardOutPath = "${logs}/drive-agent.log";
           StandardErrorPath = "${logs}/drive-agent.log";
+        }
+        // lib.optionalAttrs (one && cfg.server.enable && cfg.server.workingDirectory != null) {
+          WorkingDirectory = cfg.server.workingDirectory;
         };
       })
 
@@ -146,8 +159,11 @@ in
               inherit cfg isDarwin;
               manager = "launchd-system";
               units =
-                lib.optional cfg.server.enable "server=${label.server}"
-                ++ lib.optional cfg.mount.enable "mount=${label.mount}";
+                if one then
+                  lib.optional oneOn (drive.oneUnit cfg label.mount)
+                else
+                  lib.optional cfg.server.enable "server=${label.server}"
+                  ++ lib.optional cfg.mount.enable "mount=${label.mount}";
               app = cfg.desktop.enable;
             }
             // {

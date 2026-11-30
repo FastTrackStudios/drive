@@ -71,6 +71,14 @@ pub struct Config {
     /// loopback port beside the socket.
     #[serde(default)]
     pub apps: crate::apps::Settings,
+    /// The server this process runs beside the agent (`drive serve`,
+    /// `drive mount`; drive#215): on by default when `node` is on this
+    /// machine. `--server`, `--no-server` and `--server-<flag>` override it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::server::ServerConfig::is_default"
+    )]
+    pub server: crate::server::ServerConfig,
 }
 
 impl Config {
@@ -1054,6 +1062,7 @@ pub(crate) mod fetch_tests {
             allow_rule_moves: false,
             kache: Default::default(),
             apps: Default::default(),
+            server: Default::default(),
         }
     }
 

@@ -370,6 +370,7 @@ pub(crate) mod agent_tests {
             allow_rule_moves: false,
             kache: Default::default(),
             apps: Default::default(),
+            server: Default::default(),
         }
     }
 
