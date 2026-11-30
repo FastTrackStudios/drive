@@ -178,10 +178,17 @@ fn the_server_is_on_where_the_node_is_local() {
     let p = plan(dir, near, &config, &flags, Some("https://relay".into())).unwrap();
     assert_eq!(p.settings.org.as_deref(), Some("b"));
     assert_eq!(p.data, PathBuf::from("/srv/data"));
-    assert_eq!(p.settings.relay.as_deref(), Some("https://relay"));
-    flags.settings.relay = Some("https://mine".into());
+    // The agent's relays (a list as one string) when the server has none.
+    assert_eq!(p.settings.relay, ["https://relay"]);
+    let p = plan(dir, near, &config, &flags, Some("https://relay,n0".into())).unwrap();
+    assert_eq!(p.settings.relay, ["https://relay", "n0"]);
+    flags.settings.relay = vec!["https://mine".into()];
     let p = plan(dir, near, &config, &flags, Some("https://relay".into())).unwrap();
-    assert_eq!(p.settings.relay.as_deref(), Some("https://mine"));
+    assert_eq!(p.settings.relay, ["https://mine"]);
+    // Neither: empty, the node's default (ours, then n0's).
+    flags.settings.relay.clear();
+    let p = plan(dir, near, &config, &flags, None).unwrap();
+    assert!(p.settings.relay.is_empty());
 }
 
 #[test]

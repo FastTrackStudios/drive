@@ -42,9 +42,15 @@ pub struct Settings {
     pub org: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
-    /// The node's own iroh relay ([`drive_transfer::Settings::relay`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay: Option<String>,
+    /// The node's iroh relays, in order: URLs and `n0` for n0's public
+    /// ones. Empty: ours, then n0's ([`drive_net::DEFAULT_RELAYS`]). A
+    /// list replaces the default. `--relay` (repeatable, `URL,URL`); in a
+    /// config file one string or a list.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "drive_net::deserialize_relays"
+    )]
+    pub relay: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<App>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -82,7 +88,7 @@ impl Settings {
                     "data" => self.data = Some(v.into()),
                     "org" => self.org = Some(v),
                     "issuer" => self.issuer = Some(v),
-                    "relay" => self.relay = Some(v),
+                    "relay" => self.relay.extend(drive_net::relay_list(&v)),
                     "backup-to" => self.backup_to = Some(v.into()),
                     "space-org" => {
                         let (space, org) = v
@@ -113,7 +119,9 @@ impl Settings {
         self.data = over.data.or(self.data);
         self.org = over.org.or(self.org);
         self.issuer = over.issuer.or(self.issuer);
-        self.relay = over.relay.or(self.relay);
+        if !over.relay.is_empty() {
+            self.relay = over.relay;
+        }
         self.backup_to = over.backup_to.or(self.backup_to);
         if !over.apps.is_empty() {
             self.apps = over.apps;
@@ -151,7 +159,7 @@ impl Settings {
             backup_to,
             no_backfill: self.no_backfill,
             iroh: drive_transfer::Settings {
-                relay: self.relay.clone(),
+                relay: (!self.relay.is_empty()).then(|| self.relay.join(",")),
                 local_only: self.iroh_local,
             },
             no_iroh: self.no_iroh,
@@ -234,6 +242,33 @@ mod tests {
             }
         }
         Ok(s)
+    }
+
+    /// Relays: a list, from repeated or comma-separated `--relay`, or a
+    /// config file's string or list; empty is the default (ours, then
+    /// n0's), and a list given later replaces one given before.
+    #[test]
+    fn relays_are_a_list() {
+        let s = parse(&["--relay", "https://a,n0", "--relay", "https://b"]).unwrap();
+        assert_eq!(s.relay, ["https://a", "n0", "https://b"]);
+        assert_eq!(
+            s.options().unwrap().iroh.relay.as_deref(),
+            Some("https://a,n0,https://b")
+        );
+        let none = Settings::default().options().unwrap().iroh;
+        assert_eq!(none.relay, None);
+        assert_eq!(none.relays(), drive_net::DEFAULT_RELAYS);
+        let list: Settings = serde_json::from_str(r#"{"relay": ["https://a", "n0"]}"#).unwrap();
+        assert_eq!(list.relay, ["https://a", "n0"]);
+        let one: Settings = serde_json::from_str(r#"{"relay": "https://a, n0"}"#).unwrap();
+        assert_eq!(one.relay, list.relay);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(back, list);
+        let over = list
+            .clone()
+            .overlaid(parse(&["--relay", "https://c"]).unwrap());
+        assert_eq!(over.relay, ["https://c"]);
+        assert_eq!(list.clone().overlaid(Settings::default()).relay, list.relay);
     }
 
     #[test]

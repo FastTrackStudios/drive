@@ -1,5 +1,6 @@
 //! A device's iroh endpoint: its key (kept in a file), how it reaches
-//! others (our relay, n0's, or direct addresses only), and finding the
+//! others (our relay first, n0's as a fallback, or direct addresses only),
+//! and finding the
 //! devices nearby (mDNS). Shared by `drive-transfer` (files) and
 //! `drive-sync` (documents), so a device has one identity for both.
 
@@ -7,15 +8,83 @@ use std::path::Path;
 
 pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 
+/// Our own iroh relay (FastTrackStudios/infra, `modules/services/relay.nix`).
+pub const OUR_RELAY: &str = "https://relay.fasttrackstudio.app";
+
+/// In a relay list, n0's public relays (iroh's default map, whatever this
+/// iroh version names).
+pub const N0_RELAYS: &str = "n0";
+
+/// The relays when none are set: ours, then n0's as a fallback.
+pub const DEFAULT_RELAYS: [&str; 2] = [OUR_RELAY, N0_RELAYS];
+
 /// How a device's endpoint reaches others.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
-    /// Our own relay (`https://relay.example.com`), instead of n0's public
-    /// ones. Empty: n0's.
+    /// The relays, a list separated by commas or spaces: relay URLs
+    /// (`https://relay.example.com`) and `n0` for n0's public ones. None or
+    /// blank: [`DEFAULT_RELAYS`]. A list replaces the default entirely.
     pub relay: Option<String>,
     /// No relay and no address lookup at all: direct addresses only (tests,
     /// and machines that only ever talk on one network).
     pub local_only: bool,
+}
+
+impl Settings {
+    /// The relays this endpoint uses, in order ([`Settings::relay`]).
+    pub fn relays(&self) -> Vec<String> {
+        let set = relay_list(self.relay.as_deref().unwrap_or(""));
+        if set.is_empty() {
+            DEFAULT_RELAYS.iter().map(|r| r.to_string()).collect()
+        } else {
+            set
+        }
+    }
+}
+
+/// A relay list as written (commas or whitespace between entries).
+pub fn relay_list(s: &str) -> Vec<String> {
+    s.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A relay list in a config file: one string (entries separated by
+/// commas or spaces) or a list of strings, read as the list's entries.
+pub fn deserialize_relays<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Relays {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(
+        match <Option<Relays> as serde::Deserialize>::deserialize(d)? {
+            None => Vec::new(),
+            Some(Relays::One(s)) => relay_list(&s),
+            Some(Relays::Many(v)) => v.iter().flat_map(|r| relay_list(r)).collect(),
+        },
+    )
+}
+
+/// The relay map for a list: each URL as given, with no QUIC address
+/// discovery (ours runs none: its UDP port is not open), and `n0` as
+/// iroh's default map (their relays do run it).
+pub fn relay_map(relays: &[String]) -> Result<iroh::RelayMap, String> {
+    let map = iroh::RelayMap::empty();
+    for r in relays {
+        if r == N0_RELAYS {
+            map.extend(&iroh::defaults::prod::default_relay_map());
+        } else {
+            let url: iroh::RelayUrl = r.parse().map_err(|e| format!("relay {r}: {e}"))?;
+            map.insert(
+                url.clone(),
+                std::sync::Arc::new(iroh::RelayConfig::new(url, None)),
+            );
+        }
+    }
+    Ok(map)
 }
 
 /// This device's endpoint key, kept in `key_file` (made the first time;
@@ -45,14 +114,8 @@ pub async fn endpoint(
     let builder = if settings.local_only {
         iroh::Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
     } else {
-        let b = iroh::Endpoint::builder(presets::N0);
-        match settings.relay.as_deref().filter(|r| !r.is_empty()) {
-            Some(url) => {
-                let url: iroh::RelayUrl = url.parse().map_err(|e| format!("relay {url}: {e}"))?;
-                b.relay_mode(iroh::RelayMode::custom([url]))
-            }
-            None => b,
-        }
+        iroh::Endpoint::builder(presets::N0)
+            .relay_mode(iroh::RelayMode::Custom(relay_map(&settings.relays())?))
     };
     builder
         .secret_key(key)
@@ -137,5 +200,51 @@ impl Door for Allowing {
     ) -> BoxFuture<'a, bool> {
         let ok = (self.0)(&conn.remote_id());
         Box::pin(async move { ok })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(relay: Option<&str>) -> Settings {
+        Settings {
+            relay: relay.map(str::to_string),
+            local_only: false,
+        }
+    }
+
+    #[test]
+    fn ours_first_then_n0s_by_default() {
+        assert_eq!(
+            s(None).relays(),
+            ["https://relay.fasttrackstudio.app", "n0"]
+        );
+        assert_eq!(s(Some(" ,")).relays(), s(None).relays());
+        let map = relay_map(&s(None).relays()).unwrap();
+        let ours: iroh::RelayUrl = OUR_RELAY.parse().unwrap();
+        assert_eq!(
+            map.get(&ours).unwrap().quic,
+            None,
+            "ours runs no QUIC discovery"
+        );
+        let n0 = iroh::defaults::prod::default_relay_map();
+        assert_eq!(map.len(), 1 + n0.len());
+        for url in n0.urls::<Vec<_>>() {
+            assert!(map.contains(&url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_list_replaces_the_default() {
+        let set = s(Some("https://a.example.com, https://b.example.com/\nn0"));
+        assert_eq!(
+            set.relays(),
+            ["https://a.example.com", "https://b.example.com/", "n0"]
+        );
+        let only = relay_map(&s(Some("https://a.example.com")).relays()).unwrap();
+        assert_eq!(only.len(), 1);
+        assert!(relay_map(&s(Some("n0")).relays()).unwrap().len() > 1);
+        assert!(relay_map(&["not a url".into()]).is_err());
     }
 }

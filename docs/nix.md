@@ -168,6 +168,7 @@ release, a switch no longer copies `appPackage` over a newer Drive.app.
 | `package`, `serverPackage`, `desktopPackage` | this flake's | The fallback: what runs before the first update, or with updating off |
 | `version` | null | null follows the latest release. A tag (`"v26.11.15"`) runs that release, older or newer, and never moves from it |
 | `layout` | `"one"` | `"split"`: drive-server and drive-mount, deprecated (above) |
+| `relays` | `[ "https://relay.fasttrackstudio.app" "n0" ]` | iroh relays for file transfers, in order (`n0`: n0's public ones): the server's `--relay` (`--server-relay` in the one process), the background process's `DRIVE_RELAY` (over its config's `relay`). A list replaces the default ([transfer.md](transfer.md#relays)) |
 | `mount.{enable,path,dir,environment}` | off, `~/Drive`, agent default | |
 | `server.{enable,listen,dataDir,workingDirectory,org,issuer,extraArgs,environment}` | off, `127.0.0.1:8096`, `~/.local/share/drive-node` | the server's settings (`--server-*` in the one process, `drive-node`'s flags in split) |
 | `web.{enable,apps}` | off, `{}` | prefix → folder, `--app PREFIX=DIR` |

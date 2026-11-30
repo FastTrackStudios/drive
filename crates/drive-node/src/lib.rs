@@ -59,8 +59,9 @@ pub struct Options {
     /// (on by default; `--no-backfill` turns it off).
     pub no_backfill: bool,
     /// How the node's iroh endpoint reaches devices (docs/transfer.md):
-    /// our own relay, or none at all (`--iroh-local`); `--no-iroh` runs
-    /// none and fetches every file the old way.
+    /// its relays (`--relay`; default ours, then n0's), or none at all
+    /// (`--iroh-local`); `--no-iroh` runs none and fetches every file the
+    /// old way.
     pub iroh: drive_transfer::Settings,
     pub no_iroh: bool,
     /// Who answers `/search` (drive#215): None, the server's own rows; a

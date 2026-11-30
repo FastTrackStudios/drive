@@ -121,6 +121,7 @@ in
                 Environment = env (
                   lib.optionalAttrs cfg.mount.enable mountEnv
                   // lib.optionalAttrs cfg.server.enable cfg.server.environment
+                  // drive.relayEnv cfg
                   // cfg.mount.environment
                 );
                 ExecStart = run "drive" "drive" (drive.driveArgs { inherit cfg isDarwin; });
@@ -166,7 +167,7 @@ in
                 After = lib.optional cfg.server.enable "drive-server.service";
               };
               Service = {
-                Environment = env (mountEnv // cfg.mount.environment);
+                Environment = env (mountEnv // drive.relayEnv cfg // cfg.mount.environment);
                 ExecStart = run "drive" "drive" (drive.mountArgs { inherit cfg isDarwin; });
                 Restart = "on-failure";
                 RestartSec = 5;
@@ -286,6 +287,7 @@ in
                   RUST_LOG = "drive_agent=info,drive=info,drive_native=warn,drive_node=info,tower_http=warn";
                 }
                 // lib.optionalAttrs (one && cfg.server.enable) cfg.server.environment
+                // drive.relayEnv cfg
                 // cfg.mount.environment;
                 StandardOutPath = "${logs}/drive-agent.log";
                 StandardErrorPath = "${logs}/drive-agent.log";

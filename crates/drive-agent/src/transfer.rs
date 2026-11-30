@@ -16,12 +16,15 @@ use drive_transfer::{Provider, Settings};
 use crate::agent::Agent;
 use crate::browse::Rules;
 
-/// How this device's endpoint reaches others: `DRIVE_RELAY` (or the
-/// config's `relay`) for our own relay, `DRIVE_IROH_LOCAL=1` for direct
-/// addresses only.
+/// How this device's endpoint reaches others: the relays in `DRIVE_RELAY`
+/// (or the config's `relay`; neither: ours, then n0's), and
+/// `DRIVE_IROH_LOCAL=1` for direct addresses only.
 pub fn settings(relay: Option<String>) -> Settings {
     Settings {
-        relay: std::env::var("DRIVE_RELAY").ok().or(relay),
+        relay: std::env::var("DRIVE_RELAY")
+            .ok()
+            .filter(|r| !r.trim().is_empty())
+            .or(relay),
         local_only: std::env::var("DRIVE_IROH_LOCAL").is_ok_and(|v| v == "1"),
     }
 }
