@@ -721,7 +721,6 @@ pub(crate) async fn get_blob_ranged(
         }
         return Ok(r);
     };
-    const PIECE: u64 = 4 << 20;
     let stream = futures::stream::unfold(start, move |pos| {
         let blobs = blobs.clone();
         let hash = hash.clone();
@@ -912,24 +911,36 @@ async fn edit_pdf(
     }
 }
 
+/// How much of a blob is read from the store at once when it is sent.
+const PIECE: u64 = 4 << 20;
+
 /// A blob's bytes (checked against its hash on the way out); `?name=`
-/// makes it a download of that name.
+/// makes it a download of that name. Sent as it is read, a piece at a time
+/// (drive#218: a 10 GB video was read whole into memory first), and hashed
+/// as it goes: its last piece is held back until the hash checks out, so a
+/// blob that no longer matches never arrives whole (the body breaks off).
 pub(crate) async fn get_blob(
     UrlPath(hash): UrlPath<String>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     State(blobs): State<BlobStore>,
 ) -> Result<axum::response::Response, StatusCode> {
-    let bytes = match blobs.get(&hash).await {
-        Ok(b) => b,
+    let size = match blobs.size(&hash).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return Err(StatusCode::NOT_FOUND),
         Err(drive_files::blob::Error::BadHash(_)) => return Err(StatusCode::BAD_REQUEST),
-        Err(drive_files::blob::Error::Corrupt(_)) => {
-            tracing::warn!(blob.hash = %hash, "a stored blob no longer matches its hash");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
         Err(_) => return Err(StatusCode::NOT_FOUND),
     };
-    let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
+    if size == 0 && drive_files::hash::of_bytes(b"") != hash {
+        tracing::warn!(blob.hash = %hash, "a stored blob no longer matches its hash");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(checked_pieces(
+        blobs, hash, size,
+    )));
     let h = resp.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&size.to_string()) {
+        h.insert("content-length", v);
+    }
     let _ = h.insert(
         "cache-control",
         axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -939,6 +950,42 @@ pub(crate) async fn get_blob(
         None => nameless(h),
     }
     Ok(resp)
+}
+
+/// Blob `hash` (`size` bytes) as a stream of [`PIECE`]s, hashed as they
+/// are read; the last one is an error instead when the whole is not the
+/// hash's.
+fn checked_pieces(
+    blobs: BlobStore,
+    hash: String,
+    size: u64,
+) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    futures::stream::unfold(Some((0u64, blake3::Hasher::new())), move |state| {
+        let blobs = blobs.clone();
+        let hash = hash.clone();
+        async move {
+            let (pos, mut hasher) = state?;
+            if pos >= size {
+                return None;
+            }
+            let to = (pos + PIECE).min(size);
+            let piece = match blobs.read_range(&hash, pos, to).await {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return Some((Err(std::io::Error::other("the blob got shorter")), None)),
+                Err(e) => return Some((Err(std::io::Error::other(e.to_string())), None)),
+            };
+            hasher.update(&piece);
+            let pos = pos + piece.len() as u64;
+            if pos >= size && hasher.finalize().to_hex().as_str() != hash {
+                tracing::warn!(blob.hash = %hash, "a stored blob no longer matches its hash");
+                return Some((
+                    Err(std::io::Error::other("the blob no longer matches its hash")),
+                    None,
+                ));
+            }
+            Some((Ok(piece), Some((pos, hasher))))
+        }
+    })
 }
 
 async fn head_blob(UrlPath(hash): UrlPath<String>, State(blobs): State<BlobStore>) -> StatusCode {
@@ -1180,6 +1227,72 @@ mod inline_tests {
             );
             assert_eq!(h["content-security-policy"], "sandbox");
         }
+    }
+
+    /// A whole blob (no `Range`) is sent as it is read, a piece at a time,
+    /// and arrives intact; one whose bytes no longer match its hash breaks
+    /// off before its end (drive#218: it was read whole into memory).
+    #[tokio::test]
+    async fn a_whole_blob_is_sent_a_piece_at_a_time_and_checked() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into_owned(),
+        }
+        .blobs()
+        .unwrap();
+        let whole: Vec<u8> = (0..(PIECE as usize * 3 + 12_345))
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let hash = blobs.put(whole.clone()).await.unwrap();
+        let app = Router::new()
+            .route("/blobs/{hash}", get(get_blob_ranged))
+            .with_state(blobs.clone());
+        let get = |url: String| {
+            app.clone().oneshot(
+                axum::http::Request::get(url)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        let r = get(format!("/blobs/{hash}")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["content-length"], whole.len().to_string());
+        let mut got = Vec::new();
+        let mut pieces = 0;
+        let mut body = r.into_body().into_data_stream();
+        while let Some(p) = body.next().await {
+            let p = p.unwrap();
+            assert!(p.len() as u64 <= PIECE, "a piece of {} bytes", p.len());
+            pieces += 1;
+            got.extend_from_slice(&p);
+        }
+        assert!(pieces >= 4, "sent in pieces, not whole: {pieces}");
+        assert_eq!(got, whole);
+
+        // The blob changed under its name: the body never completes.
+        let key = dir.path().join(drive_files::blob::key(&hash));
+        let mut bad = whole.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        std::fs::write(&key, &bad).unwrap();
+        let r = get(format!("/blobs/{hash}")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mut body = r.into_body().into_data_stream();
+        let mut sent = 0usize;
+        let mut broke = false;
+        while let Some(p) = body.next().await {
+            match p {
+                Ok(p) => sent += p.len(),
+                Err(_) => {
+                    broke = true;
+                    break;
+                }
+            }
+        }
+        assert!(broke, "a changed blob's body breaks off");
+        assert!(sent < whole.len(), "never all of it: {sent}");
+        let r = get(format!("/blobs/{}", "0".repeat(64))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     /// A `PUT` arriving in pieces is kept as the blob only when its bytes

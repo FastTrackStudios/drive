@@ -91,26 +91,45 @@ impl Agent {
         hashes.sort();
         hashes.dedup();
         let mut put = 0;
-        for (sid, store) in self
+        let public: Vec<_> = self
             .stores
             .iter()
             .filter(|(sid, _)| public.contains_key(sid))
-        {
-            for h in &hashes {
-                if space::holders(&self.space, h)
-                    .iter()
-                    .any(|(who, _)| who == sid)
-                {
-                    continue;
-                }
-                let bytes = match self.fetch_bytes(h).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(storage.id = %sid, error = %e, "an available file could not be read to publish");
+            .collect();
+        if public.is_empty() {
+            return 0;
+        }
+        let cache = self.dir.join("cache");
+        for h in &hashes {
+            let wanted: Vec<_> = public
+                .iter()
+                .filter(|(sid, _)| {
+                    !space::holders(&self.space, h)
+                        .iter()
+                        .any(|(who, _)| who == sid)
+                })
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            // The bytes onto this disk once, a piece at a time and checked
+            // (the cache's own copy when there is one), then into each
+            // public storage from there: never the whole file in memory.
+            let (file, tmp) = match self.cache_path(h) {
+                Ok(p) if p.exists() => (p, None),
+                _ => {
+                    let _ = tokio::fs::create_dir_all(&cache).await;
+                    let tmp = crate::stream::tmp_beside(&cache.join("publish"));
+                    if let Err(e) = self.blob_into(h, &tmp).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        tracing::warn!(error = %e, "an available file could not be read to publish");
                         continue;
                     }
-                };
-                match store.put_checked(h, bytes).await {
+                    (tmp.clone(), Some(tmp))
+                }
+            };
+            for (sid, store) in wanted {
+                match crate::stream::file_to_store(store, h, &file).await {
                     Ok(()) => {
                         let _ = space::set_held(&self.space, sid, h, Some("stored"));
                         put += 1;
@@ -119,6 +138,9 @@ impl Agent {
                         tracing::warn!(storage.id = %sid, error = %e, "a public storage refused a file")
                     }
                 }
+            }
+            if let Some(tmp) = tmp {
+                let _ = tokio::fs::remove_file(&tmp).await;
             }
         }
         if put > 0 {

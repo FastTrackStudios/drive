@@ -400,7 +400,7 @@ impl Agent {
 
     /// Blob `hash` into `tmp`, a piece at a time: from this device's
     /// storages, else the node.
-    async fn fetch_into(&self, hash: &str, tmp: &Path) -> Result<(), String> {
+    pub(crate) async fn fetch_into(&self, hash: &str, tmp: &Path) -> Result<(), String> {
         for (_, store) in &self.stores {
             if crate::stream::store_to_file(store, hash, tmp).await.is_ok() {
                 return Ok(());
@@ -625,14 +625,6 @@ pub(crate) fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     written
-}
-
-/// [`write_atomic`], off the async workers.
-pub(crate) async fn write_atomic_async(dest: PathBuf, bytes: Vec<u8>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || write_atomic(&dest, &bytes))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
 }
 
 /// This device's description, for the registry.

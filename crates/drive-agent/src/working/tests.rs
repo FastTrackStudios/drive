@@ -402,3 +402,38 @@ async fn a_new_note_saved_in_an_obsidian_vault_becomes_a_page() {
         crate::working::Reconciled::default()
     );
 }
+
+/// A file bigger than a few pieces comes down to the working copy intact,
+/// written beside it and checked before it replaces the old one
+/// (drive#218: it was read whole into memory), and the cache is not
+/// filled with a second copy of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_file_comes_down_to_the_disk_a_piece_at_a_time() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let big: Vec<u8> = (0..(crate::stream::PIECE * 2 + 4321))
+        .map(|i| (i * 31 % 253) as u8)
+        .collect();
+    let h = drive_files::hash::of_bytes(&big);
+    let audio = tree::resolve(&b.files, "Studio/Songs/Song A/Audio")
+        .unwrap()
+        .unwrap();
+    let src = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(src.path(), &big).unwrap();
+    b.put(src.path(), Some(audio.id), "kick.wav").await.unwrap();
+    wait_until("the studio sees the laptop's take", || {
+        tree_hash(&a, "Studio/Songs/Song A/Audio/kick.wav") == h
+    })
+    .await;
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!(done.down, 1, "{done:?}");
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    assert_eq!(read(&folder.join("Song A/Audio/kick.wav")), big);
+    // The one it replaced is in the folder's trash, nothing half-written.
+    let names: Vec<String> = std::fs::read_dir(folder.join("Song A/Audio"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["kick.wav".to_string()], "{names:?}");
+    assert!(!a.is_cached(&h), "not also copied into the cache");
+}
