@@ -217,12 +217,36 @@ impl Store {
             (),
         )
         .await?;
+        // Filled in once: the fill reads every row (30 s for 6.6M on a cold
+        // start), and every row written since sets its own `ext`. Marked
+        // done in `store_meta` so the node doesn't read them all again.
         conn.execute(
-            "UPDATE entries SET ext = replace(lname, rtrim(lname, replace(lname, '.', '')), '') \
-             WHERE ext = '' AND dir = 0 AND lname LIKE '%.%'",
+            "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             (),
         )
         .await?;
+        let filled = {
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM store_meta WHERE key = 'entries_ext_filled'",
+                    (),
+                )
+                .await?;
+            rows.next().await?.is_some()
+        };
+        if !filled {
+            conn.execute(
+                "UPDATE entries SET ext = replace(lname, rtrim(lname, replace(lname, '.', '')), '') \
+                 WHERE ext = '' AND dir = 0 AND lname LIKE '%.%'",
+                (),
+            )
+            .await?;
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('entries_ext_filled', '1')",
+                (),
+            )
+            .await?;
+        }
         // Each location's files and bytes by extension, kept as its index
         // comes in, so `/stats` reads a few rows instead of every file.
         conn.execute(
@@ -1147,6 +1171,13 @@ mod tests {
             .execute("UPDATE entries SET ext = ''", ())
             .await
             .unwrap();
+        store
+            .write
+            .lock()
+            .await
+            .execute("DELETE FROM store_meta", ())
+            .await
+            .unwrap();
         drop(store);
         let store = Store::open(&dir.join("node.db")).await.unwrap();
         let found = store
@@ -1154,6 +1185,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(found), vec!["Charts/Know Me.kf"]);
+        // Filled once: a later open doesn't read every row again (a row
+        // left without its `ext` stays so, where a fill would mend it).
+        store
+            .write
+            .lock()
+            .await
+            .execute("UPDATE entries SET ext = ''", ())
+            .await
+            .unwrap();
+        drop(store);
+        let store = Store::open(&dir.join("node.db")).await.unwrap();
+        let found = store
+            .search_with("home", "", &["kf".into()], &[], 10)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "the fill ran again on a second open");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

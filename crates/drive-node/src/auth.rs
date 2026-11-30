@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::HeaderMap;
@@ -23,6 +24,14 @@ use tokio::sync::Mutex;
 
 /// How long an answer from the issuer is kept.
 const KEEP: Duration = Duration::from_secs(60);
+
+/// How long a token the issuer accepted is still taken while the issuer
+/// cannot be reached (never past the token's own `exp`), so a blip at the
+/// issuer doesn't sign everyone out.
+const GRACE: Duration = Duration::from_secs(15 * 60);
+
+/// How long the issuer is tried again after it could not be reached.
+const RETRY: Duration = Duration::from_millis(250);
 
 /// Who a request or a connection is.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +72,16 @@ pub enum Recheck {
 pub struct Auth {
     pub issuer: Option<String>,
     http: reqwest::Client,
+    /// Tokens the issuer accepted, by their hash: when, and as whom.
     cache: Mutex<HashMap<[u8; 32], (Instant, Principal)>>,
+    /// Tokens the issuer refused, by their hash, and when: not asked (or
+    /// logged) about again for [`KEEP`].
+    refused: Mutex<HashMap<[u8; 32], Instant>>,
+    /// The issuer could not be reached the last time it was asked (said
+    /// once, and again when it answers).
+    down: AtomicBool,
+    keep: Duration,
+    grace: Duration,
     /// An org's members, by its slug, as the issuer last said.
     members: Mutex<HashMap<String, (Instant, Vec<drive_proto::OrgMember>)>>,
 }
@@ -77,6 +95,10 @@ impl Auth {
                 .build()
                 .expect("an HTTP client"),
             cache: Mutex::new(HashMap::new()),
+            refused: Mutex::new(HashMap::new()),
+            down: AtomicBool::new(false),
+            keep: KEEP,
+            grace: GRACE,
             members: Mutex::new(HashMap::new()),
         }
     }
@@ -93,6 +115,7 @@ impl Auth {
     pub async fn forget(&self, token: &str) {
         let key: [u8; 32] = *blake3::hash(token.as_bytes()).as_bytes();
         self.cache.lock().await.remove(&key);
+        self.refused.lock().await.remove(&key);
     }
 
     /// Who this is: `None` when the node needs a sign-in and has none (or
@@ -118,26 +141,65 @@ impl Auth {
             return Recheck::Refused;
         };
         let key: [u8; 32] = *blake3::hash(token.as_bytes()).as_bytes();
-        if let Some((at, p)) = self.cache.lock().await.get(&key)
-            && at.elapsed() < KEEP
+        // What the issuer said is never taken for a token past its `exp`:
+        // it is asked (and says no).
+        let expired = token_expiry(token).is_some_and(|exp| exp <= SystemTime::now());
+        let kept = if expired {
+            None
+        } else {
+            self.cache.lock().await.get(&key).cloned()
+        };
+        if let Some((at, p)) = &kept
+            && at.elapsed() < self.keep
         {
             return Recheck::Still(p.clone());
         }
-        let p = match self.ask(issuer, token).await {
+        if let Some(at) = self.refused.lock().await.get(&key)
+            && at.elapsed() < self.keep
+        {
+            return Recheck::Refused;
+        }
+        let mut asked = self.ask(issuer, token).await;
+        if matches!(asked, Err(Asked::Unreachable(_))) {
+            tokio::time::sleep(RETRY).await;
+            asked = self.ask(issuer, token).await;
+        }
+        let p = match asked {
             Ok(p) => p,
             Err(Asked::Refused(why)) => {
+                self.answered();
                 tracing::warn!(auth.outcome = "refused", auth.why = %why, "the issuer did not accept a token");
+                self.cache.lock().await.remove(&key);
+                let mut refused = self.refused.lock().await;
+                let keep = self.keep;
+                refused.retain(|_, at| at.elapsed() < keep);
+                refused.insert(key, Instant::now());
                 return Recheck::Refused;
             }
             Err(Asked::Unreachable(why)) => {
-                tracing::warn!(auth.outcome = "unknown", auth.why = %why, "the issuer could not be asked about a token");
-                return Recheck::Unknown;
+                if !self.down.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(auth.outcome = "unknown", auth.why = %why, auth.grace_s = self.grace.as_secs(), "the issuer could not be asked about a token; tokens it accepted are taken a while longer");
+                }
+                // Accepted before, not long ago, and not expired: taken.
+                return match kept {
+                    Some((at, p)) if at.elapsed() < self.grace => Recheck::Still(p),
+                    _ => Recheck::Unknown,
+                };
             }
         };
+        self.answered();
         let mut cache = self.cache.lock().await;
-        cache.retain(|_, (at, _)| at.elapsed() < KEEP);
+        let grace = self.grace;
+        cache.retain(|_, (at, _)| at.elapsed() < grace);
         cache.insert(key, (Instant::now(), p.clone()));
         Recheck::Still(p)
+    }
+
+    /// The issuer answered: say so if it couldn't be reached before.
+    fn answered(&self) {
+        if self.down.swap(false, Ordering::AcqRel) {
+            tracing::info!("the issuer answers again");
+        }
     }
 
     /// Who is in `org`, as the issuer says (asked with the token of one of
@@ -468,5 +530,140 @@ pub(crate) mod tests {
         assert!(!is_local(Some(lo), &tailnet));
         assert!(!is_local(Some("192.168.1.9:5000".parse().unwrap()), &h));
         assert!(!is_local(None, &h));
+    }
+
+    /// A stand-in issuer: `good` (and any JWT whose payload says
+    /// `"ok": true`) is in `church`; anything else is refused. While `up`
+    /// is false it answers 503, as an issuer that is restarting.
+    struct Issuer {
+        url: String,
+        up: std::sync::Arc<AtomicBool>,
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn issuer() -> Issuer {
+        use axum::routing::{get, post};
+        let up = std::sync::Arc::new(AtomicBool::new(true));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list = {
+            let (up, asked) = (up.clone(), asked.clone());
+            move |h: HeaderMap| async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                if !up.load(Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                let t = bearer(&h).unwrap_or_default();
+                let ok = t == "good"
+                    || t.split('.').nth(1).is_some_and(|p| {
+                        use base64::Engine;
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(p)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                            .is_some_and(|c| c["ok"] == true)
+                    });
+                if !ok {
+                    return Err(axum::http::StatusCode::UNAUTHORIZED);
+                }
+                Ok(axum::Json(serde_json::json!([
+                    { "organization": { "id": "1", "slug": "church" } }
+                ])))
+            }
+        };
+        let app = axum::Router::new()
+            .route("/auth/organization/list", post(list))
+            .route(
+                "/oauth2/userinfo",
+                get(|| async { axum::Json(serde_json::json!({ "email": "a@example.com" })) }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        Issuer { url, up, asked }
+    }
+
+    fn church() -> Principal {
+        Principal {
+            who: "a@example.com".into(),
+            orgs: vec!["church".into()],
+            all: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blip_at_the_issuer_keeps_a_token_it_accepted() {
+        let i = issuer().await;
+        let mut auth = Auth::new(Some(i.url.clone()));
+        auth.keep = Duration::ZERO;
+        assert_eq!(
+            auth.recheck(Some("good"), false).await,
+            Recheck::Still(church())
+        );
+        i.up.store(false, Ordering::SeqCst);
+        // Asked (twice: once more after a moment), then taken as before.
+        let before = i.asked.load(Ordering::SeqCst);
+        assert_eq!(
+            auth.recheck(Some("good"), false).await,
+            Recheck::Still(church())
+        );
+        assert_eq!(i.asked.load(Ordering::SeqCst) - before, 2);
+        // A token it never accepted is not known.
+        assert_eq!(auth.recheck(Some("other"), false).await, Recheck::Unknown);
+        // Past the grace window: nothing is known any more.
+        auth.grace = Duration::ZERO;
+        assert_eq!(auth.recheck(Some("good"), false).await, Recheck::Unknown);
+        assert!(auth.down.load(Ordering::SeqCst));
+        // Back: asked, and the outage is over.
+        i.up.store(true, Ordering::SeqCst);
+        assert_eq!(
+            auth.recheck(Some("good"), false).await,
+            Recheck::Still(church())
+        );
+        assert!(!auth.down.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_never_taken_from_what_the_issuer_said() {
+        let i = issuer().await;
+        let auth = Auth::new(Some(i.url.clone()));
+        let past = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 10;
+        let token = jwt(&serde_json::json!({ "ok": true, "exp": past }));
+        // As if the issuer had accepted it a moment ago.
+        auth.remember(&token, church()).await;
+        i.up.store(false, Ordering::SeqCst);
+        assert_eq!(auth.recheck(Some(&token), false).await, Recheck::Unknown);
+        // Up, the issuer is asked rather than the kept answer taken.
+        i.up.store(true, Ordering::SeqCst);
+        let before = i.asked.load(Ordering::SeqCst);
+        auth.recheck(Some(&token), false).await;
+        assert_eq!(i.asked.load(Ordering::SeqCst) - before, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_asked_about_once_a_minute() {
+        let i = issuer().await;
+        let mut auth = Auth::new(Some(i.url.clone()));
+        for _ in 0..3 {
+            assert_eq!(auth.recheck(Some("bad"), false).await, Recheck::Refused);
+        }
+        assert_eq!(i.asked.load(Ordering::SeqCst), 1);
+        // A refusal is never taken through an outage as an acceptance.
+        i.up.store(false, Ordering::SeqCst);
+        auth.keep = Duration::ZERO;
+        assert_eq!(auth.recheck(Some("bad"), false).await, Recheck::Unknown);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_that_is_not_there_is_tried_again_then_unknown() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let auth = Auth::new(Some(url));
+        assert_eq!(auth.recheck(Some("good"), false).await, Recheck::Unknown);
+        assert!(auth.down.load(Ordering::SeqCst));
     }
 }
