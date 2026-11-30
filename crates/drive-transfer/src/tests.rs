@@ -374,3 +374,64 @@ fn the_endpoint_key_is_private_and_kept() {
     }
     assert_eq!(secret_key(&f).unwrap().to_bytes(), k.to_bytes());
 }
+
+/// Paths gone or changed are let go (their remembered hash and their
+/// tag, so the store's sweep drops the outboard), the rest kept; the
+/// files themselves are only looked at.
+#[tokio::test]
+async fn prune_lets_go_of_gone_and_changed_files_only() {
+    let t = tempfile::tempdir().unwrap();
+    let p = provider(t.path(), allow_only(Vec::new())).await;
+    let (gone, changed, kept) = (
+        t.path().join("gone"),
+        t.path().join("changed"),
+        t.path().join("kept"),
+    );
+    for (f, seed) in [(&gone, 1), (&changed, 2), (&kept, 3)] {
+        std::fs::write(f, noise(40_000, seed)).unwrap();
+        p.provide(f).await.unwrap();
+        assert!(p.hashed(f).await);
+    }
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::write(&changed, noise(41_000, 4)).unwrap();
+    let before = std::fs::read(&kept).unwrap();
+    let pruned = p.prune().await;
+    assert_eq!(pruned.paths, 2);
+    assert!(p.hashed(&kept).await);
+    assert!(!p.hashed(&changed).await);
+    assert_eq!(std::fs::read(&kept).unwrap(), before);
+    assert!(
+        std::fs::read(&changed).is_ok(),
+        "a changed file is left alone"
+    );
+    // Nothing more to let go.
+    assert_eq!(p.prune().await.paths, 0);
+    p.shutdown().await;
+}
+
+/// `served.jsonl` is written again with one line per path once it has
+/// grown, and still says what it said.
+#[tokio::test]
+async fn the_served_list_is_compacted() {
+    let t = tempfile::tempdir().unwrap();
+    let p = provider(t.path(), allow_only(Vec::new())).await;
+    let file = t.path().join("take.wav");
+    let other = t.path().join("kick.wav");
+    std::fs::write(&other, noise(20_000, 9)).unwrap();
+    p.provide(&other).await.unwrap();
+    for seed in 0..20 {
+        std::fs::write(&file, noise(30_000 + seed as usize, seed)).unwrap();
+        p.provide(&file).await.unwrap();
+    }
+    let list = t.path().join("agent/served.jsonl");
+    let lines = |f: &Path| std::fs::read_to_string(f).unwrap().lines().count();
+    assert_eq!(lines(&list), 21);
+    let pruned = p.prune().await;
+    assert_eq!(pruned.paths, 0);
+    assert_eq!(pruned.lines, 19);
+    assert_eq!(lines(&list), 2);
+    p.shutdown().await;
+    let p = provider(t.path(), allow_only(Vec::new())).await;
+    assert!(p.hashed(&file).await && p.hashed(&other).await);
+    p.shutdown().await;
+}

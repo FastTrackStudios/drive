@@ -1142,3 +1142,22 @@ async fn a_sandboxed_extension_reaches_the_tree_through_a_socket_in_its_containe
     .await
     .unwrap();
 }
+
+/// Media in a location is hashed ahead of the node's first ask (audio and
+/// video of at least 8 MiB, once), and let go when its file goes.
+#[tokio::test]
+async fn media_is_hashed_ahead_once_and_let_go_when_gone() {
+    let (url, _node) = node().await;
+    let v = device(&url, "voyager", "Voyager").await;
+    let d = v.disk.path();
+    std::fs::write(d.join("take.wav"), pattern(9 << 20, 1)).unwrap();
+    std::fs::write(d.join("kick.wav"), pattern(40_000, 2)).unwrap();
+    std::fs::write(d.join("notes.txt"), pattern(9 << 20, 3)).unwrap();
+    let loc = v.a.add_location("Scratch", d).unwrap();
+    v.a.index_location(&loc).await.unwrap();
+    let first = v.a.hash_ahead(50).await;
+    assert_eq!((first.files, first.bytes, first.failed), (1, 9 << 20, 0));
+    assert_eq!(v.a.hash_ahead(50).await.files, 0, "hashed once");
+    std::fs::remove_file(d.join("take.wav")).unwrap();
+    assert_eq!(v.a.prune_served().await.paths, 1);
+}

@@ -7,6 +7,11 @@
 //! only touch its own folder), push requests (a peer writing into the
 //! store) are disabled, and the caller confines which files may be served.
 //!
+//! The store's garbage collection is on: it deletes only inside the
+//! store's own folder (an outboard, or a blob the store copied in), never
+//! a referenced file, and drops the outboards of paths whose tags
+//! [`Provider::forget`] and [`Provider::prune`] removed.
+//!
 //! Nothing in this module opens a file for writing (the
 //! `provider_never_writes` test reads this source to keep it so); what is
 //! remembered about served files is `served.rs`'s, in the agent's folder.
@@ -14,10 +19,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::StreamExt;
 use iroh::endpoint::{Accepting, Connection};
 use iroh::protocol::{AcceptError, DynProtocolHandler, ProtocolHandler, Router};
 use iroh_blobs::api::blobs::{AddPathOptions, ImportMode};
+use iroh_blobs::store::GcConfig;
 use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::store::fs::options::Options;
 use iroh_blobs::{BlobFormat, BlobsProtocol};
 
 use crate::served::{Line, Served};
@@ -33,6 +41,18 @@ pub struct Provided {
     pub size: u64,
     /// Modified, in ms since 1970.
     pub mtime: i64,
+}
+
+/// How often the store sweeps what no tag holds any more.
+const GC_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// What [`Provider::prune`] let go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Paths gone, or changed since they were hashed.
+    pub paths: usize,
+    /// Lines dropped from `served.jsonl`.
+    pub lines: usize,
 }
 
 /// This device's endpoint serving its files.
@@ -109,7 +129,13 @@ impl Provider {
     ) -> Result<Provider, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let key = crate::secret_key(&dir.join("iroh.key"))?;
-        let store = FsStore::load(dir.join("blobs"))
+        let root = dir.join("blobs");
+        let mut opts = Options::new(&root);
+        opts.gc = Some(GcConfig {
+            interval: GC_EVERY,
+            add_protected: None,
+        });
+        let store = FsStore::load_with_opts(root.join("blobs.db"), opts)
             .await
             .map_err(|e| format!("blob store: {e}"))?;
         let mut alpns = vec![iroh_blobs::ALPN.to_vec()];
@@ -162,6 +188,23 @@ impl Provider {
     /// is dialable from anywhere.
     pub async fn online(&self, wait: std::time::Duration) {
         let _ = tokio::time::timeout(wait, self.router.endpoint().online()).await;
+    }
+
+    /// Whether `file` is ready to serve as it is now (hashed at its size
+    /// and time, its outboard kept): [`Provider::provide`] then answers
+    /// without reading it.
+    pub async fn hashed(&self, file: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(file) else {
+            return false;
+        };
+        let key = file.to_string_lossy();
+        match self.served.get(&key, meta.len(), mtime_ms(&meta)) {
+            Some(hash) => match hash.parse::<iroh_blobs::Hash>() {
+                Ok(h) => self.store.has(h).await.unwrap_or(false),
+                Err(_) => false,
+            },
+            None => false,
+        }
     }
 
     /// Make a file fetchable: its hash (computed the first time, and again
@@ -220,6 +263,52 @@ impl Provider {
         let key = file.to_string_lossy().into_owned();
         self.served.remove(&key);
         let _ = self.store.tags().delete(format!("path:{key}")).await;
+    }
+
+    /// Let go of every served path that is gone or changed since it was
+    /// hashed: its remembered hash and its tag (the store's collection
+    /// then drops its outboard), and compact `served.jsonl`. Files are
+    /// only looked at, never touched. A path being hashed now (tagged,
+    /// not yet remembered) is kept while its file is there.
+    pub async fn prune(&self) -> Pruned {
+        let unchanged = |path: &str, line: Option<&Line>| {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            line.is_none_or(|l| {
+                meta.is_file() && l.size == meta.len() && l.mtime == mtime_ms(&meta)
+            })
+        };
+        let mut pruned = Pruned::default();
+        let mut gone = std::collections::HashSet::new();
+        for line in self.served.all() {
+            if !unchanged(&line.path, Some(&line)) {
+                self.served.remove(&line.path);
+                gone.insert(line.path);
+            }
+        }
+        let mut tags = Vec::new();
+        if let Ok(mut list) = self.store.tags().list_prefix("path:").await {
+            while let Some(Ok(t)) = list.next().await {
+                tags.push(t.name);
+            }
+        }
+        for name in tags {
+            let Some(path) = std::str::from_utf8(name.as_ref())
+                .ok()
+                .and_then(|n| n.strip_prefix("path:"))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if gone.contains(&path) || !unchanged(&path, None) {
+                let _ = self.store.tags().delete(&name).await;
+                gone.insert(path);
+            }
+        }
+        pruned.paths = gone.len();
+        pruned.lines = self.served.compact();
+        pruned
     }
 
     pub async fn shutdown(&self) {
