@@ -52,10 +52,17 @@ for the new device's key.
 - **Hash:** BLAKE3. A sampled hash (size + first, middle and last 64 KiB)
   finds likely duplicates fast; the full hash, checked before anything is
   trusted, reused or deleted, is the blob's name (Spacedrive's method).
-- **Upload:** a new or changed file is hashed, its blob written to the
-  placement's storages (skipped where the hash already exists), then its
-  entry in the tree updated with the new hash: the tree change is the
-  commit point.
+- **Upload (write-back):** a new or changed file is hashed and its blob
+  committed to this device's cache (fsynced), queued for the node
+  (`pending/<hash>` in the agent's folder), and its entry in the tree
+  updated with the new hash: saving never waits on the network. A
+  background sender then writes the blob to the placement's storages and
+  the node (skipped where the hash already exists), with growing waits
+  between tries, resumed after a restart and at once when the node comes
+  back. A queued blob is never evicted; a refusal keeps it queued and its
+  reason shows in `user.drive.upload`. Until it lands, the file is
+  `uploading` here and `waiting` on other devices (held by a device, not
+  yet by any storage).
 - **Download:** on open (or pin), the agent fetches the blob from the
   nearest storage that has it, checks the hash, and keeps it in its cache.
 - Large media later move in verified chunks (BLAKE3/Bao, `iroh-blobs`).

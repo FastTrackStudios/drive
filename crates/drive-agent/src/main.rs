@@ -133,6 +133,7 @@ mod fuse_watch;
 mod graph;
 mod graph_share;
 mod pages;
+mod pending;
 // Written by every index; read as the agent moves onto it (drive#47).
 #[allow(dead_code)]
 mod index_db;

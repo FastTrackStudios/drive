@@ -125,6 +125,8 @@ impl Agent {
                 }
             }
         }
+        // A blob saved here and not on the node yet is never let go
+        // (write-back, crate::pending): this may be its only copy.
         // Letting copies go is off unless this device was told it may
         // (`allow_evict`): Drive keeps every byte it has until then.
         let may_evict = self.cfg.lock().expect("cfg").allow_evict;
@@ -138,7 +140,7 @@ impl Agent {
             .evict
             .iter()
             .filter(|_| may_evict)
-            .filter(|h| !self.leases.holds_hash(h))
+            .filter(|h| self.may_drop(h))
         {
             if self
                 .cache_path(h)
