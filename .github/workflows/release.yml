@@ -153,12 +153,8 @@ jobs:
     # drive-update (nix/drive-update.sh) on each machine fetches exactly
     # these, from the cache only, once the Release is published.
     #
-    # aarch64-darwin is built on airlock and is optional: its internal disk,
-    # where its Nix store is, was too small for this build on 2026-11-24
-    # (1.5 GB free), so a failure there does not hold the release back, and
-    # the Macs' drive-update falls back to the release's macOS tarball
-    # (checked against SHA256SUMS) when the cache lacks a package. The Mac
-    # Pro (x86_64-darwin, its own nixpkgs) always uses the tarball.
+    # aarch64-darwin is the separate `nix-darwin` job below, which the
+    # Release does not wait for.
     strategy:
       fail-fast: false
       matrix:
@@ -167,6 +163,46 @@ jobs:
             runner: [self-hosted, thebattleship-release]
             packages: drive drive-node drive-desktop
             optional: false
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash -e {0}
+    steps:
+      - name: Build and push
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # A github: flake ref is fetched through GitHub's API, which
+          # answers an unauthenticated runner with 403 once rate-limited.
+          NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
+        run: |
+          export PATH="/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$PATH"
+          ref="github:FastTrackStudios/drive/$GITHUB_REF_NAME"
+          refs=()
+          for p in ${{ matrix.packages }}; do refs+=("$ref#$p"); done
+          paths=$(nix build --no-link --print-out-paths "${refs[@]}")
+          echo "$paths"
+          # cachix from the nixpkgs Drive's flake pins.
+          nix run github:NixOS/nixpkgs/8ce4ef6cb6f871616146b9fe26d2a5ae594e94fe#cachix -- \
+            push fasttrackstudio $paths
+
+  nix-darwin:
+    name: Nix packages to Cachix (${{ matrix.system }}, optional)
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [tests, lint, wasm]
+    # The Macs' packages, built on airlock. Optional, and the Release does
+    # NOT wait for it: airlock's internal disk, where its Nix store is, was
+    # too small for this build on 2026-11-24 (1.5 GB free), and a slow
+    # build there must not hold back every machine's update (drive-update
+    # follows the published Release). Until a Mac finds its packages in
+    # the cache, its drive-update uses the release's macOS tarball
+    # (checked against SHA256SUMS). The Mac Pro (x86_64-darwin, its own
+    # nixpkgs) always uses the tarball.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - system: aarch64-darwin
             runner: [self-hosted, airlock]
             packages: drive drive-node
