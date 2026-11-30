@@ -277,6 +277,62 @@ pub fn to_trash(root: &Path, rel: &str) -> Result<String, String> {
     })
 }
 
+/// Move again a file a rule's move just made (`root/rel`, the verified
+/// copy of an original now at `orig_root/trashed`, both `full`), so that
+/// consecutive moves of one file keep one original in `.drive-trash`, not
+/// one per move:
+///
+/// - in the same location (`to_root == root`) it is renamed, never over
+///   anything;
+/// - elsewhere it is copied (verified), and the earlier copy goes only
+///   once the original in `.drive-trash` is checked to still be `full`
+///   (the new copy is too): never the only copy of anything. If that
+///   check fails it goes into `.drive-trash` as any other original.
+///
+/// Returns the new copy's path, and where the earlier copy went if it was
+/// kept in `.drive-trash` (then the move is undone on its own).
+pub fn move_again(
+    root: &Path,
+    rel: &str,
+    to_root: &Path,
+    folder: &str,
+    name: &str,
+    original: (&Path, &str, &str),
+) -> Result<(PathBuf, Option<String>), String> {
+    let (orig_root, trashed, full) = original;
+    let src = under(root, rel)?;
+    let dir = under(to_root, folder)?;
+    if root == to_root {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        loop {
+            let fin = dir.join(free_name(name, |n| exists(&dir.join(n))));
+            match rename_noreplace(&src, &fin) {
+                Ok(()) => return Ok((fin, None)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("moving {rel}: {e}")),
+            }
+        }
+    }
+    let (copy, got) = copy_verified(&src, &dir, name)?;
+    let original_kept = under(orig_root, trashed)
+        .ok()
+        .and_then(|p| full_hash(&p).ok())
+        .is_some_and(|h| h == full);
+    if got == full && original_kept {
+        // A copy of a copy, with the original kept: the middle one goes.
+        let gone = if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_dir_all(&src)
+        } else {
+            std::fs::remove_file(&src)
+        };
+        if gone.is_ok() {
+            return Ok((copy, None));
+        }
+    }
+    let trashed = to_trash(root, rel)?;
+    Ok((copy, Some(trashed)))
+}
+
 /// Put `root/from` back at `root/to` (or a free name beside it). Returns
 /// where it went (inside `root`).
 pub fn restore(root: &Path, from: &str, to: &str) -> Result<String, String> {
@@ -329,6 +385,66 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn consecutive_moves_keep_one_original() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        write(&a.join("in/take.wav"), "TAKE");
+        // A rename: the verified copy, the original into .drive-trash.
+        let (c1, full) =
+            copy_verified(&a.join("in/take.wav"), &a.join("in"), "2026 take.wav").unwrap();
+        let trashed = to_trash(&a, "in/take.wav").unwrap();
+        // …then a move in the same location: a rename, nothing more kept.
+        let (c2, kept) = move_again(
+            &a,
+            &rel(&a, &c1),
+            &a,
+            "Mixes",
+            "2026 take.wav",
+            (&a, &trashed, &full),
+        )
+        .unwrap();
+        assert_eq!(kept, None);
+        assert_eq!(
+            all(&a),
+            vec![
+                (".drive-trash/in/take.wav".into(), "TAKE".into()),
+                ("Mixes/2026 take.wav".into(), "TAKE".into()),
+            ]
+        );
+        // …then to another location: copied, the middle copy gone, the
+        // original still in a's .drive-trash.
+        let (c3, kept) = move_again(
+            &a,
+            &rel(&a, &c2),
+            &b,
+            "Archive",
+            "2026 take.wav",
+            (&a, &trashed, &full),
+        )
+        .unwrap();
+        assert_eq!(kept, None);
+        assert_eq!(read(&c3), "TAKE");
+        assert_eq!(
+            all(&a),
+            vec![(".drive-trash/in/take.wav".into(), "TAKE".into())]
+        );
+        // The original changed in .drive-trash (or is gone): nothing is
+        // removed, the middle copy is kept in .drive-trash instead.
+        write(&b.join("x/one.wav"), "ONE");
+        let (c4, full4) = copy_verified(&b.join("x/one.wav"), &b.join("x"), "two.wav").unwrap();
+        let t4 = to_trash(&b, "x/one.wav").unwrap();
+        std::fs::write(b.join(&t4), "EDITED").unwrap();
+        let (_, kept) =
+            move_again(&b, &rel(&b, &c4), &a, "", "two.wav", (&b, &t4, &full4)).unwrap();
+        assert_eq!(kept.as_deref(), Some(".drive-trash/x/two.wav"));
+        assert_eq!(read(&b.join(".drive-trash/x/two.wav")), "ONE");
+    }
+
+    fn rel(root: &Path, p: &Path) -> String {
+        p.strip_prefix(root).unwrap().to_string_lossy().into_owned()
     }
 
     #[test]

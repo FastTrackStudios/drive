@@ -41,7 +41,13 @@ struct State {
     /// it runs once at once).
     #[serde(default)]
     seen_rules: BTreeMap<String, String>,
+    /// Org → when its journal was last compacted.
+    #[serde(default)]
+    compacted: BTreeMap<String, i64>,
 }
+
+/// How often the node compacts an org's journal.
+const COMPACT_EVERY_MS: i64 = 3600 * 1000;
 
 /// What a rule is, as a string (its switches and its content).
 fn sig(r: &Rule) -> String {
@@ -77,9 +83,11 @@ pub async fn run_loop(rooms: Arc<Rooms>, data: PathBuf) {
                 .collect(),
             Err(_) => continue,
         };
+        let mut ids = Vec::new();
         for org in orgs {
-            pass(&rooms, &org, &mut st).await;
+            ids.extend(pass(&rooms, &org, &mut st).await);
         }
+        forget_gone_rules(&mut st, &ids);
         st.guard.prune(drive_files::now_ms());
         save_state(&path, &st);
     }
@@ -94,7 +102,17 @@ fn save_state(path: &std::path::Path, st: &State) {
     }
 }
 
-async fn pass(rooms: &Rooms, org: &str, st: &mut State) {
+/// What the runner remembers of rules that are gone (`ids`: every org's).
+fn forget_gone_rules(st: &mut State, ids: &[String]) {
+    st.guard.keep_rules(ids);
+    let live = |k: &String| ids.contains(k);
+    st.handled.retain(|k, _| live(k));
+    st.scheduled.retain(|k, _| live(k));
+    st.seen_rules.retain(|k, _| live(k));
+}
+
+/// One org's rules, once. Returns the ids of its rules.
+async fn pass(rooms: &Rooms, org: &str, st: &mut State) -> Vec<String> {
     let now = drive_files::now_ms();
     let rules_id = doc::rules_doc(org);
     let rules = rooms.read(&rules_id, doc::rules).await;
@@ -106,6 +124,8 @@ async fn pass(rooms: &Rooms, org: &str, st: &mut State) {
         let handled = st.handled.get(&r.id).copied().unwrap_or(0);
         let why = if let Some(q) = req.filter(|q| q.at > handled) {
             st.handled.insert(r.id.clone(), q.at);
+            // Asked to run now: every file again (never a second copy).
+            st.guard.forget_handled(&r.id);
             Some(q.live && r.enabled && r.mode == Mode::Live)
         } else if r.enabled
             && r.trigger.every_minutes > 0
@@ -123,6 +143,10 @@ async fn pass(rooms: &Rooms, org: &str, st: &mut State) {
             None
         };
         if let Some(live) = why {
+            if st.seen_rules.get(&r.id) != Some(&sig(r)) {
+                // Edited (or switched on, made live): every file again.
+                st.guard.forget_handled(&r.id);
+            }
             st.seen_rules.insert(r.id.clone(), sig(r));
             run(rooms, org, r, live, st).await;
         }
@@ -131,6 +155,36 @@ async fn pass(rooms: &Rooms, org: &str, st: &mut State) {
     let vv = rooms.read(&files_id, |d| d.oplog_vv().encode()).await;
     st.seen_files.insert(org.to_string(), vv);
     undos(rooms, org, st).await;
+    let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+    if now - st.compacted.get(org).copied().unwrap_or(0) >= COMPACT_EVERY_MS {
+        st.compacted.insert(org.to_string(), now);
+        compact(rooms, org, &ids, now).await;
+    }
+    ids
+}
+
+/// Forget an org's old journal entries (`journal::compact`): the node
+/// does it for every device, once an hour.
+async fn compact(rooms: &Rooms, org: &str, ids: &[String], now: i64) {
+    let journal_id = journal::journal_doc(org);
+    match rooms
+        .edit(&journal_id, "drive rules (node)", |d| {
+            journal::compact(d, ids, now)
+        })
+        .await
+    {
+        Ok(c) if c != journal::Compacted::default() => tracing::info!(
+            rules.org = %org,
+            rules.entries_forgotten = c.entries,
+            rules.previews_forgotten = c.previews,
+            rules.runs_forgotten = c.runs,
+            "the rules' journal was compacted"
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(rules.org = %org, error = %e, "the rules' journal was not compacted")
+        }
+    }
 }
 
 /// One rule over an org's Drive tree.
@@ -196,6 +250,9 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
     let author = format!("rule {} (node)", rule.name);
     let run_id = format!("node-{now:x}");
     let mut rows = Vec::new();
+    // The files this run matched: what the rule handled that is not among
+    // them (gone, trashed, no longer matching) is forgotten after.
+    let mut seen = std::collections::HashSet::new();
     for (path, e) in tree::files(&files) {
         if e.dir || tree::in_trash(&files, e.id) || path.split('/').any(is_temporary) {
             continue;
@@ -221,6 +278,7 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
         if !matcher.matches(&facts, &world) {
             continue;
         }
+        seen.insert(item.key());
         if e.hash.is_empty() || now - e.mtime < SETTLE_MS {
             out.skipped += 1;
             continue;
@@ -251,6 +309,12 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
                 continue;
             }
             if step.noop {
+                continue;
+            }
+            if let Effect::Copy { to } = &step.effect
+                && st.guard.has_copied(&rule.id, &to.key(), &fp)
+            {
+                // Handled again (edited, Run now): copied there already.
                 continue;
             }
             let mut j = Entry {
@@ -325,6 +389,9 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
             match result {
                 Ok(after) => {
                     st.guard.touch(&rule.id, &cur.key(), j.at);
+                    if let Effect::Copy { to } = &step.effect {
+                        st.guard.did_copy(&rule.id, &to.key(), &fp);
+                    }
                     if let Some(a) = &after {
                         st.guard.made(&rule.id, &a.key(), &e.hash, j.at);
                         if matches!(step.effect, Effect::Move { .. }) {
@@ -358,6 +425,7 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
             }
         }
     }
+    st.guard.keep_handled(&rule.id, |k| seen.contains(k));
     let p = Preview {
         rule: rule.id.clone(),
         device: NODE.into(),
@@ -462,6 +530,10 @@ async fn undos(rooms: &Rooms, org: &str, st: &mut State) {
         e.undo_requested = 0;
         if let Some(b) = &e.before {
             st.guard.touch(&e.rule, &b.key(), drive_files::now_ms());
+        }
+        if e.status == Some(Status::Undone) && e.action == "copy" {
+            // Taken back: the rule may copy it there again.
+            st.guard.forget_copies(&e.rule, &e.content);
         }
         rooms
             .edit(&journal_id, author, |d| journal::record(d, &e))
@@ -617,5 +689,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(e.status, Some(Status::Undone));
+    }
+
+    #[tokio::test]
+    async fn handled_again_a_rule_never_copies_twice_and_forgets_gone_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let org = "home";
+        let files_id = drive_files::files_doc(org);
+        let old = drive_files::now_ms() - 3_600_000;
+        let id = rooms
+            .edit(&files_id, "test", |d| {
+                let inbox = tree::mkdir(d, None, "Inbox").unwrap();
+                let f = tree::create_file(d, Some(inbox), "song mix.wav").unwrap();
+                tree::set_content(d, f, 3, "abc").unwrap();
+                d.get_tree("files")
+                    .get_meta(f)
+                    .unwrap()
+                    .insert("mtime", old)
+                    .unwrap();
+                f
+            })
+            .await;
+        let mut r = mix_rule();
+        r.actions = vec![Action::Copy {
+            to: Dest::Drive {
+                path: "Copies".into(),
+            },
+            name: String::new(),
+        }];
+        r.scope.places = vec![drive_rules::Place::Drive {
+            path: "Inbox".into(),
+        }];
+        let rule_id = rooms
+            .edit(&doc::rules_doc(org), "test", |d| {
+                doc::save(d, &r, "test", 1).unwrap()
+            })
+            .await;
+        let rule = rooms
+            .read(&doc::rules_doc(org), |d| doc::rule(d, &rule_id))
+            .await
+            .unwrap();
+        let copies = || async {
+            rooms
+                .read(&files_id, |d| {
+                    tree::files(d)
+                        .into_iter()
+                        .filter(|(p, e)| p.starts_with("Copies/") && !tree::in_trash(d, e.id))
+                        .count()
+                })
+                .await
+        };
+        let mut st = State::default();
+        let out = run(&rooms, org, &rule, true, &mut st).await;
+        assert_eq!(out.done, 1);
+        assert_eq!(copies().await, 1);
+
+        // Long after (the cool-down and "made" memory gone), the rule is
+        // edited or run now: it handles the file again, but the copy is
+        // already there.
+        st.guard
+            .prune(drive_files::now_ms() + drive_rules::guard::MADE_MS + 1);
+        st.guard.forget_handled(&rule.id);
+        let out = run(&rooms, org, &rule, true, &mut st).await;
+        assert_eq!((out.matched, out.done), (1, 0), "{out:?}");
+        assert_eq!(copies().await, 1, "no second copy");
+        assert!(st.guard.handled(
+            &rule.id,
+            &format!("drive:{}", tree::id_string(id)),
+            &drive_rules::guard::fingerprint("abc", 3, old)
+        ));
+
+        // The file goes to the Trash: the next run forgets it.
+        rooms
+            .edit(&files_id, "test", |d| tree::trash(d, id).unwrap())
+            .await;
+        run(&rooms, org, &rule, true, &mut st).await;
+        assert!(st.guard.done.is_empty(), "{:?}", st.guard.done);
+
+        // The rule is removed: everything of it is forgotten.
+        st.handled.insert(rule.id.clone(), 1);
+        forget_gone_rules(&mut st, &[]);
+        assert!(st.guard.copied.is_empty() && st.handled.is_empty() && st.seen_rules.is_empty());
     }
 }
