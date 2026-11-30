@@ -129,14 +129,24 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     // at a time, so a burst of large files cannot fill the machine.
     let fetching = Arc::new(tokio::sync::Semaphore::new(4));
     let (indexed_tx, mut indexed) = mpsc::unbounded_channel::<String>();
+    // A location indexed by a pass that is not a watched change's (the
+    // first pass, the ten-minute one, "Index this folder"): one that was
+    // not watched because it had no index yet is watched from then on
+    // (drive#29), not only after the agent restarts.
+    let (fresh_tx, mut fresh) = mpsc::unbounded_channel::<String>();
     refresh_devices(&a, &view);
     {
-        let (a, view, lock) = (a.clone(), view.clone(), indexing.clone());
+        let (a, view, lock, fresh) = (a.clone(), view.clone(), indexing.clone(), fresh_tx.clone());
         tokio::spawn(async move {
             let _pass = lock.lock().await;
             for loc in a.my_locations() {
-                if let Err(e) = a.index_location(&loc).await {
-                    tracing::warn!(location.name = %loc.name, error = %e, "a location did not index");
+                match a.index_location(&loc).await {
+                    Ok(_) => {
+                        let _ = fresh.send(loc.id.clone());
+                    }
+                    Err(e) => {
+                        tracing::warn!(location.name = %loc.name, error = %e, "a location did not index")
+                    }
                 }
             }
             refresh_view(&a, &view).await;
@@ -218,7 +228,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     });
                 }
                 Ok(Event::Browse { req, ask }) => {
-                    let (a, lock) = (a.clone(), indexing.clone());
+                    let (a, lock, fresh) = (a.clone(), indexing.clone(), fresh_tx.clone());
                     tokio::spawn(async move {
                         let index = matches!(ask, drive_proto::Browse::Index { .. });
                         let r = a.answer_browse(ask).await;
@@ -227,15 +237,20 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                             _ => None,
                         };
                         a.drive.browsed(req, r);
-                        // A folder made a location from a browser: index it now
-                        // (the full pass every ten minutes keeps it after).
-                        if let Some(loc) = added.and_then(|id| a.my_locations().into_iter().find(|l| l.id == id))
-                            && let Err(e) = {
+                        // A folder made a location from a browser: index it now,
+                        // then watch it (or the full pass every ten minutes
+                        // keeps it, if it is not watched).
+                        if let Some(loc) = added.and_then(|id| a.my_locations().into_iter().find(|l| l.id == id)) {
+                            let r = {
                                 let _pass = lock.lock().await;
                                 a.index_location(&loc).await
+                            };
+                            match r {
+                                Ok(_) => {
+                                    let _ = fresh.send(loc.id.clone());
+                                }
+                                Err(e) => tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index"),
                             }
-                        {
-                            tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index");
                         }
                     });
                 }
@@ -293,6 +308,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
             Some(id) = indexed.recv() => {
                 rules_due.push(id);
             }
+            Some(_) = fresh.recv() => {
+                watchers.add_new(&a, &changed_tx).await;
+            }
             Some(id) = changed.recv() => {
                 if a.my_working_copies().iter().any(|w| w.location == id) {
                     let at = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -342,11 +360,13 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                 {
                     last_full = now;
                     a.report_volumes();
-                    let a = a.clone();
+                    let (a, fresh) = (a.clone(), fresh_tx.clone());
                     tokio::spawn(async move {
                         let _pass = pass;
                         for loc in a.my_locations() {
-                            let _ = a.index_location(&loc).await;
+                            if a.index_location(&loc).await.is_ok() {
+                                let _ = fresh.send(loc.id.clone());
+                            }
                         }
                     });
                 }
@@ -569,5 +589,36 @@ mod busy_tests {
         .await;
         assert!(r.is_err());
         assert!(busy.claim().is_some(), "the next pass may run");
+    }
+
+    /// drive#29: a location added while the agent runs has no index yet,
+    /// so it is not watched then; once it is indexed, it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_is_watched_once_it_is_indexed() {
+        let (url, _node_dir) = crate::adopt::tests::node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = crate::adopt::tests::device(&url, dir.path(), "studio", "Studio PC").await;
+        std::fs::write(disk.path().join("take.wav"), b"RIFF").unwrap();
+        let (tx, mut changed) = mpsc::unbounded_channel::<String>();
+        let mut watchers = Watchers::default();
+
+        let loc = a.add_location("Takes", disk.path()).unwrap();
+        watchers.add_new(&a, &tx).await;
+        assert!(
+            watchers.by_location.is_empty(),
+            "not indexed yet: not watched"
+        );
+        assert!(watchers.refused.is_empty(), "and asked again later");
+
+        a.index_location(&loc).await.unwrap();
+        watchers.add_new(&a, &tx).await;
+        assert!(
+            watchers.by_location.contains_key(&loc.id),
+            "indexed: watched"
+        );
+
+        std::fs::write(disk.path().join("take 2.wav"), b"RIFF").unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), changed.recv()).await;
+        assert_eq!(got.ok().flatten(), Some(loc.id), "a change is seen live");
     }
 }
