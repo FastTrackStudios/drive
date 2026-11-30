@@ -122,6 +122,25 @@ node all decide with this.
   rule for 10 minutes; a rule never takes what it made (by path or by
   content); and a rule remembers what it handled (content, size and
   time), leaving an unchanged file alone, so a copy rule copies once.
+- **Handled again.** Editing a rule (or switching it on or live) and "Run
+  now" make it take every file again, so an edited rule applies to what
+  it handled before. A copy is still never made twice: each runner
+  remembers, per rule, which file (content, size and time) it copied to
+  which destination, and leaves that step out; undoing the copy forgets
+  it. What a rule handled is forgotten once the file is gone or no longer
+  matches, and everything of a rule is forgotten once the rule is removed.
+- **Consecutive moves** of one file in one plan (a rename, then a move)
+  keep one original in `.drive-trash`: the second moves the first one's
+  verified copy on (a rename in the same location; to another location a
+  verified copy, and the middle copy goes only once the original in
+  `.drive-trash` is checked to be the same bytes). Undoing either entry
+  puts the original back and the last copy into `.drive-trash`.
+- **The journal is compacted** by the node once an hour: an entry is kept
+  for 30 days (as long as a rule remembers what it made, so recent
+  actions can always be undone), and beyond that the newest 100 per rule
+  and device; one waiting for a device or asked to be undone always
+  stays. The dry runs and counts of removed rules go. (The document's
+  history still holds what was removed; only its current state shrinks.)
 - **Offline.** A copy to a device that is off waits in the journal
   ("waiting for Voyager"), and the device fetches it when it comes on;
   an upload the node did not take is tried again every pass.
@@ -185,5 +204,5 @@ A rule as JSON:
   link, publish, and run a script (opted-in devices only).
 - "Added" for a computer's files (when Drive first saw it) is not recorded
   yet: a condition on it never matches there.
-- Consecutive moves (rename, then move) each keep their original in
-  `.drive-trash`; they could be one.
+- `.drive-trash` is never emptied by Drive (by design); how much it holds
+  per location is not shown yet.

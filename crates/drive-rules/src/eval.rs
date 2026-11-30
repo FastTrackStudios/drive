@@ -472,6 +472,15 @@ impl Spot {
         }
     }
 
+    /// Where it is, as a key ([`crate::guard::Guard::copied`]): a
+    /// location and path, or a path in the Drive tree.
+    pub fn key(&self) -> String {
+        match self {
+            Spot::Location { location, .. } => format!("loc:{location}:{}", self.path()),
+            Spot::Drive { .. } => format!("drive-path:{}", self.path()),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Spot::Location { name, .. } | Spot::Drive { name, .. } => name,

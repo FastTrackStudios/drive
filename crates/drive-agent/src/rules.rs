@@ -225,7 +225,13 @@ impl Engine {
                 .copied()
                 .unwrap_or(0);
             if let Some(req) = req.filter(|q| q.at > handled) {
-                self.state.lock().await.handled.insert(r.id.clone(), req.at);
+                {
+                    let mut st = self.state.lock().await;
+                    st.handled.insert(r.id.clone(), req.at);
+                    // Asked to run now: every file again (copies are
+                    // still never made twice, `Guard::copied`).
+                    st.guard.forget_handled(&r.id);
+                }
                 // Asked for: a dry run whatever the rule's switches say;
                 // live only when asked live of a rule that is on and live.
                 let live = req.live && r.enabled && r.mode == Mode::Live;
@@ -234,7 +240,12 @@ impl Engine {
             }
             let sig = serde_json::to_string(&r).unwrap_or_default();
             if r.enabled && self.state.lock().await.seen_rules.get(&r.id) != Some(&sig) {
-                self.state.lock().await.seen_rules.insert(r.id.clone(), sig);
+                {
+                    let mut st = self.state.lock().await;
+                    st.seen_rules.insert(r.id.clone(), sig);
+                    // Edited (or switched on, made live): every file again.
+                    st.guard.forget_handled(&r.id);
+                }
                 self.run(a, &r, r.mode == Mode::Live, None).await;
                 continue;
             }
@@ -256,7 +267,19 @@ impl Engine {
         self.incoming(a).await;
         self.retry_uploads(a).await;
         self.undos(a).await;
+        self.forget_gone_rules().await;
         self.save_state(a).await;
+    }
+
+    /// What this device remembers of rules that are no longer there.
+    async fn forget_gone_rules(&self) {
+        let ids: Vec<String> = doc::rules(&self.rules).into_iter().map(|r| r.id).collect();
+        let mut st = self.state.lock().await;
+        st.guard.keep_rules(&ids);
+        let live = |k: &String| ids.contains(k);
+        st.handled.retain(|k, _| live(k));
+        st.scheduled.retain(|k, _| live(k));
+        st.seen_rules.retain(|k, _| live(k));
     }
 
     /// A location changed and was indexed again: the rules that run on
@@ -342,6 +365,10 @@ impl Engine {
             },
         };
         let run_id = format!("{}-{now:x}", me.id);
+        // The files this pass matched, and the locations it looked at all
+        // of: what the rule handled elsewhere in them is forgotten after.
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut looked: Vec<String> = Vec::new();
         for loc in a.my_locations() {
             if !loc.storage.is_empty()
                 || only.is_some_and(|l| l != loc.id)
@@ -352,6 +379,7 @@ impl Engine {
             if a.index_db.meta(&loc.id).await.ok().flatten().is_none() {
                 continue;
             }
+            looked.push(loc.id.clone());
             let root = PathBuf::from(&loc.path);
             let mut bundles = HashMap::new();
             let mut pages = a.index_pages(&loc.id, "");
@@ -404,6 +432,7 @@ impl Engine {
                     if !matcher.matches(&facts, &world) {
                         continue;
                     }
+                    seen.insert(item.key());
                     if now - c.mtime < SETTLE_MS {
                         // Still being written, perhaps: the next pass sees it.
                         o.run.skipped += 1;
@@ -455,6 +484,9 @@ impl Engine {
                 }
             }
         }
+        self.state.lock().await.guard.keep_handled(&rule.id, |k| {
+            seen.contains(k) || !looked.iter().any(|l| k.starts_with(&format!("loc:{l}:")))
+        });
         let _ = journal::put_preview(
             &self.journal,
             &Preview {
@@ -496,12 +528,27 @@ impl Engine {
         let by = format!("rule {} on {}", rule.name, self.me(a).name);
         let mut cur = facts.item().clone();
         let mut cur_root = root.to_path_buf();
+        let fp = drive_rules::guard::fingerprint(&facts.content, facts.size, facts.modified);
+        // The last move of this file in this plan (its journal entry and
+        // undo): a move after it moves its copy again, keeping one original.
+        let mut moved: Option<(String, Undo)> = None;
         for step in &plan.steps {
             if step.blocked.is_some() {
                 run.skipped += 1;
                 continue;
             }
             if step.noop {
+                continue;
+            }
+            if let Effect::Copy { to } = &step.effect
+                && self
+                    .state
+                    .lock()
+                    .await
+                    .guard
+                    .has_copied(&rule.id, &to.key(), &fp)
+            {
+                // Handled again (edited, Run now): copied there already.
                 continue;
             }
             let now = drive_files::now_ms();
@@ -517,8 +564,9 @@ impl Engine {
                 content: facts.content.clone(),
                 ..Entry::default()
             };
+            let prev = moved.as_ref().map(|(_, u)| u);
             let r = self
-                .step(a, &by, facts, &cur, &cur_root, &step.effect, &mut e)
+                .step(a, &by, facts, &cur, &cur_root, &step.effect, prev, &mut e)
                 .await;
             match r {
                 Ok(after) => {
@@ -527,6 +575,9 @@ impl Engine {
                     }
                     let mut st = self.state.lock().await;
                     st.guard.touch(&rule.id, &cur.key(), now);
+                    if let Effect::Copy { to } = &step.effect {
+                        st.guard.did_copy(&rule.id, &to.key(), &fp);
+                    }
                     if let Some(after) = &after {
                         st.guard.made(&rule.id, &after.key(), &facts.content, now);
                     }
@@ -554,7 +605,22 @@ impl Engine {
                 }
                 _ => run.done += 1,
             }
-            let _ = journal::record(&self.journal, &e);
+            let id = journal::record(&self.journal, &e).unwrap_or_default();
+            if matches!(step.effect, Effect::Move { .. }) && e.status == Some(Status::Done) {
+                if let (Some((prev_id, prev_undo)), Undo::DeviceMove { from, .. }) =
+                    (&moved, &e.undo)
+                    && let Undo::DeviceMove { from: first, .. } = prev_undo
+                    && from == first
+                {
+                    // Collapsed into one move: either entry undoes it whole.
+                    if let Some(mut p) = journal::entry(&self.journal, prev_id) {
+                        p.undo = e.undo.clone();
+                        p.error = "moved on by the next step; undoing either undoes both".into();
+                        let _ = journal::record(&self.journal, &p);
+                    }
+                }
+                moved = matches!(e.undo, Undo::DeviceMove { .. }).then(|| (id, e.undo.clone()));
+            }
             if e.status == Some(Status::Failed) {
                 // Later steps assumed this one: stop here for this file.
                 break;
@@ -572,6 +638,7 @@ impl Engine {
         cur: &Item,
         root: &Path,
         effect: &Effect,
+        prev: Option<&Undo>,
         e: &mut Entry,
     ) -> Result<Option<Item>, String> {
         let now = drive_files::now_ms();
@@ -627,6 +694,53 @@ impl Engine {
                     return Err(eval::MOVES_OFF.into());
                 }
                 let to_root = self.root_of(a, to_loc)?;
+                if let Some(Undo::DeviceMove {
+                    location: first_loc,
+                    from: first,
+                    trashed: first_trashed,
+                    full,
+                    to_location,
+                    to: made,
+                }) = prev
+                    && to_location == location
+                    && made == path
+                {
+                    // This file is the copy the last move made: moved on,
+                    // one original stays in .drive-trash.
+                    let first_root = self.root_of(a, first_loc)?;
+                    let (copy, kept) = rules_fs::move_again(
+                        root,
+                        path,
+                        &to_root,
+                        folder,
+                        name,
+                        (&first_root, first_trashed, full),
+                    )?;
+                    let to_rel = rel(&to_root, &copy);
+                    e.undo = match kept {
+                        None => Undo::DeviceMove {
+                            location: first_loc.clone(),
+                            from: first.clone(),
+                            trashed: first_trashed.clone(),
+                            to_location: to_loc.clone(),
+                            to: to_rel.clone(),
+                            full: full.clone(),
+                        },
+                        Some(trashed) => Undo::DeviceMove {
+                            location: location.clone(),
+                            from: path.clone(),
+                            trashed,
+                            to_location: to_loc.clone(),
+                            to: to_rel.clone(),
+                            full: full.clone(),
+                        },
+                    };
+                    return Ok(Some(Item::Location {
+                        device: device.clone(),
+                        location: to_loc.clone(),
+                        path: to_rel,
+                    }));
+                }
                 // 1. Copy, verified byte for byte.
                 let (copy, full) = rules_fs::copy_verified(&src, &to_root.join(folder), name)?;
                 let to_rel = rel(&to_root, &copy);
@@ -962,13 +1076,15 @@ impl Engine {
         }
         e.undo_requested = 0;
         let _ = journal::record(&self.journal, &e);
+        let mut st = self.state.lock().await;
         if let Some(item) = &e.before {
-            self.state
-                .lock()
-                .await
-                .guard
-                .touch(&e.rule, &item.key(), now);
+            st.guard.touch(&e.rule, &item.key(), now);
         }
+        if result.is_ok() && e.action == "copy" {
+            // Taken back: the rule may copy it there again.
+            st.guard.forget_copies(&e.rule, &e.content);
+        }
+        drop(st);
         result
     }
 }
@@ -1408,5 +1524,108 @@ mod engine_tests {
             })
             .collect();
         assert_eq!(paths, ["a.wav"], "{:?}", out.rows);
+    }
+
+    /// Everything under a folder, as (relative path, contents).
+    fn all(root: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                    out.push((rel, std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_then_a_move_keeps_one_original_and_undoes_whole() {
+        use drive_rules::{Action, Dest, Text, TextOp};
+        let (url, _node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        a.cfg.lock().expect("cfg").allow_rule_moves = true;
+        let songs = disk.path().join("songs");
+        aged(&songs.join("in/take mix.wav"), b"TAKE");
+        let loc = a.add_location("Songs", &songs).unwrap();
+        a.index_location(&loc).await.unwrap();
+        let engine = Engine::open(&a).await;
+        let rule = Rule {
+            id: "r1".into(),
+            name: "File mixes".into(),
+            enabled: true,
+            mode: Mode::Live,
+            when: When {
+                all: true,
+                groups: vec![Group {
+                    all: true,
+                    conditions: vec![Condition::is(Test::Name {
+                        text: Text {
+                            op: TextOp::Contains,
+                            value: "mix".into(),
+                        },
+                    })],
+                }],
+            },
+            actions: vec![
+                Action::Rename {
+                    name: "final {name}.{ext}".into(),
+                },
+                Action::Move {
+                    to: Dest::Location {
+                        location: loc.id.clone(),
+                        path: "Mixes".into(),
+                    },
+                    name: String::new(),
+                },
+            ],
+            ..Rule::default()
+        };
+        let out = engine.run(&a, &rule, true, Some(&loc.id)).await;
+        assert_eq!((out.run.done, out.run.failed), (2, 0), "{:?}", out.run);
+        // One original in .drive-trash, not one per move.
+        assert_eq!(
+            all(&songs),
+            vec![
+                (".drive-trash/in/take mix.wav".into(), "TAKE".into()),
+                ("Mixes/final take mix.wav".into(), "TAKE".into()),
+            ]
+        );
+        // Undo the last move (the rule switched off first): the original
+        // is back, the moved file in .drive-trash.
+        let mut off = rule.clone();
+        off.enabled = false;
+        doc::save(&engine.rules, &off, "test", 1).unwrap();
+        doc::set_enabled(&engine.rules, "r1", false).unwrap();
+        let moves: Vec<Entry> = journal::entries(&engine.journal)
+            .into_iter()
+            .filter(|e| e.action == "move")
+            .collect();
+        assert_eq!(moves.len(), 2);
+        assert!(
+            moves.iter().all(|e| e.undo == moves[0].undo),
+            "both undo it whole"
+        );
+        engine.undo_here(&a, moves[0].clone()).await.unwrap();
+        assert_eq!(
+            all(&songs),
+            vec![
+                (
+                    ".drive-trash/Mixes/final take mix.wav".into(),
+                    "TAKE".into()
+                ),
+                ("in/take mix.wav".into(), "TAKE".into()),
+            ]
+        );
+        // The other entry has nothing left to undo: refused, nothing lost.
+        assert!(engine.undo_here(&a, moves[1].clone()).await.is_err());
+        assert_eq!(all(&songs).len(), 2);
     }
 }

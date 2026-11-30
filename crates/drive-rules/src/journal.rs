@@ -453,3 +453,160 @@ pub fn wished_available(doc: &LoroDoc) -> Vec<Item> {
         .filter_map(|m| serde_json::from_str(&s(&m, "item")).ok())
         .collect()
 }
+
+/// How long every journal entry is kept whole, with its undo: as long as
+/// a rule remembers what it made ([`crate::guard::MADE_MS`]), so what a
+/// rule could still be asked to leave alone can still be taken back.
+pub const KEEP_MS: i64 = crate::guard::MADE_MS;
+/// Older entries are kept too, up to this many per rule and device (the
+/// newest), so a rule that runs rarely still shows what it last did.
+pub const KEEP_PER: usize = 100;
+
+/// What [`compact`] removed.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Compacted {
+    pub entries: usize,
+    pub previews: usize,
+    pub runs: usize,
+}
+
+/// Forget old journal entries: an entry stays while it is younger than
+/// [`KEEP_MS`], or among the newest [`KEEP_PER`] of its rule and device,
+/// or still waiting (a copy for a device that is off), or asked to be
+/// undone and not yet answered. The latest dry run and counts of a rule
+/// that is gone (`rules`: the ids of every rule there is) go too. Nothing
+/// on disk or in the tree is touched: it is only the record.
+pub fn compact(doc: &LoroDoc, rules: &[String], now: i64) -> loro::LoroResult<Compacted> {
+    let mut out = Compacted::default();
+    let mut by: std::collections::HashMap<(String, String), Vec<Entry>> = Default::default();
+    for e in entries(doc) {
+        by.entry((e.rule.clone(), e.device.clone()))
+            .or_default()
+            .push(e);
+    }
+    let map = doc.get_map("entries");
+    for (_, list) in by {
+        // `entries` is newest first.
+        for (i, e) in list.iter().enumerate() {
+            let keep = i < KEEP_PER
+                || now - e.at < KEEP_MS
+                || e.status == Some(Status::Waiting)
+                || e.undo_requested > 0;
+            if !keep {
+                map.delete(&e.id)?;
+                out.entries += 1;
+            }
+        }
+    }
+    let gone = |k: &str| {
+        let rule = k.rsplit_once('@').map_or(k, |(r, _)| r);
+        !rules.iter().any(|r| r == rule)
+    };
+    for (name, count) in [("previews", &mut out.previews), ("runs", &mut out.runs)] {
+        let m = doc.get_map(name);
+        for k in m.keys().map(|k| k.to_string()).collect::<Vec<_>>() {
+            if gone(&k) {
+                m.delete(&k)?;
+                *count += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(doc: &LoroDoc, rule: &str, device: &str, at: i64, status: Status) -> String {
+        record(
+            doc,
+            &Entry {
+                rule: rule.into(),
+                device: device.into(),
+                at,
+                status: Some(status),
+                ..Entry::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compacting_keeps_recent_entries_and_undo() {
+        let doc = LoroDoc::new();
+        let day = 24 * 3600 * 1000;
+        let now = 400 * day;
+        // r1 on laptop: 150 old entries and 3 recent ones.
+        for i in 0..150 {
+            put(&doc, "r1", "laptop", day + i, Status::Done);
+        }
+        for i in 0..3 {
+            put(&doc, "r1", "laptop", now - day - i, Status::Done);
+        }
+        // r1 on the node: a few old ones (each rule and device keeps its own).
+        for i in 0..5 {
+            put(&doc, "r1", "node", day + i, Status::Done);
+        }
+        // Old, but waiting for a device that is off, or asked to be undone.
+        let waiting = put(&doc, "r1", "laptop", 0, Status::Waiting);
+        let asked = put(&doc, "r1", "laptop", 1, Status::Done);
+        request_undo(&doc, &asked, now).unwrap();
+        put_preview(
+            &doc,
+            &Preview {
+                rule: "gone".into(),
+                device: "laptop".into(),
+                ..Preview::default()
+            },
+        )
+        .unwrap();
+        put_run(
+            &doc,
+            &Run {
+                rule: "gone".into(),
+                device: "node".into(),
+                ..Run::default()
+            },
+        )
+        .unwrap();
+        put_run(
+            &doc,
+            &Run {
+                rule: "r1".into(),
+                device: "node".into(),
+                ..Run::default()
+            },
+        )
+        .unwrap();
+
+        let c = compact(&doc, &["r1".into()], now).unwrap();
+        // laptop: 3 recent + the newest 97 old ones = 100, plus the two
+        // kept for their state; 53 old ones forgotten.
+        assert_eq!(
+            c,
+            Compacted {
+                entries: 53,
+                previews: 1,
+                runs: 1
+            }
+        );
+        let left = entries(&doc);
+        assert_eq!(left.iter().filter(|e| e.device == "laptop").count(), 102);
+        assert_eq!(left.iter().filter(|e| e.device == "node").count(), 5);
+        assert!(entry(&doc, &waiting).is_some());
+        assert!(entry(&doc, &asked).is_some());
+        // The newest are what stays (undo of recent actions still works).
+        assert!(
+            left.iter()
+                .all(|e| e.device != "laptop" || e.at >= day + 53 || e.at <= 1)
+        );
+        assert!(previews(&doc, "gone").is_empty());
+        assert_eq!(runs(&doc, "r1").len(), 1);
+        // Again: nothing more to do.
+        assert_eq!(
+            compact(&doc, &["r1".into()], now).unwrap(),
+            Compacted::default()
+        );
+    }
+}

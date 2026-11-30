@@ -29,6 +29,12 @@ pub struct Guard {
     /// copy rule copies a file once, not on every pass.
     #[serde(default)]
     pub done: BTreeMap<String, String>,
+    /// `<rule>|<destination>` → the fingerprint of the file the rule
+    /// copied there. Kept when [`Guard::forget_handled`] forgets what a
+    /// rule handled, so a rule that handles a file again (edited, "Run
+    /// now") never makes a second copy of the same file in the same place.
+    #[serde(default)]
+    pub copied: BTreeMap<String, String>,
 }
 
 /// What a file is, for [`Guard::done`]: changed bytes or a new time make
@@ -92,6 +98,59 @@ impl Guard {
         }
     }
 
+    /// Whether this rule already copied this file (as it is now) to `to`
+    /// (a destination's key, [`crate::eval::Spot::key`]).
+    pub fn has_copied(&self, rule: &str, to: &str, fingerprint: &str) -> bool {
+        self.copied
+            .get(&format!("{rule}|{to}"))
+            .is_some_and(|f| f == fingerprint)
+    }
+
+    pub fn did_copy(&mut self, rule: &str, to: &str, fingerprint: &str) {
+        self.copied
+            .insert(format!("{rule}|{to}"), fingerprint.to_string());
+    }
+
+    /// A copy was undone: the rule may copy that content again.
+    pub fn forget_copies(&mut self, rule: &str, content: &str) {
+        if content.is_empty() {
+            return;
+        }
+        let (prefix, of) = (format!("{rule}|"), format!("{content}:"));
+        self.copied
+            .retain(|k, f| !(k.starts_with(&prefix) && f.starts_with(&of)));
+    }
+
+    /// Forget what a rule handled, so it takes every file again (the rule
+    /// was edited, or someone asked it to run now). What it made it still
+    /// leaves alone ([`Guard::made`]), and a copy already where it would go
+    /// is not made twice (the runner checks the destination's content).
+    pub fn forget_handled(&mut self, rule: &str) {
+        let prefix = format!("{rule}|");
+        self.done.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// After a whole pass of a rule: what it handled that it did not see
+    /// this time (the file is gone, or no longer in its places) is
+    /// forgotten. `seen`: the item keys the pass looked at.
+    /// `keep`: given an item key, whether to keep it (it was seen, or
+    /// it is in a place this pass did not look at).
+    pub fn keep_handled(&mut self, rule: &str, keep: impl Fn(&str) -> bool) {
+        let prefix = format!("{rule}|");
+        self.done
+            .retain(|k, _| k.strip_prefix(&prefix).is_none_or(&keep));
+    }
+
+    /// Forget what rules that are gone handled (`rules`: every rule there is).
+    pub fn keep_rules(&mut self, rules: &[String]) {
+        let live = |k: &String| {
+            let rule = k.split_once('|').map_or(k.as_str(), |(r, _)| r);
+            rules.iter().any(|r| r == rule)
+        };
+        self.done.retain(|k, _| live(k));
+        self.copied.retain(|k, _| live(k));
+    }
+
     /// Forget what no longer matters.
     pub fn prune(&mut self, now: i64) {
         self.touched.retain(|_, t| now - t.at < COOL_MS);
@@ -149,5 +208,62 @@ mod tests {
             !g.handled("r1", "k", &fingerprint("h2", 10, 6)),
             "changed: again"
         );
+    }
+
+    #[test]
+    fn what_a_rule_handled_is_pruned() {
+        let mut g = Guard::default();
+        let f = fingerprint("h", 1, 1);
+        g.did("r1", "loc:a:x.wav", &f);
+        g.did("r1", "loc:a:gone.wav", &f);
+        g.did("r2", "loc:a:x.wav", &f);
+        g.did("old", "loc:a:x.wav", &f);
+        // A whole pass of r1 saw only x.wav: gone.wav is forgotten, other
+        // rules' memory is not touched.
+        let seen: std::collections::HashSet<String> =
+            ["loc:a:x.wav".to_string()].into_iter().collect();
+        g.keep_handled("r1", |k| seen.contains(k));
+        assert!(g.handled("r1", "loc:a:x.wav", &f));
+        assert!(!g.handled("r1", "loc:a:gone.wav", &f));
+        assert!(g.handled("r2", "loc:a:x.wav", &f));
+        // A rule that is gone: forgotten.
+        g.keep_rules(&["r1".into(), "r2".into()]);
+        assert!(!g.handled("old", "loc:a:x.wav", &f));
+        assert_eq!(g.done.len(), 2);
+        // Edited or run now: r1 takes x.wav again; r2 still remembers it,
+        // and what r1 made it still never takes.
+        g.made("r1", "loc:a:Copies/x.wav", "h", 0);
+        g.forget_handled("r1");
+        assert!(!g.handled("r1", "loc:a:x.wav", &f));
+        assert!(g.handled("r2", "loc:a:x.wav", &f));
+        assert!(
+            g.holds_off("r1", "loc:a:Copies/x.wav", "", COOL_MS * 2)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn handling_again_never_copies_twice() {
+        let mut g = Guard::default();
+        let f = fingerprint("h", 1, 1);
+        g.did("r1", "loc:a:x.wav", &f);
+        g.did_copy("r1", "loc:b:Archive/x.wav", &f);
+        g.forget_handled("r1");
+        assert!(!g.handled("r1", "loc:a:x.wav", &f), "handled again…");
+        assert!(
+            g.has_copied("r1", "loc:b:Archive/x.wav", &f),
+            "…but not copied again"
+        );
+        assert!(
+            !g.has_copied("r1", "loc:b:Archive/x.wav", &fingerprint("h2", 1, 2)),
+            "a changed file is a new file"
+        );
+        assert!(!g.has_copied("r2", "loc:b:Archive/x.wav", &f));
+        // The copy undone: it may be copied again.
+        g.forget_copies("r1", "h");
+        assert!(!g.has_copied("r1", "loc:b:Archive/x.wav", &f));
+        g.did_copy("gone", "loc:b:x", &f);
+        g.keep_rules(&["r1".into()]);
+        assert!(g.copied.is_empty());
     }
 }
