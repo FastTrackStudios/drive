@@ -48,7 +48,7 @@ mod tests {
 
         // A "hash" that walks out of cache/ to the config (tokens, keys).
         assert!(!a.is_cached("../config.json"));
-        assert!(a.fetch("../config.json").await.is_err());
+        assert!(a.fetch_once("../config.json").await.is_err());
 
         // A sampled hash that walks out of remote/.
         let loc = a.add_location("Songs", &songs(disk.path())).unwrap();

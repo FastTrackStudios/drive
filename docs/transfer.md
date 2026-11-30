@@ -116,6 +116,27 @@ time: blobs are checked as they are kept. Each transfer logs one event
 when it ends (`transfer.path` direct or relay, `transfer.bytes`,
 `transfer.first_byte_ms`, `transfer.ms`).
 
+## The tree's blobs between devices (part of #37)
+
+A Drive tree file saved on one device is kept there and queued for the
+node (write-back, `crates/drive-agent/src/pending.rs`); until it lands,
+that device is the only one with its bytes. Every fetch of a tree blob
+on this device (the mount, a pin, placement, the File Provider:
+`Agent::fetch_once`, one download per blob however many ask at once)
+tries, after this device's own storages:
+
+| The blob's holders | Order |
+|---|---|
+| no one `stored` (only devices have it: saved, not sent yet) | devices that keep it (`local`, `pinned`) over iroh, then the node |
+| otherwise | the node, then those devices |
+
+A device is asked with the apps' peer protocol (`{"blob": hash}`,
+`drive/apps/1`), which answers only from its own caches, and the bytes come
+over iroh-blobs, checked against the full BLAKE3 before they are kept. The
+mount's deadlines are unchanged: a read past its deadline gives up, the
+download goes on, and the next read picks it up. An app's fetch of the same
+blob waits on a download already under way rather than starting its own.
+
 ## Settings
 
 | Where | Setting | What |
@@ -179,7 +200,8 @@ tailnet when possible, through the relay otherwise.
   lets its iroh features be trimmed (#36).
 - Devices fetching from each other directly (a laptop opening a file on
   the NAS), storage servers' mirrors by range, and the tree's own blobs
-  over iroh-blobs too (#37).
+  from storages over iroh-blobs too (#37; the tree's blobs from devices
+  are done, above).
 - Re-hashing a file served under a stale hash, compacting the list of
   hashed files, hashing media ahead of the first ask, streaming whole
   kept blobs (#38).
