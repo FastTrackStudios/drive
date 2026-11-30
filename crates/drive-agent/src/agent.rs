@@ -377,21 +377,50 @@ impl Agent {
 
     /// A blob's bytes on this device's disk, fetching them if needed: from
     /// this device's own storages first, then the node. Checked against the
-    /// hash either way.
+    /// hash either way, and written as they come (drive#218: never the
+    /// whole blob in memory).
     pub async fn fetch(&self, hash: &str) -> Result<PathBuf, String> {
         let path = self.cache_path(hash)?;
         if path.exists() {
             return Ok(path);
         }
         let busy = self.busy_while(hash, State::Downloading);
-        let result = self.fetch_bytes(hash).await;
+        let result =
+            crate::stream::into_place(
+                &path,
+                |tmp| async move { self.fetch_into(hash, &tmp).await },
+            )
+            .await;
         drop(busy);
-        write_atomic_async(path.clone(), result?).await?;
+        result?;
         let _ = space::set_held(&self.space, &self.device_id(), hash, Some("local"));
         self.commit_space();
         Ok(path)
     }
 
+    /// Blob `hash` into `tmp`, a piece at a time: from this device's
+    /// storages, else the node.
+    async fn fetch_into(&self, hash: &str, tmp: &Path) -> Result<(), String> {
+        for (_, store) in &self.stores {
+            if crate::stream::store_to_file(store, hash, tmp).await.is_ok() {
+                return Ok(());
+            }
+        }
+        let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("the node: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("no storage has blob {hash} ({})", resp.status()));
+        }
+        crate::stream::response_to_file(resp, hash, tmp).await
+    }
+
+    /// A blob's bytes in memory: for what is small (an index, a page, a
+    /// rule's file); a file to keep goes through [`Agent::fetch`].
     pub async fn fetch_bytes(&self, hash: &str) -> Result<Vec<u8>, String> {
         for (_, store) in &self.stores {
             if let Ok(b) = store.get(hash).await {
@@ -408,7 +437,8 @@ impl Agent {
         if !resp.status().is_success() {
             return Err(format!("no storage has blob {hash} ({})", resp.status()));
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        // The body as it came, not a second copy of it.
+        let bytes: Vec<u8> = resp.bytes().await.map_err(|e| e.to_string())?.into();
         if hash::of_bytes(&bytes) != hash {
             return Err(format!("blob {hash} came back changed"));
         }
@@ -424,16 +454,66 @@ impl Agent {
         self.upload_inner(src).await
     }
 
+    /// The file copied into the cache first (by the kernel, never through
+    /// memory), then hashed there: the hash is of the bytes kept, even if
+    /// `src` changes meanwhile. From the cache it goes to the storages and
+    /// the node a piece at a time (drive#218: a 10 GB video took 30 GB).
     async fn upload_inner(&self, src: &Path) -> Result<(String, u64), String> {
-        let h = hash::of_file(src).map_err(|e| e.to_string())?;
-        let bytes = tokio::fs::read(src).await.map_err(|e| e.to_string())?;
-        let size = bytes.len() as u64;
-        let cached = self.cache_path(&h)?;
-        if !cached.exists() {
-            write_atomic_async(cached, bytes.clone()).await?;
+        let cache = self.dir.join("cache");
+        let tmp = crate::stream::tmp_beside(&cache.join("upload"));
+        let copied = async {
+            tokio::fs::copy(src, &tmp)
+                .await
+                .map_err(|e| format!("{}: {e}", src.display()))?;
+            let h = crate::stream::hash_file(&tmp).await?;
+            let size = tokio::fs::metadata(&tmp)
+                .await
+                .map_err(|e| e.to_string())?
+                .len();
+            let cached = self.cache_path(&h)?;
+            if cached.exists() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            } else {
+                tokio::fs::rename(&tmp, &cached)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>((h, size, cached))
         }
-        self.keep_blob(&h, bytes).await;
+        .await;
+        let (h, size, cached) = match copied {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+        self.keep_file(&h, &cached).await;
         Ok((h, size))
+    }
+
+    /// [`Agent::keep_blob`] for a file on disk (the blob's own bytes),
+    /// read a piece at a time.
+    pub async fn keep_file(&self, h: &str, file: &Path) {
+        let me = self.device_id();
+        let _ = space::set_held(&self.space, &me, h, Some("local"));
+        for (sid, store) in &self.stores {
+            match crate::stream::file_to_store(store, h, file).await {
+                Ok(()) => {
+                    let _ = space::set_held(&self.space, sid, h, Some("stored"));
+                }
+                Err(e) => tracing::warn!(storage.id = %sid, error = %e, "a storage refused a blob"),
+            }
+        }
+        let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
+        match crate::stream::put_file(&self.http, &url, file).await {
+            Ok(r) if r.status().is_success() => {
+                let _ = space::set_held(&self.space, "node", h, Some("stored"));
+            }
+            Ok(r) => tracing::warn!(status = %r.status(), "the node refused a blob"),
+            Err(e) => tracing::warn!(error = %e, "the node is unreachable; the blob stays here"),
+        }
+        self.commit_space();
     }
 
     /// A blob's bytes into every storage this device runs and the node,
@@ -539,14 +619,7 @@ impl Agent {
 /// this write's own beside it, renamed over `dest`, so concurrent writers
 /// of the same file never share (or truncate) one another's bytes.
 pub(crate) fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dest.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = crate::stream::tmp_beside(dest);
     let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dest));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);

@@ -1080,6 +1080,34 @@ async fn fetching_a_blob_leaves_an_apps_partial_alone() {
     );
 }
 
+/// A file bigger than a few pieces goes up to the node and comes back
+/// through the cache a piece at a time (drive#218: both were read whole
+/// into memory, twice over), the same bytes, with no temp file left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_file_goes_up_and_comes_back_a_piece_at_a_time() {
+    let (url, _node) = node().await;
+    let d = device(&url, "dev-1", "Voyager").await;
+    let src = d.disk.path().join("long take.wav");
+    let bytes = pattern(9 << 20, 3);
+    std::fs::write(&src, &bytes).unwrap();
+    let e = d.a.put(&src, None, "long take.wav").await.unwrap();
+    assert_eq!(e.hash, drive_files::hash::of_bytes(&bytes));
+    assert_eq!(e.size, bytes.len() as u64);
+    let cached = d.a.cache_path(&e.hash).unwrap();
+    assert_eq!(std::fs::read(&cached).unwrap(), bytes);
+    // From the node this time.
+    std::fs::remove_file(&cached).unwrap();
+    let got = d.a.fetch(&e.hash).await.unwrap();
+    assert_eq!(std::fs::read(got).unwrap(), bytes);
+    let temps: Vec<_> = std::fs::read_dir(cached.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(temps.is_empty(), "no temp file stays: {temps:?}");
+}
+
 #[test]
 fn concurrent_atomic_writes_each_land_whole() {
     let dir = tempfile::tempdir().unwrap();

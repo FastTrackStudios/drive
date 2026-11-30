@@ -149,6 +149,7 @@ mod rules;
 mod rules_fs;
 mod sidecars;
 mod sites;
+mod stream;
 mod synced;
 mod tagging;
 mod telemetry;
