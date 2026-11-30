@@ -50,6 +50,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         kache: Default::default(),
         apps: Default::default(),
         server: Default::default(),
+        search: Default::default(),
     }
 }
 

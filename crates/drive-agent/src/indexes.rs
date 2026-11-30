@@ -66,7 +66,8 @@ fn answer_wait(op: &IndexOp) -> Option<std::time::Duration> {
         | IndexOp::Page { .. }
         | IndexOp::LocationsOf { .. }
         | IndexOp::Copies { .. }
-        | IndexOp::Find { .. } => Some(DAEMON_ANSWER),
+        | IndexOp::Find { .. }
+        | IndexOp::Search { .. } => Some(DAEMON_ANSWER),
         _ => None,
     }
 }
@@ -285,6 +286,22 @@ impl Indexes {
         Ok(self.db().await?.copies(sampled, size).await?)
     }
 
+    /// A search over every location, answered by the running agent as
+    /// `/search` answers (`null`: it keeps no catalog); `None`: no agent
+    /// runs beside this process (search its database then).
+    pub async fn search(
+        &self,
+        ask: &drive_files::search::Ask,
+    ) -> Option<Result<serde_json::Value>> {
+        self.ask(IndexOp::Search {
+            q: ask.q.clone(),
+            exts: ask.exts.clone(),
+            sampled: ask.sampled.clone(),
+            limit: ask.limit,
+        })
+        .await
+    }
+
     /// Forget a location's index.
     pub async fn remove(&self, location: &str) -> Result<()> {
         if let Some(r) = self
@@ -384,6 +401,22 @@ pub async fn answer(a: &Arc<Agent>, op: IndexOp) -> std::result::Result<serde_js
         IndexOp::Sync => {
             a.sync_indexes().await;
             Ok(serde_json::Value::Null)
+        }
+        IndexOp::Search {
+            q,
+            exts,
+            sampled,
+            limit,
+        } => {
+            let ask = drive_files::search::Ask {
+                q,
+                exts,
+                sampled,
+                limit,
+            };
+            Ok(crate::search::answer_here(a, &ask)
+                .await?
+                .unwrap_or(serde_json::Value::Null))
         }
     }
 }

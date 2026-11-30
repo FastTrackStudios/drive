@@ -136,6 +136,7 @@ async fn world(max_writes: usize) -> World {
         kache: Default::default(),
         apps: Default::default(),
         server: Default::default(),
+        search: Default::default(),
     };
     cfg.save(agent_dir.path()).unwrap();
     let author = "agent: test-client on Battleship".to_string();

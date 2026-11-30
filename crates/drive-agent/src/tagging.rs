@@ -29,7 +29,7 @@ use drive_spine::tags::{self, Color, FieldKind, Library, NewTag, Target};
 use loro::LoroDoc;
 
 use crate::agent::Agent;
-use crate::{flag, human, node_get, out, settle, start};
+use crate::{flag, human, out, settle, start};
 
 pub(crate) struct Tags {
     pub(crate) a: Agent,
@@ -347,7 +347,6 @@ async fn search(t: &Tags, q: &str) -> Result<(), String> {
         }
     }
     // Every computer's files: the tagged ones, and what names and kinds find.
-    let cfg = t.a.cfg.lock().expect("cfg").clone();
     let hints = s.hints();
     let mut asks: Vec<Vec<(&str, String)>> = Vec::new();
     if hints.tagged {
@@ -370,9 +369,20 @@ async fn search(t: &Tags, q: &str) -> Result<(), String> {
     }
     let mut seen = std::collections::HashSet::new();
     for ask in asks {
-        let mut params: Vec<(&str, &str)> = vec![("space", cfg.space.as_str()), ("limit", "500")];
-        params.extend(ask.iter().map(|(k, v)| (*k, v.as_str())));
-        let v = node_get(&cfg, "/search", &params).await?;
+        // This Drive's own catalog, or a peer's (drive#215).
+        let mut one = drive_files::search::Ask {
+            limit: Some(500),
+            ..Default::default()
+        };
+        for (k, v) in &ask {
+            let list = || v.split(',').map(str::to_string).collect::<Vec<_>>();
+            match *k {
+                "q" => one.q = v.clone(),
+                "exts" => one.exts = list(),
+                _ => one.sampled = list(),
+            }
+        }
+        let v = crate::search::answer(&t.a, &one).await?;
         for h in v["results"].as_array().into_iter().flatten() {
             let path = h["path"].as_str().unwrap_or_default();
             let loc = h["location"].as_str().unwrap_or_default();

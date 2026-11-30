@@ -12,9 +12,9 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use drive_files::blob::BlobStore;
 use drive_files::space;
-use serde::Serialize;
 
 use crate::rooms::{FetchError, Rooms};
 use crate::store::Found;
@@ -99,55 +99,17 @@ pub async fn put_index(
     Ok(Json(serde_json::json!({ "hash": hash, "entries": n })))
 }
 
-/// A hit, with where it is and whether that device is on.
-#[derive(Serialize)]
-pub(crate) struct Hit {
-    #[serde(flatten)]
-    pub(crate) found: Found,
-    location_name: String,
-    device: String,
-    device_name: String,
-    storage: String,
-    online: bool,
-    /// Locations holding the same content (itself included).
-    copies: usize,
-    /// Its bytes on the node (their hash), when it is kept available: it
-    /// can be downloaded while its computer is off.
-    available: Option<String>,
-}
+/// A hit, with where it is, whether that device is on and how fresh its
+/// location's index is (shared with each Drive's own search, drive#215).
+pub(crate) use drive_files::search::Hit;
 
 /// What the space document says of its locations, read once per version
 /// of the document: every request names its hits from it.
-pub struct DocNames {
-    pub(crate) locations: HashMap<String, space::Location>,
-    pub(crate) devices: HashMap<String, String>,
-    storages: HashMap<String, String>,
-    /// The folders adopted into the Drive tree (docs/adopt.md).
-    pub(crate) adoptions: Vec<drive_files::adopt::Adoption>,
-}
+pub use drive_files::search::DocNames;
 
 pub(crate) struct Names {
     pub(crate) doc: Arc<DocNames>,
     pub(crate) online: Vec<String>,
-}
-
-fn doc_names(d: &loro::LoroDoc) -> DocNames {
-    let locations: HashMap<String, space::Location> = space::locations(d)
-        .into_iter()
-        .map(|l| (l.id.clone(), l))
-        .collect();
-    DocNames {
-        locations,
-        devices: space::devices(d)
-            .into_iter()
-            .map(|x| (x.id, x.name))
-            .collect(),
-        storages: space::storages(d)
-            .into_iter()
-            .map(|x| (x.id, x.name))
-            .collect(),
-        adoptions: drive_files::adopt::adoptions(d),
-    }
 }
 
 /// The space's names: read from its document only when the document has
@@ -162,7 +124,7 @@ pub(crate) async fn names(c: &Catalog, space_id: &str) -> Names {
             let v = d.oplog_frontiers();
             match &cached {
                 Some((at, _)) if *at == v => (v, None),
-                _ => (v, Some(doc_names(d))),
+                _ => (v, Some(DocNames::of(d))),
             }
         })
         .await;
@@ -177,12 +139,7 @@ pub(crate) async fn names(c: &Catalog, space_id: &str) -> Names {
             n
         }
         (None, Some((_, n))) => n,
-        (None, None) => Arc::new(DocNames {
-            locations: HashMap::new(),
-            devices: HashMap::new(),
-            storages: HashMap::new(),
-            adoptions: Vec::new(),
-        }),
+        (None, None) => Arc::new(DocNames::default()),
     };
     Names {
         doc,
@@ -218,11 +175,7 @@ pub(crate) async fn kept(
 #[tracing::instrument(name = "drive.hits", skip_all, fields(hits.count = found.len()))]
 pub(crate) async fn hits(c: &Catalog, space_id: &str, found: Vec<Found>) -> Vec<Hit> {
     let n = names(c, space_id).await;
-    let keys: Vec<(String, i64)> = found
-        .iter()
-        .filter(|f| !f.dir && !f.sampled.is_empty())
-        .map(|f| (f.sampled.clone(), f.size))
-        .collect();
+    let keys = Hit::content_keys(&found);
     let counts = c
         .rooms
         .store
@@ -235,36 +188,74 @@ pub(crate) async fn hits(c: &Catalog, space_id: &str, found: Vec<Found>) -> Vec<
         .map(|f| (f.location.clone(), f.path.clone()))
         .collect();
     let on_node = kept(c, space_id, &wanted).await;
-    let mut out = Vec::with_capacity(found.len());
-    for f in found {
-        let copies = if f.dir || f.sampled.is_empty() {
-            1
-        } else {
-            counts
-                .get(&(f.sampled.clone(), f.size))
-                .copied()
-                .unwrap_or(0)
+    found
+        .into_iter()
+        .map(|f| {
+            let loc = n.doc.locations.get(&f.location);
+            let device = loc.map(|l| l.device.as_str()).unwrap_or_default();
+            let extra = drive_files::search::Extra {
+                copies: Hit::copies_of(&f, &counts),
+                available: on_node
+                    .get(&(f.location.clone(), f.path.clone()))
+                    .filter(|a| a.size == f.size && a.mtime == f.mtime)
+                    .map(|a| a.hash.clone()),
+                online: n.online.iter().any(|d| d == device),
+                // As the registry says it was built: the index the rows
+                // here came from.
+                index_built: loc.map_or(0, |l| l.built),
+            };
+            Hit::new(f, &n.doc, extra)
+        })
+        .collect()
+}
+
+/// A search's answer: its hits, and where it was answered.
+fn answer(results: Vec<Hit>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "results": results,
+        "source": drive_files::search::SOURCE_SERVER,
+    }))
+}
+
+/// Answers `/search` in place of the server's own rows (drive#215): a
+/// Drive whose server is not its space's hub answers from its own index
+/// database, or asks a peer when it keeps no catalog. The answer is
+/// `/search`'s JSON.
+pub trait SearchSource: Send + Sync {
+    fn search<'a>(
+        &'a self,
+        space: &'a str,
+        ask: drive_files::search::Ask,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+    >;
+}
+
+/// `/search` (GET and POST) answered by a [`SearchSource`].
+pub(crate) fn search_routes<S: Clone + Send + Sync + 'static>(
+    source: Arc<dyn SearchSource>,
+) -> axum::routing::MethodRouter<S> {
+    let post = source.clone();
+    get(move |Query(p): Q| async move {
+        let ask = drive_files::search::Ask::from_query(&p);
+        source
+            .search(q(&p, "space"), ask)
+            .await
+            .map(Json)
+            .map_err(fail)
+    })
+    .post(move |Query(p): Q, Json(b): Json<SearchBody>| async move {
+        let ask = drive_files::search::Ask {
+            q: b.q,
+            exts: b.exts,
+            sampled: b.sampled,
+            limit: Some(b.limit),
         };
-        let loc = n.doc.locations.get(&f.location);
-        let device = loc.map(|l| l.device.clone()).unwrap_or_default();
-        let available = on_node
-            .get(&(f.location.clone(), f.path.clone()))
-            .filter(|a| a.size == f.size && a.mtime == f.mtime)
-            .map(|a| a.hash.clone());
-        out.push(Hit {
-            available,
-            location_name: loc.map(|l| l.name.clone()).unwrap_or_default(),
-            device_name: n.doc.devices.get(&device).cloned().unwrap_or_default(),
-            storage: loc
-                .and_then(|l| n.doc.storages.get(&l.storage).cloned())
-                .unwrap_or_default(),
-            online: n.online.contains(&device),
-            device,
-            copies,
-            found: f,
-        });
-    }
-    out
+        post.search(q(&p, "space"), ask)
+            .await
+            .map(Json)
+            .map_err(fail)
+    })
 }
 
 /// `?space=&q=&exts=&sampled=&limit=`: files and folders whose names hold
@@ -285,9 +276,7 @@ pub async fn search(
         .search_with(space_id, q(&p, "q"), &exts, &sampled, limit)
         .await
         .map_err(fail)?;
-    Ok(Json(
-        serde_json::json!({ "results": hits(&c, space_id, found).await }),
-    ))
+    Ok(answer(hits(&c, space_id, found).await))
 }
 
 /// What a POST `/search?space=` asks for, as JSON: as the GET's query,
@@ -322,9 +311,7 @@ pub async fn search_post(
         .search_with(space_id, &b.q, &b.exts, &b.sampled, b.limit)
         .await
         .map_err(fail)?;
-    Ok(Json(
-        serde_json::json!({ "results": hits(&c, space_id, found).await }),
-    ))
+    Ok(answer(hits(&c, space_id, found).await))
 }
 
 /// `?space=&location=&path=`: one folder of a location's index.

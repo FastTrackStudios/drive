@@ -492,6 +492,11 @@ impl Agent {
             }
             return;
         }
+        // A device that keeps no catalog asks a peer to search
+        // (`search.catalog = "peer"`, drive#215): it downloads none.
+        if !self.cfg.lock().expect("cfg").search.full() {
+            return;
+        }
         let Ok(db) = self.index_db.db().await else {
             return;
         };

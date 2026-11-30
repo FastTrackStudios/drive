@@ -41,6 +41,7 @@ fn config(node: String, id: &str, server: ServerConfig) -> Config {
         kache: Default::default(),
         apps: Default::default(),
         server,
+        search: Default::default(),
     }
 }
 

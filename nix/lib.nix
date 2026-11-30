@@ -61,6 +61,21 @@ rec {
         '';
       };
 
+      search.catalog = mkOption {
+        type = types.enum [
+          "full"
+          "peer"
+        ];
+        default = "full";
+        description = ''
+          full: this machine keeps every location's index (downloaded
+          from the other machines) and answers searches itself, offline
+          too. peer, for small devices (a phone, a laptop short of disk):
+          it downloads no other machine's index and asks a peer that
+          keeps them, for now the server it is set up with (drive#215).
+        '';
+      };
+
       mount = {
         enable = mkEnableOption (
           if defaults.isDarwin then
@@ -274,7 +289,8 @@ rec {
       else
         [ "serve" ]
     )
-    ++ (if cfg.server.enable then [ "--server" ] ++ serverFlags cfg else [ "--no-server" ]);
+    ++ (if cfg.server.enable then [ "--server" ] ++ serverFlags cfg else [ "--no-server" ])
+    ++ searchArgs cfg;
 
   # Its units for drive-update, as "kinds=unit": checked as the server
   # (`/health`) and as the agent (`drive status`) when it is each.
@@ -303,7 +319,18 @@ rec {
           cfg.mount.path
         ]
     )
-    ++ [ "--no-server" ];
+    ++ [ "--no-server" ]
+    ++ searchArgs cfg;
+
+  # `--search-catalog peer` for a machine that keeps no catalog; nothing
+  # for the default (full), so a release before drive#215's phase 4 still
+  # takes the command line.
+  searchArgs =
+    cfg:
+    lib.optionals (cfg.search.catalog != "full") [
+      "--search-catalog"
+      cfg.search.catalog
+    ];
 
   # The packages drive-update fetches, and what each is pinned to.
   pinned =

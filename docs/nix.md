@@ -122,6 +122,22 @@ services.drive = {
 without a mount (`drive serve`). The VPS has no device set up (no `drive
 init`), so its one unit, `drive serve --server …`, runs only the server.
 
+## A small device (search from a peer)
+
+Every Drive keeps every location's index and answers searches itself,
+offline too ([files.md](files.md), Search). A machine short of disk can
+keep none:
+
+```nix
+services.drive.search.catalog = "peer";
+```
+
+It then downloads no other machine's index and asks the server it is set
+up with to search (`drive … --search-catalog peer`, the config's
+`search.catalog`). Its own locations are still indexed and published.
+Asking any peer, not only that server, waits on the registry going peer
+to peer (drive#215, phase 3).
+
 ## A Mac (nix-darwin)
 
 ```nix
@@ -155,6 +171,7 @@ release, a switch no longer copies `appPackage` over a newer Drive.app.
 | `mount.{enable,path,dir,environment}` | off, `~/Drive`, agent default | |
 | `server.{enable,listen,dataDir,workingDirectory,org,issuer,extraArgs,environment}` | off, `127.0.0.1:8096`, `~/.local/share/drive-node` | the server's settings (`--server-*` in the one process, `drive-node`'s flags in split) |
 | `web.{enable,apps}` | off, `{}` | prefix → folder, `--app PREFIX=DIR` |
+| `search.catalog` | `"full"` | `"peer"`: keep no other machine's index and ask a peer to search (`--search-catalog peer`; below) |
 | `desktop.enable` | off | |
 | `autoUpdate.enable` | true | |
 | `autoUpdate.interval` | `"15min"` | |

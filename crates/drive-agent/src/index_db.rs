@@ -608,6 +608,79 @@ impl IndexDb {
         Ok(out)
     }
 
+    /// A search over every location here (drive#215): the statements a
+    /// server's catalog runs, so the same files are found.
+    pub async fn search(
+        &self,
+        plan: &drive_files::search::Plan,
+    ) -> turso::Result<Vec<drive_files::search::Found>> {
+        use drive_files::search::{Found, Param, Table};
+        let r = self.reader().await;
+        let mut out = Vec::new();
+        for st in plan.statements(Table::Local) {
+            let params: Vec<Value> = st
+                .params
+                .into_iter()
+                .map(|p| match p {
+                    Param::Text(s) => Value::Text(s),
+                    Param::Int(n) => Value::Integer(n),
+                })
+                .collect();
+            let mut rows = r.query(&st.sql, params).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(Found::from_row(
+                    text(row.get_value(0)?),
+                    text(row.get_value(1)?),
+                    int(row.get_value(2)?) != 0,
+                    int(row.get_value(3)?),
+                    int(row.get_value(4)?),
+                    text(row.get_value(5)?),
+                ));
+            }
+        }
+        Ok(plan.finish(out))
+    }
+
+    /// How many locations hold each `(content, size)` (none: left out), as
+    /// a server counts a hit's copies.
+    pub async fn copy_counts(
+        &self,
+        keys: &[(String, i64)],
+    ) -> turso::Result<HashMap<(String, i64), usize>> {
+        let mut wanted: Vec<&(String, i64)> = keys.iter().collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let r = self.reader().await;
+        let mut out = HashMap::new();
+        for (sampled, size) in wanted {
+            let mut rows = r
+                .query(
+                    "SELECT count(DISTINCT location) FROM entries \
+                     WHERE sampled = ?1 AND size = ?2 AND dir = 0",
+                    vec![t(sampled), Value::Integer(*size)],
+                )
+                .await?;
+            if let Some(row) = rows.next().await? {
+                let n = int(row.get_value(0)?).max(0) as usize;
+                if n > 0 {
+                    out.insert((sampled.clone(), *size), n);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// When each location's index here was built (ms since the epoch).
+    pub async fn built(&self) -> turso::Result<HashMap<String, i64>> {
+        let r = self.reader().await;
+        let mut rows = r.query("SELECT location, built FROM locations", ()).await?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next().await? {
+            out.insert(text(row.get_value(0)?), int(row.get_value(1)?));
+        }
+        Ok(out)
+    }
+
     /// A location's whole index, read back (for what still needs it whole:
     /// publishing it, until that streams too).
     pub async fn load(&self, location: &str) -> turso::Result<Option<LocationIndex>> {

@@ -183,8 +183,25 @@ Voyager while it is off.
   decided again after its next walk. On macOS and Windows the root is
   watched as one tree and changes under ignored folders are dropped.
 - **Search** (`GET /search`, `drive search`, the app's Computers
-  tab): every device's files at once, each with its device, location,
-  whether that device is online, and how many copies exist.
+  tab, the MCP `search`): every device's files at once, each with its
+  device, location, whether that device is online, how many copies exist,
+  and how fresh that location's index is (`index_built`, ms: when the copy
+  a Drive searched was built; on a server, when the registry recorded the
+  index it holds). Each Drive answers it from its
+  own catalog (drive#215): every location's index is downloaded into its
+  `indexes.db`, so `drive search`, a tag search and the MCP search work
+  with no server reachable (`"source": "local"`). The server's own
+  `/search` answers from its rows (`"source": "server"`); a server run in
+  Drive's process on a machine that is not its space's hub answers from
+  that Drive's catalog instead. Both run the same statements
+  (`drive_files::search`), so the same ask finds the same files. A small
+  device can keep no catalog (`search.catalog = "peer"` in its config,
+  `--search-catalog peer`, [nix.md](nix.md#a-small-device-search-from-a-peer)):
+  it downloads no other device's index and asks the server it is set up
+  with; finding other peers comes with the registry going peer to peer
+  (drive#215, phase 3). A Drive whose catalog is still empty (nothing
+  downloaded yet) asks that server too, and answers its own empty catalog
+  when nobody answers.
 - **Fetch** (`GET /fetch/<space>/<location>?path=`): the node asks the
   owning device's agent, over its existing connection, to put the file on
   the node, then serves it. Device off: `503`, "the device that has this

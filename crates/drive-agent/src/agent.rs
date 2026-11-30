@@ -79,6 +79,14 @@ pub struct Config {
         skip_serializing_if = "crate::server::ServerConfig::is_default"
     )]
     pub server: crate::server::ServerConfig,
+    /// Search (drive#215): whether this device keeps every location's
+    /// index to answer searches itself (`catalog = "full"`, the default)
+    /// or asks a peer that does (`"peer"`, for small devices).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::search::SearchConfig::is_default"
+    )]
+    pub search: crate::search::SearchConfig,
 }
 
 impl Config {
@@ -1063,6 +1071,7 @@ pub(crate) mod fetch_tests {
             kache: Default::default(),
             apps: Default::default(),
             server: Default::default(),
+            search: Default::default(),
         }
     }
 

@@ -89,7 +89,7 @@ Listings are paged: `offset` and `limit` in, `total`, `offset`,
 | `devices` | Start a survey: every computer, whether its agent is connected, its roles, its disks with size and free space. |
 | `locations` | The indexed folders of every computer (device, path, files, bytes, online, last indexed). Their names are how files are named. |
 | `browse` | A folder a page at a time: a location from its index (works while its computer is off), or a device's disks live (`device`; then `root` and `path`). |
-| `search` | Drive's search language ([tags.md](tags.md)) over every computer's files, the Drive, documents and projects: `kind:audio NOT archived`, `path:*.wav`, `special:untagged`, `artist:jane`. |
+| `search` | Drive's search language ([tags.md](tags.md)) over every computer's files, the Drive, documents and projects: `kind:audio NOT archived`, `path:*.wav`, `special:untagged`, `artist:jane`. Every computer's files come from this Drive's own catalog when it keeps one, offline too (`computers_from: "local"`), else from the server (drive#215); each hit says when its location's index was built (`index_built`). |
 | `file_info` | One thing: kind, size, dates, content key, every copy and where, tags, fields, projects, which sidecars exist. |
 | `folder_summary` | A folder in numbers before proposing anything: by kind and extension, largest, oldest, newest, duplicates inside. |
 | `duplicates` | The same content in several places, most wasted space first (by sampled hash and size: likely, not certain). |

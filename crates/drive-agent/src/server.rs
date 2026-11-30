@@ -18,7 +18,9 @@ use std::time::Duration;
 use drive_node::server::{DEFAULT_LISTEN, Settings};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Config;
+use std::sync::Arc;
+
+use crate::agent::{Agent, Config};
 
 /// The config's `server` section.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +124,9 @@ pub fn plan(
 /// The server running in this process.
 pub struct Running {
     pub listen: SocketAddr,
+    /// Its `/search`, answered from this Drive's catalog once the agent
+    /// is attached (None: the server's own rows answer, the hub's).
+    search: Option<Arc<crate::search::ServerSearch>>,
     stop: tokio::sync::oneshot::Sender<()>,
     /// None once [`Running::failed`] saw it end.
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -135,8 +140,20 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 /// already taken is another server there (a drive-node started on its
 /// own, the layout before drive#215): this process then runs none and the
 /// agent uses that one.
+#[cfg(test)]
 pub async fn start(plan: Plan) -> Result<Option<Running>, String> {
-    let opts = plan.settings.options()?;
+    start_with(plan, None).await
+}
+
+/// [`start`], its `/search` answered by `search` when given (drive#215).
+pub async fn start_with(
+    plan: Plan,
+    search: Option<Arc<crate::search::ServerSearch>>,
+) -> Result<Option<Running>, String> {
+    let mut opts = plan.settings.options()?;
+    opts.search = search
+        .clone()
+        .map(|s| s as Arc<dyn drive_node::catalog::SearchSource>);
     let listener = match drive_node::server::bind(plan.listen).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -161,12 +178,21 @@ pub async fn start(plan: Plan) -> Result<Option<Running>, String> {
     });
     Ok(Some(Running {
         listen,
+        search,
         stop,
         task: Some(task),
     }))
 }
 
 impl Running {
+    /// The agent beside it: its `/search` answers from the agent's catalog
+    /// from now on (when it does not answer from its own rows).
+    pub fn attach(&self, a: &Arc<Agent>) {
+        if let Some(s) = &self.search {
+            s.attach(a.clone());
+        }
+    }
+
     /// Stop it (after the mount and the agent): requests in flight finish
     /// or are let go, every document is saved.
     pub async fn stop(self) {
@@ -207,6 +233,13 @@ pub async fn failed(server: &mut Option<Running>) -> String {
     }
 }
 
+/// [`Running::attach`] of a server this process may not run.
+pub fn attach(server: &Option<Running>, a: &Arc<Agent>) {
+    if let Some(s) = server {
+        s.attach(a);
+    }
+}
+
 /// Stop the server, if this process runs one.
 pub async fn stop(server: Option<Running>) {
     if let Some(s) = server {
@@ -234,10 +267,24 @@ pub async fn start_for(
         ),
         Err(_) => plan(dir, None, &ServerConfig::default(), &asked, env_relay),
     };
+    // A server that is not the device's node holds none of the space's
+    // indexes: its `/search` answers from this Drive's catalog (drive#215).
+    let search = match &cfg {
+        Ok(c) if loopback(&c.node).is_none() => {
+            Some(Arc::new(crate::search::ServerSearch::default()))
+        }
+        _ => None,
+    };
     let running = match planned {
-        Some(p) => start(p).await?,
+        Some(p) => start_with(p, search).await?,
         None => None,
     };
+    let cfg = cfg.and_then(|mut c| {
+        if let Some(catalog) = crate::search::asked_catalog(args)? {
+            c.search.catalog = catalog;
+        }
+        Ok(c)
+    });
     Ok((running, cfg))
 }
 

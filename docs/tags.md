@@ -94,7 +94,8 @@ NOT, then AND, then OR. Errors say what is wrong (`a ( is not closed`,
 ### In the search box
 
 There is no toggle: the one box takes both. Plain words that name no tag
-are a name search, exactly as before (one request to the node's index).
+are a name search, exactly as before (one request to the catalog: the
+server's, or this Drive's own, [files.md](files.md)).
 As soon as a word names a tag, or the search uses the language
 (operators, brackets, `path:`, `kind:`, `special:`, a field), it runs as a
 tag search and says so ("tag search" beside the count). The reason for no
@@ -103,7 +104,8 @@ cannot be misread.
 
 What a tag search looks at: the whole Drive tree; every file on any
 computer whose content carries a tag (a POST `/search` with the contents in its body); and the files
-the node's name index finds for its words, path pieces (the longest
+the catalog's name index (the Drive's own `indexes.db` for `drive tag
+search` and the MCP, drive#215) finds for its words, path pieces (the longest
 literal of a glob, `.wav` of `*.wav`) and kinds. `NOT`, `special:` and
 field searches therefore see the Drive and tagged files, not every file on
 every computer (the results say so).
