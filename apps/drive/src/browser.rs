@@ -133,6 +133,77 @@ pub fn online(reg: &Doc) -> Vec<String> {
         .collect()
 }
 
+/// What a connected agent says it speaks (its presence, protocol 4,
+/// docs/protocol.md): its version (3 when it says nothing) and its
+/// capabilities (`None`: unknown, an agent of version 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Speaks {
+    pub version: u32,
+    pub capabilities: Option<Vec<String>>,
+}
+
+/// What one presence's data says it speaks; `None` when it is no device's
+/// agent (a browser, an app).
+pub fn speaks_of(data: &Value) -> Option<(String, Speaks)> {
+    let device = data.get("device")?.as_str()?.to_string();
+    let speaks = match data.get("protocol").and_then(Value::as_u64) {
+        Some(v) => Speaks {
+            version: v as u32,
+            capabilities: Some(
+                data.get("capabilities")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+        },
+        None => Speaks {
+            version: 3,
+            capabilities: None,
+        },
+    };
+    Some((device, speaks))
+}
+
+/// What each connected device's agent speaks.
+pub fn speaking(reg: &Doc) -> std::collections::HashMap<String, Speaks> {
+    reg.others()
+        .into_iter()
+        .filter_map(|p| speaks_of(&p.data))
+        .collect()
+}
+
+/// Why Drive on `device` wants updating, if it does: it is older than
+/// the newest of this space's other connected devices, or (`need`) it said
+/// what it can do and an action needs a capability it lacks. `None` when
+/// it is not connected or nothing is missing.
+pub fn needs_update(
+    all: &std::collections::HashMap<String, Speaks>,
+    device: &str,
+    need: Option<&str>,
+) -> Option<String> {
+    let it = all.get(device)?;
+    if let (Some(cap), Some(caps)) = (need, &it.capabilities)
+        && !caps.iter().any(|c| c == cap)
+    {
+        return Some(format!("its Drive cannot {cap} yet"));
+    }
+    let newest = all
+        .iter()
+        .filter(|(d, _)| d.as_str() != device)
+        .map(|(_, s)| s.version)
+        .max()?;
+    (it.version < newest).then(|| {
+        format!(
+            "it speaks protocol {}, other computers here {newest}",
+            it.version
+        )
+    })
+}
+
 pub fn tree_item(
     e: &tree::Entry,
     path: &str,
@@ -1783,7 +1854,38 @@ fn review_player_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{review_player_id, safe_href};
+    use super::{Speaks, needs_update, review_player_id, safe_href, speaks_of};
+
+    #[test]
+    fn an_older_device_or_one_lacking_a_capability_wants_updating() {
+        let all: std::collections::HashMap<String, Speaks> = [
+            serde_json::json!({ "device": "nas", "agent": true }),
+            serde_json::json!({ "device": "mac", "protocol": 4, "capabilities": ["browse", "provide"] }),
+            serde_json::json!({ "device": "pc", "protocol": 4, "capabilities": ["provide"] }),
+            serde_json::json!({ "focus": "x" }),
+        ]
+        .iter()
+        .filter_map(speaks_of)
+        .collect();
+        assert_eq!(all.len(), 3, "a browser's presence is no device");
+        assert_eq!(
+            needs_update(&all, "nas", None).as_deref(),
+            Some("it speaks protocol 3, other computers here 4")
+        );
+        // A version-3 agent's capabilities are unknown: only its version counts.
+        assert!(needs_update(&all, "nas", Some("browse")).is_some());
+        assert_eq!(needs_update(&all, "mac", Some("browse")), None);
+        assert_eq!(
+            needs_update(&all, "pc", Some("browse")).as_deref(),
+            Some("its Drive cannot browse yet")
+        );
+        assert_eq!(needs_update(&all, "pc", None), None);
+        assert_eq!(needs_update(&all, "gone", None), None, "not connected");
+        // Alone in the space: nothing to be older than.
+        let alone: std::collections::HashMap<_, _> =
+            [("nas".to_string(), all["nas"].clone())].into();
+        assert_eq!(needs_update(&alone, "nas", None), None);
+    }
 
     #[test]
     fn each_review_player_gets_its_own_id() {
