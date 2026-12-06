@@ -121,6 +121,22 @@ impl OneFs {
         self.devices.is_some()
     }
 
+    /// The kernel gives back `n` lookups of `ino`: to the side it is on.
+    /// Neither side would let go of an inode otherwise.
+    pub(crate) fn forget_inode(&self, ino: INodeNo, n: u64) {
+        match (side(ino), &self.devices) {
+            (Side::Drive, _) => self.drive.forget_inode(ino, n),
+            (Side::Devices, Some(d)) => d.forget_inode(ino, n),
+            (Side::Devices, None) => {}
+        }
+    }
+
+    /// The devices' side, when it is on.
+    #[cfg(test)]
+    pub(crate) fn devices_side(&self) -> Option<&DevicesFs> {
+        self.devices.as_ref()
+    }
+
     fn devices(&self) -> Result<&DevicesFs, Errno> {
         self.devices.as_ref().ok_or(Errno::ENOENT)
     }
@@ -155,6 +171,10 @@ impl Filesystem for OneFs {
             (Name::Devices, None) => reply.error(Errno::ENOENT),
             (Name::Tree(n), _) => self.drive.lookup(req, parent, n, reply),
         }
+    }
+
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        self.forget_inode(ino, nlookup);
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {

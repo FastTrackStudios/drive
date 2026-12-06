@@ -151,6 +151,8 @@ mod pending;
 #[allow(dead_code)]
 mod index_db;
 mod indexes;
+#[cfg(feature = "mount")]
+mod inodes;
 mod kache;
 mod locate;
 mod location_ignore;

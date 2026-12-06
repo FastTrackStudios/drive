@@ -213,6 +213,11 @@ impl DriveFs {
         INodeNo(self.inodes.lock().expect("inodes").looked_up(id))
     }
 
+    /// The kernel gives back `n` lookups of `ino`.
+    pub(crate) fn forget_inode(&self, ino: INodeNo, n: u64) {
+        self.inodes.lock().expect("inodes").forget(ino.0, n);
+    }
+
     /// Whether the tree's top folder has an entry named `name`.
     pub(crate) fn has_top(&self, name: &str) -> bool {
         tree::lookup(&self.agent.files, None, name).is_some()
@@ -761,7 +766,7 @@ impl Filesystem for DriveFs {
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
-        self.inodes.lock().expect("inodes").forget(ino.0, nlookup);
+        self.forget_inode(ino, nlookup);
     }
 
     fn readdir(

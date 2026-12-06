@@ -39,6 +39,7 @@ use tokio::runtime::Handle;
 use crate::adopt::Spot;
 use crate::agent::Agent;
 use crate::deadline::{Deadlines, within};
+use crate::inodes::PathInodes;
 
 /// The first inode of the adopted side.
 pub const ADOPTED_BASE: u64 = 1 << 61;
@@ -52,6 +53,8 @@ pub trait TreeSide {
     fn folder_path(&self, ino: INodeNo) -> Option<String>;
     /// A folder's rows (`.`, `..`, then its entries): (inode, kind, name).
     fn rows(&self, ino: INodeNo) -> Result<Rows, Errno>;
+    /// The kernel gives back `n` lookups of one of its inodes.
+    fn forget_inode(&self, ino: INodeNo, n: u64);
 }
 
 /// A folder's rows: (inode, kind, name).
@@ -67,20 +70,14 @@ enum Node {
     Elsewhere(drive_files::space::Location, drive_files::index::IndexEntry),
 }
 
-#[derive(Default)]
-struct Paths {
-    by_ino: HashMap<u64, String>,
-    by_path: HashMap<String, u64>,
-    next: u64,
-}
-
 pub struct AdoptFs<F> {
     inner: F,
     agent: Arc<Agent>,
     rt: Handle,
     /// How long a request waits on the index database or the node.
     deadlines: Deadlines,
-    paths: Mutex<Paths>,
+    /// The adopted side's paths by inode, let go as the kernel forgets them.
+    paths: Mutex<PathInodes>,
     /// Open files, shared so reads, writes and syncs use them after
     /// letting go of the table's lock: a slow disk (or an fsync) never
     /// stalls every other adopted file behind it (as drive#63 was in the
@@ -106,13 +103,16 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
             agent,
             rt,
             deadlines: Deadlines::default(),
-            paths: Mutex::new(Paths {
-                next: ADOPTED_BASE,
-                ..Paths::default()
-            }),
+            paths: Mutex::new(PathInodes::new(ADOPTED_BASE)),
             open: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
         }
+    }
+
+    /// The file system it covers.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &F {
+        &self.inner
     }
 
     /// An open file, held apart from the table (whose lock is let go at
@@ -125,44 +125,38 @@ impl<F: Filesystem + TreeSide> AdoptFs<F> {
         ino.0 >= ADOPTED_BASE && ino.0 < (1 << 62)
     }
 
+    /// The inode of `path`, for a listing (the kernel does not hold it).
     fn ino(&self, path: &str) -> INodeNo {
-        let mut p = self.paths.lock().expect("paths");
-        if let Some(i) = p.by_path.get(path) {
-            return INodeNo(*i);
-        }
-        let i = p.next;
-        p.next += 1;
-        p.by_ino.insert(i, path.to_string());
-        p.by_path.insert(path.to_string(), i);
-        INodeNo(i)
+        INodeNo(self.paths.lock().expect("paths").ino(path))
+    }
+
+    /// The inode of `path`, handed to the kernel in an entry reply (held
+    /// until it forgets it).
+    fn entry_ino(&self, path: &str) -> INodeNo {
+        INodeNo(self.paths.lock().expect("paths").looked_up(path))
     }
 
     fn path(&self, ino: INodeNo) -> Result<String, Errno> {
         self.paths
             .lock()
             .expect("paths")
-            .by_ino
-            .get(&ino.0)
-            .cloned()
+            .path(ino.0)
+            .map(str::to_string)
             .ok_or(Errno::ENOENT)
     }
 
     /// After a rename on disk: every known path under `from` is under `to`.
     fn moved(&self, from: &str, to: &str) {
-        let mut p = self.paths.lock().expect("paths");
-        let hit: Vec<(String, u64)> = p
-            .by_path
-            .iter()
-            .filter(|(k, _)| *k == from || k.starts_with(&format!("{from}/")))
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        for (old, i) in hit {
-            let new = format!("{to}{}", &old[from.len()..]);
-            p.by_path.remove(&old);
-            if let Some(prev) = p.by_path.insert(new.clone(), i) {
-                p.by_ino.remove(&prev);
-            }
-            p.by_ino.insert(i, new);
+        self.paths.lock().expect("paths").moved(from, to);
+    }
+
+    /// The kernel gives back `n` lookups of `ino`: to this side or the one
+    /// it covers.
+    pub(crate) fn forget_inode(&self, ino: INodeNo, n: u64) {
+        if Self::mine(ino) {
+            self.paths.lock().expect("paths").forget(ino.0, n);
+        } else {
+            self.inner.forget_inode(ino, n);
         }
     }
 
@@ -402,6 +396,10 @@ impl TreeSide for crate::fs::DriveFs {
     fn rows(&self, ino: INodeNo) -> Result<Rows, Errno> {
         crate::fs::DriveFs::rows(self, ino)
     }
+
+    fn forget_inode(&self, ino: INodeNo, n: u64) {
+        crate::fs::DriveFs::forget_inode(self, ino, n);
+    }
 }
 
 /// The one mount (the tree with `Devices/`): the tree's folders only.
@@ -422,6 +420,10 @@ impl TreeSide for crate::one::OneFs {
             Some(d) if ino == INodeNo::ROOT => crate::one::top_rows(rows, d),
             _ => rows,
         })
+    }
+
+    fn forget_inode(&self, ino: INodeNo, n: u64) {
+        crate::one::OneFs::forget_inode(self, ino, n);
     }
 }
 
@@ -460,10 +462,14 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
         self.inner.destroy();
     }
 
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        self.forget_inode(ino, nlookup);
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self.child(parent, name) {
             Ok(Some(path)) => match self.resolve(&path) {
-                Ok(n) => reply.entry(&TTL, &Self::attr(self.ino(&path), &n), Generation(0)),
+                Ok(n) => reply.entry(&TTL, &Self::attr(self.entry_ino(&path), &n), Generation(0)),
                 Err(e) => reply.error(e),
             },
             Ok(None) => self.inner.lookup(req, parent, name, reply),
@@ -586,7 +592,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                 .map_err(errno)?;
             let path = join(&self.path(parent)?, n);
             let m = std::fs::metadata(&real).map_err(errno)?;
-            Ok(Self::attr(self.ino(&path), &Node::Here(real, m)))
+            Ok(Self::attr(self.entry_ino(&path), &Node::Here(real, m)))
         })();
         match r {
             Ok(a) => reply.entry(&TTL, &a, Generation(0)),
@@ -917,7 +923,7 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
                 .map_err(errno)?;
             let m = f.metadata().map_err(errno)?;
             let path = join(&self.path(parent)?, n);
-            let attr = Self::attr(self.ino(&path), &Node::Here(real, m));
+            let attr = Self::attr(self.entry_ino(&path), &Node::Here(real, m));
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
             self.open.lock().expect("open").insert(fh, Arc::new(f));
             Ok((attr, fh))
