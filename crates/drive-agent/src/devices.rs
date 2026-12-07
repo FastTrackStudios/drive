@@ -49,6 +49,7 @@ use tokio::runtime::Handle;
 use crate::agent::Agent;
 use crate::browse::Rules;
 use crate::deadline::{Deadlines, within};
+use crate::inodes::PathInodes;
 use crate::places::confined;
 pub use crate::view::View;
 
@@ -157,7 +158,10 @@ pub struct DevicesFs {
     /// Added to every inode this hands out (its root is `base + 1`), so it
     /// can share one mount's inode space with the Drive tree.
     base: u64,
-    paths: Mutex<(HashMap<u64, String>, HashMap<String, u64>)>,
+    /// Every path the kernel holds (and those just listed), by inode: let
+    /// go as the kernel forgets them, so a walk of every device's disks
+    /// does not stay in memory for good.
+    paths: Mutex<PathInodes>,
     /// Never entered: the mount points of Drive itself.
     guard: Vec<PathBuf>,
     disks: Mutex<HashMap<String, (Instant, Disks)>>,
@@ -186,17 +190,13 @@ impl DevicesFs {
     ) -> DevicesFs {
         // SAFETY: getuid/getgid have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let mut by_ino = HashMap::new();
-        let mut by_path = HashMap::new();
-        by_ino.insert(1, String::new());
-        by_path.insert(String::new(), 1);
         DevicesFs {
             agent,
             view,
             rt,
             deadlines: Deadlines::default(),
             base,
-            paths: Mutex::new((by_ino, by_path)),
+            paths: Mutex::new(PathInodes::with_root(base + 1, "")),
             guard,
             disks: Mutex::new(HashMap::new()),
             lists: Mutex::new(HashMap::new()),
@@ -227,26 +227,38 @@ impl DevicesFs {
         self.attr(self.root_ino(), &Node::Root)
     }
 
+    /// The inode of `path`, for a listing (the kernel does not hold it).
     fn ino(&self, path: &str) -> INodeNo {
-        let mut p = self.paths.lock().expect("paths");
-        if let Some(i) = p.1.get(path) {
-            return INodeNo(self.base + *i);
-        }
-        let i = p.0.len() as u64 + 1;
-        p.0.insert(i, path.to_string());
-        p.1.insert(path.to_string(), i);
-        INodeNo(self.base + i)
+        INodeNo(self.paths.lock().expect("paths").ino(path))
     }
 
     fn path(&self, ino: INodeNo) -> Result<String, Errno> {
-        let n = ino.0.checked_sub(self.base).ok_or(Errno::ENOENT)?;
         self.paths
             .lock()
             .expect("paths")
-            .0
-            .get(&n)
-            .cloned()
+            .path(ino.0)
+            .map(str::to_string)
             .ok_or(Errno::ENOENT)
+    }
+
+    /// `name` in folder `parent`, as a lookup answers it: its attributes,
+    /// with an inode the kernel holds until it forgets it.
+    pub(crate) fn entry(&self, parent: INodeNo, name: &OsStr) -> Result<FileAttr, Errno> {
+        let path = join(&self.path(parent)?, name.to_str().ok_or(Errno::ENOENT)?);
+        let node = self.resolve(&path)?;
+        let ino = INodeNo(self.paths.lock().expect("paths").looked_up(&path));
+        Ok(self.attr(ino, &node))
+    }
+
+    /// The kernel gives back `n` lookups of `ino`.
+    pub(crate) fn forget_inode(&self, ino: INodeNo, n: u64) {
+        self.paths.lock().expect("paths").forget(ino.0, n);
+    }
+
+    /// How many paths this keeps an inode for.
+    #[cfg(test)]
+    pub(crate) fn inodes_kept(&self) -> usize {
+        self.paths.lock().expect("paths").len()
     }
 
     fn me(&self) -> String {
@@ -498,6 +510,13 @@ impl DevicesFs {
                     break;
                 }
             }
+            // A link back to a folder on the way here leads round in a
+            // circle (a Wine prefix's `z: -> /`): shown as a folder, every
+            // program walking the mount went round it, each level a path
+            // of its own. Left out, as links to where browsing never goes
+            // are.
+            let on_the_way = walked(Path::new(&root.mount), rel);
+            all.retain(|e| !(e.link && e.dir && leads_back(&dir.join(&e.name), &on_the_way)));
         } else {
             let wait = if self.online(device) {
                 QUICK
@@ -933,6 +952,31 @@ impl DevicesFs {
     }
 }
 
+/// The folders from `root` down to `rel` under it, each where it really is
+/// on disk (its links followed).
+fn walked(root: &Path, rel: &str) -> Vec<PathBuf> {
+    let Ok(mut at) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let mut out = vec![at.clone()];
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        match std::fs::canonicalize(at.join(part)) {
+            Ok(real) => {
+                at = real;
+                out.push(at.clone());
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Whether the link `link` leads to one of the folders `walked`, or to a
+/// folder above one: entering it would come round to where it is again.
+fn leads_back(link: &Path, walked: &[PathBuf]) -> bool {
+    std::fs::canonicalize(link).is_ok_and(|to| walked.iter().any(|w| w.starts_with(&to)))
+}
+
 /// The names of a listing's entries, and whether each is a folder.
 fn names(l: &[DirEntry]) -> Vec<(String, bool)> {
     l.iter().map(|e| (e.name.clone(), e.dir)).collect()
@@ -1007,15 +1051,14 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
 
 impl Filesystem for DevicesFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let r = (|| {
-            let path = join(&self.path(parent)?, name.to_str().ok_or(Errno::ENOENT)?);
-            let node = self.resolve(&path)?;
-            Ok::<_, Errno>(self.attr(self.ino(&path), &node))
-        })();
-        match r {
+        match self.entry(parent, name) {
             Ok(a) => reply.entry(&TTL, &a, Generation(0)),
             Err(e) => reply.error(e),
         }
+    }
+
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        self.forget_inode(ino, nlookup);
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -1269,6 +1312,202 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), CHUNKS_KEPT);
         assert_eq!(kept[0], "f2", "the oldest went first");
+    }
+
+    /// A device whose Devices folder is `Studio PC`, and the mount's
+    /// path to `folder` under its disks (`Disks/<disk>/<rel>`), as the
+    /// mount names this device's disks.
+    async fn studio(
+        dir: &Path,
+        folder: &Path,
+    ) -> (
+        Arc<Agent>,
+        Arc<RwLock<View>>,
+        Vec<String>,
+        tempfile::TempDir,
+    ) {
+        let (url, node_dir) = crate::adopt::tests::node().await;
+        let a = crate::adopt::tests::device(&url, dir, "studio", "Studio PC").await;
+        let me = a.device_id();
+        let view = Arc::new(RwLock::new(View {
+            me: me.clone(),
+            devices: vec![(me.clone(), "Studio PC".into())],
+            online: [me].into_iter().collect(),
+            ..View::default()
+        }));
+        let folder = std::fs::canonicalize(folder).unwrap();
+        let (name, root) = folder_names(a.browse_roots())
+            .into_iter()
+            .filter(|(_, r)| folder.starts_with(&r.mount))
+            .max_by_key(|(_, r)| r.mount.len())
+            .expect("a disk over the temp folder");
+        let rel = folder.strip_prefix(&root.mount).unwrap();
+        let path = ["Studio PC", DISKS, &name]
+            .into_iter()
+            .map(str::to_string)
+            .chain(rel.iter().map(|c| c.to_string_lossy().into_owned()))
+            .collect();
+        (a, view, path, node_dir)
+    }
+
+    /// A folder with a link back to it (as a Wine prefix's `z: -> /`) and
+    /// two folders linked to each other.
+    fn loops(disk: &Path) {
+        std::fs::write(disk.join("take.wav"), b"RIFF").unwrap();
+        std::fs::create_dir_all(disk.join("wine/dosdevices")).unwrap();
+        std::os::unix::fs::symlink("../..", disk.join("wine/dosdevices/z:")).unwrap();
+        std::fs::create_dir_all(disk.join("x")).unwrap();
+        std::fs::create_dir_all(disk.join("y")).unwrap();
+        std::fs::write(disk.join("x/a.txt"), b"a").unwrap();
+        std::fs::write(disk.join("y/b.txt"), b"b").unwrap();
+        std::os::unix::fs::symlink("../y", disk.join("x/l1")).unwrap();
+        std::os::unix::fs::symlink("../x", disk.join("y/l2")).unwrap();
+    }
+
+    /// The incident (2026-12-05): a program walked `Devices/` through a
+    /// Wine prefix's `z: -> /`, which the mount showed as a folder, so the
+    /// walk never ended and every path it named stayed in the agent (68 GB
+    /// resident and 161 GB of swap in three days). Walked as `find` does
+    /// (following what the listing says is a folder), through the mount as
+    /// `drive mount` builds it, the walk now ends: a link back to a folder
+    /// on the way is not shown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_of_a_disk_with_symlink_loops_ends() {
+        if !Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, disk, mnt) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        loops(disk.path());
+        let (a, view, path, _node) = studio(dir.path(), disk.path()).await;
+        let rt = Handle::current();
+        let devices = DevicesFs::new(
+            a.clone(),
+            view,
+            rt.clone(),
+            crate::one::DEVICES_BASE,
+            vec![mnt.path().to_path_buf()],
+        );
+        let one = crate::one::OneFs::new(
+            crate::fs::DriveFs::new(a.clone(), rt.clone()),
+            Some(devices),
+        );
+        let fs = crate::adopt_fs::AdoptFs::new(one, a.clone(), rt);
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-loop-test".into())];
+        config.n_threads = Some(4);
+        let session = match fuser::spawn_mount(fs, mnt.path(), &config) {
+            Ok(s) => s,
+            Err(_) => return, // no FUSE here (a CI container)
+        };
+        let top = path
+            .iter()
+            .fold(mnt.path().join(crate::one::DEVICES), |p, c| p.join(c));
+        let walked = tokio::task::spawn_blocking(move || {
+            fn walk(at: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+                let mut es: Vec<_> = std::fs::read_dir(at).unwrap().map(|e| e.unwrap()).collect();
+                es.sort_by_key(|e| e.file_name());
+                for e in es {
+                    let name = format!("{rel}{}", e.file_name().to_string_lossy());
+                    out.push(name.clone());
+                    // Far deeper than the folder goes: a walk that gets
+                    // here has gone round a loop.
+                    if e.file_type().unwrap().is_dir() && depth < 40 {
+                        walk(&e.path(), &format!("{name}/"), depth + 1, out);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(&top, "", 0, &mut out);
+            out
+        })
+        .await
+        .unwrap();
+        drop(session);
+        assert_eq!(
+            walked,
+            [
+                "take.wav",
+                "wine",
+                "wine/dosdevices",
+                "x",
+                "x/a.txt",
+                "x/l1",
+                "x/l1/b.txt",
+                "y",
+                "y/b.txt",
+                "y/l2",
+                "y/l2/a.txt",
+            ],
+            "the walk went round a loop"
+        );
+    }
+
+    /// Every path a walk of `Devices/` named is let go once the kernel
+    /// forgets it, through the whole mount (adopted folders over the tree
+    /// and `Devices/`): before, nothing passed the kernel's `forget` on and
+    /// the devices' side kept every path for the life of the mount.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_walk_the_kernel_forgets_leaves_nothing_behind() {
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        loops(disk.path());
+        let (a, view, path, _node) = studio(dir.path(), disk.path()).await;
+        let rt = Handle::current();
+        let devices = DevicesFs::new(
+            a.clone(),
+            view,
+            rt.clone(),
+            crate::one::DEVICES_BASE,
+            Vec::new(),
+        );
+        let one = crate::one::OneFs::new(
+            crate::fs::DriveFs::new(a.clone(), rt.clone()),
+            Some(devices),
+        );
+        let fs = Arc::new(crate::adopt_fs::AdoptFs::new(one, a.clone(), rt));
+        let mount = fs.clone();
+        tokio::task::spawn_blocking(move || {
+            let d = mount.inner().devices_side().expect("the Devices folder");
+            // Down to the disk folder and through it: each name looked up
+            // as the kernel does (twice for some, as it does when it asks
+            // again), then forgotten as the kernel's cache lets it go.
+            let mut held = Vec::new();
+            let mut at = d.root_ino();
+            for name in &path {
+                at = d.entry(at, OsStr::new(name)).expect(name).ino;
+                held.push((at, 1));
+            }
+            for name in ["take.wav", "y", "wine"] {
+                held.push((d.entry(at, OsStr::new(name)).expect(name).ino, 1));
+            }
+            let x = d.entry(at, OsStr::new("x")).unwrap().ino;
+            assert_eq!(
+                d.entry(at, OsStr::new("x")).unwrap().ino,
+                x,
+                "one inode per path"
+            );
+            held.push((x, 2));
+            let l1 = d.entry(x, OsStr::new("l1")).unwrap().ino;
+            held.push((l1, 1));
+            held.push((d.entry(l1, OsStr::new("b.txt")).unwrap().ino, 1));
+            assert_eq!(
+                d.entry(l1, OsStr::new("l2")).map(|a| a.ino),
+                Err(Errno::ENOENT),
+                "back round the loop: not there"
+            );
+            assert_eq!(d.inodes_kept(), 1 + held.len(), "the top and each path");
+            mount.forget_inode(x, 1);
+            assert_eq!(d.inodes_kept(), 1 + held.len(), "x is still held once");
+            for (ino, n) in held {
+                mount.forget_inode(ino, if ino == x { n - 1 } else { n });
+            }
+            assert_eq!(d.inodes_kept(), 1, "only the Devices folder itself is kept");
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
