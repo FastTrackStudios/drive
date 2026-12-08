@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-pub use drive_client::{Drive, Event, Me, Status, loro};
+pub use drive_client::{DocState, Drive, Event, Me, Status, loro};
 pub use drive_proto::{DocInfo, OrgMember, Peer};
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -59,6 +59,8 @@ pub struct Presence {
 struct DocSignals {
     rev: Signal<u64>,
     presence: Signal<Vec<Presence>>,
+    /// Bumped when whether its changes are on the node changes.
+    state: Signal<u64>,
 }
 
 /// The app-wide Drive state, in context.
@@ -86,6 +88,7 @@ impl DriveCtx {
             .or_insert_with(|| DocSignals {
                 rev: Signal::new_in_scope(0, ScopeId::ROOT),
                 presence: Signal::new_in_scope(Vec::new(), ScopeId::ROOT),
+                state: Signal::new_in_scope(0, ScopeId::ROOT),
             })
     }
 
@@ -510,6 +513,10 @@ fn pump(ctx: DriveCtx, mut rx: drive_client::EventStream) {
                     let mut rev = ctx.signals(&id).rev;
                     rev += 1;
                 }
+                Event::State { doc, .. } => {
+                    let mut state = ctx.signals(&doc).state;
+                    state += 1;
+                }
                 Event::Presence {
                     doc,
                     peer,
@@ -568,6 +575,7 @@ pub struct Doc {
     doc: drive_client::loro::LoroDoc,
     rev: Signal<u64>,
     presence: Signal<Vec<Presence>>,
+    state: Signal<u64>,
     me: Signal<Me>,
 }
 
@@ -623,9 +631,18 @@ impl Doc {
     }
 
     /// Whether the node has answered (an empty document is really empty).
+    /// Whether the edits made here are on the node is [`Doc::state`].
     pub fn synced(&self) -> bool {
         let _ = (self.rev)();
         self.drive.is_synced(&self.id)
+    }
+
+    /// Whether the edits made here are on the node
+    /// ([`DocState::Saved`]), not yet ([`DocState::Pending`]: offline, or
+    /// on their way), or refused, with the node's reason. Live.
+    pub fn state(&self) -> DocState {
+        let _ = (self.state)();
+        self.drive.state(&self.id)
     }
 
     /// Whether this device's own copy has loaded (found or not): offline,
@@ -691,6 +708,7 @@ fn open_doc(ctx: &DriveCtx, id: &str) -> Doc {
         doc,
         rev: s.rev,
         presence: s.presence,
+        state: s.state,
         me: ctx.me,
     };
     // Being here is presence too: others see you as soon as you open it.
