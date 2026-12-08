@@ -3,9 +3,12 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use drive_client::{Drive, Event, Status};
+use drive_client::{Connection, DocState, Drive, Event, Status, Transport, WebSocket, Wire};
+use drive_proto::ToNode;
 use futures_util::StreamExt;
 
 /// The copies' folder, one for every test here (it is process-wide).
@@ -163,4 +166,219 @@ async fn save_now_keeps_the_copy_at_once() {
         }
     }
     assert!(kept, "{} is kept at once", file.display());
+}
+
+/// A [`WebSocket`] to a node that a test can take down (its connection
+/// closed, and no new one until it is up again) and make spoil the edits
+/// it carries (the node then refuses them).
+#[derive(Clone)]
+struct Flaky {
+    ws: Arc<WebSocket>,
+    down: Arc<AtomicBool>,
+    spoil: Arc<AtomicBool>,
+    current: Arc<Mutex<Option<Arc<dyn Connection>>>>,
+}
+
+impl Flaky {
+    fn new(url: String) -> Flaky {
+        Flaky {
+            ws: Arc::new(WebSocket::new(url)),
+            down: Arc::default(),
+            spoil: Arc::default(),
+            current: Arc::default(),
+        }
+    }
+
+    fn take_down(&self) {
+        self.down.store(true, Ordering::SeqCst);
+        if let Some(c) = self.current.lock().unwrap().take() {
+            c.close();
+        }
+    }
+
+    fn bring_up(&self) {
+        self.down.store(false, Ordering::SeqCst);
+    }
+}
+
+struct FlakyConnection {
+    inner: Arc<dyn Connection>,
+    spoil: Arc<AtomicBool>,
+}
+
+impl Connection for FlakyConnection {
+    fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+    fn send(&self, frame: Vec<u8>) -> bool {
+        let frame = match drive_proto::decode::<ToNode>(&frame) {
+            Ok(ToNode::Update { doc, .. }) if self.spoil.load(Ordering::SeqCst) => {
+                drive_proto::encode(&ToNode::Update {
+                    doc,
+                    bytes: b"not a loro update".to_vec(),
+                })
+            }
+            _ => frame,
+        };
+        self.inner.send(frame)
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+impl Transport for Flaky {
+    fn open(&self, wire: Wire) -> Option<Box<dyn Connection>> {
+        if self.down.load(Ordering::SeqCst) {
+            return None;
+        }
+        let inner: Arc<dyn Connection> = Arc::from(self.ws.open(wire)?);
+        *self.current.lock().unwrap() = Some(inner.clone());
+        Some(Box::new(FlakyConnection {
+            inner,
+            spoil: self.spoil.clone(),
+        }))
+    }
+    fn describe(&self) -> String {
+        self.ws.describe()
+    }
+}
+
+/// Wait until `drive` says `id` is in a state `want` accepts (a few
+/// seconds at most); the state it is in then.
+async fn state_becomes(drive: &Drive, id: &str, want: impl Fn(&DocState) -> bool) -> DocState {
+    for _ in 0..200 {
+        let s = drive.state(id);
+        if want(&s) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drive.state(id)
+}
+
+/// drive#273: an edit is saved only once the node has it. One made while
+/// the connection is down is pending (not "saved") until it reconnects
+/// and the node says it has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_is_saved_only_once_the_node_has_it() {
+    copies();
+    let (url, _data) = node().await;
+    let link = Flaky::new(url.clone());
+    let (a, mut a_events) = Drive::connect_via(link.clone(), None);
+    let id = "home/test:saved";
+    let doc = a.open(id);
+    doc.get_map("song").insert("title", "Online").unwrap();
+    a.commit(id);
+    assert_eq!(
+        state_becomes(&a, id, |s| *s == DocState::Saved).await,
+        DocState::Saved,
+        "an edit the node has is saved"
+    );
+    assert!(
+        until(&mut a_events, |e| matches!(
+            e,
+            Event::State { doc, state: DocState::Saved } if doc == id
+        ))
+        .await,
+        "and said so"
+    );
+
+    link.take_down();
+    for _ in 0..100 {
+        if a.status() != Status::Online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(a.status(), Status::Online);
+    doc.get_map("song").insert("title", "Offline").unwrap();
+    a.commit(id);
+    assert_eq!(a.state(id), DocState::Pending, "not on the node yet");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.state(id), DocState::Pending, "still not, while down");
+
+    link.bring_up();
+    assert_eq!(
+        state_becomes(&a, id, |s| *s == DocState::Saved).await,
+        DocState::Saved,
+        "saved once the node has it"
+    );
+    let (b, _b_events) = Drive::connect(Some(url));
+    let doc_b = b.open(id);
+    let title = || {
+        doc_b
+            .get_map("song")
+            .get("title")
+            .and_then(|v| v.into_value().ok())
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.to_string())
+    };
+    for _ in 0..200 {
+        if title().as_deref() == Some("Offline") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        title().as_deref(),
+        Some("Offline"),
+        "the node really has it"
+    );
+}
+
+/// drive#273: an edit the node refuses is said to be refused, with the
+/// node's reason, not saved; once the node takes it again it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_the_node_refuses_is_said_to_be_refused() {
+    copies();
+    let (url, _data) = node().await;
+    let link = Flaky::new(url);
+    let (a, mut a_events) = Drive::connect_via(link.clone(), None);
+    let id = "home/test:refused";
+    let doc = a.open(id);
+    assert!(
+        until(&mut a_events, |e| matches!(
+            e,
+            Event::Status(Status::Online)
+        ))
+        .await
+    );
+    assert_eq!(
+        state_becomes(&a, id, |s| *s == DocState::Saved).await,
+        DocState::Saved
+    );
+
+    link.spoil.store(true, Ordering::SeqCst);
+    doc.get_map("song").insert("title", "Spoiled").unwrap();
+    a.commit(id);
+    let state = state_becomes(&a, id, |s| matches!(s, DocState::Refused(_))).await;
+    let DocState::Refused(why) = state else {
+        panic!("refused, not {state:?}");
+    };
+    assert!(
+        why.starts_with("update refused"),
+        "the node's reason: {why}"
+    );
+    assert!(
+        until(&mut a_events, |e| matches!(
+            e,
+            Event::State { doc, state: DocState::Refused(_) } if doc == id
+        ))
+        .await,
+        "and said so"
+    );
+    // Not sent again and again on the same connection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(a.state(id), DocState::Refused(_)));
+
+    // A new connection tries again; taken, it is saved.
+    link.spoil.store(false, Ordering::SeqCst);
+    link.take_down();
+    link.bring_up();
+    assert_eq!(
+        state_becomes(&a, id, |s| *s == DocState::Saved).await,
+        DocState::Saved,
+        "taken on the next connection"
+    );
 }

@@ -113,6 +113,26 @@ pub enum Event {
         prefix: String,
         docs: Vec<DocInfo>,
     },
+    /// Whether a document's changes made here are on the node changed
+    /// ([`Drive::state`]).
+    State {
+        doc: DocId,
+        state: DocState,
+    },
+}
+
+/// Whether the changes made to a document here are on the node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocState {
+    /// The node has said it has every change made here.
+    Saved,
+    /// Not confirmed yet: changes made here are still on their way, wait
+    /// for a connection (they are kept here and sent on reconnect), or
+    /// the node has not answered since the document was opened.
+    Pending,
+    /// The node refused this document's changes (why). They stay here,
+    /// and are tried again on the next connection.
+    Refused(String),
 }
 
 /// Who this device is: a display name and a colour, kept here
@@ -131,8 +151,22 @@ struct OpenDoc {
     _sub: Subscription,
     my_presence: Option<String>,
     save_pending: bool,
-    /// The node has answered this document's join at least once.
+    /// The node has answered this document's join at least once (its
+    /// copy has arrived; says nothing about the changes made here).
     synced: bool,
+    /// The node said it has every change made here: a join's answer
+    /// covered this copy's version. A change made here clears it.
+    on_node: bool,
+    /// The node refused this document's changes (why), until it has them.
+    refused: Option<String>,
+    /// While a join waits for its answer: this copy's version when its
+    /// changes were last sent on this connection, before the join went
+    /// out (`Some(None)`: none were). What the answer lacks of it, the
+    /// node refused.
+    asked: Option<Option<VersionVector>>,
+    /// This copy's version when its changes were last all sent on this
+    /// connection.
+    sent: Option<VersionVector>,
     /// This device's own copy has been read (found or not): until then an
     /// empty document may only be one whose copy has not arrived yet.
     restored: bool,
@@ -146,6 +180,19 @@ struct OpenDoc {
     /// changes), not the whole document again.
     saved: Option<VersionVector>,
 }
+
+impl OpenDoc {
+    fn state(&self) -> DocState {
+        match &self.refused {
+            Some(why) => DocState::Refused(why.clone()),
+            None if self.on_node => DocState::Saved,
+            None => DocState::Pending,
+        }
+    }
+}
+
+/// What a refusal says when the node gave no reason for it.
+const NOT_TAKEN: &str = "the node did not take this change";
 
 /// How long a document nobody holds stays open: moving between views
 /// that show it should not leave and join it again.
@@ -173,6 +220,10 @@ struct Inner {
     /// The live listings asked for, by prefix: how many asked, and the
     /// listing as the node last said it.
     lists: Mutex<HashMap<String, Listing>>,
+    /// What the node last refused on this connection without naming a
+    /// document (`update refused: …`): the reason given for a document
+    /// whose sent changes the node then turns out to lack.
+    refusal: Mutex<Option<String>>,
 }
 
 /// One live listing ([`Drive::subscribe_list`]).
@@ -250,6 +301,7 @@ impl Drive {
             token: Mutex::new(token),
             author: Mutex::new(String::new()),
             lists: Mutex::new(HashMap::new()),
+            refusal: Mutex::new(None),
         }));
         drive.save_me();
         platform::drop_old_copies();
@@ -348,6 +400,10 @@ impl Drive {
                 my_presence: None,
                 save_pending: false,
                 synced: false,
+                on_node: false,
+                refused: None,
+                asked: None,
+                sent: None,
                 restored: false,
                 holders: 0,
                 released: 0,
@@ -453,10 +509,11 @@ impl Drive {
             drive_spine::history::commit(&d.doc, &author);
             d.outbox.clone()
         };
-        let pending = {
+        let (pending, all_sent) = {
             let mut o = lock(&outbox);
             o.retain(|u| !u.is_empty());
             let any = !o.is_empty();
+            let mut all_sent = false;
             if any && self.status() == Status::Online {
                 let sent = o
                     .iter()
@@ -467,11 +524,13 @@ impl Drive {
                         })
                     })
                     .count();
+                all_sent = sent == o.len();
                 o.drain(..sent);
             }
-            any
+            (any, all_sent)
         };
         if pending {
+            self.made_here(id, all_sent);
             self.changed(id);
         }
     }
@@ -492,8 +551,18 @@ impl Drive {
 
     /// Whether the node has answered this document's join yet (so an empty
     /// document is really empty, not just not arrived).
+    /// Whether the changes made here are on the node is [`Drive::state`].
     pub fn is_synced(&self, id: &str) -> bool {
         lock(&self.0.docs).get(id).is_some_and(|d| d.synced)
+    }
+
+    /// Whether the changes made to a document here are on the node, were
+    /// refused, or are not confirmed yet ([`DocState::Pending`], also for
+    /// a document not open here). Each change comes as [`Event::State`].
+    pub fn state(&self, id: &str) -> DocState {
+        lock(&self.0.docs)
+            .get(id)
+            .map_or(DocState::Pending, OpenDoc::state)
     }
 
     /// Whether this device's own copy of the document has been read, found
@@ -511,10 +580,11 @@ impl Drive {
             .get(id)
             .map(|d| d.doc.import(bytes).is_ok());
         if ok == Some(true) {
-            self.send(&ToNode::Update {
+            let sent = self.send(&ToNode::Update {
                 doc: id.to_string(),
                 bytes: bytes.to_vec(),
             });
+            self.made_here(id, sent);
             self.changed(id);
         }
     }
@@ -656,15 +726,61 @@ impl Drive {
         }
     }
 
+    /// Ask the node for what this copy lacks; its answer
+    /// ([`ToClient::Synced`]) also says which of the changes sent from here
+    /// it has.
     fn join(&self, id: &str) {
-        let vv = lock(&self.0.docs)
-            .get(id)
-            .map(|d| d.doc.oplog_vv().encode());
-        if let Some(vv) = vv {
-            self.send(&ToNode::Join {
+        let vv = {
+            let mut docs = lock(&self.0.docs);
+            let Some(d) = docs.get_mut(id) else { return };
+            d.asked = Some(d.sent.clone());
+            d.doc.oplog_vv().encode()
+        };
+        let sent = self.send(&ToNode::Join {
+            doc: id.to_string(),
+            version_vector: vv,
+        });
+        if !sent && let Some(d) = lock(&self.0.docs).get_mut(id) {
+            d.asked = None;
+        }
+    }
+
+    /// Change a document's bookkeeping, and say so when that changed its
+    /// [`DocState`]. `None` when it is not open.
+    fn restate<T>(&self, id: &str, f: impl FnOnce(&mut OpenDoc) -> T) -> Option<T> {
+        let (out, changed) = {
+            let mut docs = lock(&self.0.docs);
+            let d = docs.get_mut(id)?;
+            let before = d.state();
+            let out = f(d);
+            let after = d.state();
+            (out, (after != before).then_some(after))
+        };
+        if let Some(state) = changed {
+            tracing::debug!(doc.id = %id, doc.state = ?state, "a document's saved state changed");
+            self.emit(Event::State {
                 doc: id.to_string(),
-                version_vector: vv,
+                state,
             });
+        }
+        Some(out)
+    }
+
+    /// Changes were made here: not on the node until it says so. When
+    /// they were all `sent`, ask it (one question at a time per document:
+    /// the answer to one already out asks again for what it lacks).
+    fn made_here(&self, id: &str, sent: bool) {
+        let ask = self
+            .restate(id, |d| {
+                d.on_node = false;
+                if sent {
+                    d.sent = Some(d.doc.oplog_vv());
+                }
+                sent && d.asked.is_none()
+            })
+            .unwrap_or(false);
+        if ask && self.status() == Status::Online {
+            self.join(id);
         }
     }
 
@@ -776,6 +892,12 @@ impl Drive {
             return;
         }
         *lock(&self.0.peer) = None;
+        // What was sent on it and not confirmed is sent again on the next
+        // connection; no answer comes to a join it carried.
+        for d in lock(&self.0.docs).values_mut() {
+            d.asked = None;
+            d.sent = None;
+        }
         self.set_status(Status::Offline);
         self.retry(generation);
     }
@@ -808,9 +930,16 @@ impl Drive {
             ToClient::Welcome { peer } => {
                 self.0.retry_ms.store(500, Ordering::Relaxed);
                 *lock(&self.0.peer) = Some(peer);
+                *lock(&self.0.refusal) = None;
                 self.set_status(Status::Online);
                 let ids: Vec<DocId> = lock(&self.0.docs).keys().cloned().collect();
                 for id in ids {
+                    // A new connection: what was refused is tried again.
+                    self.restate(&id, |d| {
+                        d.refused = None;
+                        d.asked = None;
+                        d.sent = None;
+                    });
                     self.join(&id);
                 }
                 // A new connection follows nothing yet: what changed while
@@ -824,37 +953,37 @@ impl Drive {
                 bytes,
                 version_vector,
             } => {
-                let (ours, presence) = {
-                    let mut docs = lock(&self.0.docs);
-                    let Some(d) = docs.get_mut(&id) else { return };
-                    d.synced = true;
-                    if !bytes.is_empty() {
-                        let _ = d.doc.import(&bytes);
-                    }
-                    // Whatever was made here (offline too) that the node lacks.
-                    let theirs = VersionVector::decode(&version_vector).unwrap_or_default();
-                    let ours = d
-                        .doc
-                        .export(ExportMode::updates(&theirs))
-                        .unwrap_or_default();
-                    if let Ok(mut o) = d.outbox.lock() {
-                        o.clear();
-                    }
-                    (ours, d.my_presence.clone())
+                let theirs = VersionVector::decode(&version_vector).unwrap_or_default();
+                let refusal = lock(&self.0.refusal).clone();
+                let Some(answer) =
+                    self.restate(&id, |d| Self::answered(d, &bytes, &theirs, refusal))
+                else {
+                    return;
                 };
-                if !ours.is_empty() {
-                    self.send(&ToNode::Update {
+                if let Some(ours) = answer.send {
+                    let sent = self.send(&ToNode::Update {
                         doc: id.clone(),
                         bytes: ours,
                     });
+                    if sent && let Some(d) = lock(&self.0.docs).get_mut(&id) {
+                        d.sent = Some(answer.version);
+                    }
                 }
-                if let Some(json) = presence {
+                if answer.ask_again {
+                    self.join(&id);
+                }
+                if let Some(json) = answer.presence {
                     self.send(&ToNode::Presence {
                         doc: id.clone(),
                         json,
                     });
                 }
-                self.changed(&id);
+                if let Some(why) = answer.refused {
+                    tracing::warn!(drive.url = %self.0.url, doc.id = %id, error = %why, "the node refused this document's changes");
+                }
+                if answer.first || answer.grew {
+                    self.changed(&id);
+                }
             }
             ToClient::Update { doc: id, bytes } => {
                 let ok = lock(&self.0.docs)
@@ -887,8 +1016,105 @@ impl Drive {
             // update it could not import): nothing to undo here, but said.
             ToClient::Error { message } => {
                 tracing::warn!(drive.url = %self.0.url, error = %message, "the node refused a message");
+                self.refused(message);
             }
             ToClient::Fetch { .. } | ToClient::Sidecars { .. } | ToClient::Browse { .. } => {}
+        }
+    }
+}
+
+/// What a join's answer means for a document, to act on once its lock is
+/// let go.
+struct Answer {
+    /// The first answer since it was opened.
+    first: bool,
+    /// The answer brought changes made elsewhere.
+    grew: bool,
+    /// What the node lacks and was not sent on this connection.
+    send: Option<Vec<u8>>,
+    /// This copy's version as of `send`.
+    version: VersionVector,
+    /// Ask again: the node lacks changes made here.
+    ask_again: bool,
+    presence: Option<String>,
+    /// The node lacks changes sent before the join: refused, why.
+    refused: Option<String>,
+}
+
+impl Drive {
+    /// A join's answer for `d`: the node's changes merged in, and whether
+    /// it has every change made here.
+    ///
+    /// - It has them: [`DocState::Saved`].
+    /// - It lacks some that were sent before the join, on the same
+    ///   connection (which keeps order and loses nothing): it refused them
+    ///   ([`DocState::Refused`], with the reason it last gave); they are
+    ///   not sent again until the next connection.
+    /// - Otherwise they are on their way, or were never sent: what was
+    ///   not is sent, and the node is asked again.
+    fn answered(
+        d: &mut OpenDoc,
+        bytes: &[u8],
+        theirs: &VersionVector,
+        refusal: Option<String>,
+    ) -> Answer {
+        let first = !d.synced;
+        d.synced = true;
+        let before = d.doc.oplog_vv();
+        if !bytes.is_empty() {
+            let _ = d.doc.import(bytes);
+        }
+        let ours = d.doc.oplog_vv();
+        let asked = d.asked.take();
+        let mut answer = Answer {
+            first,
+            grew: ours != before,
+            send: None,
+            version: ours.clone(),
+            ask_again: false,
+            presence: d.my_presence.clone(),
+            refused: None,
+        };
+        if theirs.includes_vv(&ours) {
+            d.on_node = true;
+            d.refused = None;
+            lock(&d.outbox).clear();
+        } else if let Some(Some(sent)) = &asked
+            && !theirs.includes_vv(sent)
+        {
+            let why = refusal.unwrap_or_else(|| NOT_TAKEN.to_string());
+            answer.refused = Some(why.clone());
+            d.refused = Some(why);
+        } else if d.refused.is_none() {
+            // Whatever was made here (offline too) that the node lacks,
+            // unless it is already on its way.
+            let on_its_way = d.sent.as_ref().is_some_and(|s| s.includes_vv(&ours));
+            if !on_its_way {
+                answer.send = d.doc.export(ExportMode::updates(theirs)).ok();
+                lock(&d.outbox).clear();
+            }
+            answer.ask_again = true;
+        }
+        answer
+    }
+
+    /// The node refused something: a document it names (`not allowed:
+    /// <id>`) is refused now; otherwise the reason is kept for the
+    /// document whose sent changes the node turns out to lack.
+    fn refused(&self, message: String) {
+        let named = message
+            .strip_prefix("not allowed: ")
+            .filter(|id| lock(&self.0.docs).contains_key(*id))
+            .map(str::to_string);
+        match named {
+            Some(id) => {
+                self.restate(&id, |d| {
+                    // No answer comes to a refused join.
+                    d.asked = None;
+                    d.refused = Some(message);
+                });
+            }
+            None => *lock(&self.0.refusal) = Some(message),
         }
     }
 }
