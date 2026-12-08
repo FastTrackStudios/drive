@@ -127,6 +127,11 @@ in
                 ExecStart = run "drive" "drive" (drive.driveArgs { inherit cfg isDarwin; });
                 Restart = "on-failure";
                 RestartSec = 5;
+                # A crash loop backs off (5 s up to 5 min) instead of
+                # restarting every 5 s for good (a full disk: 47 SIGBUS
+                # crashes in a row, each start taking memory and writing).
+                RestartSteps = 6;
+                RestartMaxDelaySec = 300;
               }
               // lib.optionalAttrs (cfg.server.enable && cfg.server.workingDirectory != null) {
                 WorkingDirectory = cfg.server.workingDirectory;
@@ -148,6 +153,11 @@ in
                 Environment = env cfg.server.environment;
                 Restart = "on-failure";
                 RestartSec = 5;
+                # A crash loop backs off (5 s up to 5 min) instead of
+                # restarting every 5 s for good (a full disk: 47 SIGBUS
+                # crashes in a row, each start taking memory and writing).
+                RestartSteps = 6;
+                RestartMaxDelaySec = 300;
               }
               // lib.optionalAttrs (cfg.server.workingDirectory != null) {
                 WorkingDirectory = cfg.server.workingDirectory;
@@ -171,6 +181,11 @@ in
                 ExecStart = run "drive" "drive" (drive.mountArgs { inherit cfg isDarwin; });
                 Restart = "on-failure";
                 RestartSec = 5;
+                # A crash loop backs off (5 s up to 5 min) instead of
+                # restarting every 5 s for good (a full disk: 47 SIGBUS
+                # crashes in a row, each start taking memory and writing).
+                RestartSteps = 6;
+                RestartMaxDelaySec = 300;
               };
               Install.WantedBy = [ "default.target" ];
             };
@@ -187,6 +202,11 @@ in
                 ExecStart = run "drive-desktop" "drive-app" [ "--background" ];
                 Restart = "on-failure";
                 RestartSec = 5;
+                # A crash loop backs off (5 s up to 5 min) instead of
+                # restarting every 5 s for good (a full disk: 47 SIGBUS
+                # crashes in a row, each start taking memory and writing).
+                RestartSteps = 6;
+                RestartMaxDelaySec = 300;
               };
               Install.WantedBy = [ "graphical-session.target" ];
             };

@@ -471,6 +471,10 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let (a, lock) = (a.clone(), indexing.clone());
                     tokio::spawn(async move {
                         let _busy = backfilling;
+                        // Sidecars only write ahead of need: not on a full disk.
+                        if !crate::room::allows(&a.dir, "sidecars") {
+                            return;
+                        }
                         let _pass = lock.lock().await;
                         let p = a.backfill_sidecars(&[], false, 200).await;
                         if p.files > 0 {
@@ -1004,7 +1008,9 @@ async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
                 );
             }
         }
-        {
+        // Hashing ahead writes the served files' outboards: not on a
+        // full disk (a fetch still hashes what it serves).
+        if crate::room::allows(&a.dir, "hash-ahead") {
             let _pass = indexing.lock().await;
             let got = a.hash_ahead(50).await;
             if got.files > 0 || got.failed > 0 {
