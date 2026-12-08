@@ -142,6 +142,9 @@ enum Boot {
         token: Option<String>,
         who: String,
         issuer: bool,
+        /// No node answered and this device had used no org before: the
+        /// org was guessed (`home`), and the apps say so.
+        guessed: bool,
     },
 }
 
@@ -239,6 +242,7 @@ async fn boot_inner() -> Boot {
             String::new()
         },
         issuer: issuer.is_some(),
+        guessed: false,
     }
 }
 
@@ -249,13 +253,16 @@ async fn boot_inner() -> Boot {
 #[cfg(not(target_arch = "wasm32"))]
 fn offline(token: Option<String>) -> Boot {
     tracing::Span::current().record("boot.offline", true);
-    let org = known_org().unwrap_or_else(|| "home".to_string());
+    let known = known_org();
+    let guessed = known.is_none();
+    let org = known.unwrap_or_else(|| "home".to_string());
     env::set(ORG_KEY, &org);
     Boot::Ready {
         org,
         token,
         who: String::new(),
         issuer: false,
+        guessed,
     }
 }
 
@@ -292,8 +299,9 @@ pub fn DriveProvider(children: Element) -> Element {
             token,
             who,
             issuer,
+            guessed,
         } => rsx! {
-            Connected { key: "{org}", org, token, who, issuer, {children} }
+            Connected { key: "{org}", org, token, who, issuer, guessed, {children} }
         },
         Boot::SignIn(i) => rsx! {
             SignInScreen { issuer: i, on_signed_in: move |()| booting.restart() }
@@ -332,6 +340,7 @@ fn remembered() -> Option<Boot> {
         token,
         who: v["who"].as_str().unwrap_or_default().to_string(),
         issuer,
+        guessed: false,
     })
 }
 
@@ -449,6 +458,7 @@ fn Connected(
     token: Option<String>,
     who: String,
     issuer: bool,
+    guessed: bool,
     children: Element,
 ) -> Element {
     let ctx = use_context_provider(|| {
@@ -497,6 +507,35 @@ fn Connected(
     });
     rsx! {
         {children}
+        if guessed {
+            FirstRun { org: org.clone() }
+        }
+    }
+}
+
+/// On a first start with no node: which org this device opened, until
+/// it is put away.
+#[component]
+fn FirstRun(org: String) -> Element {
+    let mut shown = use_signal(|| true);
+    if !shown() {
+        return rsx! {};
+    }
+    rsx! {
+        div {
+            role: "status",
+            style: "position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:1000;max-width:min(520px,calc(100vw - 32px));display:flex;align-items:center;gap:12px;padding:10px 14px;background:#141417;border:1px solid #2b2b31;border-radius:12px;color:#f4f4f5;font:14px/1.4 -apple-system,system-ui,sans-serif;",
+            span {
+                "No Drive node answered, so this opened the org "
+                b { "{org}" }
+                " on this device. Edits are kept here and sent to it once a node connects."
+            }
+            button {
+                style: "flex:none;height:28px;padding:0 10px;border-radius:8px;border:0;background:#f4f4f5;color:#000;font-weight:600;cursor:pointer;",
+                onclick: move |_| shown.set(false),
+                "OK"
+            }
+        }
     }
 }
 
@@ -639,7 +678,9 @@ impl Doc {
 
     /// Whether the edits made here are on the node
     /// ([`DocState::Saved`]), not yet ([`DocState::Pending`]: offline, or
-    /// on their way), or refused, with the node's reason. Live.
+    /// on their way), refused, with the node's reason, or not kept in this
+    /// device's copy ([`DocState::NotKept`]). Live; [`ui::DocStatus`]
+    /// shows it.
     pub fn state(&self) -> DocState {
         let _ = (self.state)();
         self.drive.state(&self.id)
@@ -810,3 +851,6 @@ mod listing_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod nested_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod status_tests;

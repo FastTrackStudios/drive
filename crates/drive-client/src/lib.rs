@@ -113,15 +113,16 @@ pub enum Event {
         prefix: String,
         docs: Vec<DocInfo>,
     },
-    /// Whether a document's changes made here are on the node changed
-    /// ([`Drive::state`]).
+    /// Whether a document's changes made here are on the node, or kept in
+    /// this device's copy, changed ([`Drive::state`]).
     State {
         doc: DocId,
         state: DocState,
     },
 }
 
-/// Whether the changes made to a document here are on the node.
+/// Whether the changes made to a document here are on the node, and kept
+/// in this device's copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocState {
     /// The node has said it has every change made here.
@@ -133,6 +134,13 @@ pub enum DocState {
     /// The node refused this document's changes (why). They stay here,
     /// and are tried again on the next connection.
     Refused(String),
+    /// This device's copy of the document could not be written (why):
+    /// what changed since its last save is only in this app's memory (and
+    /// on the node, if it has it), and is lost if the app quits now. The
+    /// next save (the next change, or [`Drive::save_now`]) tries again,
+    /// whole. Said before [`DocState::Refused`]: it is the one that loses
+    /// work.
+    NotKept(String),
 }
 
 /// Who this device is: a display name and a colour, kept here
@@ -159,6 +167,8 @@ struct OpenDoc {
     on_node: bool,
     /// The node refused this document's changes (why), until it has them.
     refused: Option<String>,
+    /// This device's copy was last not written (why), until a save is.
+    not_kept: Option<String>,
     /// While a join waits for its answer: this copy's version when its
     /// changes were last sent on this connection, before the join went
     /// out (`Some(None)`: none were). What the answer lacks of it, the
@@ -183,10 +193,11 @@ struct OpenDoc {
 
 impl OpenDoc {
     fn state(&self) -> DocState {
-        match &self.refused {
-            Some(why) => DocState::Refused(why.clone()),
-            None if self.on_node => DocState::Saved,
-            None => DocState::Pending,
+        match (&self.not_kept, &self.refused) {
+            (Some(why), _) => DocState::NotKept(why.clone()),
+            (None, Some(why)) => DocState::Refused(why.clone()),
+            (None, None) if self.on_node => DocState::Saved,
+            (None, None) => DocState::Pending,
         }
     }
 }
@@ -402,6 +413,7 @@ impl Drive {
                 synced: false,
                 on_node: false,
                 refused: None,
+                not_kept: None,
                 asked: None,
                 sent: None,
                 restored: false,
@@ -830,11 +842,33 @@ impl Drive {
             }
             save
         };
-        match save {
-            Some((true, bytes)) => platform::save_doc(id, bytes),
-            Some((false, bytes)) => platform::append_doc(id, bytes),
-            None => {}
+        let Some((whole, bytes)) = save else { return };
+        let kept: platform::Kept = {
+            let me = self.clone();
+            let id = id.to_string();
+            Box::new(move |written| me.kept_here(&id, written))
+        };
+        if whole {
+            platform::save_doc(id, bytes, kept);
+        } else {
+            platform::append_doc(id, bytes, kept);
         }
+    }
+
+    /// Whether a save of this device's copy was written. One that was not
+    /// makes the document [`DocState::NotKept`], and its next save whole
+    /// (what this one held is in no copy here), until a save is written.
+    fn kept_here(&self, id: &str, written: Result<(), String>) {
+        if let Err(why) = &written {
+            tracing::warn!(doc.id = %id, error = %why, "a document's copy was not saved");
+        }
+        self.restate(id, |d| match written {
+            Ok(()) => d.not_kept = None,
+            Err(why) => {
+                d.not_kept = Some(why);
+                d.saved = None;
+            }
+        });
     }
 
     /// Open a socket in place of the current one (closed, its callbacks
@@ -1241,7 +1275,7 @@ mod tests {
             .map(|i| vec![i; 200_000 + usize::from(i) * 997])
             .collect();
         for bytes in &copies {
-            platform::save_doc(id, bytes.clone());
+            platform::save_doc(id, bytes.clone(), Box::new(|_| {}));
         }
         let docs = dir.join("docs");
         let file = docs.join(drive_native::file_name(id));
@@ -1423,7 +1457,11 @@ mod tests {
         let kept = "home/test:restored-kept";
         let made = LoroDoc::new();
         made.get_map("household").insert("name", "Ours").unwrap();
-        platform::save_doc(kept, made.export(ExportMode::Snapshot).unwrap());
+        platform::save_doc(
+            kept,
+            made.export(ExportMode::Snapshot).unwrap(),
+            Box::new(|_| {}),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let (drive, _events) = Drive::connect(Some(url));
         let doc = drive.open(kept);

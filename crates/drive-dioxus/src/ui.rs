@@ -1,10 +1,10 @@
 //! The pieces every Drive app shows the same way: who is here, whether
-//! you are connected, and other people's cursors. Inline styles, so they
-//! look the same in any app.
+//! you are connected, whether a document's edits are saved, and other
+//! people's cursors. Inline styles, so they look the same in any app.
 
 use dioxus::prelude::*;
 
-use crate::{Doc, Me, Status, use_drive};
+use crate::{Doc, DocState, Me, Status, use_drive};
 
 fn initials(name: &str) -> String {
     let parts: Vec<&str> = name.split_whitespace().collect();
@@ -92,6 +92,38 @@ pub fn ConnectionStatus() -> Element {
             span { style: "width:8px;height:8px;border-radius:4px;background:{col};" }
             "{label}"
         }
+    }
+}
+
+/// Whether a document's edits are saved: on the node ("Saved"), on their
+/// way ("Saving…", or "Kept here · sends when online" while offline), or
+/// not ("Not saved: why"). The reason is also its tooltip.
+#[component]
+pub fn DocStatus(doc: Doc) -> Element {
+    let ctx = use_drive();
+    let (col, label) = doc_status((ctx.status)(), &doc.state());
+    rsx! {
+        span {
+            title: "{label}",
+            style: "display:inline-flex;align-items:center;gap:6px;font:500 12px/1 system-ui,sans-serif;color:#a1a1aa;",
+            span { style: "width:8px;height:8px;border-radius:4px;background:{col};flex:none;" }
+            "{label}"
+        }
+    }
+}
+
+/// What [`DocStatus`] says of a document in `state` on a connection in
+/// `status`: its dot's colour and its words.
+pub fn doc_status(status: Status, state: &DocState) -> (&'static str, String) {
+    match state {
+        DocState::Saved => ("#22c55e", "Saved".into()),
+        DocState::Pending if status == Status::Online => ("#f0c24b", "Saving…".into()),
+        DocState::Pending => ("#f0c24b", "Kept here · sends when online".into()),
+        DocState::Refused(why) => ("#ef4444", format!("Not saved: {why}")),
+        DocState::NotKept(why) => (
+            "#ef4444",
+            format!("Not saved: this device's copy could not be written ({why})"),
+        ),
     }
 }
 

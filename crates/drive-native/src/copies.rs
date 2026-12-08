@@ -155,7 +155,12 @@ impl Writer {
     /// Replace the copy with a snapshot, whole or not at all, then empty
     /// the log.
     pub fn snapshot(&mut self, bytes: &[u8]) -> io::Result<()> {
-        write_whole(&self.path, bytes)?;
+        // Not written: the copy lacks what this snapshot held, so nothing
+        // may be appended to it until a snapshot is.
+        if let Err(e) = write_whole(&self.path, bytes) {
+            self.log_len = None;
+            return Err(e);
+        }
         match std::fs::remove_file(log_path(&self.path)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -368,6 +373,32 @@ mod tests {
         let back = LoroDoc::new();
         assert!(import(&back, &path));
         same(&doc, &back);
+    }
+
+    /// A snapshot that was not written leaves a copy without what it
+    /// held: nothing is appended after that copy until a snapshot is
+    /// (drive#273).
+    #[test]
+    fn nothing_is_appended_after_a_snapshot_that_failed() {
+        let t = tempfile::tempdir().unwrap();
+        let (doc, path, mut w) = saved(t.path(), 3);
+        assert!(!w.wants_snapshot());
+        // Something in the copy's place that a file cannot replace.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("in the way"), b"x").unwrap();
+        assert!(
+            w.snapshot(&doc.export(ExportMode::Snapshot).unwrap())
+                .is_err()
+        );
+        assert!(w.wants_snapshot());
+        let vv = doc.oplog_vv();
+        edit(&doc, 4);
+        assert!(
+            w.append(&doc.export(ExportMode::updates(&vv)).unwrap())
+                .is_err(),
+            "an append after the failed snapshot is refused"
+        );
     }
 
     #[test]

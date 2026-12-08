@@ -81,16 +81,18 @@ pub async fn load(id: &str) -> Option<Vec<u8>> {
     v.dyn_into::<Uint8Array>().ok().map(|a| a.to_vec())
 }
 
-/// Save a document's copy.
-pub async fn save(id: &str, bytes: &[u8]) {
-    let Some(d) = db().await else { return };
-    let Ok(tx) = d.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite) else {
-        return;
-    };
-    let Ok(store) = tx.object_store(STORE) else {
-        return;
-    };
-    if let Ok(r) = store.put_with_key(&Uint8Array::from(bytes), &JsValue::from_str(id)) {
-        let _ = done(&r).await;
-    }
+/// Save a document's copy: whether it was written (why not).
+pub async fn save(id: &str, bytes: &[u8]) -> Result<(), String> {
+    let d = db().await.ok_or("IndexedDB did not open")?;
+    let store = d
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
+        .and_then(|tx| tx.object_store(STORE))
+        .map_err(|_| "IndexedDB did not start a write")?;
+    let r = store
+        .put_with_key(&Uint8Array::from(bytes), &JsValue::from_str(id))
+        .map_err(|_| "IndexedDB refused the copy")?;
+    done(&r)
+        .await
+        .map(|_| ())
+        .ok_or_else(|| "IndexedDB could not write the copy (is the browser's storage full?)".into())
 }
