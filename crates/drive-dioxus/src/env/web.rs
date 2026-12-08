@@ -163,10 +163,12 @@ pub async fn http_bytes(
     Some((status, js_sys::Uint8Array::new(&buf).to_vec()))
 }
 
-/// Text to the system clipboard.
-pub fn copy_text(text: &str) {
-    if let Ok(t) = serde_json::to_string(text) {
-        let _ = js_sys::eval(&format!("navigator.clipboard.writeText({t})"));
+/// Text to the system clipboard: `false` when the page could not ask
+/// for it (the browser may still refuse it later).
+pub fn copy_text(text: &str) -> bool {
+    match serde_json::to_string(text) {
+        Ok(t) => js_sys::eval(&format!("navigator.clipboard.writeText({t})")).is_ok(),
+        Err(_) => false,
     }
 }
 

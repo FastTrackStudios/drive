@@ -57,8 +57,9 @@ pub fn host() -> String {
         .map_or(o.clone(), |(_, h)| h.to_string())
 }
 
-pub fn copy_text(text: &str) {
-    env::copy_text(text);
+/// `true` when the text reached the clipboard.
+pub fn copy_text(text: &str) -> bool {
+    env::copy_text(text)
 }
 
 /// A page script (nothing natively).
