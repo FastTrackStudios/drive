@@ -244,6 +244,12 @@ pub struct Agent {
     /// The apps' peer protocol (set by [`crate::apps::Apps::open`]): how a
     /// blob only another device keeps is fetched from it over iroh.
     peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
+    /// The working copies' files by hash, for peers ([`crate::working`]).
+    pub(crate) working_files: crate::working::by_hash::ByHash,
+    /// Woken when a working copy should be reconciled soon: a file of one
+    /// changed before its upload, so the tree points at bytes nobody has
+    /// until the next pass sends the new ones (the daemon listens).
+    pub(crate) reconcile_soon: tokio::sync::Notify,
 }
 
 /// One download of [`Agent::fetch_once`], awaited by everyone asking.
@@ -313,6 +319,8 @@ impl Agent {
             pending: crate::pending::Pending::new(dir),
             in_flight: Default::default(),
             peers: Default::default(),
+            working_files: Default::default(),
+            reconcile_soon: tokio::sync::Notify::new(),
         }
     }
 
@@ -740,7 +748,8 @@ impl Agent {
     /// refusal or no answer keeps it queued (and the copy here), tried
     /// again later. A working copy's file changed since it was queued is
     /// let go of: those bytes are gone, the new ones are queued by the
-    /// working copy's next pass.
+    /// working copy's next pass, which is asked for at once
+    /// ([`Agent::reconcile_soon`]).
     pub async fn send_pending(&self, h: &str) -> Result<(), String> {
         let cached = self.cache_path(h)?;
         let in_place = self.pending.get(h).and_then(|i| i.in_place);
@@ -754,6 +763,7 @@ impl Agent {
                         "a working copy's file changed before its upload; the newer bytes go up instead"
                     );
                     self.pending.done(h);
+                    self.reconcile_soon.notify_one();
                     return Ok(());
                 }
                 f.path

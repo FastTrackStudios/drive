@@ -16,7 +16,7 @@
 //! (docs/transfer.md). Each request is confined exactly as the node's are:
 //! a location's file inside its folder, a browsed file inside one of the
 //! device's roots (never `/proc`, `/sys`, `/dev` or the agent's folder), a
-//! blob only from the agent's own caches.
+//! blob only from the agent's own caches or its working copies' files.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -149,9 +149,11 @@ async fn provide_path(a: &Agent, path: &str) -> Result<drive_proto::Provided, St
 }
 
 /// Where this device keeps blob `hash`: its caches (the Drive tree's, or
-/// the app cache), or a working copy's file still on its way to the node
-/// (drive#263), so a peer can fetch a save while the node is down. The
-/// provider checks the bytes against the hash before serving them.
+/// the app cache), a working copy's file still on its way to the node, or
+/// one already there, unchanged since its last sync (drive#263), so a peer
+/// can fetch a save while the node is down, and from this device's disk
+/// when its cache has no copy. The provider checks the bytes against the
+/// hash before serving them.
 pub(crate) fn blob_file(a: &Agent, apps: Option<&Apps>, hash: &str) -> Result<PathBuf, String> {
     if !valid_hash(hash) {
         return Err("not a content hash".into());
@@ -163,10 +165,13 @@ pub(crate) fn blob_file(a: &Agent, apps: Option<&Apps>, hash: &str) -> Result<Pa
     if let Some((p, _)) = apps.and_then(|x| x.cache.get(hash)) {
         return Ok(p);
     }
-    match a.pending.get(hash).and_then(|i| i.in_place) {
-        Some(f) if f.path.is_file() => Ok(f.path),
-        _ => Err("not kept here".into()),
+    if let Some(f) = a.pending.get(hash).and_then(|i| i.in_place)
+        && f.path.is_file()
+    {
+        return Ok(f.path);
     }
+    a.working_file_of(hash)
+        .ok_or_else(|| "not kept here".into())
 }
 
 /// A blob this device keeps ([`blob_file`]), served over iroh.

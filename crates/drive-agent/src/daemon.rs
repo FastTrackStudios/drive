@@ -345,6 +345,12 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                 watchers.sync(&a, &id).await;
                 watchers.add_new(&a, &changed_tx).await;
             }
+            _ = a.reconcile_soon.notified() => {
+                // A working copy's file changed before its upload reached
+                // the node: its next pass sends the new bytes.
+                let at = tokio::time::Instant::now() + Duration::from_secs(2);
+                reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
+            }
             Some(id) = changed.recv() => {
                 if a.my_working_copies().iter().any(|w| w.location == id) {
                     let at = tokio::time::Instant::now() + Duration::from_secs(5);
