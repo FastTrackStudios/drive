@@ -557,6 +557,9 @@ pub(crate) async fn build(
                 .route("/shared", get(catalog::shared))
                 .route("/fetch/{space}/{location}", get(catalog::fetch))
                 .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
+                // `PUT /index` reads a location's whole index into memory
+                // (`Bytes`), and an index of a few million files runs to a
+                // few hundred MB; the search body is a small JSON.
                 .layer(axum::extract::DefaultBodyLimit::max(512 << 20))
                 .with_state(catalog.clone()),
         )
@@ -620,21 +623,17 @@ pub(crate) async fn build(
                     rooms.clone(),
                     guard_sidecars,
                 ))
+                // A sidecar `PUT` is read whole (`Bytes`): thumbnails,
+                // waveforms, previews and text extracts, tens of MB at most.
                 .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
                 .with_state(sidecar_routes),
         )
         .merge(
-            Router::new()
-                .route(
-                    "/blobs/{hash}",
-                    get(get_blob_ranged).head(head_blob).put(put_blob),
-                )
-                .route("/pdf/edit/{hash}", axum::routing::post(edit_pdf))
+            blob_routes(PDF_EDITS_MAX)
                 .layer(axum::middleware::from_fn_with_state(
                     rooms.clone(),
                     guard_writes,
                 ))
-                .layer(axum::extract::DefaultBodyLimit::max(2 << 30))
                 .with_state(blobs),
         );
     (mount(api, apps), rooms)
@@ -1023,6 +1022,28 @@ fn checked_pieces(
     })
 }
 
+/// The most a PDF edit list (`POST /pdf/edit/{hash}`, JSON read whole)
+/// may be: page numbers and moves, so a few KB in practice.
+const PDF_EDITS_MAX: usize = 1 << 20;
+
+/// The blob routes, before the sign-in guard. `PUT /blobs/{hash}` has no
+/// body limit, and none would apply: [`put_blob`] takes the raw body,
+/// which axum's `DefaultBodyLimit` does not cap (it only limits extractors
+/// that read the body whole), and streams it to disk checked against its
+/// hash, so a multi-gigabyte video goes up in one request (drive#258).
+/// `edits_max` bounds the PDF edit list, which is read whole.
+fn blob_routes(edits_max: usize) -> Router<BlobStore> {
+    Router::new()
+        .route(
+            "/blobs/{hash}",
+            get(get_blob_ranged).head(head_blob).put(put_blob),
+        )
+        .route(
+            "/pdf/edit/{hash}",
+            axum::routing::post(edit_pdf).layer(axum::extract::DefaultBodyLimit::max(edits_max)),
+        )
+}
+
 async fn head_blob(UrlPath(hash): UrlPath<String>, State(blobs): State<BlobStore>) -> StatusCode {
     match blobs.has(&hash).await {
         Ok(true) => StatusCode::OK,
@@ -1374,5 +1395,70 @@ mod inline_tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(left.is_empty(), "no half-written upload stays: {left:?}");
+    }
+
+    /// drive#258: `PUT /blobs/{hash}` is not capped by a body limit, even
+    /// one on the whole router, while the PDF edit list (read whole) is.
+    /// The limit here is 1 KiB and the upload 32 MiB (past axum's own 2 MiB
+    /// default as well), streamed from one reused 1 MiB piece, so the test
+    /// shows what a 2 GiB limit would do to a bigger file without sending one.
+    #[tokio::test]
+    async fn a_streamed_blob_put_goes_past_any_body_limit() {
+        const LIMIT: usize = 1 << 10;
+        const PIECES: usize = 32;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into_owned(),
+        }
+        .blobs()
+        .unwrap();
+        let app = blob_routes(LIMIT)
+            .layer(axum::extract::DefaultBodyLimit::max(LIMIT))
+            .with_state(blobs.clone());
+
+        let piece = axum::body::Bytes::from(
+            (0..1u32 << 20)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let mut hasher = blake3::Hasher::new();
+        for _ in 0..PIECES {
+            hasher.update(&piece);
+        }
+        let hash = hasher.finalize().to_hex().to_string();
+        let body = axum::body::Body::from_stream(futures::stream::iter(
+            std::iter::repeat_n(piece, PIECES).map(Ok::<_, std::io::Error>),
+        ));
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::put(format!("/blobs/{hash}"))
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "a big upload is kept");
+        assert!(blobs.has(&hash).await.unwrap());
+        assert_eq!(
+            blobs.size(&hash).await.unwrap(),
+            Some((PIECES as u64) << 20)
+        );
+
+        // The edit list is read whole, so the limit holds there.
+        let edits = format!(
+            r#"[{{"op":"delete","pages":[{}]}}]"#,
+            vec!["1"; LIMIT].join(",")
+        );
+        let r = app
+            .oneshot(
+                axum::http::Request::post(format!("/pdf/edit/{hash}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(edits))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
