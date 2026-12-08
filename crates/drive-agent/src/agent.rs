@@ -734,12 +734,32 @@ impl Agent {
         Ok((h, size))
     }
 
-    /// One try at sending a queued blob from the cache to every storage
-    /// this device runs and the node. Off the queue only once the node
-    /// holds it; a refusal or no answer keeps it queued (and the copy
-    /// here), tried again later.
+    /// One try at sending a queued blob, from the cache (or the working
+    /// copy's file it is, read in place), to every storage this device
+    /// runs and the node. Off the queue only once the node holds it; a
+    /// refusal or no answer keeps it queued (and the copy here), tried
+    /// again later. A working copy's file changed since it was queued is
+    /// let go of: those bytes are gone, the new ones are queued by the
+    /// working copy's next pass.
     pub async fn send_pending(&self, h: &str) -> Result<(), String> {
-        let file = self.cache_path(h)?;
+        let cached = self.cache_path(h)?;
+        let in_place = self.pending.get(h).and_then(|i| i.in_place);
+        let file = match in_place {
+            Some(f) if !cached.exists() => {
+                let now = crate::working::disk_now(&f.path);
+                if now.is_none_or(|d| d.size != f.size || d.mtime != f.mtime) {
+                    tracing::info!(
+                        blob.hash = %h,
+                        file.path = %f.path.display(),
+                        "a working copy's file changed before its upload; the newer bytes go up instead"
+                    );
+                    self.pending.done(h);
+                    return Ok(());
+                }
+                f.path
+            }
+            _ => cached,
+        };
         let Ok(meta) = tokio::fs::metadata(&file).await else {
             // Never dropped: it stays queued, and loudly so.
             let e = "its bytes are missing from this device's cache";
@@ -828,29 +848,27 @@ impl Agent {
         !self.leases.holds_hash(h) && !self.pending.has(h)
     }
 
-    /// A blob's bytes into every storage this device runs and the node,
-    /// recorded as held here too (in the cache, or a working copy's file:
-    /// the caller has them on this disk either way).
-    pub async fn keep_blob(&self, h: &str, bytes: Vec<u8>) {
-        let me = self.device_id();
-        let _ = space::set_held(&self.space, &me, h, Some("local"));
-        for (sid, store) in &self.stores {
-            match store.put_checked(h, bytes.clone()).await {
-                Ok(()) => {
-                    let _ = space::set_held(&self.space, sid, h, Some("stored"));
-                }
-                Err(e) => tracing::warn!(storage.id = %sid, error = %e, "a storage refused a blob"),
-            }
-        }
-        let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
-        match self.http.put(&url).body(bytes).send().await {
-            Ok(r) if r.status().is_success() => {
-                let _ = space::set_held(&self.space, "node", h, Some("stored"));
-            }
-            Ok(r) => tracing::warn!(status = %r.status(), "the node refused a blob"),
-            Err(e) => tracing::warn!(error = %e, "the node is unreachable; the blob stays here"),
-        }
+    /// A working copy's file (blob `h`, as `file` describes it) kept where
+    /// it is: recorded as held here, queued for the node, and one try at
+    /// sending it now, read a piece at a time from the file in place. A
+    /// failed try stays queued and is sent later by the background sender
+    /// ([`Agent::send_pending_forever`], at once when the node is back).
+    pub async fn keep_in_place(
+        &self,
+        h: &str,
+        file: crate::pending::InPlace,
+    ) -> Result<(), String> {
+        let _ = space::set_held(&self.space, &self.device_id(), h, Some("local"));
+        let on_node = space::holders(&self.space, h)
+            .iter()
+            .any(|(who, how)| who == "node" && how == "stored");
         self.commit_space();
+        if on_node {
+            return Ok(());
+        }
+        self.pending.add_in_place(h, file.size, file)?;
+        let _ = self.send_pending(h).await;
+        Ok(())
     }
 
     /// Keep a file here always (and fetch it now), or let it go.

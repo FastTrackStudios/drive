@@ -437,3 +437,77 @@ async fn a_big_file_comes_down_to_the_disk_a_piece_at_a_time() {
     assert_eq!(names, vec!["kick.wav".to_string()], "{names:?}");
     assert!(!a.is_cached(&h), "not also copied into the cache");
 }
+
+/// Whether the node is recorded as storing blob `h`.
+fn on_node(a: &Agent, h: &str) -> bool {
+    drive_files::space::holders(&a.space, h)
+        .iter()
+        .any(|(who, how)| who == "node" && how == "stored")
+}
+
+/// Points `a` at a node that is not there (blob uploads fail); returns
+/// the real one, to point it back.
+fn node_down(a: &Agent) -> String {
+    let mut cfg = a.cfg.lock().unwrap();
+    std::mem::replace(&mut cfg.node, "ws://127.0.0.1:1/sync".into())
+}
+
+/// A save made while the node is down is queued and reaches the node once
+/// it is back (drive#263: it was tried once, then recorded as synced and
+/// never sent again). It goes up a piece at a time from the file in place:
+/// nothing is copied into the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_made_while_the_node_is_down_reaches_it_once_it_is_back() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let node = node_down(&a);
+
+    let take: Vec<u8> = (0..(crate::stream::PIECE * 2 + 999))
+        .map(|i| (i * 17 % 251) as u8)
+        .collect();
+    let h = drive_files::hash::of_bytes(&take);
+    std::fs::write(folder.join("Song A/Audio/take 2.wav"), &take).unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!(done.up, 1, "{done:?}");
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    assert_eq!(tree_hash(&a, "Studio/Songs/Song A/Audio/take 2.wav"), h);
+    assert!(!on_node(&a, &h), "the node was down");
+    assert!(a.pending.has(&h), "queued for the node");
+    assert!(!a.is_cached(&h), "sent from the file in place, not a copy");
+    // Meanwhile a peer that asks for it is served the file in place.
+    assert_eq!(
+        crate::apps::peer::blob_file(&a, None, &h).unwrap(),
+        folder.join("Song A/Audio/take 2.wav")
+    );
+
+    // The node is back: the queue is tried again and the take lands.
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    assert!(on_node(&a, &h), "the node holds the take");
+    assert!(!a.pending.has(&h));
+    assert_eq!(b.fetch_bytes(&h).await.unwrap(), take);
+}
+
+/// Saved twice while the node is down: the first version's bytes are gone
+/// from the disk, so it is let go of; the second reaches the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_overwritten_before_the_node_is_back_gives_way_to_the_newer_one() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let node = node_down(&a);
+
+    let notes = folder.join("Song B/notes.txt");
+    std::fs::write(&notes, b"first offline save").unwrap();
+    a.reconcile(&w).await.unwrap();
+    let first = drive_files::hash::of_bytes(b"first offline save");
+    assert!(a.pending.has(&first));
+    std::fs::write(&notes, b"second offline save, longer").unwrap();
+    a.reconcile(&w).await.unwrap();
+    let second = drive_files::hash::of_bytes(b"second offline save, longer");
+    assert!(a.pending.has(&second));
+
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    assert!(on_node(&a, &second));
+    assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
+}
