@@ -248,9 +248,10 @@ fn raise_open_files() {
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
             return;
         }
-        // macOS refuses more than OPEN_MAX for an unlimited hard limit.
+        // macOS refuses more than OPEN_MAX (10240, <sys/syslimits.h>; the
+        // libc crate does not export it) for an unlimited hard limit.
         #[cfg(target_os = "macos")]
-        let max = lim.rlim_max.min(libc::OPEN_MAX as libc::rlim_t);
+        let max = lim.rlim_max.min(10240);
         #[cfg(not(target_os = "macos"))]
         let max = lim.rlim_max;
         if lim.rlim_cur < max {
