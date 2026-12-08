@@ -510,4 +510,64 @@ async fn a_save_overwritten_before_the_node_is_back_gives_way_to_the_newer_one()
     a.drain_pending(true).await;
     assert!(on_node(&a, &second));
     assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
+    // Letting the first go asked for the working copy's next pass at once
+    // (the tree may point at bytes no one holds until it runs).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        a.reconcile_soon.notified(),
+    )
+    .await
+    .expect("a reconcile was asked for");
+}
+
+/// A working copy's file that already reached the node, and that this
+/// device's cache has no copy of, is still served to a peer from the file
+/// in place, looked up in the last-sync record (drive#263: only files
+/// still queued for the node were). A file saved by a later pass is found
+/// too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_already_on_the_node_is_served_to_a_peer_from_the_working_copy() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let kick = tree_hash(&a, "Studio/Songs/Song A/Audio/kick.wav");
+    assert!(on_node(&a, &kick), "the node holds it");
+    assert!(!a.pending.has(&kick), "not queued");
+    assert!(!a.is_cached(&kick), "no copy in the cache");
+    assert_eq!(
+        crate::apps::peer::blob_file(&a, None, &kick).unwrap(),
+        folder.join("Song A/Audio/kick.wav")
+    );
+
+    std::fs::write(folder.join("Song B/lyrics.txt"), b"verse one").unwrap();
+    a.reconcile(&w).await.unwrap();
+    let lyrics = drive_files::hash::of_bytes(b"verse one");
+    assert!(on_node(&a, &lyrics));
+    assert!(!a.is_cached(&lyrics));
+    assert_eq!(
+        crate::apps::peer::blob_file(&a, None, &lyrics).unwrap(),
+        folder.join("Song B/lyrics.txt")
+    );
+}
+
+/// A working copy's file changed on disk since its last sync no longer has
+/// the bytes the record says: it is not offered for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_copy_file_changed_since_its_sync_is_not_served() {
+    let (a, _b, folder, _keep) = owned().await;
+    a.own("Studio/Songs").await.unwrap();
+    let kick = tree_hash(&a, "Studio/Songs/Song A/Audio/kick.wav");
+    let notes = tree_hash(&a, "Studio/Songs/Song B/notes.txt");
+    assert!(crate::apps::peer::blob_file(&a, None, &kick).is_ok());
+    assert!(crate::apps::peer::blob_file(&a, None, &notes).is_ok());
+
+    // Another size; and the same size, saved later.
+    std::fs::write(folder.join("Song A/Audio/kick.wav"), vec![9u8; 1000]).unwrap();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(folder.join("Song B/notes.txt"))
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(crate::apps::peer::blob_file(&a, None, &kick).is_err());
+    assert!(crate::apps::peer::blob_file(&a, None, &notes).is_err());
 }

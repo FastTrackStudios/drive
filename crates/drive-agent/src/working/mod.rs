@@ -9,6 +9,7 @@
 //! does what that says. The last-sync view is this device's own
 //! (`<agent dir>/working/<root>.json`), never synced.
 
+pub(crate) mod by_hash;
 pub mod plan;
 
 use std::collections::{BTreeMap, HashMap};
@@ -68,6 +69,31 @@ impl Agent {
             p.push(&w.sub);
         }
         Ok(p)
+    }
+
+    /// Where a working copy's last-sync view is kept.
+    fn state_file(&self, w: &WorkingCopy) -> PathBuf {
+        self.dir
+            .join(STATE_DIR)
+            .join(format!("{}.json", w.root.replace(['@', '/'], "_")))
+    }
+
+    /// A file of one of this device's working copies whose bytes are blob
+    /// `hash` (as its last sync recorded, and unchanged on disk since), so
+    /// a peer can be served it in place (drive#263), also once it reached
+    /// the node. Cheap: no folder is walked ([`by_hash`]).
+    pub(crate) fn working_file_of(&self, hash: &str) -> Option<PathBuf> {
+        let copies: Vec<by_hash::Copy> = self
+            .my_working_copies()
+            .iter()
+            .filter_map(|w| {
+                Some(by_hash::Copy {
+                    state: self.state_file(w),
+                    folder: self.working_folder(w).ok()?,
+                })
+            })
+            .collect();
+        self.working_files.find(&copies, hash)
     }
 
     /// Make the adopted folder at `at` (a logical path) the Drive tree's
@@ -166,10 +192,7 @@ impl Agent {
         if !folder.is_dir() {
             return Err(format!("{} is not there", folder.display()));
         }
-        let state_file = self
-            .dir
-            .join(STATE_DIR)
-            .join(format!("{}.json", w.root.replace(['@', '/'], "_")));
+        let state_file = self.state_file(w);
         let _held = lock_file(state_file.with_extension("lock")).await?;
         let mut last = load_state(&state_file);
         let unknown = last
@@ -233,6 +256,7 @@ impl Agent {
             self.commit_files();
             self.commit_space();
             save_state(&state_file, last);
+            self.working_files.forget(&state_file);
         };
         for a in &rest {
             if let Err(e) = self
