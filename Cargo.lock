@@ -3418,6 +3418,7 @@ dependencies = [
 name = "drive-dioxus"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "dioxus",
  "drive-client",
  "drive-proto",

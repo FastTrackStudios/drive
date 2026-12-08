@@ -149,9 +149,97 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new(opener).arg(url).spawn();
 }
 
-/// No system clipboard here yet (the app's renderer has its own; see
-/// app-shell). TODO(native clipboard).
-pub fn copy_text(_text: &str) {}
+/// Text to the system clipboard. `false` when it did not get there: no
+/// clipboard to reach (no display, as on CI; a phone) or it refused. That
+/// is logged, never a panic, so a caller shows "Copied" only on `true`.
+pub fn copy_text(text: &str) -> bool {
+    clipboard::copy(text)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+mod clipboard {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// One handle, kept: on X11 and Wayland the copied text is served
+        /// by its owner and goes when the handle does. Per thread (the UI's,
+        /// in practice) because a handle is not `Send` everywhere.
+        static BOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    }
+
+    pub fn copy(text: &str) -> bool {
+        BOARD.with_borrow_mut(|slot| {
+            super::copy_with(slot, arboard::Clipboard::new, |c, t| c.set_text(t), text)
+        })
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+mod clipboard {
+    pub fn copy(_text: &str) -> bool {
+        tracing::warn!("no system clipboard on this platform; nothing copied");
+        false
+    }
+}
+
+/// `text` through the handle in `slot`, opened by `open` the first time
+/// and kept after. A handle that fails to take the text is dropped, so the
+/// next copy opens a fresh one (the display may have come back).
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )),
+    allow(dead_code)
+)]
+fn copy_with<C, E: std::fmt::Display>(
+    slot: &mut Option<C>,
+    open: impl FnOnce() -> Result<C, E>,
+    set: impl FnOnce(&mut C, &str) -> Result<(), E>,
+    text: &str,
+) -> bool {
+    if slot.is_none() {
+        match open() {
+            Ok(c) => *slot = Some(c),
+            Err(e) => {
+                tracing::warn!(clipboard.why = %e, "no system clipboard to copy to");
+                return false;
+            }
+        }
+    }
+    let Some(c) = slot.as_mut() else {
+        return false;
+    };
+    match set(c, text) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(clipboard.why = %e, "the system clipboard refused the text");
+            *slot = None;
+            false
+        }
+    }
+}
 
 /// One HTTP request with a body of bytes: its status and the answer's
 /// bytes. A root path is the node's (`DRIVE_NODE`'s HTTP address), reached
@@ -222,4 +310,68 @@ pub async fn http(
     let (status, bytes) =
         http_bytes(method, url, headers, body.map(|b| b.as_bytes().to_vec())).await?;
     Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::copy_with;
+
+    /// A clipboard that counts how often it was opened and keeps the
+    /// last text, or refuses.
+    struct Fake {
+        refuse: bool,
+        text: String,
+    }
+
+    fn set(c: &mut Fake, t: &str) -> Result<(), String> {
+        if c.refuse {
+            return Err("refused".into());
+        }
+        c.text = t.to_string();
+        Ok(())
+    }
+
+    #[test]
+    fn one_handle_is_opened_and_kept_across_copies() {
+        let mut slot = None;
+        let mut opened = 0;
+        for text in ["first", "second"] {
+            let open = || {
+                opened += 1;
+                Ok::<_, String>(Fake {
+                    refuse: false,
+                    text: String::new(),
+                })
+            };
+            assert!(copy_with(&mut slot, open, set, text));
+        }
+        assert_eq!(opened, 1, "the owner stays alive, not one per copy");
+        assert_eq!(slot.as_ref().map(|c| c.text.as_str()), Some("second"));
+    }
+
+    #[test]
+    fn no_clipboard_is_false_not_a_panic() {
+        let mut slot: Option<Fake> = None;
+        let open = || Err::<Fake, _>("no display".to_string());
+        assert!(!copy_with(&mut slot, open, set, "link"));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_refusing_handle_is_dropped_and_reopened_next_time() {
+        let mut slot = Some(Fake {
+            refuse: true,
+            text: String::new(),
+        });
+        let never = || -> Result<Fake, String> { unreachable!("the kept handle is tried first") };
+        assert!(!copy_with(&mut slot, never, set, "link"));
+        assert!(slot.is_none(), "a failed handle is not kept");
+        let fresh = || {
+            Ok::<_, String>(Fake {
+                refuse: false,
+                text: String::new(),
+            })
+        };
+        assert!(copy_with(&mut slot, fresh, set, "link"));
+    }
 }
