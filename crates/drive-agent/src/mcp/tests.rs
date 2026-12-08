@@ -10,6 +10,7 @@ use std::time::Duration;
 use drive_files::space;
 use drive_files::tree;
 use drive_rules::{Mode, doc};
+use loro::ToJson;
 use serde_json::{Value, json};
 
 use super::ctx::Ctx;
@@ -1144,4 +1145,148 @@ async fn a_folder_is_ignored_without_touching_it() {
         );
     }
     assert_eq!(snapshot(w.disk.path()), before, "nothing on disk changed");
+}
+
+// ── a session's view of the space (drive#236) ───────────────────────────
+
+/// A document with one map entry, `key = value`, as its own peer.
+fn doc_with(peer: u64, key: &str, value: &str) -> loro::LoroDoc {
+    let d = loro::LoroDoc::new();
+    d.set_peer_id(peer).unwrap();
+    d.get_map("m").insert(key, value).unwrap();
+    d.commit();
+    d
+}
+
+#[test]
+fn a_session_catches_up_with_the_agents_copy_and_keeps_its_own() {
+    let agent = tempfile::tempdir().unwrap();
+    let session = tempfile::tempdir().unwrap();
+    let name = "home%2fdrive%3aspace.loro";
+
+    // The session's copy, seeded long ago, with a write of its own.
+    let ours = doc_with(1, "session", "its write");
+    let ours_path = session.path().join(name);
+    drive_native::copies::write_whole(
+        &ours_path,
+        &ours.export(loro::ExportMode::Snapshot).unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // The agent's copy since: a snapshot, then an update in its log.
+    let theirs = doc_with(2, "starcommand", "indexed");
+    let theirs_path = agent.path().join(name);
+    let mut w = drive_native::copies::Writer::new(theirs_path.clone());
+    w.snapshot(&theirs.export(loro::ExportMode::Snapshot).unwrap())
+        .unwrap();
+    let before = theirs.oplog_vv();
+    theirs
+        .get_map("m")
+        .insert("operations", "1765618 files")
+        .unwrap();
+    theirs.commit();
+    w.append(&theirs.export(loro::ExportMode::updates(&before)).unwrap())
+        .unwrap();
+
+    super::ctx::catch_up(agent.path(), session.path());
+    let got = loro::LoroDoc::new();
+    assert!(drive_native::copies::import(&got, &ours_path));
+    let m = got.get_map("m").get_deep_value().to_json_value();
+    assert_eq!(m["starcommand"], "indexed", "the agent's snapshot: {m}");
+    assert_eq!(m["operations"], "1765618 files", "the agent's log: {m}");
+    assert_eq!(m["session"], "its write", "the session's own: {m}");
+
+    // A copy with nothing newer on the agent's side is left as it is.
+    let at = std::fs::metadata(&ours_path).unwrap().modified().unwrap();
+    super::ctx::catch_up(agent.path(), session.path());
+    assert_eq!(
+        std::fs::metadata(&ours_path).unwrap().modified().unwrap(),
+        at
+    );
+
+    // A session that never had a copy gets the agent's.
+    let fresh = tempfile::tempdir().unwrap();
+    let to = fresh.path().join("docs");
+    super::ctx::catch_up(agent.path(), &to);
+    let got = loro::LoroDoc::new();
+    assert!(drive_native::copies::import(&got, &to.join(name)));
+    assert_eq!(
+        got.get_map("m").get_deep_value().to_json_value()["operations"],
+        "1765618 files"
+    );
+}
+
+#[tokio::test]
+async fn online_is_unknown_while_the_session_is_not_connected() {
+    // Connected: online is a yes or a no.
+    let w = world(100).await;
+    let d = w.call("devices", json!({})).await.unwrap();
+    assert_eq!(d["connected"], true);
+    assert!(d["devices"][0]["online"].is_boolean(), "{d}");
+    assert_eq!(d["note"], Value::Null);
+
+    // No node to reach: not "every device is offline", but unknown.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg: Config = serde_json::from_value(json!({
+        "node": "ws://127.0.0.1:1/sync", "space": "home",
+        "device_id": "battleship", "device_name": "Battleship"
+    }))
+    .unwrap();
+    let author = "agent: test-client on Battleship".to_string();
+    let a = Agent::start_with(dir.path(), cfg, &author, dir.path().join("mcp/state")).await;
+    let mut dev = crate::agent::this_device("starcommand", "Starcommand");
+    dev.approved_by = "created the space".into();
+    space::add_device(&a.space, &dev).unwrap();
+    a.commit_space();
+    space::add_location(
+        &a.space,
+        &space::Location {
+            id: "f4edd0fe7a1c1b7a".into(),
+            name: "Starcommand · Home".into(),
+            device: "starcommand".into(),
+            path: "/mnt/storage/Home".into(),
+            volume: "/mnt/storage".into(),
+            storage: String::new(),
+            mirror_of: String::new(),
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+        },
+    )
+    .unwrap();
+    a.commit_space();
+    let ctx = Ctx::over(a, Options::default(), author).await;
+    let off = Server::with_ctx(ctx);
+    let call = |tool: &'static str| {
+        let off = &off;
+        async move {
+            let r = off
+                .handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": {} } }))
+                .await
+                .unwrap();
+            serde_json::from_str::<Value>(r["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+    };
+    let d = call("devices").await;
+    assert_eq!(d["connected"], false);
+    assert!(d["note"].as_str().unwrap().contains("not connected"), "{d}");
+    let star = d["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "Starcommand")
+        .expect("Starcommand");
+    assert_eq!(star["online"], Value::Null, "{d}");
+    let l = call("locations").await;
+    assert_eq!(l["connected"], false);
+    let home = l["locations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "Starcommand · Home")
+        .expect("Starcommand · Home");
+    assert_eq!(home["online"], Value::Null, "{l}");
 }
