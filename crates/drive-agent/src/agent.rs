@@ -226,6 +226,10 @@ pub struct Agent {
     /// Locations whose index changed here but did not reach the node:
     /// published again on their next walk, changed or not.
     pub(crate) unpublished: Mutex<HashSet<String>>,
+    /// Locations whose folder walk is still running, also one given up
+    /// on because its filesystem stopped answering (`crate::stall`): not
+    /// walked again until that walk ends.
+    pub(crate) walking: crate::stall::InFlight,
     /// Every location's index (drive#47): this process's own database
     /// when it is the running agent (or none runs), else asked of the
     /// running agent over the app socket (drive#157).
@@ -303,6 +307,7 @@ impl Agent {
             peer_sync: Default::default(),
             leases: Default::default(),
             unpublished: Default::default(),
+            walking: Default::default(),
             index_db,
             fetched: Default::default(),
             pending: crate::pending::Pending::new(dir),

@@ -9,6 +9,11 @@ use drive_files::index::{self, IndexEntry, WalkStats};
 use drive_files::space::{self, Location, Volume};
 
 use crate::agent::Agent;
+
+/// How long a folder walk may hand nothing over (a batch is
+/// [`index::EMIT`] entries) before it is taken as stuck: generous for a
+/// slow share, short beside a day of every other pass waiting.
+const WALK_STALL: std::time::Duration = std::time::Duration::from_secs(600);
 use crate::index_db::IndexDb;
 
 /// Pseudo and system file systems: never volumes worth showing.
@@ -416,14 +421,28 @@ impl Agent {
         walk: &crate::index_db::Walk,
         last: Option<crate::index_db::Previous>,
     ) -> Result<(WalkStats, i64), String> {
+        // Its last walk is still stuck in the filesystem (given up on
+        // below): one stuck thread per location, not one per pass.
+        let Some(running) = self.walking.start(&loc.id) else {
+            return Err(format!(
+                "{}: its last walk is still waiting on the filesystem (a network share not answering?)",
+                loc.path
+            ));
+        };
         let root = PathBuf::from(&loc.path);
         // The location's ignore list (the registry's, set from anywhere).
         let ignores = index::Ignores::new(&space::ignores(&self.space, &loc.id));
         let (found, batches) = tokio::sync::mpsc::channel::<Vec<IndexEntry>>(8);
+        let progress = crate::stall::Progress::default();
+        let moved = progress.clone();
         let walking = tokio::task::spawn_blocking(move || {
+            let _running = running;
             // A refused send (the database failed and stopped taking them)
             // drops the batch: the walk runs on to its end, kept nowhere.
-            let emit = |batch| drop(found.blocking_send(batch));
+            let emit = |batch| {
+                moved.bump();
+                drop(found.blocking_send(batch));
+            };
             index::walk_streamed(
                 &root,
                 last.as_ref().map(|p| p as &dyn index::Previous),
@@ -431,8 +450,29 @@ impl Agent {
                 &emit,
             )
         });
-        let filled = db.fill_walk(walk, batches).await;
-        let stats = walking.await.map_err(|e| e.to_string())?;
+        let work = async {
+            let filled = db.fill_walk(walk, batches).await;
+            (filled, walking.await)
+        };
+        // A walk that hands nothing over for this long is stuck in the
+        // kernel (an NFS server that stopped answering): given up, so the
+        // indexing lock it holds goes to the other passes. Nothing of it
+        // is published; the location keeps its last index.
+        let Some((filled, stats)) = crate::stall::unless_stalled(work, &progress, WALK_STALL).await
+        else {
+            tracing::warn!(
+                location.name = %loc.name,
+                location.path = %loc.path,
+                walk.stall_s = WALK_STALL.as_secs(),
+                "a location's walk stopped moving and was given up; its last index is kept"
+            );
+            return Err(format!(
+                "{}: the walk made no progress for {} s (a network share not answering?)",
+                loc.path,
+                WALK_STALL.as_secs()
+            ));
+        };
+        let stats = stats.map_err(|e| e.to_string())?;
         filled.map_err(|e| format!("the index database: {e}"))?;
         Ok((stats, drive_files::now_ms()))
     }

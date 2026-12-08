@@ -169,6 +169,7 @@ mod search;
 mod server;
 mod sidecars;
 mod sites;
+mod stall;
 mod stream;
 mod synced;
 mod tagging;
@@ -230,9 +231,43 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// The open-files limit up to what the system allows. A service starts
+/// with a soft limit of 1024 (systemd, launchd), and the agent holds the
+/// index database, its watches, the mount, peers and a walk's open
+/// folders at once: past 1024 every open failed, working copies stopped
+/// reconciling ("Too many open files"). Rust, unlike Go, does not raise it.
+fn raise_open_files() {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrlimit/setrlimit only read and write the struct given.
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+            return;
+        }
+        // macOS refuses more than OPEN_MAX for an unlimited hard limit.
+        #[cfg(target_os = "macos")]
+        let max = lim.rlim_max.min(libc::OPEN_MAX as libc::rlim_t);
+        #[cfg(not(target_os = "macos"))]
+        let max = lim.rlim_max;
+        if lim.rlim_cur < max {
+            let want = libc::rlimit {
+                rlim_cur: max,
+                rlim_max: lim.rlim_max,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &want) } == 0 {
+                tracing::debug!(files.limit = max, "open-files limit raised");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let _telemetry = telemetry::init("drive-agent");
+    raise_open_files();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let dir = match args.iter().position(|a| a == "--dir") {
         Some(i) if i + 1 < args.len() => {
