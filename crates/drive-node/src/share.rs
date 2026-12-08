@@ -14,7 +14,6 @@
 //! from the computer that has it, through the node, when it is asked for.
 
 use std::collections::HashMap;
-use std::io::Write;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -26,8 +25,11 @@ use drive_files::space;
 use drive_spine::comments::{self, Anchor, Target};
 use drive_spine::kinds::Kinds;
 
+use futures::StreamExt;
+
 use crate::catalog::Catalog;
 use crate::store::Found;
+use crate::zipstream;
 
 /// A share, resolved: its project, and every file it offers.
 struct Resolved {
@@ -754,30 +756,16 @@ pub async fn file(
     }
 }
 
-/// One file of the zip: its bytes, or a stream of them from a computer.
-enum Entry {
-    Bytes(Vec<u8>),
-    Stream(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>),
-}
-
-/// A `Write` that hands its bytes to the response body.
-struct Pipe(tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>);
-
-impl Write for Pipe {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.blocking_send(Ok(buf.to_vec())).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download was cancelled")
-        })?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// `/s/{space}/{token}/zip`: everything reachable, as one zip, streamed as
-/// each file arrives (stored, not compressed: audio does not shrink).
+/// `/s/{space}/{token}/zip`: everything reachable, as one zip (stored, not
+/// compressed: audio does not shrink), streamed as each file arrives.
+///
+/// Which files go in is decided before the first byte, from what can be had
+/// now ([`Resolved::reachable`]); the rest are named in `MISSING.txt`. So the
+/// zip's length is known and sent as `Content-Length` (drive#287). Each file
+/// is read in pieces (a blob from the node's store, a stream from a
+/// computer), never whole; one that cannot be had after all, or fails or
+/// changes size mid-way, cuts the body off with an error, so the download
+/// fails rather than ends as a finished-looking zip with a file short.
 pub async fn zip(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
@@ -793,114 +781,133 @@ pub async fn zip(
         "{}.zip",
         r.project.name.replace(['/', '\\', '"', '\r', '\n'], "_")
     );
-    let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
-    let (file_tx, mut file_rx) = tokio::sync::mpsc::channel::<(String, Entry)>(1);
-
-    // Writer: a blocking task, one entry per file that arrives.
-    tokio::task::spawn_blocking(move || {
-        let mut z = zip::ZipWriter::new_stream(Pipe(body_tx));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored)
-            .large_file(true);
-        while let Some((entry, bytes)) = file_rx.blocking_recv() {
-            if z.start_file(entry, opts).is_err() {
-                return;
-            }
-            match bytes {
-                Entry::Bytes(b) => {
-                    if z.write_all(&b).is_err() {
-                        return;
-                    }
-                }
-                // As it comes from the computer; a file that stops coming
-                // stops the zip (the download fails rather than lies).
-                Entry::Stream(mut rx) => {
-                    while let Some(chunk) = rx.blocking_recv() {
-                        match chunk {
-                            Ok(b) => {
-                                if z.write_all(&b).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(_) => return,
-                        }
-                    }
-                }
-            }
+    let mut entries = Vec::new();
+    // Index in `r.files` of each entry; `None`: MISSING.txt.
+    let mut sources = Vec::new();
+    let mut missing = Vec::new();
+    for (i, (part, f)) in r.files.iter().enumerate() {
+        let rel: Vec<String> = part
+            .relative(&f.path)
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+            .map(safe_zip_piece)
+            .collect();
+        let entry = format!("{}/{}", safe_zip_piece(&part.label), rel.join("/"));
+        if r.reachable(&c, part, f).await {
+            entries.push(zipstream::Entry {
+                name: entry,
+                size: u64::try_from(f.size).unwrap_or(0),
+            });
+            sources.push(Some(i));
+        } else {
+            missing.push(entry);
         }
-        let _ = z.finish();
+    }
+    let note = (!missing.is_empty()).then(|| {
+        Bytes::from(format!(
+            "These files are on a computer that was off when this zip was made. Download again later for them.\n\n{}\n",
+            missing.join("\n")
+        ))
     });
+    if let Some(note) = &note {
+        entries.push(zipstream::Entry {
+            name: "MISSING.txt".into(),
+            size: note.len() as u64,
+        });
+        sources.push(None);
+    }
+    let len = zipstream::len(&entries);
+    tracing::info!(
+        share.space = %space_id,
+        zip.files = entries.len(),
+        zip.missing = missing.len(),
+        zip.bytes = len,
+        "a share's zip is sent"
+    );
 
-    // Reader: bring each file from wherever it is, in order.
-    tokio::spawn(async move {
-        let mut missing = Vec::new();
-        for (part, f) in &r.files {
-            let rel: Vec<String> = part
-                .relative(&f.path)
-                .split('/')
-                .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-                .map(safe_zip_piece)
-                .collect();
-            let entry = format!("{}/{}", safe_zip_piece(&part.label), rel.join("/"));
-            let bytes = match bring(&c, &r, part, f).await {
-                Ok(Got::Blob(h)) => c.blobs.get(&h).await.ok().map(Entry::Bytes),
-                Ok(Got::Device(got, _)) if got.size == 0 => Some(Entry::Bytes(Vec::new())),
-                Ok(Got::Device(got, src)) => c.rooms.transfer.get().map(|t| {
-                    let (tx, rx) = tokio::sync::mpsc::channel(16);
-                    let stream = crate::transfer::tee(
-                        t.clone(),
-                        src.clone(),
-                        c.blobs.clone(),
-                        t.fetcher.stream(src, 0, got.size - 1),
-                    );
-                    tokio::spawn(async move {
-                        let mut stream = std::pin::pin!(stream);
-                        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-                            if tx.send(chunk).await.is_err() {
-                                return;
-                            }
-                        }
-                    });
-                    Entry::Stream(rx)
-                }),
-                Err(_) => None,
-            };
-            match bytes {
-                Some(b) => {
-                    if file_tx.send((entry, b)).await.is_err() {
-                        return;
-                    }
+    let r = std::sync::Arc::new(r);
+    let sizes: Vec<u64> = entries.iter().map(|e| e.size).collect();
+    let body = zipstream::stream(entries, move |i| {
+        let (c, r, note, size) = (c.clone(), r.clone(), note.clone(), sizes[i]);
+        let source = sources[i];
+        async move {
+            match source {
+                None => Ok(futures::stream::iter(note.map(Ok)).boxed()),
+                Some(at) => {
+                    let (part, f) = &r.files[at];
+                    open(&c, &r, part, f, size).await
                 }
-                None => missing.push(entry),
             }
-        }
-        if !missing.is_empty() {
-            let note = format!(
-                "These files are on a computer that was off when this zip was made. Download again later for them.\n\n{}\n",
-                missing.join("\n")
-            );
-            let _ = file_tx
-                .send(("MISSING.txt".into(), Entry::Bytes(note.into_bytes())))
-                .await;
         }
     });
 
-    let mut resp = Response::new(Body::from_stream(tokio_stream_from(body_rx)));
+    let mut resp = Response::new(Body::from_stream(body));
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),
     );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     resp
 }
 
-fn tokio_stream_from(
-    mut rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
-) -> impl futures::Stream<Item = Result<Vec<u8>, std::io::Error>> {
-    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+type Pieces = futures::stream::BoxStream<'static, std::io::Result<Bytes>>;
+
+/// A file of the zip as a stream of pieces, `size` bytes as its entry says;
+/// an error when it cannot be had or is not that size now.
+async fn open(
+    c: &Catalog,
+    r: &Resolved,
+    part: &Part,
+    f: &Found,
+    size: u64,
+) -> std::io::Result<Pieces> {
+    let changed = |now: u64| {
+        std::io::Error::other(format!(
+            "{} is {now} bytes now, not the {size} the zip was sized for",
+            f.path
+        ))
+    };
+    match bring(c, r, part, f).await.map_err(std::io::Error::other)? {
+        Got::Blob(hash) => {
+            let now = c
+                .blobs
+                .size(&hash)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                .ok_or_else(|| std::io::Error::other("the blob is gone"))?;
+            if now != size {
+                return Err(changed(now));
+            }
+            if size == 0 {
+                return Ok(futures::stream::empty().boxed());
+            }
+            Ok(crate::checked_pieces(c.blobs.clone(), hash, size).boxed())
+        }
+        Got::Device(got, src) => {
+            if got.size != size {
+                return Err(changed(got.size));
+            }
+            if size == 0 {
+                return Ok(futures::stream::empty().boxed());
+            }
+            let t = c
+                .rooms
+                .transfer
+                .get()
+                .ok_or_else(|| std::io::Error::other("transfers are not running"))?;
+            Ok(crate::transfer::tee(
+                t.clone(),
+                src.clone(),
+                c.blobs.clone(),
+                t.fetcher.stream(src, 0, size - 1),
+            )
+            .boxed())
+        }
+    }
 }
 
 fn esc(s: &str) -> String {
