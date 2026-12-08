@@ -382,3 +382,55 @@ async fn an_edit_the_node_refuses_is_said_to_be_refused() {
         "taken on the next connection"
     );
 }
+
+/// drive#273: a copy that could not be written here is said, even of an
+/// edit the node has (it would be lost here, offline, after a restart);
+/// the next save writes the copy whole, and it is saved again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_could_not_be_written_is_said() {
+    let copies = copies();
+    let (url, _data) = node().await;
+    let (a, mut a_events) = Drive::connect(Some(url));
+    let id = "home/test:not-kept";
+    // Something in the copy's place that a file cannot replace.
+    let file = copies.join("docs").join(drive_native::file_name(id));
+    std::fs::create_dir_all(&file).unwrap();
+    std::fs::write(file.join("in the way"), b"x").unwrap();
+
+    let doc = a.open(id);
+    doc.get_map("song").insert("title", "First").unwrap();
+    a.commit(id);
+    a.save_now();
+    let state = state_becomes(&a, id, |s| matches!(s, DocState::NotKept(_))).await;
+    assert!(
+        matches!(state, DocState::NotKept(_)),
+        "not kept, not {state:?}"
+    );
+    assert!(
+        until(&mut a_events, |e| matches!(
+            e,
+            Event::State { doc, state: DocState::NotKept(_) } if doc == id
+        ))
+        .await,
+        "and said so"
+    );
+    // The node having it does not make it saved.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(matches!(a.state(id), DocState::NotKept(_)));
+
+    // Room again: the next save writes the copy whole.
+    std::fs::remove_dir_all(&file).unwrap();
+    doc.get_map("song").insert("artist", "Second").unwrap();
+    a.commit(id);
+    a.save_now();
+    assert_eq!(
+        state_becomes(&a, id, |s| *s == DocState::Saved).await,
+        DocState::Saved,
+        "kept here and on the node"
+    );
+    let back = drive_client::loro::LoroDoc::new();
+    assert!(drive_native::copies::import(&back, &file));
+    let song = back.get_map("song");
+    assert!(song.get("title").is_some(), "the first edit is in the copy");
+    assert!(song.get("artist").is_some(), "and the second");
+}

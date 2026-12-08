@@ -7,7 +7,7 @@ use drive_dioxus::loro::{
     cursor::{Cursor, PosType, Side},
 };
 use drive_dioxus::text::set_text;
-use drive_dioxus::ui::Avatars;
+use drive_dioxus::ui::{Avatars, DocStatus};
 use drive_dioxus::{Presence, use_doc, use_docs, use_drive};
 
 const NOTE_PREFIX: &str = "drive:note:";
@@ -243,7 +243,8 @@ fn Editor(id: String) -> Element {
                 }
             }
             div { class: "edfoot",
-                "{words} words · edits merge as you type · works offline"
+                span { "{words} words · edits merge as you type · works offline" }
+                DocStatus { doc: doc.clone() }
             }
         }
     }

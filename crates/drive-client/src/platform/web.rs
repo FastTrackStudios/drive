@@ -64,13 +64,19 @@ pub(crate) fn wants_snapshot(_id: &str) -> bool {
     true
 }
 
-/// Never asked for here ([`APPENDS`]): kept whole instead.
-pub(crate) fn append_doc(_id: &str, _bytes: Vec<u8>) {}
+/// Told whether a save was written (why not).
+pub(crate) type Kept = Box<dyn FnOnce(Result<(), String>)>;
 
-/// Save a document's copy soon (IndexedDB keeps the saves in order).
-pub(crate) fn save_doc(id: &str, bytes: Vec<u8>) {
+/// Never asked for here ([`APPENDS`]): kept whole instead.
+pub(crate) fn append_doc(_id: &str, _bytes: Vec<u8>, kept: Kept) {
+    kept(Err("this browser keeps copies whole".into()));
+}
+
+/// Save a document's copy soon (IndexedDB keeps the saves in order);
+/// `kept` is told whether it was written.
+pub(crate) fn save_doc(id: &str, bytes: Vec<u8>, kept: Kept) {
     let id = id.to_string();
-    spawn(async move { idb::save(&id, &bytes).await });
+    spawn(async move { kept(idb::save(&id, &bytes).await) });
 }
 
 /// Call `f` whenever the page is hidden or put away (`visibilitychange` to

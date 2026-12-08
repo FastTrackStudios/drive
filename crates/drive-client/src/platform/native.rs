@@ -162,9 +162,13 @@ pub(crate) async fn load_doc(id: &str) -> Option<Vec<Vec<u8>>> {
 /// A copy's saves here can be what changed since the last one.
 pub(crate) const APPENDS: bool = true;
 
+/// Told whether a save was written (why not). A save a later snapshot
+/// replaced before it was written is never told: the snapshot is.
+pub(crate) type Kept = Box<dyn FnOnce(Result<(), String>) + Send>;
+
 enum Save {
-    Snapshot(Vec<u8>),
-    Append(Vec<u8>),
+    Snapshot(Vec<u8>, Kept),
+    Append(Vec<u8>, Kept),
 }
 
 /// One copy's saves waiting to be written, in the order asked, and its
@@ -209,23 +213,27 @@ pub(crate) fn wants_snapshot(id: &str) -> bool {
 
 /// Save a document's whole copy soon, in the order the saves are asked
 /// for; while the process exits, now (its runtime's tasks will not run
-/// again).
-pub(crate) fn save_doc(id: &str, bytes: Vec<u8>) {
-    queue(id, Save::Snapshot(bytes));
+/// again). `kept` is told whether it was written.
+pub(crate) fn save_doc(id: &str, bytes: Vec<u8>, kept: Kept) {
+    queue(id, Save::Snapshot(bytes, kept));
 }
 
 /// Save what changed in a document since its last save, after it.
-pub(crate) fn append_doc(id: &str, bytes: Vec<u8>) {
-    queue(id, Save::Append(bytes));
+pub(crate) fn append_doc(id: &str, bytes: Vec<u8>, kept: Kept) {
+    queue(id, Save::Append(bytes, kept));
 }
 
 fn queue(id: &str, save: Save) {
-    let Some(path) = copy_path_of(id) else { return };
+    let Some(path) = copy_path_of(id) else {
+        let (Save::Snapshot(_, kept) | Save::Append(_, kept)) = save;
+        kept(Err("this device has no folder for its copies".into()));
+        return;
+    };
     let copy = copy_at(path);
     {
         let mut q = copy.queue.lock().unwrap_or_else(|e| e.into_inner());
         // A snapshot holds everything asked before it.
-        if matches!(save, Save::Snapshot(_)) {
+        if matches!(save, Save::Snapshot(..)) {
             q.clear();
         }
         q.push_back(save);
@@ -250,15 +258,13 @@ fn write_queued(copy: &Copy) {
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
         let Some(save) = next else { break };
-        let written = match &save {
-            Save::Snapshot(b) => w.snapshot(b),
-            Save::Append(b) => w.append(b),
+        let (written, kept) = match save {
+            Save::Snapshot(b, kept) => (w.snapshot(&b), kept),
+            Save::Append(b, kept) => (w.append(&b), kept),
         };
-        if let Err(e) = written {
-            tracing::warn!(error = %e, "a document's copy was not saved");
-        }
         copy.wants_snapshot
             .store(w.wants_snapshot(), Ordering::SeqCst);
+        kept(written.map_err(|e| e.to_string()));
     }
 }
 

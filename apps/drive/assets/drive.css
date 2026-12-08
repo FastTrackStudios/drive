@@ -74,7 +74,7 @@ a { color: inherit; }
 .area { position: relative; background: transparent; resize: vertical; outline: none; color: var(--ink); caret-color: var(--accent); }
 .caret { position: relative; display: inline-block; width: 0; height: 1.3em; vertical-align: text-bottom; border-left: 2px solid oklch(.68 .17 var(--h)); margin-right: -2px; }
 .caretname { position: absolute; left: -2px; top: -1.25em; padding: 0 5px; border-radius: 4px 4px 4px 0; background: oklch(.62 .16 var(--h)); color: #fff; font: 600 10px/1.5 var(--font); white-space: nowrap; }
-.edfoot { padding: 8px 16px; color: var(--ink-3); font-size: 12px; border-top: 1px solid #1d1d22; }
+.edfoot { padding: 8px 16px; color: var(--ink-3); font-size: 12px; border-top: 1px solid #1d1d22; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 /* Files, devices, storage */
 .uploadbtn { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
