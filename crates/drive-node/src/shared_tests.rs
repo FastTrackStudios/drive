@@ -566,3 +566,117 @@ async fn a_posted_search_is_guarded_as_the_get() {
     );
     assert_eq!(post("tm", "/search").await, StatusCode::BAD_REQUEST);
 }
+
+/// "Download all" (drive#287): its `Content-Length` is the bytes sent, the
+/// zip opens with its CRCs right, a file whose computer is off is named in
+/// MISSING.txt, and a file that fails as it is read cuts the body off with
+/// an error instead of ending as a finished-looking zip.
+#[tokio::test]
+async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
+    use std::io::Read;
+
+    use drive_files::index::{IndexEntry, LocationIndex};
+    use drive_files::projects::Available;
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    // Several of the node's 4 MiB pieces.
+    let big: Vec<u8> = (0..(9u32 << 20) + 5).map(|i| (i % 251) as u8).collect();
+    let hash = blobs.put(big.clone()).await.unwrap();
+    let entry = |path: &str, size: usize| IndexEntry {
+        path: path.into(),
+        dir: false,
+        size: size as u64,
+        mtime: 1,
+        sampled: String::new(),
+    };
+    w.rooms
+        .store
+        .put_index(
+            "church",
+            &LocationIndex {
+                location: "church-pc".into(),
+                root: String::new(),
+                built: 1,
+                entries: vec![
+                    entry("Charts/mix.wav", big.len()),
+                    entry("Charts/off.pdf", 7),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let token = "3b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f";
+    let p = w.project.clone();
+    let size = big.len() as i64;
+    let h = hash.clone();
+    w.rooms
+        .edit("church/drive:space", "t", |d| {
+            projects::add_share(d, token, &p, &[], "t").unwrap();
+            let a = Available {
+                hash: h,
+                size,
+                mtime: 1,
+            };
+            projects::set_available(d, "church-pc", "Charts/mix.wav", Some(&a)).unwrap();
+        })
+        .await;
+    let catalog = crate::catalog::Catalog {
+        rooms: w.rooms.clone(),
+        blobs,
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let app = Router::new()
+        .route("/s/{space}/{token}/zip", get(crate::share::zip))
+        .with_state(catalog);
+    let get_zip = || async {
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/s/church/{token}/zip"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let len: u64 = res.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        (len, axum::body::to_bytes(res.into_body(), 64 << 20).await)
+    };
+
+    let (len, body) = get_zip().await;
+    let body = body.expect("the zip ends well");
+    assert_eq!(len, body.len() as u64, "Content-Length is what was sent");
+    let mut a = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+    assert_eq!(a.len(), 2);
+    let mut got = Vec::new();
+    a.by_name("Charts/mix.wav")
+        .unwrap()
+        .read_to_end(&mut got)
+        .unwrap();
+    assert!(got == big, "the kept file, whole");
+    let mut note = String::new();
+    a.by_name("MISSING.txt")
+        .unwrap()
+        .read_to_string(&mut note)
+        .unwrap();
+    assert!(note.contains("Charts/off.pdf"), "{note}");
+
+    // The kept file goes bad on disk (same size): its last piece no longer
+    // checks out, and the body breaks off.
+    let on_disk = dir.path().join("blobs").join(drive_files::blob::key(&hash));
+    let mut bad = big.clone();
+    bad[5] ^= 0xff;
+    std::fs::write(&on_disk, &bad).unwrap();
+    let (_, body) = get_zip().await;
+    assert!(body.is_err(), "a file that fails cuts the download off");
+}

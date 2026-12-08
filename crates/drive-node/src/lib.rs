@@ -17,6 +17,7 @@ pub mod sidecars;
 pub mod sites;
 pub mod store;
 pub mod transfer;
+pub mod zipstream;
 
 #[cfg(test)]
 mod shared_tests;
@@ -989,7 +990,7 @@ pub(crate) async fn get_blob(
 /// Blob `hash` (`size` bytes) as a stream of [`PIECE`]s, hashed as they
 /// are read; the last one is an error instead when the whole is not the
 /// hash's.
-fn checked_pieces(
+pub(crate) fn checked_pieces(
     blobs: BlobStore,
     hash: String,
     size: u64,

@@ -3565,6 +3565,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blake3",
+ "crc32fast",
  "drive-files",
  "drive-net",
  "drive-proto",
