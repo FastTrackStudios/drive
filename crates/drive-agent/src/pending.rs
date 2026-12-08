@@ -34,6 +34,21 @@ pub struct Item {
     /// The node answered and refused it (rather than not answering).
     #[serde(default)]
     pub refused: bool,
+    /// Its bytes are a working copy's file, in place on this disk, not a
+    /// copy in the cache (drive#263).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place: Option<InPlace>,
+}
+
+/// A working copy's file whose bytes are a queued blob, as it was when it
+/// was hashed. Changed since (another size or modified time): those bytes
+/// are gone, and the newer ones go up on the working copy's next pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InPlace {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Its modified time then (ms since the epoch).
+    pub mtime: i64,
 }
 
 impl Item {
@@ -112,6 +127,16 @@ impl Pending {
     /// Queue `hash` (durably: on disk and fsynced before this returns).
     /// Already queued: left as it is.
     pub fn add(&self, hash: &str, size: u64) -> Result<(), String> {
+        self.queue(hash, size, None)
+    }
+
+    /// Queue `hash`, whose bytes are a working copy's file in place
+    /// ([`Pending::add`] otherwise). Already queued: left as it is.
+    pub fn add_in_place(&self, hash: &str, size: u64, file: InPlace) -> Result<(), String> {
+        self.queue(hash, size, Some(file))
+    }
+
+    fn queue(&self, hash: &str, size: u64, in_place: Option<InPlace>) -> Result<(), String> {
         if self.has(hash) {
             return Ok(());
         }
@@ -119,6 +144,7 @@ impl Pending {
             hash: hash.to_string(),
             size,
             since: drive_files::now_ms(),
+            in_place,
             ..Item::default()
         })?;
         self.kick.notify_one();

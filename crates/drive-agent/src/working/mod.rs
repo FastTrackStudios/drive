@@ -502,14 +502,17 @@ impl Agent {
     ) -> Result<(), String> {
         let path = folder.join(rel);
         let before = disk_now(&path).ok_or_else(|| format!("{rel}: gone"))?;
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| format!("{rel}: {e}"))?;
-        if disk_now(&path).as_ref() != Some(&before) || bytes.len() as u64 != before.size {
+        // Hashed a piece at a time (drive#263: never the whole file in
+        // memory); its text is read only for a page or a vault note.
+        let h = crate::stream::hash_file(&path).await?;
+        if disk_now(&path).as_ref() != Some(&before) {
             return Err(format!("{rel}: being written; next time"));
         }
-        let h = hash::of_bytes(&bytes);
-        let size = bytes.len() as u64;
+        let size = before.size;
+        let vault_note = is_vault_note(&path) && {
+            let bytes = read_as(&path, rel, &h).await?;
+            std::str::from_utf8(&bytes).is_ok()
+        };
         let record = |id: &str| Synced {
             id: id.to_string(),
             hash: h.clone(),
@@ -535,7 +538,7 @@ impl Agent {
                     Some(_) => return Err(format!("{rel} is a folder in the Drive")),
                     // A new note in an Obsidian vault becomes a page, so it
                     // is edited live everywhere from now on.
-                    None if is_vault_note(&path, &bytes) => {
+                    None if vault_note => {
                         let page = drive_spine::pages::new_id(&self.files, drive_files::now_ms());
                         tree::create_page(&self.files, Some(parent), name, &page)
                             .map_err(|e| e.to_string())?
@@ -551,7 +554,7 @@ impl Agent {
         if !page.is_empty() {
             // A page: the file's text applied to it as a diff, so what
             // others typed into the page meanwhile stays.
-            let text = String::from_utf8(bytes).map_err(|_| format!("{rel}: not UTF-8 text"))?;
+            let text = text_of(&path, rel, &h).await?;
             let doc = self.page(&page).await;
             if drive_spine::pages::text(&doc) != text {
                 // Against the version the file was last synced from, when
@@ -576,7 +579,14 @@ impl Agent {
             .map(|e| e.hash)
             .unwrap_or_default();
         if current != h {
-            self.keep_blob(&h, bytes).await;
+            let file = crate::pending::InPlace {
+                path: path.clone(),
+                size,
+                mtime: before.mtime,
+            };
+            self.keep_in_place(&h, file)
+                .await
+                .map_err(|e| format!("{rel}: {e}"))?;
             // The upload may have taken a while: a change to the tree file
             // that arrived meanwhile wins (the next pass compares again).
             let now = tree::entry(&self.files, tid)
@@ -706,7 +716,7 @@ fn aside_path(root: TreeID, doc: &LoroDoc, rel: &str) -> String {
 }
 
 /// A file's size and modified time now (`None`: not a file there).
-fn disk_now(path: &Path) -> Option<OnDisk> {
+pub(crate) fn disk_now(path: &Path) -> Option<OnDisk> {
     let md = std::fs::symlink_metadata(path).ok()?;
     md.is_file().then(|| OnDisk {
         size: md.len(),
@@ -716,15 +726,33 @@ fn disk_now(path: &Path) -> Option<OnDisk> {
 
 /// A Markdown note (UTF-8 text, `.md`) in an Obsidian vault: a folder at
 /// or above it holds `.obsidian/`.
-fn is_vault_note(path: &Path, bytes: &[u8]) -> bool {
+/// (Whether it is UTF-8 is checked on its bytes.)
+fn is_vault_note(path: &Path) -> bool {
     let md = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    md && std::str::from_utf8(bytes).is_ok()
-        && path
-            .ancestors()
-            .skip(1)
-            .any(|d| d.join(".obsidian").is_dir())
+    md && path
+        .ancestors()
+        .skip(1)
+        .any(|d| d.join(".obsidian").is_dir())
+}
+
+/// The bytes of the file at `path` (`rel` in the working copy), which was
+/// hashed as `h`: refused when they changed since. Only for small files
+/// (a page's or a note's text).
+async fn read_as(path: &Path, rel: &str, h: &str) -> Result<Vec<u8>, String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("{rel}: {e}"))?;
+    if hash::of_bytes(&bytes) != h {
+        return Err(format!("{rel}: being written; next time"));
+    }
+    Ok(bytes)
+}
+
+/// [`read_as`], as text: refused when it is not UTF-8.
+async fn text_of(path: &Path, rel: &str, h: &str) -> Result<String, String> {
+    String::from_utf8(read_as(path, rel, h).await?).map_err(|_| format!("{rel}: not UTF-8 text"))
 }
 
 /// A tree file's hash now ("" if it is not a file).
