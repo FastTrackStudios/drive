@@ -114,10 +114,10 @@ impl Ctx {
         let cfg = Config::load(dir)?;
         let author = format!("agent: {client} on {}", cfg.device_name);
         // The session's own copies of the documents (beside the agent's,
-        // seeded from them: it works offline at once and never writes the
-        // files a running `serve` writes).
+        // brought up to them at each start: it works offline at once and
+        // never writes the files a running `serve` writes).
         let state = dir.join("mcp").join("state");
-        seed(&dir.join("state").join("docs"), &state.join("docs"));
+        catch_up(&dir.join("state").join("docs"), &state.join("docs"));
         let a = Agent::start_with(dir, cfg, &author, state).await;
         Ok(Ctx::over(a, opts, author).await)
     }
@@ -248,6 +248,23 @@ impl Ctx {
 
     /// Devices whose agent is here now (their presence), and this one when
     /// its `serve` runs.
+    /// Whether this session is connected to the node now. Presence (who
+    /// is online) only reaches a connected session: without it, no device
+    /// can be said to be on or off (drive#236).
+    pub fn connected(&self) -> bool {
+        self.a.drive.is_online()
+    }
+
+    /// Each device's `online` as a tool says it: unknown (`null`) while
+    /// this session is not connected.
+    pub fn online_of(&self, on: &std::collections::HashSet<String>, device: &str) -> Value {
+        if self.connected() {
+            json!(on.contains(device))
+        } else {
+            Value::Null
+        }
+    }
+
     pub fn online(&self) -> std::collections::HashSet<String> {
         let mut on: std::collections::HashSet<String> = self
             .a
@@ -471,21 +488,45 @@ impl Ctx {
     }
 }
 
-/// Copy the agent's document copies into the session's folder, once.
-fn seed(from: &Path, to: &Path) {
-    if to.exists() {
-        return;
-    }
+/// Bring the session's document copies up to the agent's (drive#236): each
+/// agent copy newer than the session's is merged into it (its snapshot and
+/// the updates logged since), so a session never starts from a registry
+/// weeks old, and nothing the session wrote is lost (Loro merges both).
+/// Seeded once and never again, a session whose own connection could not
+/// catch up read every device offline and long-indexed folders as empty.
+pub(crate) fn catch_up(from: &Path, to: &Path) {
     let _ = std::fs::create_dir_all(to);
     let Ok(rd) = std::fs::read_dir(from) else {
         return;
     };
     for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().is_some_and(|x| x == "loro") {
-            let _ = std::fs::copy(&p, to.join(e.file_name()));
+        let theirs = e.path();
+        if theirs.extension().is_none_or(|x| x != "loro") {
+            continue;
+        }
+        let ours = to.join(e.file_name());
+        if changed(&ours) >= changed(&theirs) {
+            continue;
+        }
+        let doc = loro::LoroDoc::new();
+        if !drive_native::copies::import(&doc, &theirs) {
+            continue;
+        }
+        // The session's own copy (and its log) on top: what it alone has.
+        drive_native::copies::import(&doc, &ours);
+        let Ok(snapshot) = doc.export(loro::ExportMode::Snapshot) else {
+            continue;
+        };
+        if let Err(e) = drive_native::copies::write_whole(&ours, &snapshot) {
+            tracing::warn!(error = %e, copy = %ours.display(), "a session's copy was not brought up to the agent's");
         }
     }
+}
+
+/// When a copy (its snapshot or its log of updates) last changed.
+fn changed(copy: &Path) -> Option<std::time::SystemTime> {
+    let at = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    at(copy).max(at(&drive_native::copies::log_path(copy)))
 }
 
 pub use crate::agent::speaking_of;

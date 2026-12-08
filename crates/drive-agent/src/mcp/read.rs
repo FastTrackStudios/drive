@@ -14,6 +14,14 @@ use super::ctx::{Ctx, Thing, human, page};
 use super::summary::{DupCounter, Dups, Row, Summary};
 use super::tools::opt_str;
 
+/// What a reader must know when this session is not connected to the node:
+/// `online` is unknown, and the registry is this computer's last copy.
+fn not_connected(ctx: &Ctx) -> Option<&'static str> {
+    (!ctx.connected()).then_some(
+        "this session is not connected to the node: whether a device is online is unknown (null), and devices, locations and their file counts are as of this computer's last copy",
+    )
+}
+
 pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
     let on = ctx.online();
     let speaking = ctx.speaking();
@@ -39,7 +47,7 @@ pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
             let sp = on.contains(&d.id).then(|| speaking.get(&d.id).cloned().unwrap_or_default());
             json!({
                 "id": d.id, "name": d.name, "kind": d.kind, "os": d.os, "roles": d.roles,
-                "online": on.contains(&d.id), "this_device": d.id == me,
+                "online": ctx.online_of(&on, &d.id), "this_device": d.id == me,
                 "protocol": sp.as_ref().map(|s| s.version),
                 "capabilities": sp.as_ref().and_then(|s| s.capabilities.clone()),
                 "update": sp.as_ref().filter(|s| s.outdated()).map(|_| format!("update Drive on {}", d.name)),
@@ -50,6 +58,7 @@ pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
         .collect();
     Ok(
         json!({ "devices": out, "online_means": "its Drive agent is connected now",
+        "connected": ctx.connected(), "note": not_connected(ctx),
         "protocol_means": "the sync protocol its agent speaks (3: an agent from before it said; `update` then suggests updating it)" }),
     )
 }
@@ -68,7 +77,7 @@ pub async fn locations(ctx: &Ctx, args: &Value) -> Result<Value, String> {
             json!({
                 "id": l.id, "name": l.name,
                 "device": names.get(&l.device).cloned().unwrap_or_else(|| l.device.clone()),
-                "online": on.contains(&l.device),
+                "online": ctx.online_of(&on, &l.device),
                 "path": l.path,
                 "storage": storages.iter().find(|s| s.id == l.storage).map(|s| s.name.clone()),
                 "mirror_of": (!l.mirror_of.is_empty()).then_some(l.mirror_of.clone()),
@@ -78,7 +87,7 @@ pub async fn locations(ctx: &Ctx, args: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(json!({ "locations": out }))
+    Ok(json!({ "locations": out, "connected": ctx.connected(), "note": not_connected(ctx) }))
 }
 
 pub async fn browse(ctx: &Ctx, args: &Value) -> Result<Value, String> {
