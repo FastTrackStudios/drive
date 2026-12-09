@@ -1449,7 +1449,10 @@ mod inline_tests {
             }
             let text = String::from_utf8_lossy(&got);
             assert!(text.starts_with("HTTP/1.1 201"), "request {n}: {text}");
-            assert!(!text.to_ascii_lowercase().contains("connection: close"), "{text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("connection: close"),
+                "{text}"
+            );
         }
     }
 
