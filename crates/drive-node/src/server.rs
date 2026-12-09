@@ -58,6 +58,10 @@ pub struct Settings {
     /// A JSON file with the storage daily backups also go to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_to: Option<PathBuf>,
+    /// A JSON file with the media store (a storage, as `backup_to`): the
+    /// always-available tier the node serves to web apps (docs/web.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<PathBuf>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_backfill: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -79,7 +83,8 @@ impl Settings {
             "no-backfill" => self.no_backfill = true,
             "no-iroh" => self.no_iroh = true,
             "iroh-local" => self.iroh_local = true,
-            "listen" | "data" | "org" | "issuer" | "relay" | "space-org" | "backup-to" | "app" => {
+            "listen" | "data" | "org" | "issuer" | "relay" | "space-org" | "backup-to"
+            | "media" | "app" => {
                 let v = value().ok_or(format!("--{name} needs a value"))?;
                 match name {
                     "listen" => {
@@ -90,6 +95,7 @@ impl Settings {
                     "issuer" => self.issuer = Some(v),
                     "relay" => self.relay.extend(drive_net::relay_list(&v)),
                     "backup-to" => self.backup_to = Some(v.into()),
+                    "media" => self.media = Some(v.into()),
                     "space-org" => {
                         let (space, org) = v
                             .split_once('=')
@@ -123,6 +129,7 @@ impl Settings {
             self.relay = over.relay;
         }
         self.backup_to = over.backup_to.or(self.backup_to);
+        self.media = over.media.or(self.media);
         if !over.apps.is_empty() {
             self.apps = over.apps;
         }
@@ -139,24 +146,30 @@ impl Settings {
         self.listen.unwrap_or(default)
     }
 
-    /// The node's [`Options`] (the backup storage read from its file).
+    /// The node's [`Options`] (the backup and media storages read from
+    /// their files).
     pub fn options(&self) -> Result<Options, String> {
-        let backup_to = match &self.backup_to {
-            Some(f) => {
-                let json = std::fs::read_to_string(f)
-                    .map_err(|e| format!("--backup-to {}: {e}", f.display()))?;
-                Some(
-                    serde_json::from_str(&json)
-                        .map_err(|e| format!("--backup-to {}: {e}", f.display()))?,
-                )
+        let storage = |flag: &str, f: &Option<PathBuf>| -> Result<_, String> {
+            match f {
+                Some(f) => {
+                    let json = std::fs::read_to_string(f)
+                        .map_err(|e| format!("--{flag} {}: {e}", f.display()))?;
+                    Ok(Some(
+                        serde_json::from_str(&json)
+                            .map_err(|e| format!("--{flag} {}: {e}", f.display()))?,
+                    ))
+                }
+                None => Ok(None),
             }
-            None => None,
         };
+        let backup_to = storage("backup-to", &self.backup_to)?;
+        let media = storage("media", &self.media)?;
         Ok(Options {
             org: self.org.clone(),
             space_org: self.space_org.clone(),
             issuer: self.issuer.clone(),
             backup_to,
+            media,
             no_backfill: self.no_backfill,
             iroh: drive_transfer::Settings {
                 relay: (!self.relay.is_empty()).then(|| self.relay.join(",")),
