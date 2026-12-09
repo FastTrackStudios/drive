@@ -1090,9 +1090,18 @@ async fn put_streamed(
 ) -> Result<Result<(), drive_files::blob::Error>, String> {
     use futures::StreamExt;
     match blobs.has(hash).await {
-        // Already kept: the bytes are not needed (dropping the body ends
-        // the upload).
-        Ok(true) => return Ok(Ok(())),
+        // Already kept: the bytes are not needed, but they are read to the
+        // end and thrown away. A body left unread makes the server close
+        // the connection after answering, and a proxy in front (Tailscale
+        // serve, Caddy) that reuses it for the next request answers that
+        // one 502: a third of a busy uploader's PUTs failed so.
+        Ok(true) => {
+            let mut s = body.into_data_stream();
+            while let Some(piece) = s.next().await {
+                piece.map_err(|e| e.to_string())?;
+            }
+            return Ok(Ok(()));
+        }
         Ok(false) => {}
         Err(e) => return Ok(Err(e)),
     }
@@ -1396,6 +1405,52 @@ mod inline_tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(left.is_empty(), "no half-written upload stays: {left:?}");
+    }
+
+    /// A `PUT` of a blob the node already keeps still reads its body, so
+    /// the connection stays open for the next request. Left unread, the
+    /// server closed it, and a proxy that reused it answered the next
+    /// request 502 (a third of starcommand's uploads through
+    /// drive.fasttrackstudio.app).
+    #[tokio::test]
+    async fn a_put_of_a_kept_blob_leaves_the_connection_usable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into_owned(),
+        }
+        .blobs()
+        .unwrap();
+        let bytes = vec![7u8; 256 << 10];
+        let hash = drive_files::hash::of_bytes(&bytes);
+        assert_eq!(blobs.put(bytes.clone()).await.unwrap(), hash);
+        let app = blob_routes(PDF_EDITS_MAX).with_state(blobs);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "PUT /blobs/{hash} HTTP/1.1\r\nhost: node\r\ncontent-length: {}\r\n\r\n",
+            bytes.len()
+        );
+        for n in 1..=2 {
+            c.write_all(head.as_bytes()).await.unwrap();
+            c.write_all(&bytes).await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let k = tokio::time::timeout(std::time::Duration::from_secs(5), c.read(&mut buf))
+                    .await
+                    .expect("an answer")
+                    .unwrap();
+                assert!(k > 0, "request {n}: the node closed the connection");
+                got.extend_from_slice(&buf[..k]);
+            }
+            let text = String::from_utf8_lossy(&got);
+            assert!(text.starts_with("HTTP/1.1 201"), "request {n}: {text}");
+            assert!(!text.to_ascii_lowercase().contains("connection: close"), "{text}");
+        }
     }
 
     /// drive#258: `PUT /blobs/{hash}` is not capped by a body limit, even
