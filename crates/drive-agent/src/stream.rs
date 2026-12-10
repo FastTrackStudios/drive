@@ -185,6 +185,16 @@ pub(crate) fn file_body(file: tokio::fs::File) -> reqwest::Body {
     reqwest::Body::wrap_stream(s)
 }
 
+/// Whether the node already keeps the blob at `url` (`HEAD` answered 2xx).
+/// Asked before an upload: the same bytes under many paths (dated backup
+/// folders) went up once per path.
+pub(crate) async fn node_has(http: &reqwest::Client, url: &str) -> bool {
+    http.head(url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
 /// `PUT` a file to `url` as it is read; its length said up front.
 pub(crate) async fn put_file(
     http: &reqwest::Client,

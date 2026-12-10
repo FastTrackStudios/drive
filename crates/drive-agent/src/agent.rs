@@ -789,13 +789,20 @@ impl Agent {
         // A node that takes the connection and never answers is given up
         // on (and tried again later): a minute, and a second per 256 KiB.
         let wait = std::time::Duration::from_secs(60 + meta.len() / (256 << 10));
-        let sent =
-            tokio::time::timeout(wait, crate::stream::put_file(&self.http, &url, &file)).await;
-        let outcome = match sent {
+        let sent = async {
+            if crate::stream::node_has(&self.http, &url).await {
+                return Ok(None);
+            }
+            crate::stream::put_file(&self.http, &url, &file)
+                .await
+                .map(Some)
+        };
+        let outcome = match tokio::time::timeout(wait, sent).await {
             Err(_) => Err((format!("no answer in {} s", wait.as_secs()), false)),
             Ok(Err(e)) => Err((e, false)),
-            Ok(Ok(r)) if r.status().is_success() => Ok(()),
-            Ok(Ok(r)) => Err((r.status().to_string(), r.status().is_client_error())),
+            Ok(Ok(None)) => Ok(()),
+            Ok(Ok(Some(r))) if r.status().is_success() => Ok(()),
+            Ok(Ok(Some(r))) => Err((r.status().to_string(), r.status().is_client_error())),
         };
         let r = match outcome {
             Ok(()) => {
