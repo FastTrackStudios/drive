@@ -8,7 +8,8 @@ page is the API Drive proposes; the two pages are kept in step.
 **Status:** signed media URLs, the media store and share-link grants are
 built (`crates/drive-node/src/media.rs`, `share.rs` `grant`,
 `drive_files::projects::{Level, Grant}`). Drive on the VPS is a proposal
-for infra (its `web/studio-web` branch). Items marked **(next)** are not
+for infra (its `web/studio-web` branch: the `drive-peer` service at
+`next.fasttrackstudio.app/studio/api`). Items marked **(next)** are not
 built.
 
 ## Who keeps what
@@ -111,7 +112,7 @@ socket carries them.
 
 | | |
 |---|---|
-| `POST /media/sign?space=ORG` | a member. Body `{"hash"}` or `{"location","path"}`, optional `"ttl"` (s, default 3600, at most 86400). Answer: `{"url":"/m/TOKEN","expires":SECS}` |
+| `POST /media/sign?space=ORG` | a member. Body `{"hash"}` or `{"location","path"}`, optional `"ttl"` (s, default 3600, at most 86400). Answer: `{"url":"/m/TOKEN","expires":SECS}`, the URL relative to the API base (`/studio/api/m/TOKEN` on the web) |
 | `GET /m/{token}` | the bytes, `Range` → `206`. A hash comes from the node's blobs, else the media store. A file comes from wherever it is (as `/fetch`). `?name=`, `?inline=1` only change how it is sent. A bad or expired token: `403` |
 | `PUT /media/{hash}?space=ORG` | a member puts a proxy in the media store. The bytes must hash (BLAKE3) to `hash`: `201`, or `422` |
 | `GET /fetch/{space}/{location}?path=` | a member's ranged read of any indexed file (as before) |
