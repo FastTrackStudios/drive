@@ -89,6 +89,7 @@ scripts/dev.sh down          # stops only the dev PIDs
 - [docs/rules.md](docs/rules.md): file rules, synced and run by every device (dry run first; nothing deleted).
 - [docs/sites.md](docs/sites.md): static sites from folders of Markdown (`dodeca`).
 - [docs/kache.md](docs/kache.md): Rust build caches (`kache`) shared peer-to-peer between the owner's computers.
+- [docs/web.md](docs/web.md): what Drive serves Studio on the web: the API, signed media URLs, the media store, share-link grants, and how Drive, the Architect node and R2 fit together.
 - [docs/agents.md](docs/agents.md): Drive as an MCP server, so AI agents can inspect and organize files safely.
 - [docs/dev.md](docs/dev.md): isolated local dev stack and testing workflow.
 - [docs/apps/meals.md](docs/apps/meals.md): the Meals app.

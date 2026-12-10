@@ -27,7 +27,7 @@
 //! location, path }.
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A piece of work.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -346,6 +346,59 @@ pub struct Share {
     pub download: bool,
     /// Whether the link allows reading and posting comments.
     pub comments: bool,
+    /// What an app opened by the link may do (Studio: players view, reviewers
+    /// comment, band leaders edit). Links from before levels: comment when
+    /// comments are on, else view.
+    pub level: Level,
+    /// The person the link is for (a lineup name or id, as the app knows
+    /// them): an app shows that person's parts. Empty: everyone's.
+    pub person: String,
+    /// When the link stops working (ms since the epoch); 0: never.
+    pub expires: i64,
+}
+
+/// What a share link lets its holder do in an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    View,
+    Comment,
+    Edit,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::View => "view",
+            Level::Comment => "comment",
+            Level::Edit => "edit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        match s {
+            "view" => Some(Level::View),
+            "comment" => Some(Level::Comment),
+            "edit" => Some(Level::Edit),
+            _ => None,
+        }
+    }
+}
+
+/// A share link's grant beyond its project and kinds ([`add_share_grant`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub level: Level,
+    pub person: String,
+    pub expires: i64,
+    pub download: bool,
+}
+
+impl Share {
+    /// Whether the link has run out at `now` (ms since the epoch).
+    pub fn expired(&self, now: i64) -> bool {
+        self.expires > 0 && now >= self.expires
+    }
 }
 
 /// Make a share link for a project (the token comes from the caller, who
@@ -382,6 +435,33 @@ pub fn add_share_with(
     Ok(())
 }
 
+/// Make a share link with a level, a person and an expiry (Studio's
+/// links: view for players, comment for reviewers, edit for band leaders).
+/// Comments are on from `comment` up.
+pub fn add_share_grant(
+    doc: &LoroDoc,
+    token: &str,
+    project: &str,
+    kinds: &[String],
+    by: &str,
+    grant: &Grant,
+) -> loro::LoroResult<()> {
+    add_share_with(
+        doc,
+        token,
+        project,
+        kinds,
+        by,
+        grant.download,
+        grant.level != Level::View,
+    )?;
+    let m = doc.get_map("shares").ensure_mergeable_map(token)?;
+    m.insert("level", grant.level.as_str())?;
+    m.insert("person", grant.person.as_str())?;
+    m.insert("expires", grant.expires)?;
+    Ok(())
+}
+
 pub fn remove_share(doc: &LoroDoc, token: &str) -> loro::LoroResult<()> {
     doc.get_map("shares").delete(token)
 }
@@ -405,6 +485,13 @@ fn share_of(m: &LoroMap) -> Share {
         by: s(m, "by"),
         download: flag_or_true(m, "download"),
         comments: flag_or_true(m, "comments"),
+        level: Level::parse(&s(m, "level")).unwrap_or(if flag_or_true(m, "comments") {
+            Level::Comment
+        } else {
+            Level::View
+        }),
+        person: s(m, "person"),
+        expires: n(m, "expires"),
     }
 }
 
@@ -658,6 +745,62 @@ mod tests {
         assert!(!whole.contains("../secret.wav"));
         assert!(!whole.contains("/etc/passwd"));
         assert_eq!(part.relative("Song A/Mixes/sub/v3.wav"), "sub/v3.wav");
+    }
+
+    #[test]
+    fn share_link_grants() {
+        let d = LoroDoc::new();
+        let p = add_project(&d, "JT Senior Recital", "Setlist").unwrap();
+        let player = "55555555-5555-4555-8555-555555555555";
+        let leader = "66666666-6666-4666-8666-666666666666";
+        add_share_grant(
+            &d,
+            player,
+            &p,
+            &[],
+            "cody",
+            &Grant {
+                level: Level::View,
+                person: "Bass".into(),
+                expires: 1_000,
+                download: false,
+            },
+        )
+        .unwrap();
+        add_share_grant(
+            &d,
+            leader,
+            &p,
+            &[],
+            "cody",
+            &Grant {
+                level: Level::Edit,
+                person: String::new(),
+                expires: 0,
+                download: true,
+            },
+        )
+        .unwrap();
+        let s = share(&d, player).unwrap();
+        assert_eq!(
+            (s.level, s.person.as_str(), s.comments),
+            (Level::View, "Bass", false)
+        );
+        assert!(!s.expired(999) && s.expired(1_000));
+        let l = share(&d, leader).unwrap();
+        assert_eq!(l.level, Level::Edit);
+        assert!(l.comments && l.download && !l.expired(i64::MAX));
+
+        // Links from before levels: comment when comments are on.
+        let old = "77777777-7777-4777-8777-777777777777";
+        add_share_with(&d, old, &p, &[], "t", true, false).unwrap();
+        assert_eq!(share(&d, old).unwrap().level, Level::View);
+        add_share(&d, "88888888-8888-4888-8888-888888888888", &p, &[], "t").unwrap();
+        let o = share(&d, "88888888-8888-4888-8888-888888888888").unwrap();
+        assert_eq!(
+            (o.level, o.expires, o.person.as_str()),
+            (Level::Comment, 0, "")
+        );
     }
 
     #[test]

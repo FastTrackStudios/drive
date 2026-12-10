@@ -8,6 +8,7 @@ pub mod auth;
 pub mod backup;
 pub mod browse;
 pub mod catalog;
+pub mod media;
 pub mod migrate;
 pub mod rooms;
 pub mod rules;
@@ -56,6 +57,13 @@ pub struct Options {
     pub issuer: Option<String>,
     /// Where daily backups also go (the R2 bucket, Starcommand).
     pub backup_to: Option<StorageConfig>,
+    /// The media store: the always-available tier (apps' proxies and
+    /// shared media) in S3/R2, served by the node (media.rs, docs/web.md).
+    pub media: Option<StorageConfig>,
+    /// More paths the node's routes are served under, as they are under an
+    /// app's `<prefix>/api` (`/studio/api`): a proxy in front that sends
+    /// one prefix, unchanged, to a node that serves no app (docs/web.md).
+    pub api_at: Vec<String>,
     /// Make missing sidecars of the files the node keeps in the background
     /// (on by default; `--no-backfill` turns it off).
     pub no_backfill: bool,
@@ -509,6 +517,14 @@ pub(crate) async fn build(
         ),
         quiet: browse::Quiet::default(),
     };
+    let media_routes = media::Routes {
+        signer: media::Signer::at(data).expect("the media key can be read or made"),
+        catalog: catalog.clone(),
+        store: opts.media.as_ref().map(|m| {
+            tracing::info!(media.store = %m.public(), "media store");
+            m.blobs().expect("the media store opens")
+        }),
+    };
     let sidecar_routes = sidecars::Routes {
         sc: sidecar_store,
         rooms: rooms.clone(),
@@ -564,6 +580,22 @@ pub(crate) async fn build(
                 .layer(axum::extract::DefaultBodyLimit::max(512 << 20))
                 .with_state(catalog.clone()),
         )
+        // Media for web apps (media.rs): signing and the media store are a
+        // member's; a signed URL carries its own permission.
+        .merge(
+            Router::new()
+                .route("/media/sign", axum::routing::post(media::sign))
+                .route("/media/{hash}", axum::routing::put(media::put))
+                .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
+                // A proxy is tens of MB; a long reference mix in WAV, more.
+                .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
+                .with_state(media_routes.clone()),
+        )
+        .merge(
+            Router::new()
+                .route("/m/{token}", get(media::get))
+                .with_state(media_routes),
+        )
         // Every computer's disks, live and read-only (docs/browse.md):
         // members of the device's own org only.
         .merge(
@@ -591,6 +623,7 @@ pub(crate) async fn build(
                 .route("/s/{space}/{token}", get(share::page))
                 .route("/s/{space}/{token}/file", get(share::file))
                 .route("/s/{space}/{token}/zip", get(share::zip))
+                .route("/s/{space}/{token}/grant", get(share::grant))
                 .route(
                     "/s/{space}/{token}/comments",
                     get(share::comments).post(share::comment),
@@ -637,13 +670,23 @@ pub(crate) async fn build(
                 ))
                 .with_state(blobs),
         );
-    (mount(api, apps), rooms)
+    (mount(api, apps, &opts.api_at), rooms)
 }
 
 /// The node's routes with each app mounted: its web build under its
 /// prefix, and the node's own routes again under `<prefix>/api`.
-fn mount(api: Router, apps: Vec<(String, PathBuf)>) -> Router {
+fn mount(api: Router, apps: Vec<(String, PathBuf)>, api_at: &[String]) -> Router {
     let mut app = api.clone();
+    for at in api_at {
+        let at = at.trim_end_matches('/');
+        let prefixed = apps
+            .iter()
+            .any(|(p, _)| format!("{}/api", p.trim_end_matches('/')) == at);
+        if !at.is_empty() && !prefixed {
+            app = app.nest(at, api.clone());
+            tracing::info!(api.at = %at, "the node's routes, also under a prefix");
+        }
+    }
     // Longest prefixes first, so "/" does not swallow "/canvas".
     let mut apps = apps;
     apps.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
@@ -1176,6 +1219,8 @@ mod mount_tests {
                 ("/".into(), root.path().into()),
                 ("/studio".into(), studio.path().into()),
             ],
+            // Already under the app's prefix: not nested twice.
+            &["/studio/api".into()],
         );
         assert_eq!(get_body(&app, "/health").await, (200, "ok".into()));
         assert_eq!(

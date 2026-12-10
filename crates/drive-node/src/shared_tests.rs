@@ -680,3 +680,94 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
     let (_, body) = get_zip().await;
     assert!(body.is_err(), "a file that fails cuts the download off");
 }
+
+/// A link's grant (docs/web.md): its level, person and files, for the
+/// app the link opens; past its expiry it is gone.
+#[tokio::test]
+async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() {
+    use drive_files::index::{IndexEntry, LocationIndex};
+    use drive_files::projects::{Grant, Level};
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let index = LocationIndex {
+        location: "church-pc".into(),
+        root: String::new(),
+        built: 1,
+        entries: ["Charts/a.pdf", "Charts/b.pdf"]
+            .into_iter()
+            .map(|p| IndexEntry {
+                path: p.into(),
+                dir: false,
+                size: 10,
+                mtime: 1,
+                sampled: String::new(),
+            })
+            .collect(),
+    };
+    w.rooms.store.put_index("church", &index).await.unwrap();
+    let (player, gone) = (
+        "0b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+        "1b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+    );
+    let p = w.project.clone();
+    w.rooms
+        .edit("church/drive:space", "t", |d| {
+            let g = Grant {
+                level: Level::View,
+                person: "Bass".into(),
+                expires: 0,
+                download: false,
+            };
+            projects::add_share_grant(d, player, &p, &[], "t", &g).unwrap();
+            let old = Grant { expires: 1, ..g };
+            projects::add_share_grant(d, gone, &p, &[], "t", &old).unwrap();
+        })
+        .await;
+    let catalog = crate::catalog::Catalog {
+        rooms: w.rooms.clone(),
+        blobs: drive_files::storage::StorageConfig::Memory.blobs().unwrap(),
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let app = Router::new()
+        .route("/s/{space}/{token}/grant", get(crate::share::grant))
+        .route("/s/{space}/{token}", get(crate::share::page))
+        .with_state(catalog);
+    let ask = |url: String| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::get(url)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, body)
+        }
+    };
+    let (s, body) = ask(format!("/s/church/{player}/grant")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["level"], "view");
+    assert_eq!(v["person"], "Bass");
+    assert_eq!(v["comments"], false);
+    let names: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"a.pdf") && names.contains(&"b.pdf"), "{v}");
+
+    // Expired: the same 404 as a link that never was, page and grant alike.
+    assert_eq!(
+        ask(format!("/s/church/{gone}/grant")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        ask(format!("/s/church/{gone}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+}

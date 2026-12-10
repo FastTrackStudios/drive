@@ -131,6 +131,11 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
         tracing::warn!(share.space = %space_id, "a share link that does not exist was asked for");
         return Err(StatusCode::NOT_FOUND);
     };
+    // Past its expiry a link is gone, the same 404 as one that never was.
+    if share.expired(drive_files::now_ms()) {
+        tracing::info!(share.space = %space_id, "an expired share link was asked for");
+        return Err(StatusCode::NOT_FOUND);
+    }
     let mut project = all
         .into_iter()
         .find(|p| p.id == share.project)
@@ -694,6 +699,50 @@ fn safe_zip_piece(s: &str) -> String {
 }
 
 /// `/s/{space}/{token}/file?part=&path=`: one file of the share.
+/// `GET /s/{space}/{token}/grant`: what the link gives, for an app opened
+/// by it (docs/web.md): its level (view, comment, edit), the person whose
+/// parts it shows (empty: everyone's), its expiry, and its files, each
+/// read through `/s/{space}/{token}/file?part=&path=`.
+pub async fn grant(
+    UrlPath((space_id, token)): UrlPath<(String, String)>,
+    State(c): State<Catalog>,
+) -> Response {
+    let r = match resolve(&c, &space_id, &token).await {
+        Ok(r) => r,
+        Err(s) => return s.into_response(),
+    };
+    let files: Vec<serde_json::Value> = r
+        .files
+        .iter()
+        .filter(|(_, f)| !f.dir)
+        .map(|(part, f)| {
+            serde_json::json!({
+                "part": part.id,
+                "label": part.label,
+                "path": f.path,
+                "name": f.name,
+                "size": f.size,
+                "mtime": f.mtime,
+            })
+        })
+        .collect();
+    let mut res = axum::Json(serde_json::json!({
+        "space": r.space,
+        "project": { "id": r.project.id, "name": r.project.name },
+        "level": r.share.level,
+        "person": r.share.person,
+        "kinds": r.share.kinds,
+        "download": r.share.download,
+        "comments": r.share.comments,
+        "expires": r.share.expires,
+        "files": files,
+    }))
+    .into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
 pub async fn file(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
