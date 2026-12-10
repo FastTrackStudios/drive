@@ -85,8 +85,10 @@ permission (the token in its path). A signed URL carries its own too.
 
 ## The API
 
-The base is `/studio/api` on the app's own origin (the node mounts its
-routes under `<prefix>/api`, and Caddy proxies that prefix). One origin
+The base is `/studio/api` on the app's own origin. Caddy serves the app's
+bundle and sends `/studio/api` to Drive unchanged. Drive serves its routes
+there too (`--api-at /studio/api`; a node that serves an app also serves
+them under `<prefix>/api`). One origin
 means COOP/COEP needs no CORP header on Drive's answers.
 
 ### Orgs and documents

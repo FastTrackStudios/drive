@@ -54,6 +54,7 @@ async fn a_proxy_goes_in_and_comes_back_by_range_through_a_signed_url() {
         media: Some(drive_files::storage::StorageConfig::Fs {
             root: store.path().to_string_lossy().into_owned(),
         }),
+        api_at: vec!["/studio/api".into()],
         ..Default::default()
     };
     let app = crate::router(data.path(), Vec::new(), opts).await;
