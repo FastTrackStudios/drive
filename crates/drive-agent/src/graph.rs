@@ -246,7 +246,7 @@ pub async fn up_to_date(a: &Agent, tags: &LoroDoc) -> Result<(GraphDb, Report), 
     let lib = Library::load(tags);
     let tasks = drive_spine::tasks(&a.spine);
     let events = drive_spine::events(&a.spine);
-    let projects = drive_files::projects::projects(&a.space);
+    let projects = a.projects();
     let kinds = Kinds::load(&a.spine);
     let sources = Sources {
         tree: &items,
@@ -307,6 +307,7 @@ pub fn feeds_graph(space: &str, id: &str) -> bool {
         rest,
         "drive:files" | "drive:space" | "drive:spine" | "drive:tags" | "drive:links"
     ) || rest.starts_with(drive_spine::pages::PAGE_PREFIX)
+        || rest.starts_with(drive_files::projects::DOC_PREFIX)
 }
 
 /// How long the documents must be quiet before the graph is made again.

@@ -4,12 +4,13 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_docs};
-use drive_files::projects as proj;
+use drive_files::projects::{self as proj, PartId, ProjectAction, ProjectId};
 use drive_files::{space, space_doc};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
 use crate::browser::{Item, Items, Place, Src, app_label, icon, online, project_icon, use_nav};
+use crate::project_set::use_projects;
 
 /// The schema.org types a project can be.
 const KINDS: [(&str, &str); 5] = [
@@ -28,8 +29,9 @@ pub fn ProjectView(space: String, id: String) -> Element {
     let tree_doc = use_doc(drive_files::files_doc(&space));
     let spine_doc = use_doc(spine::spine_doc(&space));
     let docs = use_docs(format!("{space}/"));
+    let set = use_projects(&reg);
     let r = reg.loro();
-    let Some(p) = proj::projects(&r).into_iter().find(|p| p.id == id) else {
+    let Some(p) = set.get(&id) else {
         return rsx! {
             div { class: "pane",
                 p { class: "empty", "This project is gone." }
@@ -95,13 +97,14 @@ pub fn ProjectView(space: String, id: String) -> Element {
                         class: "pname",
                         value: "{p.name}",
                         onchange: {
-                            let reg = reg.clone();
+                            let set = set.clone();
                             let pid = pid.clone();
                             move |e: FormEvent| {
                                 let v = e.value();
                                 if !v.trim().is_empty() {
-                                    reg.edit(|d| {
-                                        let _ = proj::rename_project(d, &pid, v.trim());
+                                    let _ = set.act(&ProjectAction::Rename {
+                                        id: ProjectId(pid.clone()),
+                                        name: v.trim().to_string(),
                                     });
                                 }
                             }
@@ -114,14 +117,12 @@ pub fn ProjectView(space: String, id: String) -> Element {
                 select {
                     class: "sortpick",
                     onchange: {
-                        let reg = reg.clone();
+                        let set = set.clone();
                         let pid = pid.clone();
                         move |e: FormEvent| {
-                            let v = e.value();
-                            reg.edit(|d| {
-                                if let Ok(m) = d.get_map("projects").ensure_mergeable_map(&pid) {
-                                    let _ = m.insert("kind", v.as_str());
-                                }
+                            let _ = set.act(&ProjectAction::SetKind {
+                                id: ProjectId(pid.clone()),
+                                kind: e.value(),
                             });
                         }
                     },
@@ -182,7 +183,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
                         // A lent part is browsed in its own org, the way a
                         // project another org shared is (drive#64).
                         let go_org = foreign.then(|| part.space_in(&space).to_string());
-                        let (reg_a, reg_r) = (reg.clone(), reg.clone());
+                        let (set_a, set_r) = (set.clone(), set.clone());
                         let (pa, pr) = (pid.clone(), pid.clone());
                         let (ia, ir) = (part.id.clone(), part.id.clone());
                         rsx! {
@@ -204,8 +205,10 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                         checked: part.available,
                                         onchange: move |e: FormEvent| {
                                             let on = e.checked();
-                                            reg_a.edit(|d| {
-                                                let _ = proj::set_part_available(d, &pa, &ia, on);
+                                            let _ = set_a.act(&ProjectAction::SetPartAvailable {
+                                                id: ProjectId(pa.clone()),
+                                                part: PartId(ia.clone()),
+                                                on,
                                             });
                                         },
                                     }
@@ -215,8 +218,9 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                     class: "x",
                                     title: "Take this part out of the project (its files stay where they are)",
                                     onclick: move |_| {
-                                        reg_r.edit(|d| {
-                                            let _ = proj::remove_part(d, &pr, &ir);
+                                        let _ = set_r.act(&ProjectAction::RemovePart {
+                                            id: ProjectId(pr.clone()),
+                                            part: PartId(ir.clone()),
                                         });
                                     },
                                     "✕"
@@ -248,12 +252,10 @@ pub fn ProjectView(space: String, id: String) -> Element {
                 button {
                     class: "primary ghost",
                     onclick: {
-                        let reg = reg.clone();
+                        let set = set.clone();
                         let pid = pid.clone();
                         move |_| {
-                            reg.edit(|d| {
-                                let _ = proj::remove_project(d, &pid);
-                            });
+                            let _ = set.act(&ProjectAction::Remove { id: ProjectId(pid.clone()) });
                             nav.go(Place::Drive(None));
                         }
                     },
@@ -268,8 +270,8 @@ pub fn ProjectView(space: String, id: String) -> Element {
 /// "Add to project" for the folder being browsed.
 #[component]
 pub fn AddToProject(reg: Doc, location: String, path: String, label: String) -> Element {
-    let r = reg.loro();
-    let projects = proj::projects(&r);
+    let set = use_projects(&reg);
+    let projects = set.list();
     let mut note = use_signal(String::new);
     let inside: Vec<String> = projects
         .iter()
@@ -294,9 +296,8 @@ pub fn AddToProject(reg: Doc, location: String, path: String, label: String) -> 
                 let projects = projects.clone();
                 move |pid: String| {
                     let name = projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_default();
-                    reg.edit(|d| {
-                        let _ = proj::add_part(d, &pid, &label, &location, &path);
-                    });
+                    let (_, add) = proj::new_part(&pid, &label, "", &location, &path);
+                    let _ = set.act(&add);
                     note.set(format!("Added to {name}"));
                 }
             },
@@ -313,8 +314,8 @@ pub fn AddToProject(reg: Doc, location: String, path: String, label: String) -> 
 /// Which projects an app document is in, in the inspector.
 #[component]
 pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
-    let r = reg.loro();
-    let projects = proj::projects(&r);
+    let set = use_projects(&reg);
+    let projects = set.list();
     if projects.is_empty() {
         return rsx! {};
     }
@@ -324,7 +325,7 @@ pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
             for p in projects {
                 {
                     let on = p.docs.contains(&doc_id);
-                    let (reg, pid, did) = (reg.clone(), p.id.clone(), doc_id.clone());
+                    let (set, pid, did) = (set.clone(), p.id.clone(), doc_id.clone());
                     rsx! {
                         label { key: "{p.id}", class: "pin",
                             input {
@@ -332,8 +333,10 @@ pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
                                 checked: on,
                                 onchange: move |e: FormEvent| {
                                     let v = e.checked();
-                                    reg.edit(|d| {
-                                        let _ = proj::link_doc(d, &pid, &did, v);
+                                    let _ = set.act(&ProjectAction::LinkDoc {
+                                        id: ProjectId(pid.clone()),
+                                        doc: did.clone(),
+                                        on: v,
                                     });
                                 },
                             }
@@ -444,6 +447,7 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
 #[component]
 fn SharedWith(reg: Doc, owner: String, project: String, with: Vec<String>) -> Element {
     let nav = use_nav();
+    let set = use_projects(&reg);
     let orgs = use_resource(|| async {
         crate::browser::get("/orgs".to_string())
             .await
@@ -472,7 +476,7 @@ fn SharedWith(reg: Doc, owner: String, project: String, with: Vec<String>) -> El
             for o in others {
                 {
                     let on = with.contains(&o);
-                    let (reg, pid, org) = (reg.clone(), project.clone(), o.clone());
+                    let (set, pid, org) = (set.clone(), project.clone(), o.clone());
                     rsx! {
                         label { key: "{o}", class: "pin",
                             input {
@@ -484,8 +488,10 @@ fn SharedWith(reg: Doc, owner: String, project: String, with: Vec<String>) -> El
                                         return;
                                     }
                                     let v = e.checked();
-                                    reg.edit(|d| {
-                                        let _ = proj::share_with_org(d, &pid, &org, v);
+                                    let _ = set.act(&ProjectAction::ShareWith {
+                                        id: ProjectId(pid.clone()),
+                                        org: org.clone(),
+                                        on: v,
                                     });
                                 },
                             }

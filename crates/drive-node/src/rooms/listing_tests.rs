@@ -208,13 +208,9 @@ async fn a_subscriber_hears_only_what_it_may_see() {
     let dir = tempfile::tempdir().unwrap();
     let rooms = rooms(dir.path()).await;
     // Church lends one song to band's members.
-    rooms
-        .edit(&drive_files::space_doc("church"), "t", |d| {
-            let p = drive_files::projects::add_project(d, "Sunday", "Event").unwrap();
-            drive_files::projects::link_doc(d, &p, "studio:song:lent", true).unwrap();
-            drive_files::projects::share_with_org(d, &p, "band", true).unwrap();
-        })
-        .await;
+    let sunday = crate::test_projects::project(&rooms, "church", "Sunday", "Event").await;
+    crate::test_projects::link(&rooms, "church", &sunday, "studio:song:lent").await;
+    crate::test_projects::share(&rooms, "church", &sunday, "band", true).await;
     rooms.flush_now().await;
     let mut carol = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
     let mut pastor = Client::connect(&rooms, "pastor", &["church"], drive_proto::VERSION).await;
@@ -232,12 +228,7 @@ async fn a_subscriber_hears_only_what_it_may_see() {
     assert_eq!(entries, ["church/studio:song:lent"]);
 
     // Asked again per delta: the lend withdrawn, its changes are not heard.
-    rooms
-        .edit(&drive_files::space_doc("church"), "t", |d| {
-            let p = drive_files::projects::projects(d)[0].id.clone();
-            drive_files::projects::share_with_org(d, &p, "band", false).unwrap();
-        })
-        .await;
+    crate::test_projects::share(&rooms, "church", &sunday, "band", false).await;
     let _ = carol.listings().await;
     pastor.send(ToNode::Leave {
         doc: "church/studio:song:lent".into(),

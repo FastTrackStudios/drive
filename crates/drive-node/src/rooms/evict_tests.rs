@@ -127,20 +127,14 @@ async fn a_room_someone_has_open_is_kept() {
 
 #[tokio::test]
 async fn listing_documents_opens_no_room_for_other_orgs() {
-    use drive_files::projects;
     use drive_proto::{ToClient, ToNode};
     let dir = tempfile::tempdir().unwrap();
     let rooms = rooms(dir.path()).await;
     // Their org: a registry lending one song to ours; another org with
     // nothing for us.
-    let theirs = drive_files::space_doc("theirs");
-    rooms
-        .edit(&theirs, "t", |d| {
-            let p = projects::add_project(d, "Song", "song").unwrap();
-            projects::link_doc(d, &p, "notes:shared", true).unwrap();
-            projects::share_with_org(d, &p, "ours", true).unwrap();
-        })
-        .await;
+    let p = crate::test_projects::project(&rooms, "theirs", "Song", "song").await;
+    crate::test_projects::link(&rooms, "theirs", &p, "notes:shared").await;
+    crate::test_projects::share(&rooms, "theirs", &p, "ours", true).await;
     rooms
         .edit(&drive_files::space_doc("else"), "t", |_| ())
         .await;

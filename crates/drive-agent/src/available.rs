@@ -15,7 +15,7 @@ impl Agent {
     pub async fn make_available(&self) -> usize {
         let _rss = crate::telemetry::RssOnDrop;
         let kinds = Kinds::load(&self.spine);
-        let all = projects::projects(&self.space);
+        let all = self.projects();
         // Files a rule asked to keep highly available (docs/rules.md).
         let wished = self.rule_wishes().await;
         let mut put = 0;

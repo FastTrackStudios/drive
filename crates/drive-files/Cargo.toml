@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 loro.workspace = true
+project.workspace = true
+project-document.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 blake3 = "1"
@@ -26,6 +28,10 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 # The blob store and storage configs (OpenDAL); without it, the tree, the
 # registry and hashing (what a browser needs).
 default = ["storage"]
+# The writers of the registry's old `projects` map, what a peer on the
+# previous version does: for tests that stand in for one. The apps write
+# projects as documents (`projects::act`) and never turn this on.
+legacy-writers = []
 storage = ["dep:opendal", "dep:ignore", "dep:postcard", "dep:zstd"]
 
 [dev-dependencies]

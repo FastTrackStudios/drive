@@ -12,7 +12,8 @@ use drive_files::space::{self, Location};
 use tower::ServiceExt;
 
 use crate::auth::{Auth, Principal};
-use crate::rooms::Rooms;
+use crate::rooms::{How, Rooms};
+use crate::test_projects;
 
 struct World {
     rooms: Arc<Rooms>,
@@ -60,17 +61,34 @@ async fn world(dir: &std::path::Path) -> World {
         };
         rooms.auth.remember(token, p).await;
     }
-    let (project, part) = rooms
+    rooms
         .edit("church/drive:space", "t", |d| {
             space::add_location(d, &location("church-pc", "pc", "/srv/church")).unwrap();
-            let p = projects::add_project(d, "Amazing Grace", "MusicRecording").unwrap();
-            let x =
-                projects::add_part_in(d, &p, "Stems", "cody", "laptop-music", "AG/Stems").unwrap();
-            projects::add_part(d, &p, "Charts", "church-pc", "Charts").unwrap();
-            projects::share_with_org(d, &p, "band", true).unwrap();
-            (p, x)
         })
         .await;
+    // The project is Task's shared project document, as the apps make it.
+    let project = test_projects::project(&rooms, "church", "Amazing Grace", "MusicRecording").await;
+    let part = test_projects::part(
+        &rooms,
+        "church",
+        &project,
+        "Stems",
+        "cody",
+        "laptop-music",
+        "AG/Stems",
+    )
+    .await;
+    test_projects::part(
+        &rooms,
+        "church",
+        &project,
+        "Charts",
+        "",
+        "church-pc",
+        "Charts",
+    )
+    .await;
+    test_projects::share(&rooms, "church", &project, "band", true).await;
     rooms
         .edit("cody/drive:space", "t", |d| {
             space::add_location(d, &location("laptop-music", "dev1", "/home/c/Music")).unwrap();
@@ -220,11 +238,7 @@ async fn a_part_without_its_lend_is_not_readable() {
     // A church member points a part at another folder of cody's: cody
     // never lent it.
     let (p, x) = (w.project.clone(), w.part.clone());
-    w.rooms
-        .edit("church/drive:space", "t", |d| {
-            projects::add_part_in(d, &p, "Diary", "cody", "private", "").unwrap();
-        })
-        .await;
+    test_projects::part(&w.rooms, "church", &p, "Diary", "cody", "private", "").await;
     assert_eq!(
         status(&w.app, "tb", "/fetch/cody/private?path=diary.txt").await,
         StatusCode::FORBIDDEN
@@ -385,18 +399,16 @@ async fn share_link_permissions_and_guest_name_dedup() {
     let p = w.project.clone();
     let charts_part = w
         .rooms
-        .read("church/drive:space", |d| {
-            projects::projects(d)
-                .into_iter()
-                .find(|pr| pr.id == p)
-                .unwrap()
-                .parts
-                .into_iter()
-                .find(|x| x.location == "church-pc")
-                .unwrap()
-                .id
-        })
-        .await;
+        .projects_of("church", How::Read)
+        .await
+        .into_iter()
+        .find(|pr| pr.id == p)
+        .unwrap()
+        .parts
+        .into_iter()
+        .find(|x| x.location == "church-pc")
+        .unwrap()
+        .id;
     w.rooms
         .edit("church/drive:space", "t", |d| {
             projects::add_share_with(d, comment_tok, &p, &[], "t", false, true).unwrap();
@@ -769,5 +781,109 @@ async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() 
     assert_eq!(
         ask(format!("/s/church/{gone}")).await.0,
         StatusCode::NOT_FOUND
+    );
+}
+
+fn band_member() -> Principal {
+    Principal {
+        who: "band member".into(),
+        orgs: vec!["band".into()],
+        all: false,
+    }
+}
+
+/// Projects of both kinds are read together: one a peer on the previous
+/// version keeps in the registry's map, one made as a document. The
+/// project's own document is the sharee's to read and not to write.
+#[tokio::test]
+async fn old_registry_projects_and_project_documents_are_read_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("drive.db"))
+        .await
+        .unwrap();
+    let rooms = Rooms::new(store, Auth::new(Some("http://127.0.0.1:9".into())));
+    let old = rooms
+        .edit("church/drive:space", "t", |d| {
+            let p = projects::legacy::add_project(d, "Old Song", "MusicRecording").unwrap();
+            projects::legacy::add_part(d, &p, "Charts", "church-pc", "Charts").unwrap();
+            projects::legacy::share_with_org(d, &p, "band", true).unwrap();
+            p
+        })
+        .await;
+    let new = test_projects::project(&rooms, "church", "New Song", "MusicRecording").await;
+    test_projects::share(&rooms, "church", &new, "band", true).await;
+    let hidden = test_projects::project(&rooms, "church", "Private", "Project").await;
+
+    let names = |all: Vec<projects::Project>| all.into_iter().map(|p| p.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(rooms.projects_of("church", How::Inspect).await),
+        ["New Song", "Old Song", "Private"]
+    );
+
+    // The band sees what is shared with it: the registry, and each shared
+    // project's document; never the others, and it writes neither.
+    let band = band_member();
+    assert!(rooms.may(&band, "church/drive:space").await);
+    assert!(rooms.may(&band, &projects::doc_id("church", &new)).await);
+    assert!(!rooms.may(&band, &projects::doc_id("church", &hidden)).await);
+    assert!(
+        !rooms
+            .may_write(&band, &projects::doc_id("church", &new))
+            .await
+    );
+    let church = Principal {
+        who: "church member".into(),
+        orgs: vec!["church".into()],
+        all: false,
+    };
+    assert!(
+        rooms
+            .may_write(&church, &projects::doc_id("church", &new))
+            .await
+    );
+
+    // The first write to the old project moves it into its own document, once:
+    // it is listed once, with the change, and the registry's map is as it was.
+    let rename = projects::ProjectAction::Rename {
+        id: projects::ProjectId(old.clone()),
+        name: "Older Song".into(),
+    };
+    let registry = rooms.read("church/drive:space", |d| d.clone()).await;
+    rooms
+        .edit(&projects::doc_id("church", &old), "t", |d| {
+            projects::act(&registry, d, &rename).unwrap()
+        })
+        .await;
+    assert_eq!(
+        names(rooms.projects_of("church", How::Inspect).await),
+        ["New Song", "Older Song", "Private"]
+    );
+    let in_map = rooms
+        .read("church/drive:space", projects::legacy::projects)
+        .await;
+    assert_eq!(in_map.len(), 1);
+    assert_eq!(in_map[0].name, "Old Song", "the old map is never rewritten");
+    // Its parts came along.
+    let moved = rooms
+        .projects_of("church", How::Inspect)
+        .await
+        .into_iter()
+        .find(|p| p.id == old)
+        .unwrap();
+    assert_eq!(moved.parts.len(), 1);
+    assert_eq!(moved.shared_with, ["band"]);
+
+    // Deleted: gone from the list though the map still holds it.
+    test_projects::act(
+        &rooms,
+        "church",
+        projects::ProjectAction::Remove {
+            id: projects::ProjectId(old.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        names(rooms.projects_of("church", How::Inspect).await),
+        ["New Song", "Private"]
     );
 }

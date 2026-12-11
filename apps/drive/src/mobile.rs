@@ -16,6 +16,7 @@ use loro::TreeID;
 
 use crate::browser::{Inspector, project_icon};
 use crate::nav::{InTab, Nav, Navs, Place};
+use crate::project_set::use_projects;
 
 /// A tab's navigation is the same as another's when it is the same tab's
 /// (what a component given one compares).
@@ -336,8 +337,9 @@ fn NameForm(naming: Signal<Option<Naming>>, files: Doc, reg: Doc) -> Element {
     let navs = use_context::<Navs>();
     let mut name = use_signal(String::new);
     let shell = use_shell();
+    let set = use_projects(&reg);
     let mut make = {
-        let (files, reg) = (files.clone(), reg.clone());
+        let (files, set) = (files.clone(), set.clone());
         move || {
             let n = name().trim().to_string();
             if n.is_empty() {
@@ -359,8 +361,7 @@ fn NameForm(naming: Signal<Option<Naming>>, files: Doc, reg: Doc) -> Element {
                     shell.toast(format!("Made the folder {n}"));
                 }
                 Some(Naming::Project) => {
-                    let id =
-                        reg.edit(|d| drive_files::projects::add_project(d, &n, "Project").ok());
+                    let id = set.create(&n, "Project");
                     if let Some(id) = id {
                         nav.go_home(Place::Project(id));
                     }
@@ -404,7 +405,7 @@ fn ProjectList(space: String) -> Element {
     let navs = use_context::<Navs>();
     let shell = use_shell();
     let reg = use_doc(space_doc(&space));
-    let projects = drive_files::projects::projects(&reg.loro());
+    let projects = use_projects(&reg).list();
     rsx! {
         div { class: "sheetlist",
             if projects.is_empty() {
@@ -541,7 +542,7 @@ mod tests {
             Some("projects")
         );
         assert_eq!(
-            destination_of(&Place::Inbox),
+            destination_of(&Place::Notes),
             None,
             "the drawer's places light none"
         );

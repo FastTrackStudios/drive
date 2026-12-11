@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use drive_files::index::IndexEntry;
-use drive_files::{adopt, projects, space, tree};
+use drive_files::{adopt, space, tree};
 use drive_rules::{doc, eval, journal};
 use drive_spine::kinds::Kinds;
 use drive_spine::tags::query::{self, Search, Subject};
@@ -351,7 +351,7 @@ pub async fn search(ctx: &Ctx, args: &Value) -> Result<Value, String> {
             }
         }
     }
-    let projects = projects::projects(&ctx.a.space);
+    let projects = ctx.a.projects();
     for (target, on) in lib.targets() {
         let (label, name) = match &target {
             Target::Doc(id) => ("doc", id.clone()),
@@ -681,7 +681,7 @@ pub async fn projects(ctx: &Ctx, args: &Value) -> Result<Value, String> {
         .map(|l| (l.id.clone(), l))
         .collect();
     let names = ctx.device_names();
-    let out: Vec<Value> = projects::projects(&ctx.a.space)
+    let out: Vec<Value> = ctx.a.projects()
         .into_iter()
         .map(|p| {
             let on = lib.on(&Target::Project(p.id.clone()));

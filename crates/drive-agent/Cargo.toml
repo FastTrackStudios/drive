@@ -62,6 +62,8 @@ turso = "=0.8.4"
 
 [dev-dependencies]
 tempfile = "3"
+# Stands in for a device still on the registry's old `projects` map.
+drive-files = { path = "../drive-files", features = ["legacy-writers"] }
 # The macOS extension's bridge, driven against this agent end to end.
 drive-fileprovider = { path = "../drive-fileprovider" }
 axum = "0.8"

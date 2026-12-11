@@ -20,6 +20,7 @@ use drive_spine::tags::Library;
 
 use crate::browser::Place;
 use crate::nav::use_nav;
+use crate::project_set::use_projects;
 
 pub const STYLE: Asset = asset!("/assets/rules.css");
 
@@ -348,7 +349,8 @@ pub fn RulePage(space: String, id: String) -> Element {
 fn RuleSummary(space: String, rule: Rule) -> Element {
     let reg = use_doc(space_doc(&space));
     let tags = use_doc(drive_spine::tags::tags_doc(&space));
-    let ctx = Ctx::load(&reg.loro(), &tags.loro());
+    let projs = use_projects(&reg).list();
+    let ctx = Ctx::load(&reg.loro(), &projs, &tags.loro());
     let devices = match &rule.scope.devices {
         Devices::All => "every device".to_string(),
         Devices::Roles(r) => format!("devices that are {}", r.join(" or ")),
@@ -432,12 +434,14 @@ fn Previews(space: String, rule: Rule, names: Vec<(String, String)>) -> Element 
     let reg = use_doc(space_doc(&space));
     let tags = use_doc(drive_spine::tags::tags_doc(&space));
     let spine = use_doc(drive_spine::spine_doc(&space));
+    let projs = use_projects(&reg).list();
     let previews = journal::previews(&journal.loro(), &rule.id);
     let drive_rows: Option<(usize, Vec<Row>)> = eval::covers_drive(&rule).then(|| {
         drive_preview(
             &rule,
             &files.loro(),
             &reg.loro(),
+            &projs,
             &tags.loro(),
             &spine.loro(),
         )
@@ -518,6 +522,7 @@ fn drive_preview(
     rule: &Rule,
     files: &loro::LoroDoc,
     reg: &loro::LoroDoc,
+    projs: &[projects::Project],
     tags: &loro::LoroDoc,
     spine: &loro::LoroDoc,
 ) -> (usize, Vec<Row>) {
@@ -526,15 +531,14 @@ fn drive_preview(
     };
     let kinds = Kinds::load(spine);
     let lib = Library::load(tags);
-    let ctx = Ctx::load(reg, tags);
-    let projs = projects::projects(reg);
+    let ctx = Ctx::load(reg, projs, tags);
     let w = World {
         now: now(),
         kinds: &kinds,
         tags: &lib,
         devices: &ctx.devices,
         locations: &ctx.locations,
-        projects: &projs,
+        projects: projs,
         runner: Runner::Node,
     };
     let mut n = 0;
@@ -653,7 +657,7 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn load(reg: &loro::LoroDoc, tags: &loro::LoroDoc) -> Ctx {
+    fn load(reg: &loro::LoroDoc, projs: &[projects::Project], tags: &loro::LoroDoc) -> Ctx {
         let lib = Library::load(tags);
         Ctx {
             devices: space::devices(reg)
@@ -673,9 +677,9 @@ impl Ctx {
                     in_storage: !l.storage.is_empty(),
                 })
                 .collect(),
-            projects: projects::projects(reg)
-                .into_iter()
-                .map(|p| (p.id, p.name))
+            projects: projs
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
                 .collect(),
             tags: lib
                 .all()
@@ -970,7 +974,8 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
     let reg = use_doc(space_doc(&space));
     let tags = use_doc(drive_spine::tags::tags_doc(&space));
     let spine = use_doc(drive_spine::spine_doc(&space));
-    let ctx = Ctx::load(&reg.loro(), &tags.loro());
+    let projs = use_projects(&reg).list();
+    let ctx = Ctx::load(&reg.loro(), &projs, &tags.loro());
     let lists = Lists {
         devices: ctx
             .devices

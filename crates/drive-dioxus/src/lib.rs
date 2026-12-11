@@ -92,6 +92,13 @@ impl DriveCtx {
             })
     }
 
+    /// A document by its full id, opened, not held by any component: for an
+    /// event handler that writes a document no component shows (a project
+    /// just made). It stays open, as one without holds does.
+    pub fn doc(&self, id: &str) -> Doc {
+        open_doc(self, id)
+    }
+
     /// A document's full id in this org.
     pub fn qualify(&self, id: &str) -> String {
         drive_proto::qualify(&self.org, id)
@@ -767,6 +774,38 @@ pub fn use_docs(prefix: impl Into<String>) -> Signal<Vec<DocInfo>> {
     let ctx = use_drive();
     let prefix: String = ctx.qualify(&prefix.into());
     list_docs(ctx, prefix)
+}
+
+/// Every document the node holds under a prefix, open and live: the list
+/// follows as documents are made and go, each is held open while the
+/// component shows it (and let go after), and reading one subscribes the
+/// component to its changes. For a set of documents that are one thing
+/// (an org's project documents) where [`use_doc`] needs to know each id.
+pub fn use_open_docs(prefix: impl Into<String>) -> Vec<Doc> {
+    let ctx = use_drive();
+    let prefix: String = ctx.qualify(&prefix.into());
+    let listing = list_docs(ctx.clone(), prefix);
+    let held = use_hook(|| Rc::new(RefCell::new(HashMap::<String, (Doc, Rc<Held>)>::new())));
+    let ids: Vec<String> = listing().into_iter().map(|d| d.id).collect();
+    let mut held = held.borrow_mut();
+    // One that went is let go (dropping its hold), one that came is opened.
+    held.retain(|id, _| ids.contains(id));
+    ids.into_iter()
+        .map(|id| {
+            held.entry(id.clone())
+                .or_insert_with(|| {
+                    let doc = open_doc(&ctx, &id);
+                    ctx.drive.hold(&id);
+                    let hold = Rc::new(Held {
+                        drive: ctx.drive.clone(),
+                        id: id.clone(),
+                    });
+                    (doc, hold)
+                })
+                .0
+                .clone()
+        })
+        .collect()
 }
 
 /// The documents under a prefix in every org the node keeps, with full ids

@@ -521,6 +521,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
+name = "architect"
+version = "0.1.1"
+source = "git+https://github.com/FastTrackStudios/architect?rev=8067eba49a3e4dc19a385dcee6a5871ebe470126#8067eba49a3e4dc19a385dcee6a5871ebe470126"
+dependencies = [
+ "architect-macros",
+ "futures-core",
+]
+
+[[package]]
+name = "architect-macros"
+version = "0.1.1"
+source = "git+https://github.com/FastTrackStudios/architect?rev=8067eba49a3e4dc19a385dcee6a5871ebe470126#8067eba49a3e4dc19a385dcee6a5871ebe470126"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "aristo"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,7 +614,7 @@ dependencies = [
  "num-traits",
  "rusticata-macros",
  "thiserror 2.0.21",
- "time",
+ "time 0.3.55",
 ]
 
 [[package]]
@@ -2038,7 +2057,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
 dependencies = [
  "percent-encoding",
- "time",
+ "time 0.3.55",
  "version_check",
 ]
 
@@ -2056,7 +2075,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "time",
+ "time 0.3.55",
  "url",
 ]
 
@@ -3462,6 +3481,8 @@ dependencies = [
  "loro",
  "opendal",
  "postcard",
+ "project",
+ "project-document",
  "serde",
  "serde_json",
  "tempfile",
@@ -3731,6 +3752,12 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dyn-clone"
+version = "1.0.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "dyn-stack"
@@ -6175,7 +6202,7 @@ dependencies = [
  "serde",
  "smallvec",
  "strum 0.28.0",
- "time",
+ "time 0.3.55",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -6380,7 +6407,7 @@ dependencies = [
  "sha1 0.11.0",
  "simdutf8",
  "strum 0.28.0",
- "time",
+ "time 0.3.55",
  "tokio",
  "tokio-rustls",
  "tokio-rustls-acme",
@@ -9571,7 +9598,7 @@ dependencies = [
  "indexmap",
  "quick-xml 0.42.0",
  "serde",
- "time",
+ "time 0.3.55",
 ]
 
 [[package]]
@@ -9926,6 +9953,32 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "project"
+version = "26.12.0"
+source = "git+https://github.com/FastTrackStudios/task?rev=af0aca204674df3e176bffd3c6904305540a4083#af0aca204674df3e176bffd3c6904305540a4083"
+dependencies = [
+ "architect",
+ "schemars",
+ "serde",
+ "thiserror 2.0.21",
+ "time 26.12.0",
+]
+
+[[package]]
+name = "project-document"
+version = "26.12.0"
+source = "git+https://github.com/FastTrackStudios/task?rev=af0aca204674df3e176bffd3c6904305540a4083#af0aca204674df3e176bffd3c6904305540a4083"
+dependencies = [
+ "architect",
+ "futures-util",
+ "loro",
+ "project",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+]
 
 [[package]]
 name = "prost"
@@ -10380,7 +10433,7 @@ dependencies = [
  "pem",
  "ring",
  "rustls-pki-types",
- "time",
+ "time 0.3.55",
  "x509-parser",
  "yasna",
 ]
@@ -11074,6 +11127,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "schemars"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "schemars_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11257,6 +11335,17 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12548,7 +12637,7 @@ dependencies = [
  "tantivy-tokenizer-api",
  "tempfile",
  "thiserror 2.0.21",
- "time",
+ "time 0.3.55",
  "typetag",
  "uuid",
  "winapi",
@@ -12589,7 +12678,7 @@ dependencies = [
  "byteorder",
  "ownedbytes",
  "serde",
- "time",
+ "time 0.3.55",
 ]
 
 [[package]]
@@ -12806,6 +12895,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "time"
+version = "26.12.0"
+source = "git+https://github.com/FastTrackStudios/task?rev=af0aca204674df3e176bffd3c6904305540a4083#af0aca204674df3e176bffd3c6904305540a4083"
+dependencies = [
+ "schemars",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13000,7 +13099,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "time",
+ "time 0.3.55",
  "tokio",
  "tokio-rustls",
  "webpki-roots 1.0.12",
@@ -13320,7 +13419,7 @@ dependencies = [
  "crossbeam-channel",
  "symlink",
  "thiserror 2.0.21",
- "time",
+ "time 0.3.55",
  "tracing-subscriber",
 ]
 
@@ -15823,7 +15922,7 @@ dependencies = [
  "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
- "time",
+ "time 0.3.55",
 ]
 
 [[package]]
@@ -15911,7 +16010,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
  "bit-vec 0.9.1",
- "time",
+ "time 0.3.55",
 ]
 
 [[package]]

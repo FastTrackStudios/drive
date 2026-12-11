@@ -792,14 +792,16 @@ async fn warming_a_project_streams_progress_and_watches_see_new_versions() {
     serve(w.b.apps.clone()).await.unwrap();
     serve(w.v.apps.clone()).await.unwrap();
     // A song whose audio is Voyager's Scratch.
-    let id = projects::add_project(&w.v.a.space, "Amazing Grace", "MusicRecording").unwrap();
-    projects::add_part(&w.v.a.space, &id, "Audio", &w.loc.id, "").unwrap();
-    w.v.a.commit_space();
+    let make = projects::new_project("Amazing Grace", "MusicRecording");
+    let id = make.project().0.clone();
+    w.v.a.act_project(&make).await.unwrap();
+    let (_, audio) = projects::new_part(&id, "Audio", "", &w.loc.id, "");
+    w.v.a.act_project(&audio).await.unwrap();
     let bs = w.b.a.clone();
     wait_until("the project reaches Battleship", move || {
-        projects::projects(&bs.space)
+        bs.projects()
             .iter()
-            .any(|p| p.name == "Amazing Grace")
+            .any(|p| p.name == "Amazing Grace" && p.parts.len() == 1)
     })
     .await;
 
@@ -922,13 +924,20 @@ async fn warming_another_orgs_project_takes_its_parts_on_this_orgs_computers() {
             .strip_suffix("/drive:space")
             .unwrap()
             .to_string();
+    // The church's song, a project document of the church's org.
     let church = w.v.a.drive.open("church/drive:space").await;
     w.v.a.drive.synced("church/drive:space").await;
-    let p = projects::add_project(&church, "Amazing Grace", "MusicRecording").unwrap();
-    let part = projects::add_part_in(&church, &p, "Kits", &mine, &w.loc.id, "Kits").unwrap();
+    let make = projects::new_project("Amazing Grace", "MusicRecording");
+    let p = make.project().0.clone();
+    let doc_id = projects::doc_id("church", &p);
+    let doc = w.v.a.drive.open(&doc_id).await;
+    projects::act(&church, &doc, &make).unwrap();
+    let (part, kits) = projects::new_part(&p, "Kits", &mine, &w.loc.id, "Kits");
+    projects::act(&church, &doc, &kits).unwrap();
     // A part on some other org's computer: not this device's to warm.
-    projects::add_part_in(&church, &p, "Video", "editors", "their-disk", "").unwrap();
-    w.v.a.drive.commit("church/drive:space");
+    let (_, video) = projects::new_part(&p, "Video", "editors", "their-disk", "");
+    projects::act(&church, &doc, &video).unwrap();
+    w.v.a.drive.commit(&doc_id);
     projects::lend(
         &w.v.a.space,
         &projects::Lend {
@@ -979,17 +988,13 @@ async fn warming_a_project_takes_its_drive_tree_parts() {
     let other = tree::create_file(&w.v.a.files, Some(songs), "elsewhere.pdf").unwrap();
     tree::set_content(&w.v.a.files, other, 3, &"b".repeat(64)).unwrap();
     w.v.a.commit_files();
-    let p = projects::add_project(&w.v.a.space, "Amazing Grace", "MusicRecording").unwrap();
-    projects::add_part(
-        &w.v.a.space,
-        &p,
-        "Charts",
-        projects::TREE,
-        "Uploads/Amazing Grace",
-    )
-    .unwrap();
-    projects::add_part(&w.v.a.space, &p, "Kits", &w.loc.id, "Kits").unwrap();
-    w.v.a.commit_space();
+    let make = projects::new_project("Amazing Grace", "MusicRecording");
+    let p = make.project().0.clone();
+    w.v.a.act_project(&make).await.unwrap();
+    let (_, charts) = projects::new_part(&p, "Charts", "", projects::TREE, "Uploads/Amazing Grace");
+    w.v.a.act_project(&charts).await.unwrap();
+    let (_, kits) = projects::new_part(&p, "Kits", "", &w.loc.id, "Kits");
+    w.v.a.act_project(&kits).await.unwrap();
     let got: Vec<String> = super::warm::expand(
         &w.v.apps,
         &drive_local::Warm {

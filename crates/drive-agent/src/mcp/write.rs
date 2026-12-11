@@ -219,8 +219,14 @@ pub async fn add_to_project(ctx: &Ctx, args: &Value) -> Result<Value, String> {
             return Ok(json!({ "dry_run": true, "would_add": { "project": p.name, "doc": d } }));
         }
         ctx.charge(1)?;
-        projects::link_doc(&ctx.a.space, &p.id, d, true).map_err(|e| e.to_string())?;
-        ctx.a.commit_space();
+        ctx.a
+            .act_project(&projects::ProjectAction::LinkDoc {
+                id: projects::ProjectId(p.id.clone()),
+                doc: d.to_string(),
+                on: true,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(json!({ "added": { "project": p.name, "doc": d } }));
     }
     let loc = ctx.location(
@@ -261,8 +267,8 @@ pub async fn add_to_project(ctx: &Ctx, args: &Value) -> Result<Value, String> {
         return Ok(json!({ "dry_run": true, "would_add": part }));
     }
     ctx.charge(1)?;
-    projects::add_part(&ctx.a.space, &p.id, &label, &loc.id, &path).map_err(|e| e.to_string())?;
-    ctx.a.commit_space();
+    let (_, add) = projects::new_part(&p.id, &label, "", &loc.id, &path);
+    ctx.a.act_project(&add).await.map_err(|e| e.to_string())?;
     Ok(json!({ "added": part }))
 }
 
@@ -279,8 +285,9 @@ pub async fn create_project(ctx: &Ctx, args: &Value) -> Result<Value, String> {
         return Ok(json!({ "dry_run": true, "would_create": { "name": name, "kind": kind } }));
     }
     ctx.charge(1)?;
-    let id = projects::add_project(&ctx.a.space, name, kind).map_err(|e| e.to_string())?;
-    ctx.a.commit_space();
+    let make = projects::new_project(name, kind);
+    ctx.a.act_project(&make).await.map_err(|e| e.to_string())?;
+    let id = make.project().0.clone();
     Ok(json!({ "created": { "name": name, "kind": kind, "id": id } }))
 }
 

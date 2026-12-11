@@ -16,7 +16,7 @@ use axum::routing::get;
 use drive_files::blob::BlobStore;
 use drive_files::space;
 
-use crate::rooms::{FetchError, Rooms};
+use crate::rooms::{FetchError, How, Rooms};
 use crate::store::Found;
 
 #[derive(Clone)]
@@ -670,13 +670,7 @@ pub async fn shared(
         .collect();
     let mut out = Vec::new();
     for org in orgs {
-        let projects = c
-            .rooms
-            .read(
-                &drive_files::space_doc(&org),
-                drive_files::projects::projects,
-            )
-            .await;
+        let projects = c.rooms.projects_of(&org, How::Read).await;
         for pr in projects.into_iter().filter(|x| x.shared_with.contains(&to)) {
             out.push(serde_json::json!({ "org": org, "project": pr }));
         }

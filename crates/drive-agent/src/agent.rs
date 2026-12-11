@@ -294,7 +294,7 @@ impl Agent {
         let http = http_client(cfg.token.as_deref());
         let index_db = crate::indexes::Indexes::new(dir);
         import_index_files(dir, &index_db).await;
-        Agent {
+        let agent = Agent {
             dir: dir.to_path_buf(),
             cfg: Mutex::new(cfg),
             drive,
@@ -321,7 +321,15 @@ impl Agent {
             peers: Default::default(),
             working_files: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
-        }
+        };
+        // The projects' documents, next to the registry's old map: every one
+        // the node has is opened, and each made later (on any device) as the
+        // node says so.
+        agent
+            .drive
+            .follow(&drive_files::projects::doc_prefix(&agent.org()));
+        agent.refresh_projects().await;
+        agent
     }
 
     /// Say this device is here (others see it online).

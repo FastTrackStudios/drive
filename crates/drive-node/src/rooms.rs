@@ -54,6 +54,28 @@ impl drive_sync::Store for Docs {
     }
 }
 
+/// How a read of a document goes: the three of [`Rooms`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// [`Rooms::read`]: opens the document's room.
+    Read,
+    /// [`Rooms::inspect`]: opens none (a listing must not).
+    Inspect,
+    /// [`Rooms::peek`]: opens none for a document the store lacks (what
+    /// anyone may ask for without signing in).
+    Peek,
+}
+
+impl How {
+    async fn read<T>(self, rooms: &Rooms, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
+        match self {
+            How::Read => rooms.read(id, f).await,
+            How::Inspect => rooms.inspect(id, f).await,
+            How::Peek => rooms.peek(id, f).await,
+        }
+    }
+}
+
 pub struct Rooms {
     /// The documents, their peers and presence.
     pub sync: Arc<drive_sync::Rooms>,
@@ -117,13 +139,28 @@ impl Rooms {
         if p.member_of(org) {
             return true;
         }
-        let projects = self
-            .read(
-                &drive_files::space_doc(org),
-                drive_files::projects::projects,
-            )
-            .await;
+        let projects = self.projects_of(org, How::Read).await;
         Self::lent(p, org, id, &projects)
+    }
+
+    /// An org's projects as this node holds them: its project documents
+    /// (Task's shared project) and the registry's old map for those with no
+    /// document yet. `how` says whether reading opens rooms.
+    pub async fn projects_of(&self, org: &str, how: How) -> Vec<drive_files::projects::Project> {
+        use drive_files::projects as proj;
+        let old = how
+            .read(self, &drive_files::space_doc(org), proj::legacy::projects)
+            .await;
+        let mut held = Vec::new();
+        for doc in self.sync.list(&proj::doc_prefix(org)).await {
+            let Some(id) = proj::project_of_doc(org, &doc.id) else {
+                continue;
+            };
+            if let Some(h) = how.read(self, &doc.id, proj::held).await {
+                held.push((id, h));
+            }
+        }
+        proj::merge(old, held)
     }
 
     /// Whether `org`'s `projects` (its registry's) let someone outside it
@@ -146,7 +183,9 @@ impl Rooms {
             return true;
         }
         let rest = drive_proto::unqualify(org, id);
-        shared.any(|pr| pr.docs.iter().any(|d| d == rest))
+        // Its app documents, and the project's own document.
+        let own = drive_files::projects::project_of_doc(org, id);
+        shared.any(|pr| pr.docs.iter().any(|d| d == rest) || own.as_deref() == Some(pr.id.as_str()))
     }
 
     /// Whether someone may change a document: as [`Rooms::may`], except an
@@ -158,7 +197,8 @@ impl Rooms {
             return true;
         }
         if let Some(org) = drive_proto::org_of(id)
-            && id == drive_files::space_doc(org)
+            && (id == drive_files::space_doc(org)
+                || drive_files::projects::project_of_doc(org, id).is_some())
         {
             return p.member_of(org);
         }
@@ -190,10 +230,9 @@ impl Rooms {
         let sees = |pr: &Project, org: &str| {
             p.member_of(org) || pr.shared_with.iter().any(|o| p.member_of(o))
         };
-        let (own, lends) = self
-            .read(&drive_files::space_doc(space), |d| {
-                (projects::projects(d), projects::lends(d))
-            })
+        let own = self.projects_of(space, How::Read).await;
+        let lends = self
+            .read(&drive_files::space_doc(space), projects::lends)
             .await;
         // The org's own projects shared with one of theirs: their parts in
         // its own locations.
@@ -213,9 +252,7 @@ impl Rooms {
                     || path == l.path
                     || path.starts_with(&format!("{}/", l.path)))
         }) {
-            let theirs = self
-                .read(&drive_files::space_doc(&l.org), projects::projects)
-                .await;
+            let theirs = self.projects_of(&l.org, How::Read).await;
             let lent = theirs.iter().any(|pr| {
                 sees(pr, &l.org) && pr.parts.iter().any(|part| l.matches(space, pr, part))
             });
@@ -581,12 +618,7 @@ impl Rooms {
                 continue;
             }
             if !registries.contains_key(&org) {
-                let projects = self
-                    .inspect(
-                        &drive_files::space_doc(&org),
-                        drive_files::projects::projects,
-                    )
-                    .await;
+                let projects = self.projects_of(&org, How::Inspect).await;
                 registries.insert(org.clone(), projects);
             }
             if Self::lent(who, &org, id(&item), &registries[&org]) {

@@ -285,7 +285,7 @@ impl Engine {
     /// A location changed and was indexed again: the rules that run on
     /// change, over it.
     pub async fn after_index(&self, a: &Agent, locations: &[String]) {
-        let projs = projects::projects(&a.space);
+        let projs = a.projects();
         for r in self.mine(a).into_iter().filter(|r| {
             r.trigger.on_change
                 && locations
@@ -344,7 +344,7 @@ impl Engine {
                 in_storage: !l.storage.is_empty(),
             })
             .collect();
-        let projs = projects::projects(&a.space);
+        let projs = a.projects();
         // Copies, by content, from every location's index: looked up a
         // page of candidates at a time, never gathered for every file.
         a.sync_indexes().await;
@@ -654,8 +654,8 @@ impl Engine {
             }
             Effect::Project { project } => {
                 let label = cur.name().to_string();
-                let part = projects::add_part(&a.space, project, &label, location, path)
-                    .map_err(|e| e.to_string())?;
+                let (part, add) = projects::new_part(project, &label, "", location, path);
+                a.act_project(&add).await.map_err(|e| e.to_string())?;
                 e.undo = Undo::Part {
                     project: project.clone(),
                     part,
@@ -1016,7 +1016,12 @@ impl Engine {
                     drive_rules::tree::undo_tags(&self.tags, &e.undo, &by, now)
                 }
                 Undo::Part { project, part } => {
-                    projects::remove_part(&a.space, project, part).map_err(|e| e.to_string())
+                    a.act_project(&projects::ProjectAction::RemovePart {
+                        id: projects::ProjectId(project.clone()),
+                        part: projects::PartId(part.clone()),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
                 }
                 Undo::Available { key } => {
                     journal::unwish_available(&self.journal, key).map_err(|e| e.to_string())
@@ -1124,7 +1129,7 @@ pub(crate) fn resolve_names(a: &Agent, e: &Engine, r: &mut Rule) -> Result<(), S
     use drive_rules::{Action, Dest, Devices, Place, Test};
     let locs = space::locations(&a.space);
     let devs = space::devices(&a.space);
-    let projs = projects::projects(&a.space);
+    let projs = a.projects();
     let lib = Library::load(&e.tags);
     let loc = |x: &mut String| -> Result<(), String> {
         if !locs.iter().any(|l| l.id == *x) {

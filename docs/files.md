@@ -283,21 +283,60 @@ Drive stays the data platform; apps build on its catalog:
   carries out by downloading the library's files into its container. Same
   registry, same index, same protection report.
 
-## Projects across orgs (built, 2026-11-22)
+## Projects: one shared document each (built, 2026-12-11)
+
+A project is **Task's shared project document** (the `project` contract and
+`project-document` in FastTrackStudios/task, pinned by revision in the
+workspace `Cargo.toml`): one Loro document per project, `<org>/project:<id>`,
+with three sections. `core` (id, name, kind, created, people, app documents)
+either app writes; `work` (state, dates) is Task's; `files` (the parts, and
+the orgs it is shared with) is Drive's. Drive writes only `core` and `files`
+and works with Task absent: a project Drive made is one Task, installed later,
+finds with a `work` of `active` and adds to. Everything Drive does to a
+project is one `ProjectAction` (`drive_files::projects::act`), applied by the
+contract's own rule, so Drive refuses what Task would (an empty name, a part
+that is not there, a section that is not Drive's).
+
+Where it is read and written, per runtime: the agent keeps every project
+document open (`Drive::follow`, so one made on any device arrives when the
+node says so) and writes with `Agent::act_project`; the app follows them with
+`use_projects`; the node reads them one at a time (`Rooms::projects_of`) to
+decide who may read what. `drive_files::projects::projects` is the one reading
+of an org's projects, in Drive's own view (`Project`, `Part`) so the rules, the
+graph and the MCP tools did not change.
+
+### From the registry's old map
+
+Before, projects were a map in the space's registry (`projects`). It is
+**still read and never written by an app**:
+
+- A project is listed from its document when it has one, else from the map.
+  A deleted project is a mark in its document and hides the map's entry.
+- It moves into its document **the first time anything writes it**, or all at
+  once with `drive projects migrate` (once; running it again, or on every
+  device at once, changes nothing). Two devices moving the same project
+  write the same values into the same fields and converge to one document.
+- Nothing deletes the map. A device still on the previous version keeps seeing
+  the projects it had, as they were when they moved; a project made or
+  changed afterwards is only in documents, so that device does not see it.
+  Update every device before relying on a project's changes.
+
+### Across orgs
 
 A project belongs to one org and can be shared with others
-(`share_with_org`): their members see it. Its parts are folders wherever
+(`ShareWith`): their members see it. Its parts are folders wherever
 they are, also in another org's locations: a church's song whose stems
 are on a member's own computer, registered in their personal org.
 
 - A part names that org (`space`; empty: the project's own), written with
-  `projects::add_part_in`.
+  `projects::new_part(project, label, space, location, path)`.
 - The other org lends the folder to the project in its own registry
   (`projects::lend`: the project's org, the project, the part, the
-  location and path). Only that org's members can write its registry, so
+  location and path; lends stay in the registry, they are the lending
+  org's alone). Only that org's members can write its registry, so
   a part can only reach a folder someone in both orgs chose to lend. Both
   sides must agree (same location and path); taking either back
-  (`remove_part`, `unlend`) ends it.
+  (`RemovePart`, `unlend`) ends it.
 - The node lets whoever may see the project (its org's members, and the
   members of the orgs it is shared with) read exactly the files of its
   parts: `/list` of a folder inside a part, `/fetch` of a file in one, the
@@ -305,8 +344,8 @@ are on a member's own computer, registered in their personal org.
   location inside a part (never a listing), and share links. Nothing else
   of that org: its search, stats, other locations and folders above the
   part stay its members'.
-- An org's registry is readable by the orgs it shares projects with, but
-  only its members change it.
+- An org's registry, and the documents of the projects shared with an org,
+  are readable by it, but only the owning org's members change them.
 - `drive warm --project ORG/NAME` warms another org's project's parts that
   are in this device's org (a project of the device's own org by `NAME`).
 
