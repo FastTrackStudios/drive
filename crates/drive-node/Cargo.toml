@@ -43,6 +43,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# Stands in for a peer still on the registry's old `projects` map.
+drive-files = { path = "../drive-files", features = ["legacy-writers"] }
 # Reads back the zips zipstream.rs writes.
 zip = { version = "5", default-features = false }
 tempfile = "3"

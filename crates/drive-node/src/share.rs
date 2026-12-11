@@ -28,6 +28,7 @@ use drive_spine::kinds::Kinds;
 use futures::StreamExt;
 
 use crate::catalog::Catalog;
+use crate::rooms::How;
 use crate::store::Found;
 use crate::zipstream;
 
@@ -123,10 +124,8 @@ async fn view(c: &Catalog, space_id: &str) -> SpaceView {
 
 async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, StatusCode> {
     let doc = drive_files::space_doc(space_id);
-    let (share, all) = c
-        .rooms
-        .peek(&doc, |d| (projects::share(d, token), projects::projects(d)))
-        .await;
+    let share = c.rooms.peek(&doc, |d| projects::share(d, token)).await;
+    let all = c.rooms.projects_of(space_id, How::Peek).await;
     let Some(share) = share else {
         tracing::warn!(share.space = %space_id, "a share link that does not exist was asked for");
         return Err(StatusCode::NOT_FOUND);

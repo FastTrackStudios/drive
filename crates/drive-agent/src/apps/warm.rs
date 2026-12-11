@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use drive_files::{projects, tree};
+use drive_files::tree;
 use drive_local::proto::Event;
 use drive_local::{FileProgress, FileState, OpenOptions, Progress, Started, Warm};
 use futures::StreamExt;
@@ -112,7 +112,7 @@ pub async fn expand(apps: &Apps, w: &Warm) -> Result<Vec<(String, Source)>, Stri
 /// of another org (a church's song whose parts are on this computer). A
 /// part counts here when it is in this org's locations (its own, or lent
 /// to the other org's project, drive#52); parts on other orgs' computers
-/// are theirs to warm. A part in the Drive tree ([`projects::TREE`]) warms
+/// are theirs to warm. A part in the Drive tree ([`drive_files::projects::TREE`]) warms
 /// that folder of the tree.
 async fn project_files(apps: &Apps, p: &str) -> Result<Vec<(String, Source)>, String> {
     let mine = apps
@@ -121,17 +121,18 @@ async fn project_files(apps: &Apps, p: &str) -> Result<Vec<(String, Source)>, St
         .strip_suffix("/drive:space")
         .unwrap_or_default()
         .to_string();
-    let own = projects::projects(&apps.a.space)
+    let own = apps
+        .a
+        .projects()
         .into_iter()
         .find(|x| x.id == p || x.name.eq_ignore_ascii_case(p));
     let (org, project) = match (own, p.split_once('/')) {
         (Some(x), _) => (mine.clone(), x),
         (None, Some((org, name))) if !org.is_empty() => {
-            let id = drive_files::space_doc(org);
-            let doc = apps.a.drive.open(&id).await;
-            // Refused or offline: what this device has of it, if anything.
-            let _ = tokio::time::timeout(Duration::from_secs(5), apps.a.drive.synced(&id)).await;
-            let x = projects::projects(&doc)
+            let x = apps
+                .a
+                .projects_of(org)
+                .await
                 .into_iter()
                 .find(|x| x.id == name || x.name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| format!("no project {name} in {org}"))?;

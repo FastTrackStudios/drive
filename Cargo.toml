@@ -17,6 +17,9 @@ drive-sidecars = { path = "crates/drive-sidecars" }
 drive-rules = { path = "crates/drive-rules" }
 drive-graph = { path = "crates/drive-graph" }
 loro = "1.18"
+# Task's shared project: the contract and its Loro document (docs/stack.md, "Projects").
+project = { git = "https://github.com/FastTrackStudios/task", rev = "af0aca204674df3e176bffd3c6904305540a4083" }
+project-document = { git = "https://github.com/FastTrackStudios/task", rev = "af0aca204674df3e176bffd3c6904305540a4083" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1", features = ["use-std"] }

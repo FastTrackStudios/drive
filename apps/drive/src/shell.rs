@@ -28,6 +28,7 @@ use crate::nav::{
     At, InTab, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
     use_nav,
 };
+use crate::project_set::use_projects;
 
 /// Drive's colours on the shell's variables: the Studio prototype's dark
 /// palette, laid out like Spacedrive (a sidebar a shade apart, a quiet top
@@ -269,8 +270,6 @@ pub fn title_of(p: &Place) -> &'static str {
         Place::Protection => "Protection",
         Place::Devices => "Devices & storage",
         Place::Sites => "Sites",
-        Place::Inbox => "Inbox",
-        Place::Calendar => "Calendar",
         Place::Notes => "Notes",
         Place::Everything => "Raw documents",
         Place::Tag(_) => "Tag",
@@ -374,6 +373,7 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
     let tag_doc = use_doc(spine::tags::tags_doc(space));
     let rules_doc = use_doc(drive_rules::doc::rules_doc(space));
     let spine_doc = use_doc(spine::SPINE);
+    let set = use_projects(&reg);
     match place {
         Place::Drive(folder) => {
             let f = files.loro();
@@ -457,9 +457,8 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
         }
         Place::Volume { device, root, path } => volume_crumbs(&reg.loro(), device, root, path),
         Place::Project(id) => {
-            let name = drive_files::projects::projects(&reg.loro())
-                .into_iter()
-                .find(|p| &p.id == id)
+            let name = set
+                .get(id)
                 .map_or_else(|| "Project".to_string(), |p| p.name);
             vec![(name, None)]
         }
@@ -786,7 +785,8 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
     let storages = space::storages(&r);
     let up = online(&reg);
     let kinds = Kinds::load(&spine_doc.loro());
-    let projects = drive_files::projects::projects(&r);
+    let set = use_projects(&reg);
+    let projects = set.list();
     let mut new_project = use_signal(String::new);
     let mut apps: Vec<String> = docs()
         .iter()
@@ -860,11 +860,11 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     value: "{new_project}",
                     oninput: move |e| new_project.set(e.value()),
                     onkeydown: {
-                        let reg = reg.clone();
+                        let set = set.clone();
                         move |e: KeyboardEvent| {
                             let name = new_project().trim().to_string();
                             if e.key().to_string() == "Enter" && !name.is_empty() {
-                                let id = reg.edit(|d| drive_files::projects::add_project(d, &name, "Project").ok());
+                                let id = set.create(&name, "Project");
                                 new_project.set(String::new());
                                 if let Some(id) = id {
                                     nav.go_home(Place::Project(id));
@@ -952,9 +952,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                 PlaceRow { at: here(Place::Sites), label: "Sites", icon: "Globe" }
                 crate::rules::SidebarRules {}
             }
-            SidebarSection { title: "Spine",
-                PlaceRow { at: here(Place::Inbox), label: "Inbox", icon: "Document" }
-                PlaceRow { at: here(Place::Calendar), label: "Calendar", icon: "Book" }
+            SidebarSection { title: "Notes",
                 PlaceRow { at: here(Place::Notes), label: "Notes", icon: "Text_txt" }
                 if (nav.debug)() {
                     PlaceRow { at: here(Place::Everything), label: "Raw documents", icon: "Database" }

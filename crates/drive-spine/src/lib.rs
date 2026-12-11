@@ -1,7 +1,15 @@
 //! Drive's spine, typed: the one inbox of tasks and the one calendar that
 //! every app writes to, in one document ([`SPINE`]). An app adds a task or
-//! an event with a link back to its own document; the Drive app shows
-//! them all.
+//! an event with a link back to its own document.
+//!
+//! **Deprecated: to-dos, captures and events are Task's now** (FastTrackStudios/task,
+//! docs/stack.md "What Task is"). The Drive app no longer shows or writes
+//! them. The code for tasks ([`Task`], [`tasks`], [`add_task`]) and events
+//! ([`Event`], [`events`], [`calendar`], [`recur`]) stays so that what is
+//! already in a spine document still reads (the graph indexes it, other
+//! apps still write to it) and nothing breaks; nothing new should be built
+//! on it. What stays Drive's here is the rest: tags, links, pages, kinds and
+//! comments.
 //!
 //! Layout: `inbox` is a movable list of task maps (so it can be
 //! reordered); `events` is a map of event id → event map (so an app can

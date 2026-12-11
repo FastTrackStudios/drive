@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use drive_files::index::IndexEntry;
-use drive_files::projects::{self, Project};
+use drive_files::projects::Project;
 use drive_files::space::{self, Location};
 use drive_files::tree::{self, Entry};
 use drive_spine::tags::{Library, Target};
@@ -321,7 +321,8 @@ impl Ctx {
     }
 
     pub fn project(&self, name: &str) -> Result<Project, String> {
-        projects::projects(&self.a.space)
+        self.a
+            .projects()
             .into_iter()
             .find(|p| p.id == name || p.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| format!("no project {name}; `projects` lists them"))
@@ -465,7 +466,8 @@ impl Ctx {
 
     /// The projects whose parts hold a computer's file.
     pub fn projects_holding(&self, location: &str, path: &str) -> Vec<String> {
-        projects::projects(&self.a.space)
+        self.a
+            .projects()
             .into_iter()
             .filter(|p| {
                 p.parts.iter().any(|part| {

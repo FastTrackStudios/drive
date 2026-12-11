@@ -4,9 +4,10 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_docs_everywhere, use_drive};
-use drive_files::{projects, space};
+use drive_files::space;
 
 use crate::browser::{Place, app_label, get, human, icon, online, project_icon, use_nav};
+use crate::project_set::use_projects;
 
 /// One org's share of an app's documents: (org, how many, their bytes).
 type OrgDocs = (String, usize, u64);
@@ -114,7 +115,7 @@ fn OrgCard(org: String, here: bool) -> Element {
     let devices = space::devices(&r);
     let up = online(&reg);
     let live = devices.iter().filter(|d| up.contains(&d.id)).count();
-    let projects = projects::projects(&r);
+    let projects = use_projects(&reg).list();
     let o = org.clone();
     rsx! {
         div { class: if here { "orgcard here" } else { "orgcard" },

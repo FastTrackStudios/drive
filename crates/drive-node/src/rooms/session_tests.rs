@@ -161,12 +161,8 @@ async fn another_org_cannot_register_as_an_orgs_agent() {
     let dir = tempfile::tempdir().unwrap();
     let rooms = rooms(dir.path(), refusing_issuer().await).await;
     // Org a shares a project with b: b may read a's registry, not be its agent.
-    rooms
-        .edit("a/drive:space", "t", |d| {
-            let p = drive_files::projects::add_project(d, "Song", "MusicRecording").unwrap();
-            drive_files::projects::share_with_org(d, &p, "b", true).unwrap();
-        })
-        .await;
+    let p = crate::test_projects::project(&rooms, "a", "Song", "MusicRecording").await;
+    crate::test_projects::share(&rooms, "a", &p, "b", true).await;
     rooms.auth.remember("tb", person("bob", &["b"])).await;
     assert!(rooms.may(&person("bob", &["b"]), "a/drive:space").await);
     let mut c = Client::connect(&rooms, "tb", Duration::from_secs(3600)).await;

@@ -400,12 +400,6 @@ pub fn Content(space: String) -> Element {
         Place::Sites => rsx! {
             crate::sites::SitesPage { space }
         },
-        Place::Inbox => rsx! {
-            crate::Inbox {}
-        },
-        Place::Calendar => rsx! {
-            crate::Calendar {}
-        },
         Place::Notes => rsx! {
             crate::notes::Notes {}
         },

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use drive_files::{projects, space, tree};
+use drive_files::{space, tree};
 use drive_rules::eval::{self, Effect, Facts, Item, Spot};
 use drive_rules::guard::Guard;
 use drive_rules::journal::{self, Entry, Preview, Row, Status, Undo};
@@ -25,7 +25,7 @@ use drive_spine::tags::{Library, Target};
 use loro::{ExportMode, LoroDoc};
 use serde::{Deserialize, Serialize};
 
-use crate::rooms::Rooms;
+use crate::rooms::{How, Rooms};
 
 const SETTLE_MS: i64 = 60_000;
 const NODE: &str = "node";
@@ -237,7 +237,7 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
             in_storage: !l.storage.is_empty(),
         })
         .collect();
-    let projs = projects::projects(&reg);
+    let projs = rooms.projects_of(org, How::Read).await;
     let world = World {
         now,
         kinds: &kinds,

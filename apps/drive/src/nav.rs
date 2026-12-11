@@ -49,8 +49,6 @@ pub enum Place {
     Devices,
     /// Static sites built from folders.
     Sites,
-    Inbox,
-    Calendar,
     Notes,
     Everything,
     /// Everything carrying a tag (or a tag under it).

@@ -97,7 +97,9 @@ impl Tags {
             return Ok(t);
         }
         if let Some(name) = thing.strip_prefix("project:") {
-            let p = drive_files::projects::projects(&self.a.space)
+            let p = self
+                .a
+                .projects()
                 .into_iter()
                 .find(|p| p.name == name || p.id == name)
                 .ok_or(format!("no project {name}"))?;
@@ -417,7 +419,7 @@ async fn search(t: &Tags, q: &str) -> Result<(), String> {
         }
     }
     // Documents and projects carry tags too.
-    let projects = drive_files::projects::projects(&t.a.space);
+    let projects = t.a.projects();
     for (target, on) in lib.targets() {
         let (label, name) = match &target {
             Target::Doc(id) => ("doc", id.clone()),

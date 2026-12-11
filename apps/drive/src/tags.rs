@@ -16,6 +16,7 @@ use drive_spine::tags::{self, Color, FieldKind, Library, NewTag, Tag, Target};
 use crate::browser::{
     Item, Items, Place, Src, app_label, enc, get, hit_item, icon, online, tree_item, use_nav,
 };
+use crate::project_set::use_projects;
 
 /// Tags' sheet, loaded once by the app (a sheet a component loads goes with it).
 pub const STYLE: Asset = asset!("/assets/tags.css");
@@ -578,6 +579,7 @@ fn Results(space: String, wanted: Wanted) -> Element {
     }));
     let f = files.loro();
     let r = reg.loro();
+    let set = use_projects(&reg);
     let up = online(&reg);
     let mut items: Vec<Item> = Vec::new();
     let mut projects: Vec<(String, String)> = Vec::new();
@@ -615,7 +617,7 @@ fn Results(space: String, wanted: Wanted) -> Element {
                 items.push(it);
             }
         }
-        let regp = drive_files::projects::projects(&r);
+        let regp = set.list();
         let all_docs = docs();
         for (t, _) in lib.targets() {
             match t {

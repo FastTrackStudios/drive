@@ -24,6 +24,9 @@ pub mod zipstream;
 mod shared_tests;
 
 #[cfg(test)]
+mod test_projects;
+
+#[cfg(test)]
 mod members_tests;
 
 pub mod telemetry;

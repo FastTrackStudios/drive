@@ -93,7 +93,7 @@ Listings are paged: `offset` and `limit` in, `total`, `offset`,
 | `file_info` | One thing: kind, size, dates, content key, every copy and where, tags, fields, projects, which sidecars exist. |
 | `folder_summary` | A folder in numbers before proposing anything: by kind and extension, largest, oldest, newest, duplicates inside. |
 | `duplicates` | The same content in several places, most wasted space first (by sampled hash and size: likely, not certain). |
-| `projects` | Projects, their parts on whichever computers, documents, tags. |
+| `projects` | Projects (Task's shared project documents, [files.md](files.md)), their parts on whichever computers, documents, tags. |
 | `tags` | Every tag with parents, aliases, colour, switches and counts; with `thing`, the tags and fields on it. |
 | `rules` | File rules: on or off, dry run or live, what they do, each device's last run; with `rule`, one in full. |
 | `rule_preview` | A rule's dry run per device: each file and each step, held-back steps with why. Asks for a fresh one (never live) and waits a little. |

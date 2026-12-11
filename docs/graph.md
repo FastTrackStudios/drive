@@ -49,7 +49,7 @@ documents builds the same graph.
 | `tagged` | a thing → a tag | `<org>/drive:tags` ([tags.md](tags.md)) | Loro, already synced |
 | `parent` | a tag → its parent | `<org>/drive:tags` (the hierarchy with cycles dropped) | Loro, already synced |
 | `task`, `event` | a spine task or event → the document its `link` opens | the spine | Loro, already synced |
-| `part` | a project → its documents and its Drive folders | the space's registry | Loro, already synced |
+| `part` | a project → its documents and its Drive folders | the project's document `<org>/project:<id>` (Task's shared project, [files.md](files.md)), else the registry's old `projects` map until it moves | Loro, already synced |
 | `linked` | a thing → what an app or agent linked it to (its kind in `written`: `uses`, `built-on`) | `<org>/drive:links` | Loro, already synced |
 | `in` | a file or folder → the Drive folder holding it | the Drive tree | Loro, already synced |
 

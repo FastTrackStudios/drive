@@ -75,6 +75,8 @@
 //!
 //! Pages (notes kept as live Loro text, edited by everyone at once):
 //! drive [--dir DIR] page new PATH [FILE|-] | cat PATH | write PATH [FILE|-] | ls
+//! drive [--dir DIR] projects [migrate]   # the org's projects; `migrate` moves any still in
+//!                                        # the registry's old map into their own documents
 //!
 //! File rules (docs/rules.md; every rule starts off and as a dry run):
 //! drive [--dir DIR] rules ls | show NAME | journal [NAME] | undo ID
@@ -163,6 +165,7 @@ mod mesh;
 mod one;
 mod placement;
 mod places;
+mod projects;
 mod room;
 mod rules;
 mod rules_fs;
@@ -1281,6 +1284,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
         "tag" => tagging::command(dir, args).await?,
         "graph" => graph::command(dir, args).await?,
         "page" => pages::command(dir, args).await?,
+        "projects" => projects::command(dir, args).await?,
         // An MCP server on stdio for AI agents (docs/agents.md): stdout is
         // the protocol's, so nothing else here may print.
         "mcp" => mcp::serve(dir, args).await?,

@@ -4,6 +4,19 @@
 //! engineer's the audio, and nobody needs the whole set. A project also
 //! links app documents (Studio's song session, a lighting show).
 //!
+//! **Where a project lives.** A project is Task's shared project document
+//! (the `project` contract and `project-document`, pinned by revision): one
+//! Loro document per project, `<org>/project:<id>`, with a `core` section
+//! (either app), a `work` section (Task's) and a `files` section (Drive's:
+//! the parts and the orgs it is shared with). Drive writes only `core` and
+//! `files`, works with Task absent, and reads a project Task made as it
+//! reads its own ([`docs`]). Before that, projects were a map in the space's
+//! registry; that map is still read ([`legacy`]), never written by the
+//! apps, and a project in it moves to its document the first time it is
+//! written or with `drive projects migrate` ([`migrate`]). Nothing deletes
+//! the map: a peer still on the previous version keeps seeing the projects
+//! it had.
+//!
 //! Some of a project should be reachable whatever is switched on: its
 //! documents, its charts, the client mixes. A part marked available has
 //! every file kept on the node by the device that has it (and so, when the
@@ -20,11 +33,17 @@
 //! lending org ([`Lend`], docs/files.md). Without the lend the part does
 //! not resolve for anyone outside the lending org.
 //!
-//! Layout, in the space's registry: `projects`: id → { id, name, kind,
-//! created, parts: part id → { id, label, space, location, path,
-//! available }, docs: doc id → true }; `available`: location → path → {
-//! hash, size, mtime }; `lent`: "org/project/part" → { org, project, part,
-//! location, path }.
+//! Layout, in the space's registry (what is still there): `available`:
+//! location -> path -> { hash, size, mtime }; `lent`: "org/project/part" ->
+//! { org, project, part, location, path }; `shares`: token -> { ... }.
+//! Projects are documents; the old `projects` map is [`legacy`].
+
+mod docs;
+#[cfg(test)]
+mod docs_tests;
+pub mod legacy;
+
+pub use docs::*;
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 use serde::{Deserialize, Serialize};
@@ -70,14 +89,14 @@ pub struct Available {
     pub mtime: i64,
 }
 
-fn s(m: &LoroMap, k: &str) -> String {
+pub(super) fn s(m: &LoroMap, k: &str) -> String {
     match m.get(k) {
         Some(ValueOrContainer::Value(LoroValue::String(v))) => v.to_string(),
         _ => String::new(),
     }
 }
 
-fn n(m: &LoroMap, k: &str) -> i64 {
+pub(super) fn n(m: &LoroMap, k: &str) -> i64 {
     match m.get(k) {
         Some(ValueOrContainer::Value(LoroValue::I64(v))) => v,
         Some(ValueOrContainer::Value(LoroValue::Double(v))) => v as i64,
@@ -85,168 +104,16 @@ fn n(m: &LoroMap, k: &str) -> i64 {
     }
 }
 
-fn child(m: &LoroMap, k: &str) -> Option<LoroMap> {
+pub(super) fn child(m: &LoroMap, k: &str) -> Option<LoroMap> {
     match m.get(k) {
         Some(ValueOrContainer::Container(c)) => c.into_map().ok(),
         _ => None,
     }
 }
 
-fn project_map(doc: &LoroDoc, id: &str) -> loro::LoroResult<LoroMap> {
-    doc.get_map("projects").ensure_mergeable_map(id)
-}
-
-/// Start a project; returns its id.
-pub fn add_project(doc: &LoroDoc, name: &str, kind: &str) -> loro::LoroResult<String> {
-    let id = crate::space::new_id();
-    let m = project_map(doc, &id)?;
-    m.insert("id", id.as_str())?;
-    m.insert("name", name)?;
-    m.insert("kind", if kind.is_empty() { "Project" } else { kind })?;
-    m.insert("created", crate::now_ms())?;
-    Ok(id)
-}
-
-pub fn rename_project(doc: &LoroDoc, id: &str, name: &str) -> loro::LoroResult<()> {
-    project_map(doc, id)?.insert("name", name)
-}
-
-pub fn remove_project(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
-    doc.get_map("projects").delete(id)
-}
-
 /// A part's location when it is a folder of the org's Drive tree (an
 /// app's uploads linked to a project).
-pub const TREE: &str = "drive";
-
-/// Add a folder to a project; returns the part's id.
-pub fn add_part(
-    doc: &LoroDoc,
-    project: &str,
-    label: &str,
-    location: &str,
-    path: &str,
-) -> loro::LoroResult<String> {
-    add_part_in(doc, project, label, "", location, path)
-}
-
-/// Add a folder of another org's location (`space`; empty: the project's
-/// own) to a project; returns the part's id. The other org lends it with
-/// [`lend`] in its own registry, so the project's people can read it.
-pub fn add_part_in(
-    doc: &LoroDoc,
-    project: &str,
-    label: &str,
-    space: &str,
-    location: &str,
-    path: &str,
-) -> loro::LoroResult<String> {
-    let id = crate::space::new_id();
-    let m = project_map(doc, project)?
-        .ensure_mergeable_map("parts")?
-        .ensure_mergeable_map(&id)?;
-    m.insert("id", id.as_str())?;
-    m.insert("label", label)?;
-    if !space.is_empty() {
-        m.insert("space", space)?;
-    }
-    m.insert("location", location)?;
-    m.insert("path", path.trim_matches('/'))?;
-    m.insert("available", false)?;
-    Ok(id)
-}
-
-pub fn set_part_available(
-    doc: &LoroDoc,
-    project: &str,
-    part: &str,
-    on: bool,
-) -> loro::LoroResult<()> {
-    project_map(doc, project)?
-        .ensure_mergeable_map("parts")?
-        .ensure_mergeable_map(part)?
-        .insert("available", on)
-}
-
-pub fn remove_part(doc: &LoroDoc, project: &str, part: &str) -> loro::LoroResult<()> {
-    let parts = project_map(doc, project)?.ensure_mergeable_map("parts")?;
-    if parts.get(part).is_some() {
-        parts.delete(part)?;
-    }
-    Ok(())
-}
-
-/// Put an app document in a project (or take it out).
-pub fn link_doc(doc: &LoroDoc, project: &str, doc_id: &str, on: bool) -> loro::LoroResult<()> {
-    let docs = project_map(doc, project)?.ensure_mergeable_map("docs")?;
-    if on {
-        docs.insert(doc_id, true)?;
-    } else if docs.get(doc_id).is_some() {
-        docs.delete(doc_id)?;
-    }
-    Ok(())
-}
-
-/// Share a project with another org (or stop).
-pub fn share_with_org(doc: &LoroDoc, project: &str, org: &str, on: bool) -> loro::LoroResult<()> {
-    let with = project_map(doc, project)?.ensure_mergeable_map("shared_with")?;
-    if on {
-        with.insert(org, true)?;
-    } else if with.get(org).is_some() {
-        with.delete(org)?;
-    }
-    Ok(())
-}
-
-pub fn projects(doc: &LoroDoc) -> Vec<Project> {
-    let map = doc.get_map("projects");
-    let mut out: Vec<Project> = map
-        .keys()
-        .filter_map(|k| child(&map, &k))
-        .map(|m| {
-            let mut parts: Vec<Part> = child(&m, "parts")
-                .map(|p| {
-                    p.keys()
-                        .filter_map(|k| child(&p, &k))
-                        .map(|x| Part {
-                            id: s(&x, "id"),
-                            label: s(&x, "label"),
-                            space: s(&x, "space"),
-                            location: s(&x, "location"),
-                            path: s(&x, "path"),
-                            available: matches!(
-                                x.get("available"),
-                                Some(ValueOrContainer::Value(LoroValue::Bool(true)))
-                            ),
-                        })
-                        .filter(|x| !x.id.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            parts.sort_by(|a, b| a.label.cmp(&b.label));
-            let mut docs: Vec<String> = child(&m, "docs")
-                .map(|d| d.keys().map(|k| k.to_string()).collect())
-                .unwrap_or_default();
-            docs.sort();
-            let mut shared_with: Vec<String> = child(&m, "shared_with")
-                .map(|d| d.keys().map(|k| k.to_string()).collect())
-                .unwrap_or_default();
-            shared_with.sort();
-            Project {
-                id: s(&m, "id"),
-                name: s(&m, "name"),
-                kind: s(&m, "kind"),
-                created: n(&m, "created"),
-                parts,
-                docs,
-                shared_with,
-            }
-        })
-        .filter(|p| !p.id.is_empty())
-        .collect();
-    out.sort_by_key(|p| p.name.to_lowercase());
-    out
-}
+pub const TREE: &str = project::TREE;
 
 /// Whether a file of a location is inside a part marked available.
 pub fn in_available_part(projects: &[Project], location: &str, path: &str) -> bool {
@@ -495,18 +362,15 @@ fn share_of(m: &LoroMap) -> Share {
     }
 }
 
-/// The share with this token, if it exists (and its project still does).
+/// The share with this token, if it exists. Whether its project still does
+/// is for the caller to say against the projects it has ([`Share::project`]).
 pub fn share(doc: &LoroDoc, token: &str) -> Option<Share> {
     if token.len() < 16 {
         return None;
     }
-    let sh = child(&doc.get_map("shares"), token)
+    child(&doc.get_map("shares"), token)
         .map(|m| share_of(&m))
-        .filter(|x| x.token == token)?;
-    projects(doc)
-        .iter()
-        .any(|p| p.id == sh.project)
-        .then_some(sh)
+        .filter(|x| x.token == token)
 }
 
 /// A project's share links, newest first.
@@ -631,6 +495,10 @@ impl Part {
 
 #[cfg(test)]
 mod tests {
+    use super::legacy::{
+        self, add_part, add_part_in, add_project, link_doc, remove_part, remove_project,
+        set_part_available, share_with_org,
+    };
     use super::*;
 
     #[test]
@@ -651,7 +519,7 @@ mod tests {
         link_doc(&d, &p, "studio:song:amazing-grace", true).unwrap();
         d.commit();
 
-        let all = projects(&d);
+        let all = legacy::projects(&d);
         assert_eq!(all.len(), 1);
         assert_eq!(
             all[0]
@@ -686,7 +554,7 @@ mod tests {
         ));
 
         remove_part(&d, &p, &audio).unwrap();
-        assert_eq!(projects(&d)[0].parts.len(), 2);
+        assert_eq!(legacy::projects(&d)[0].parts.len(), 2);
 
         let a = Available {
             hash: "h".into(),
@@ -719,9 +587,10 @@ mod tests {
         assert!(share(&d, "0b6f6a4e-5d1c-4c8e-9d7e-000000000000").is_none());
         assert_eq!(shares(&d, &p).len(), 1);
 
-        // A share dies with its project.
+        // Whether its project is still there is the caller's to check (the
+        // node does, against the documents too): the share itself stays.
         remove_project(&d, &p).unwrap();
-        assert!(share(&d, token).is_none());
+        assert_eq!(share(&d, token).unwrap().project, p);
 
         let part = Part {
             id: "x".into(),
@@ -837,7 +706,7 @@ mod tests {
         share_with_org(&d, &p, "cbu", true).unwrap();
         share_with_org(&d, &p, "tombrooksmusic", true).unwrap();
         share_with_org(&d, &p, "cbu", false).unwrap();
-        assert_eq!(projects(&d)[0].shared_with, ["tombrooksmusic"]);
+        assert_eq!(legacy::projects(&d)[0].shared_with, ["tombrooksmusic"]);
     }
 
     #[test]
@@ -846,12 +715,12 @@ mod tests {
         let church = LoroDoc::new();
         let p = add_project(&church, "Amazing Grace", "MusicRecording").unwrap();
         let part = add_part_in(&church, &p, "Stems", "cody", "laptop-music", "AG/Stems").unwrap();
-        let pr = &projects(&church)[0];
+        let pr = &legacy::projects(&church)[0];
         let x = &pr.parts[0];
         assert_eq!((x.space.as_str(), x.space_in("church")), ("cody", "cody"));
         // Not the church's own location: never kept available by the church.
         assert!(!in_available_part(
-            &projects(&church),
+            &legacy::projects(&church),
             "laptop-music",
             "AG/Stems/a.wav"
         ));

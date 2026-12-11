@@ -91,6 +91,9 @@ struct Inner {
     /// The issuer's token for the handshake (a device signed in as its
     /// person); none on the node's own computer.
     token: Option<String>,
+    /// The listings followed ([`Drive::follow`]): prefix -> the documents the
+    /// node last said are under it.
+    lists: Mutex<HashMap<String, Vec<DocInfo>>>,
     /// Set when the last [`Drive`] handed out is dropped: the connection
     /// and saver tasks end.
     stop: watch::Sender<bool>,
@@ -134,6 +137,25 @@ pub fn file_name(id: &str) -> String {
         }
     }
     name + ".loro"
+}
+
+/// The document id a copy's [`file_name`] is of (`None` for any other file,
+/// and for the names copies had before).
+pub fn id_of_file(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".loro")?;
+    let mut bytes = Vec::with_capacity(stem.len());
+    let mut chars = stem.bytes();
+    while let Some(b) = chars.next() {
+        if b == b'%' {
+            let hex = [chars.next()?, chars.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|id| file_name(id) == name)
 }
 
 /// The name copies had before [`file_name`] kept ids apart: every other
@@ -196,6 +218,7 @@ impl Drive {
             save: Notify::new(),
             agent: Mutex::new(None),
             token,
+            lists: Mutex::new(HashMap::new()),
             stop: watch::channel(false).0,
         });
         let tasks = Drive(inner.clone(), None);
@@ -360,6 +383,105 @@ impl Drive {
         self.send(ToNode::List {
             prefix: prefix.to_string(),
         });
+    }
+
+    /// Which documents the node holds under `prefix`: asks, and waits up to
+    /// `within` for its answer. `None` when it did not come (offline,
+    /// refused, slow).
+    pub async fn listed(&self, prefix: &str, within: Duration) -> Option<Vec<DocInfo>> {
+        if !self.is_online() {
+            return None;
+        }
+        // Subscribed before asking, so the answer cannot slip past.
+        let mut events = self.events();
+        self.list(prefix);
+        let answer = async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::Docs { prefix: p, docs }) if p == prefix => return Some(docs),
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        };
+        tokio::time::timeout(within, answer).await.ok().flatten()
+    }
+
+    /// Keep every document the node holds under `prefix` open here, the ones
+    /// there now and each that appears later, here or on another device
+    /// (what a peer that reads a set of documents, as the agent reads an
+    /// org's projects, needs: the node says when one is made). What this
+    /// device already keeps a copy of opens first, so it is there offline.
+    /// The listing is asked for again on every connection. Stops with the
+    /// last handle of this client.
+    pub fn follow(&self, prefix: &str) {
+        let prefix = prefix.to_string();
+        // Known before anything is asked, so the answer cannot slip past.
+        let mut events = self.events();
+        self.0
+            .lists
+            .lock()
+            .expect("lists")
+            .entry(prefix.clone())
+            .or_default();
+        if self.is_online() {
+            self.send(ToNode::ListSubscribe {
+                prefix: prefix.clone(),
+            });
+        }
+        let tasks = Drive(self.0.clone(), None);
+        tokio::spawn(async move {
+            for id in tasks.kept(&prefix) {
+                tasks.open(&id).await;
+            }
+            loop {
+                let docs = tokio::select! {
+                    _ = tasks.stopped() => return,
+                    event = events.recv() => match event {
+                        Ok(Event::Docs { prefix: p, docs }) if p == prefix => docs,
+                        Ok(_) => continue,
+                        // Missed some: what the node last said, again.
+                        Err(broadcast::error::RecvError::Lagged(_)) => tasks
+                            .0
+                            .lists
+                            .lock()
+                            .expect("lists")
+                            .get(&prefix)
+                            .cloned()
+                            .unwrap_or_default(),
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                };
+                for d in docs {
+                    tasks.open(&d.id).await;
+                }
+            }
+        });
+    }
+
+    /// The documents open here whose id starts with `prefix`.
+    pub fn opened(&self, prefix: &str) -> Vec<(DocId, LoroDoc)> {
+        self.0
+            .docs
+            .lock()
+            .expect("docs")
+            .iter()
+            .filter(|(id, _)| id.starts_with(prefix))
+            .map(|(id, d)| (id.clone(), d.doc.clone()))
+            .collect()
+    }
+
+    /// The ids of the copies kept on this device whose id starts with
+    /// `prefix` (open or not): what is here to open while offline.
+    pub fn kept(&self, prefix: &str) -> Vec<DocId> {
+        let Ok(dir) = std::fs::read_dir(self.0.dir.join("docs")) else {
+            return Vec::new();
+        };
+        dir.filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter_map(|name| id_of_file(&name))
+            .filter(|id| id.starts_with(prefix))
+            .collect()
     }
 
     fn send(&self, msg: ToNode) {
@@ -567,6 +689,18 @@ impl Drive {
                 for j in joins {
                     self.send(j);
                 }
+                // Listings followed are asked for again on every connection.
+                let followed: Vec<String> = self
+                    .0
+                    .lists
+                    .lock()
+                    .expect("lists")
+                    .keys()
+                    .cloned()
+                    .collect();
+                for prefix in followed {
+                    self.send(ToNode::ListSubscribe { prefix });
+                }
                 let agent = self.0.agent.lock().expect("agent").clone();
                 if let Some((space, device)) = agent {
                     self.send(ToNode::Agent { space, device });
@@ -643,6 +777,9 @@ impl Drive {
                 });
             }
             ToClient::Docs { prefix, docs } => {
+                if let Some(known) = self.0.lists.lock().expect("lists").get_mut(&prefix) {
+                    known.clone_from(&docs);
+                }
                 let _ = self.0.events.send(Event::Docs { prefix, docs });
             }
             ToClient::Fetch {
@@ -680,8 +817,23 @@ impl Drive {
             ToClient::Error { message } => {
                 tracing::warn!(drive.error = %message, "the node refused something")
             }
-            // Only for live listings, which this client does not ask for.
-            ToClient::Listed { .. } => {}
+            // What changed under a prefix followed: told again whole.
+            ToClient::Listed {
+                prefix,
+                docs,
+                removed,
+            } => {
+                let whole = {
+                    let mut lists = self.0.lists.lock().expect("lists");
+                    lists.get_mut(&prefix).map(|known| {
+                        drive_proto::apply_listed(known, docs, &removed);
+                        known.clone()
+                    })
+                };
+                if let Some(docs) = whole {
+                    let _ = self.0.events.send(Event::Docs { prefix, docs });
+                }
+            }
         }
     }
 }
@@ -701,6 +853,22 @@ fn speaks() -> ToNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copys_file_names_its_document() {
+        for id in ["home/project:3f9a01c2", "a/b", "Casa/Drive:Files", "a%2fb"] {
+            assert_eq!(id_of_file(&file_name(id)).as_deref(), Some(id), "{id}");
+        }
+        // Not a copy's name: another file, the old naming, a half escape.
+        for name in [
+            "config.json",
+            "home_drive_space.loro",
+            "a%2.loro",
+            "a%zz.loro",
+        ] {
+            assert_eq!(id_of_file(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn ids_that_differ_keep_copies_apart() {

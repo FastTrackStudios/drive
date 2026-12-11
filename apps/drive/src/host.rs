@@ -28,19 +28,6 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     env::date_parts(ms)
 }
 
-/// The day of the week (0 Sunday) of a calendar date.
-pub fn weekday(year: i64, month: u32, day: u32) -> usize {
-    // Howard Hinnant's days_from_civil; 1970-01-01 was a Thursday.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = (i64::from(month) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    (days + 4).rem_euclid(7) as usize
-}
-
 pub fn enc(s: &str) -> String {
     env::encode_component(s)
 }
@@ -89,16 +76,4 @@ pub async fn request(
 /// [`request`]'s answer as text.
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weekdays() {
-        assert_eq!(weekday(2026, 11, 22), 0); // a Sunday
-        assert_eq!(weekday(1970, 1, 1), 4);
-        assert_eq!(weekday(2000, 2, 29), 2);
-    }
 }
