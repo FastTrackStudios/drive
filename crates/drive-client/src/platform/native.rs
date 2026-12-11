@@ -71,7 +71,8 @@ pub(crate) fn after(ms: u32, f: impl FnOnce() + Send + 'static) {
 }
 
 /// The node this computer uses: `DRIVE_NODE`, else the one this computer's
-/// agent joined (its config.json's `node`), else a node on this computer.
+/// agent joined (its config.json's `node`), else a node on this computer
+/// (a phone has no node of its own: the hosted one).
 /// A desktop app on a computer without a node of its own (a Mac beside
 /// its agent) thus reaches the same node as its agent.
 pub(crate) fn default_url() -> String {
@@ -100,6 +101,18 @@ fn agent_dir(
     Some(base.join("drive-agent"))
 }
 
+/// A node on this computer: where a desktop's app finds the one it runs.
+const LOCAL_NODE: &str = "ws://127.0.0.1:8096/sync";
+
+/// The owner's hosted node: where a phone's app goes, a phone running no
+/// node and no agent of its own.
+const HOSTED_NODE: &str = "wss://drive.fasttrackstudio.app/sync";
+
+/// The node when nothing names one.
+fn fallback_node(phone: bool) -> &'static str {
+    if phone { HOSTED_NODE } else { LOCAL_NODE }
+}
+
 fn node_url(env: Option<&str>, agent_config: Option<&str>) -> String {
     if let Some(v) = env.map(str::trim).filter(|v| !v.is_empty()) {
         return v.to_string();
@@ -108,7 +121,7 @@ fn node_url(env: Option<&str>, agent_config: Option<&str>) -> String {
         .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
         .and_then(|c| c.get("node")?.as_str().map(str::to_owned))
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "ws://127.0.0.1:8096/sync".to_string())
+        .unwrap_or_else(|| fallback_node(cfg!(target_os = "ios")).to_string())
 }
 
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -399,7 +412,7 @@ impl Socket {
 
 #[cfg(test)]
 mod node_tests {
-    use super::{agent_dir, node_url};
+    use super::{agent_dir, fallback_node, node_url};
     use std::path::PathBuf;
 
     const LOCAL: &str = "ws://127.0.0.1:8096/sync";
@@ -428,6 +441,15 @@ mod node_tests {
         assert_eq!(node_url(None, None), LOCAL);
         assert_eq!(node_url(None, Some("not json")), LOCAL);
         assert_eq!(node_url(None, Some(r#"{"node":""}"#)), LOCAL);
+    }
+
+    #[test]
+    fn a_phone_has_no_node_of_its_own_so_it_goes_to_the_hosted_one() {
+        assert_eq!(fallback_node(true), "wss://drive.fasttrackstudio.app/sync");
+        assert_eq!(fallback_node(false), LOCAL);
+        // Still only the fallback: a named node wins on a phone too.
+        let config = r#"{"node":"wss://node.example/sync"}"#;
+        assert_eq!(node_url(None, Some(config)), "wss://node.example/sync");
     }
 
     #[test]

@@ -35,6 +35,8 @@ use serde::Serialize;
 pub mod auth;
 pub mod comments;
 pub mod env;
+#[cfg(target_os = "ios")]
+mod ios;
 mod keyed;
 pub mod mount;
 mod nesting;

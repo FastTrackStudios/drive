@@ -38,3 +38,7 @@ release-notes tag="":
 # Run the release checks on THEBATTLESHIP for a branch, without releasing.
 ci-remote ref="main":
     gh workflow run release.yml --ref {{ref}}
+
+# Drive for iPhone: `just bundle-ios sim` (simulator), `device` (for TestFlight's signing). On a Mac with Xcode, rustup and dx 0.8.0-alpha.3 (DX).
+bundle-ios mode="sim":
+    scripts/bundle/ios.sh {{mode}}
