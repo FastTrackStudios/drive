@@ -1164,14 +1164,19 @@ pub fn Inspector(space: String) -> Element {
     let (where_, open_link) = match &item.src {
         Src::Doc { id, .. } => (
             app_label(&item.kind.app),
-            item.kind.link(id).and_then(safe_href),
+            item.kind
+                .link(id)
+                .and_then(safe_href)
+                .map(crate::host::linked),
         ),
         _ => (item.at.clone(), None),
     };
     let can_view = download.is_some() && viewable(&item);
     // Read it at once when that is cheap: from the node, or a small file
     // from a computer (asked of its agent).
+    // Not on a phone: its viewers are the system's Quick Look, on Preview.
     let inline = can_view
+        && !cfg!(feature = "mobile")
         && (matches!(item.src, Src::Tree { .. })
             || item.available.is_some()
             || item.size <= INLINE_FROM_DEVICE);
@@ -1210,7 +1215,7 @@ pub fn Inspector(space: String) -> Element {
                     button { class: "primary", onclick: move |_| nav.preview.set(true), "Preview" }
                 }
                 if let Some(href) = download.clone() {
-                    a { class: "primary ghost", href: "{href}", "Download" }
+                    Download { href, name: item.name.clone() }
                 }
             }
             section { class: "isec",
@@ -1454,7 +1459,9 @@ fn quick_look_key(mut nav: Nav, key: &str, columns: usize) {
     }
 }
 
-/// Quick Look's next (or previous) file: what a swipe on a phone does.
+/// Quick Look's next (or previous) file: what a swipe on a phone does
+/// (in the page's viewers: a web view's Quick Look is the system's).
+#[cfg(not(feature = "mobile"))]
 pub fn quick_look_step(nav: Nav, forward: bool) {
     quick_look_key(nav, if forward { "ArrowRight" } else { "ArrowLeft" }, 1);
 }
@@ -1472,13 +1479,56 @@ fn step_to(items: &[Item], current: Option<&str>, step: usize, forward: bool) ->
     items.get(next).cloned()
 }
 
+/// Whether a file can be previewed: one of Drive's viewers has its kind, or
+/// on a phone, any file (Quick Look is the system's, and shows what the
+/// system can).
 pub fn viewable(item: &Item) -> bool {
     !item.dir
         && !matches!(item.src, Src::Doc { .. })
-        && drive_view::ViewKind::pick(&item.kind.id, &item.kind.parent, &item.name).is_some()
+        && (cfg!(feature = "mobile")
+            || drive_view::ViewKind::pick(&item.kind.id, &item.kind.parent, &item.name).is_some())
+}
+
+/// Saving a file: a link the browser follows (it keeps the file by its name).
+#[cfg(not(feature = "mobile"))]
+#[component]
+fn Download(href: String, name: String) -> Element {
+    let _ = name;
+    rsx! {
+        a { class: "primary ghost", href: "{href}", "Download" }
+    }
+}
+
+/// Sharing a file: a web view follows no link to the node (the page is the
+/// app's own), so the file is fetched here and handed to the system's share
+/// sheet (Save to Files, AirDrop, Open in another app).
+#[cfg(feature = "mobile")]
+#[component]
+fn Download(href: String, name: String) -> Element {
+    let mut said = use_signal(String::new);
+    rsx! {
+        button {
+            class: "primary ghost",
+            onclick: move |_| {
+                let (href, name) = (href.clone(), name.clone());
+                said.set("Getting the file…".to_string());
+                spawn(async move {
+                    match crate::host::share_file(&href, &name).await {
+                        Ok(()) => said.set(String::new()),
+                        Err(why) => said.set(why),
+                    }
+                });
+            },
+            "Share"
+        }
+        if !said().is_empty() {
+            span { class: "fvstatus", "{said}" }
+        }
+    }
 }
 
 /// Keep bytes on the node: their hash, or why not.
+#[cfg(not(feature = "mobile"))]
 async fn put_blob(bytes: &[u8]) -> Result<String, String> {
     let hash = drive_files::hash::of_bytes(bytes);
     match crate::host::request("PUT", &format!("/blobs/{hash}"), None, Some(bytes.to_vec())).await {
@@ -1489,6 +1539,7 @@ async fn put_blob(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// Ask the node to edit a PDF's pages: the edited file's hash and size.
+#[cfg(not(feature = "mobile"))]
 async fn edit_pdf(hash: &str, edits: &[drive_view::PageEdit]) -> Result<(String, u64), String> {
     let body = serde_json::to_string(edits).map_err(|e| e.to_string())?;
     let (status, bytes) = crate::host::request(
@@ -1511,8 +1562,55 @@ async fn edit_pdf(hash: &str, edits: &[drive_view::PageEdit]) -> Result<(String,
     Ok((s(&v, "hash"), v["size"].as_u64().unwrap_or(0)))
 }
 
+/// The picked file, full screen, in the system's Quick Look (a web view has
+/// no viewers of Drive's: they are for a page). The file is fetched, shown,
+/// and the tab goes back to what it was; a file that cannot be had is
+/// said so, with the way back.
+#[cfg(feature = "mobile")]
+#[component]
+pub fn Preview(space: String) -> Element {
+    let mut nav = use_nav();
+    let mut why = use_signal(|| None::<String>);
+    let item = (nav.selected)();
+    let name = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+    let opening = name.clone();
+    // Once, as it opens.
+    use_hook(move || {
+        spawn(async move {
+            let opened = match item.as_ref().and_then(|i| file_url(i, &space)) {
+                Some(url) => crate::host::preview_file(&url, &opening).await,
+                None => {
+                    Err("This file is not here to open: no computer with it is online.".to_string())
+                }
+            };
+            match opened {
+                Ok(()) => nav.preview.set(false),
+                Err(e) => why.set(Some(e)),
+            }
+        });
+    });
+    rsx! {
+        div { class: "fullview phone",
+            header { class: "fvhead",
+                div { class: "fvname",
+                    b { "{name}" }
+                    span { class: "ikind",
+                        if let Some(e) = why() {
+                            "{e}"
+                        } else {
+                            "Opening…"
+                        }
+                    }
+                }
+                button { class: "x", title: "Close", onclick: move |_| nav.preview.set(false), "✕" }
+            }
+        }
+    }
+}
+
 /// The picked file, full screen: its viewer, with quick edits for files of
 /// the space's own tree (a new version of the file, as an upload makes).
+#[cfg(not(feature = "mobile"))]
 #[component]
 pub fn Preview(space: String) -> Element {
     let mut nav = use_nav();

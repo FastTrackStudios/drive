@@ -1,0 +1,194 @@
+# Drive for iPhone: build, sign and (when asked) upload to TestFlight.
+#
+#   push to ios-testflight     build and sign only; nothing is uploaded. This
+#                              proves the Mac, the keychain and the App Store
+#                              Connect key end to end.
+#   workflow_dispatch          the same, and with `upload` on: build, sign and
+#                              upload to TestFlight from the branch it is run
+#                              on, so a build can reach the owner's phone
+#                              without a release tag.
+#   tag v*.*.*                 build, sign, upload to TestFlight. The tag's
+#                              version is stamped into the checkout first
+#                              (scripts/release.sh stamp) and must match, as in
+#                              the release build.
+#
+# An upload needs an App Store Connect app record for the bundle id
+# app.fasttrackstudio.drive, which only the account holder can make (the API
+# registers a bundle id but cannot create an app record). The workflow looks
+# for it first and, when an upload is asked for and there is none, stops there
+# and says what to click.
+#
+# Runs on airlock's `task-release-mac` pool (a headless Mac mini), where the
+# signing identity is in fts-build.keychain and the App Store Connect API key
+# is in ~/.appstoreconnect. Neither is in GitHub, and nothing here prints them.
+# The Drive.app release (release.yml, the `airlock` runner) is another job and
+# does not wait for this one.
+#
+# The build is scripts/bundle/ios.sh (`dx bundle --platform ios`); the signing
+# and the upload are scripts/bundle/testflight.sh. Versions
+# (scripts/apple-release.sh): the marketing version is the workspace version
+# (a tag's, stamped; on a branch, the latest release's); the build number is
+# unix seconds.
+name: Drive iOS
+
+on:
+  push:
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
+    branches: [ios-testflight]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the build to TestFlight (needs the App Store Connect app record)
+        type: boolean
+        default: false
+
+# One run at a time per kind, queued and never cancelled: a build-only run can
+# never take the place of an upload waiting its turn.
+concurrency:
+  group: drive-ios-${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload) && 'upload' || 'build' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # the build line in the tag's GitHub Release
+
+jobs:
+  ios:
+    runs-on: [self-hosted, macos, task-release-mac]
+    # A job with no runner just queues and is eventually cancelled, which reads
+    # as "cancelled", not "failed". A timeout turns a missing Mac into a red X.
+    timeout-minutes: 120
+    env:
+      TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      UPLOAD: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload) && '1' || '0' }}
+      # dx 0.8.0-alpha.3, the one the macOS release bundles Drive.app with.
+      DX: /Volumes/build-disk/development/tools/dx-0.8.0-alpha.3/bin/dx
+      # Cargo's target folder on the build disk, as the macOS release has it.
+      CARGO_TARGET_DIR: /Volumes/build-disk/development/targets/drive-ios
+    steps:
+      # The runner's work dir lives on an external SSD. If it is not mounted
+      # (after a reboot or a power cut) every later step fails with "no such
+      # file"; fail here with the reason.
+      - name: Preflight, build volume mounted
+        run: |
+          if [ ! -d /Volumes/build-disk ]; then
+            echo "ERROR: /Volumes/build-disk is not mounted on this runner; remount it, then re-run." >&2
+            exit 1
+          fi
+          df -h /Volumes/build-disk | tail -1
+
+      # A runner's PATH is whatever its LaunchAgent plist says, which
+      # `svc.sh install` regenerates as a bare /usr/bin:/bin:/usr/sbin:/sbin.
+      # Set it here, in git, so a reinstalled runner can't drop it.
+      - name: Preflight, tool PATH
+        run: |
+          for d in "$HOME/.cargo/bin" /opt/homebrew/bin /nix/var/nix/profiles/default/bin "$HOME/.nix-profile/bin"; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
+          PATH="$HOME/.cargo/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:$PATH"
+          for tool in cargo rustup ruby openssl jq python3 git; do
+            command -v "$tool" >/dev/null || { echo "ERROR: $tool is not installed on this runner" >&2; exit 1; }
+          done
+          [ -x "$DX" ] || { echo "ERROR: no dx at $DX (the macOS release's dx)" >&2; exit 1; }
+          "$DX" --version
+          if [ "$TAG" = true ]; then
+            command -v gh >/dev/null || { echo "ERROR: gh is not installed on this runner" >&2; exit 1; }
+          fi
+
+      - name: Which Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          xcode-select -p
+          xcodebuild -version
+
+      # clean:false keeps target/ between runs, so cargo builds incrementally.
+      # The whole history: a tag's guard asks whether it is on origin/main.
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 0
+
+      # What an earlier checkout of this work folder left behind: every
+      # untracked path but the build cache.
+      - name: Remove what the last checkout left
+        run: git clean -ffdx -e target
+
+      # A tag's build is the tag's version: stamped into the checkout (as the
+      # release build does) and guarded to be on main.
+      - name: Stamp and guard the tag
+        if: ${{ env.TAG == 'true' }}
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          bash scripts/release.sh stamp "${GITHUB_REF_NAME#v}"
+          bash scripts/release.sh guard
+          bash scripts/apple-release.sh tag-guard
+
+      - name: Version and build number
+        run: |
+          v="$(bash scripts/apple-release.sh version)"
+          n="$(bash scripts/apple-release.sh build-number)"
+          echo "MARKETING_VER=$v" >> "$GITHUB_ENV"
+          echo "BUILD_NO=$n" >> "$GITHUB_ENV"
+          echo "marketing version: $v, build number: $n"
+
+      # TestFlight takes an upload only for an app record, which the API
+      # cannot create. Say whether there is one; with an upload asked for and
+      # none, stop here, before the long build, with the owner's steps.
+      - name: App Store Connect app record
+        run: |
+          set -uo pipefail
+          set +e
+          # shellcheck disable=SC1091
+          source "$HOME/.appstoreconnect/config.env"
+          export ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH
+          status=0
+          ruby scripts/apple/app-record.rb app.fasttrackstudio.drive || status=$?
+          if [ "$status" -eq 3 ] && [ "$UPLOAD" = 1 ]; then
+            {
+              echo "### Drive iOS: no App Store Connect app record"
+              echo "An upload needs one for \`app.fasttrackstudio.drive\`, and only the account holder can make it:"
+              echo "1. App Store Connect, Apps, the + button, New App."
+              echo "2. Platform iOS; Name \"Drive\" (or another free name); Primary Language English (U.S.); Bundle ID \`app.fasttrackstudio.drive\` (pick it in the list; the build registers it first); SKU \`app-fasttrackstudio-drive\`; User Access Full Access."
+              echo "3. Create, then re-run this workflow with \`upload\` on."
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            echo "::error::No App Store Connect app record for app.fasttrackstudio.drive; see the run summary for the steps."
+            exit 1
+          fi
+          if [ "$status" -eq 3 ]; then
+            echo "::notice::No app record yet for app.fasttrackstudio.drive: this run builds and signs only, as asked."
+            exit 0
+          fi
+          exit "$status"
+
+      - name: Build, sign${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload) && ' and upload to TestFlight' || ' (nothing is uploaded)' }}
+        env:
+          KEYCHAIN: fts-build.keychain
+          # Not a secret: the dedicated keychain's own password, as Task's workflow has it.
+          KEYCHAIN_PW: fts-build
+          # No ACTOOL_DEVELOPER_DIR: the runner's own Xcode compiles the icon
+          # catalog. Set it only if that Xcode's actool breaks.
+          #
+          # Drive's own profile names: a build-only run mints its own, so it
+          # can never delete the one an upload is signing with, and neither is
+          # one Task's or Studio's builds sign with.
+          PROFILE_NAME: ${{ (startsWith(github.ref, 'refs/tags/v') || inputs.upload) && 'Drive App Store' || 'Drive App Store Build' }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/nix/var/nix/profiles/default/bin:$PATH"
+          bash scripts/bundle/testflight.sh
+
+      # One line in the tag's GitHub Release: version, build, this run.
+      - name: Record the build in the GitHub Release
+        if: ${{ env.TAG == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          bash scripts/apple-release.sh note "iOS (TestFlight)" "$MARKETING_VER" "$BUILD_NO"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Drive iOS"
+            echo "commit \`$(git rev-parse --short HEAD)\`, version \`${MARKETING_VER:-?}\`, build \`${BUILD_NO:-?}\`, $([ "$UPLOAD" = 1 ] && echo uploaded to TestFlight || echo 'build only, nothing uploaded')"
+          } >> "$GITHUB_STEP_SUMMARY"

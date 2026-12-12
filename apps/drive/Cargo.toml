@@ -28,6 +28,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true
 [features]
 default = []
 web = ["dioxus/web"]
+# The phone's app: the same app in a web view (`dx bundle --platform ios
+# --no-default-features --features mobile`, scripts/bundle/ios.sh). A phone
+# runs no node and no agent, so it reaches the hosted node and signs in
+# with the issuer; the viewers are the system's Quick Look and share sheet.
+mobile = ["dioxus/mobile"]
 # The same app drawn by Blitz on a desktop or a phone:
 # `dx build --platform linux --renderer native --features native --no-default-features`.
 native = ["dioxus/native", "dep:app-shell-native", "dep:tokio"]

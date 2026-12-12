@@ -22,8 +22,13 @@ use sha2::{Digest, Sha256};
 
 use crate::env;
 
-#[cfg(not(target_arch = "wasm32"))]
+// A desktop signs in on a loopback port; a phone, which is suspended while
+// the browser is up, in the system's sheet (`sheet`, over `crate::ios`).
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 mod loopback;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+mod sheet;
 
 const TOKENS: &str = "drive:auth";
 const PENDING: &str = "drive:auth-pending";
@@ -254,8 +259,10 @@ pub fn begin(issuer: &Issuer) {
 
 /// Sign in natively (a desktop or phone app reaching a node on another
 /// computer): the issuer in the system's browser, back on a loopback port
-/// of this app's (see `loopback`); the tokens kept in the app's store as a
-/// page keeps them. Gives up after five minutes without an answer.
+/// of this app's (see `loopback`), or on a phone in the system's sign-in
+/// sheet, back on the app's URL scheme (see `sheet`); the tokens kept in
+/// the app's store as a page keeps them. A desktop gives up after five
+/// minutes without an answer.
 ///
 /// # Errors
 ///
@@ -268,6 +275,23 @@ pub fn begin(issuer: &Issuer) {
 )]
 pub async fn sign_in(issuer: &Issuer) -> Result<(), String> {
     let span = tracing::Span::current();
+    match browser_sign_in(issuer).await {
+        Ok(tokens) => {
+            save(&tokens);
+            span.record("sign_in.outcome", "signed-in");
+            Ok(())
+        }
+        Err((kind, why)) => {
+            span.record("sign_in.outcome", kind);
+            span.record("sign_in.error", why.as_str());
+            Err(why)
+        }
+    }
+}
+
+/// The sign-in itself, on a desktop: the loopback port.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+async fn browser_sign_in(issuer: &Issuer) -> Result<Tokens, (&'static str, String)> {
     let path = crate::mount::page("/auth/callback");
     let result = match Attempt::new(random) {
         Some(attempt) => {
@@ -275,18 +299,22 @@ pub async fn sign_in(issuer: &Issuer) -> Result<(), String> {
         }
         None => Err(loopback::SignInError::NoRandomness),
     };
-    match result {
-        Ok(tokens) => {
-            save(&tokens);
-            span.record("sign_in.outcome", "signed-in");
-            Ok(())
-        }
-        Err(e) => {
-            span.record("sign_in.outcome", e.kind());
-            span.record("sign_in.error", tracing::field::display(&e));
-            Err(e.to_string())
-        }
-    }
+    result.map_err(|e| (e.kind(), e.to_string()))
+}
+
+/// The sign-in itself, on a phone: the system's sheet.
+#[cfg(target_os = "ios")]
+async fn browser_sign_in(issuer: &Issuer) -> Result<Tokens, (&'static str, String)> {
+    let Some(attempt) = Attempt::new(random) else {
+        return Err((
+            "no-randomness",
+            "this phone gave no randomness to sign in with".to_string(),
+        ));
+    };
+    sheet::sign_in(issuer, attempt, |url, done| {
+        crate::ios::authenticate(url, sheet::SCHEME, done);
+    })
+    .await
 }
 
 /// Whether this page is the issuer coming back.
