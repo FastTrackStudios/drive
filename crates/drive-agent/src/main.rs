@@ -440,14 +440,9 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let cfg = a.cfg.lock().expect("cfg").clone();
             // A code the node never got is worth nothing (it is what the
             // other device looks up): print it only once the node has it.
-            joining::node_holds(
-                &cfg,
-                &a.space_id,
-                |d| space::has_invite(d, &code),
-                joining::READBACK,
-            )
-            .await
-            .map_err(|e| format!("no pairing code was made: {e}"))?;
+            joining::node_holds(&a, joining::READBACK)
+                .await
+                .map_err(|e| format!("no pairing code was made: {e}"))?;
             out(format!("Pairing code: {code}   (valid ten minutes)"));
             out(format!(
                 "On the other device: drive join --node {} --space {} --name NAME --code {code}",

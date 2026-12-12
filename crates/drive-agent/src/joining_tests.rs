@@ -239,15 +239,7 @@ async fn seed(node: &str, f: impl FnOnce(&LoroDoc)) {
     .await;
     f(&a.space);
     a.commit_space();
-    let cfg = a.cfg.lock().unwrap().clone();
-    node_holds(
-        &cfg,
-        &a.space_id,
-        |d| !space::devices(d).is_empty() || !d.get_map("invites").is_empty(),
-        Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    node_holds(&a, Duration::from_secs(10)).await.unwrap();
 }
 
 /// A fresh device's agent on `node`: it goes on with its own empty copy
@@ -342,19 +334,60 @@ async fn joining_with_a_code_from_a_node_that_is_silent_says_why() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_that_does_not_hold_the_change_is_said_not_to() {
-    let (url, _addr, _data) = node().await;
-    let cfg = config(&url, None, None);
-    let within = Duration::from_millis(400);
-    let err = node_holds(
-        &cfg,
-        &drive_files::space_doc(SPACE),
-        |d| space::has_invite(d, "AAAAAA"),
-        within,
-    )
-    .await
-    .unwrap_err();
+async fn a_node_that_does_not_take_the_change_is_said_not_to() {
+    // A node that asks for a sign-in and knows no such session: the
+    // connection is refused, so nothing written here reaches it.
+    let data = tempfile::tempdir().unwrap();
+    let issuer = StandIn::start().await;
+    let opts = drive_node::Options {
+        issuer: Some(issuer.url.clone()),
+        no_backfill: true,
+        no_iroh: true,
+        ..Default::default()
+    };
+    let app = drive_node::router(data.path(), Vec::new(), opts).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/sync", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(
+            l,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let (a, _dir) = fresh(&url, Some("unknown-session"), None).await;
+    space::add_device(&a.space, &device("vps")).unwrap();
+    a.commit_space();
+    let within = Duration::from_millis(500);
+    let err = node_holds(&a, within).await.unwrap_err();
     assert_eq!(err, NotOnNode { node: url, within });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_holding_the_change_is_confirmed_without_downloading_the_registry() {
+    let (url, _addr, _data) = node().await;
+    // A registry of a few megabytes already on the node, and on this device.
+    let big = |d: &LoroDoc| {
+        let m = d.get_map("junk");
+        for i in 0..4000 {
+            m.insert(&format!("k{i}"), "x".repeat(1024)).unwrap();
+        }
+    };
+    seed(&url, |d| {
+        space::add_device(d, &device("workstation")).unwrap();
+        big(d);
+    })
+    .await;
+    let (a, _dir) = fresh(&url, None, None).await;
+    a.registry(Duration::from_secs(20)).await.unwrap();
+    let code = space::invite(&a.space, "workstation").unwrap();
+    a.commit_space();
+    node_holds(&a, Duration::from_secs(10)).await.unwrap();
+    // The node has the code: a second device finds it.
+    let (b, _dir) = fresh(&url, None, None).await;
+    b.registry(Duration::from_secs(20)).await.unwrap();
+    assert!(space::has_invite(&b.space, &code));
 }
 
 // ── the whole join, signed in ───────────────────────────────────────────
@@ -387,15 +420,10 @@ async fn a_signed_in_member_joins_without_a_code_and_the_node_has_it() {
     assert_eq!(space::endpoints(&a.space)["vps-id"].0, me.to_string());
 
     // The node's registry lists it beside the workstation.
-    let cfg = a.cfg.lock().unwrap().clone();
-    node_holds(
-        &cfg,
-        &a.space_id,
-        |d| space::devices(d).len() == 2,
-        Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let (other, _dir) = fresh(&url, None, None).await;
+    other.registry(Duration::from_secs(20)).await.unwrap();
+    assert_eq!(space::devices(&other.space).len(), 2);
+    assert_eq!(space::endpoints(&other.space)["vps-id"].0, me.to_string());
 
     // Again: nothing new, nothing asked of the issuer, still two.
     let again = join_signed_in(&a, Duration::from_secs(20)).await.unwrap();
