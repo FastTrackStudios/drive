@@ -442,6 +442,87 @@ async fn a_setlist_the_node_holds_no_bytes_of_is_read_from_its_keepers() {
 }
 
 #[tokio::test]
+async fn a_file_past_the_cap_is_not_in_the_fork_and_cannot_be_asked_for() {
+    let mut cfg = config();
+    cfg.max_file_bytes = 1_000_000;
+    let w = world_with(cfg).await;
+    // The song's audio is a multitrack: 10 MB, past the cap; the session is small.
+    let audio = w.audio.clone();
+    w.rooms
+        .edit(&drive_files::files_doc(REAL), "test", |d| {
+            let e = tree::resolve(d, "Studio/Songs/Fire/Media/ref.wav")
+                .flatten()
+                .unwrap();
+            tree::set_content(d, e.id, 10_000_000, &audio).unwrap();
+        })
+        .await;
+    w.sb.reset(&w.rooms).await.unwrap();
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    g.join(&files_id()).await;
+    let got = paths(&g.doc);
+    assert!(!got.contains(&"Studio/Songs/Fire/Media/ref.wav".to_string()), "{got:?}");
+    assert!(got.contains(&"Studio/Songs/Fire/Fire.session".to_string()));
+    assert!(!w.sb.allows_hash(&w.audio), "a guest cannot have it signed");
+}
+
+#[tokio::test]
+async fn a_setlist_whose_file_cannot_be_read_does_not_stop_another_from_forking() {
+    let w = world().await;
+    // A setlist of the real org whose bytes this node does not have.
+    w.rooms
+        .edit(&drive_files::files_doc(REAL), "test", |d| {
+            put(d, "Studio/Setlists/Away.setlist", &"ab".repeat(32));
+        })
+        .await;
+    w.sb.reset(&w.rooms).await.expect("the readable setlist still forks");
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    g.join(&files_id()).await;
+    assert!(paths(&g.doc).contains(&"Studio/Setlists/Demo Recital.setlist".to_string()));
+}
+
+#[tokio::test]
+async fn a_fork_that_never_works_is_tried_less_and_less_and_not_while_off() {
+    let mut cfg = config();
+    cfg.setlist = "nothing-by-this-name".into();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        issuer: Some("http://127.0.0.1:9".into()),
+        no_iroh: true,
+        no_backfill: true,
+        sandbox: Some(cfg),
+        ..Options::default()
+    };
+    let (_app, rooms) = crate::build(dir.path(), vec![], opts).await;
+    let sb = rooms.sandbox.clone().unwrap();
+    let blobs = StorageConfig::Memory.blobs().unwrap();
+    let _ = sb.main_blobs.set(blobs);
+    let behind = || {
+        *sb.last_reset.lock().unwrap() = Instant::now() - Duration::from_secs(60);
+    };
+    for _ in 0..5 {
+        behind();
+        sb.tick(&rooms).await;
+    }
+    assert_eq!(sb.fails.load(std::sync::atomic::Ordering::Acquire), 1, "tried once; then it waits");
+    // Its pause is over: tried again, and the next pause is longer.
+    *sb.retry_at.lock().unwrap() = Instant::now();
+    behind();
+    sb.tick(&rooms).await;
+    assert_eq!(sb.fails.load(std::sync::atomic::Ordering::Acquire), 2);
+    let pause = sb.retry_at.lock().unwrap().saturating_duration_since(Instant::now());
+    assert!(pause > Duration::from_secs(10), "{pause:?}");
+    // With the switch thrown it is not tried at all.
+    std::fs::write(dir.path().join("sandbox.off"), b"").unwrap();
+    sb.refresh();
+    *sb.retry_at.lock().unwrap() = Instant::now();
+    behind();
+    sb.tick(&rooms).await;
+    assert_eq!(sb.fails.load(std::sync::atomic::Ordering::Acquire), 2);
+}
+
+#[tokio::test]
 async fn a_reset_goes_back_to_the_original_and_tells_everyone() {
     let w = world().await;
     let mut a = Guest::connect(&w, "198.51.100.1", None).await;

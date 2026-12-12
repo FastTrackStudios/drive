@@ -114,6 +114,9 @@ fn cred_per_s() -> f64 {
 fn uploads() -> usize {
     4
 }
+fn file() -> u64 {
+    64 * 1048576
+}
 
 /// `--sandbox FILE`: what the sandbox is a fork of, and its bounds.
 #[derive(Clone, Debug, Deserialize)]
@@ -139,6 +142,11 @@ pub struct Config {
     /// Most the documents may take in, bytes of updates, until the next reset.
     #[serde(default = "doc")]
     pub max_doc_bytes: u64,
+    /// The biggest file of the real tree the fork takes in, bytes: a bigger one
+    /// (a song's multitracks) is left out of the fork, so no guest can ever
+    /// ask for it. Sessions, shows and reference proxies are far below.
+    #[serde(default = "file")]
+    pub max_file_bytes: u64,
     /// More folders or files of the real org's tree to fork in, by path.
     #[serde(default)]
     pub include: Vec<String>,
@@ -194,6 +202,7 @@ impl Config {
             max_blob_bytes: blob(),
             max_total_bytes: total(),
             max_doc_bytes: doc(),
+            max_file_bytes: file(),
             include: Vec::new(),
             http_burst: http_burst(),
             http_per_s: http_per_s(),
@@ -240,6 +249,7 @@ impl Config {
             || self.max_blob_bytes == 0
             || self.max_total_bytes == 0
             || self.max_doc_bytes == 0
+            || self.max_file_bytes == 0
             || self.sockets_per_ip == 0
             || self.sockets_total == 0
         {
@@ -596,6 +606,9 @@ pub struct Sandbox {
     last_seed: Mutex<Option<(Vec<u8>, HashSet<String>)>>,
     off_seen: Mutex<Option<(Instant, bool)>>,
     main_blobs: OnceLock<BlobStore>,
+    /// Forks that have failed in a row, and the earliest the next is tried.
+    fails: std::sync::atomic::AtomicU32,
+    retry_at: Mutex<Instant>,
 }
 
 impl Sandbox {
@@ -635,6 +648,8 @@ impl Sandbox {
             last_seed: Mutex::new(None),
             off_seen: Mutex::new(None),
             main_blobs: OnceLock::new(),
+            fails: std::sync::atomic::AtomicU32::new(0),
+            retry_at: Mutex::new(Instant::now()),
             cfg,
         }))
     }
@@ -1029,17 +1044,32 @@ impl Sandbox {
             .elapsed();
         let due = Duration::from_secs(self.cfg.every_s) + SELF_RESET_GRACE;
         let wanted = !self.ready.load(Ordering::Acquire) && since >= Duration::from_secs(10);
-        if wanted || since >= due {
-            if let Err(why) = self.reset(rooms).await {
-                tracing::error!(sandbox.why = %why, "a sandbox reset failed");
-                // Not again for ten seconds: a fork that cannot be made now
-                // is read from the whole tree each time it is tried.
-                *self.last_reset.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            } else if !wanted {
-                tracing::warn!(
-                    sandbox.late_s = since.as_secs(),
-                    "no reset came from the timer: reset by the node itself"
-                );
+        // A fork that keeps failing is tried again less and less often, and
+        // not at all while the switch is thrown (nothing would see it).
+        let waited = Instant::now()
+            >= *self.retry_at.lock().unwrap_or_else(|e| e.into_inner());
+        let held_off = !self.ready.load(Ordering::Acquire) && self.switched_off();
+        if (wanted || since >= due) && waited && !held_off {
+            match self.reset(rooms).await {
+                Err(why) => {
+                    let n = self.fails.fetch_add(1, Ordering::AcqRel) + 1;
+                    let pause = Duration::from_secs((10u64 << (n - 1).min(5)).min(300));
+                    *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Instant::now() + pause;
+                    // Said when it starts to fail, then once in a while; not every try.
+                    if n == 1 || n.is_power_of_two() {
+                        tracing::error!(sandbox.why = %why, sandbox.failed = n, sandbox.next_try_s = pause.as_secs(), "a sandbox reset failed");
+                    }
+                }
+                Ok(_) => {
+                    self.fails.store(0, Ordering::Release);
+                    if !wanted {
+                        tracing::warn!(
+                            sandbox.late_s = since.as_secs(),
+                            "no reset came from the timer: reset by the node itself"
+                        );
+                    }
+                }
             }
         }
         self.publish();
@@ -1244,8 +1274,17 @@ async fn seed(
     let found = rooms.peek(&src, plan).await;
     // The setlist asked for, by id or name, or its file's name.
     let mut chosen = None;
+    let mut unreadable = 0usize;
     for (path, hash) in &found.setlists {
-        let text = read_text(blobs, rooms, hash).await?;
+        // One setlist whose file cannot be read here must not stop the fork of another.
+        let text = match read_text(blobs, rooms, hash).await {
+            Ok(text) => text,
+            Err(why) => {
+                unreadable += 1;
+                tracing::warn!(sandbox.setlist = %path, sandbox.why = %why, "a setlist's file could not be read; it is skipped");
+                continue;
+            }
+        };
         let (id, name) = setlist_names(&text);
         let stem = path
             .rsplit('/')
@@ -1258,8 +1297,10 @@ async fn seed(
     }
     let (setlist_path, setlist_text) = chosen.ok_or_else(|| {
         format!(
-            "{} has no setlist {:?} (by id or name) under Studio/Setlists",
-            cfg.from, cfg.setlist
+            "{} has no setlist {:?} (by id or name) under Studio/Setlists that can be read ({unreadable} of {} could not be)",
+            cfg.from,
+            cfg.setlist,
+            found.setlists.len()
         )
     })?;
     let wanted = song_ids(&setlist_text);
@@ -1283,6 +1324,7 @@ async fn seed(
         ));
     }
     let include = cfg.include.clone();
+    let max_file = cfg.max_file_bytes;
     rooms
         .peek(&src, move |d| {
             let dst = LoroDoc::new();
@@ -1292,7 +1334,7 @@ async fn seed(
                 .chain(&folders)
                 .chain(&include)
             {
-                copy_path(d, &dst, path, &mut made, &mut hashes)?;
+                copy_path(d, &dst, path, max_file, &mut made, &mut hashes)?;
             }
             dst.commit();
             let snapshot = dst
@@ -1308,6 +1350,7 @@ fn copy_path(
     src: &LoroDoc,
     dst: &LoroDoc,
     path: &str,
+    max_file: u64,
     made: &mut HashMap<String, TreeID>,
     hashes: &mut HashSet<String>,
 ) -> Result<(), String> {
@@ -1325,7 +1368,7 @@ fn copy_path(
         }
         so_far.push_str(part);
         if i + 1 == parts.len() {
-            return copy_subtree(src, dst, &entry, dst_parent, &so_far, made, hashes);
+            return copy_subtree(src, dst, &entry, dst_parent, &so_far, max_file, made, hashes);
         }
         dst_parent = Some(match made.get(&so_far) {
             Some(id) => *id,
@@ -1346,10 +1389,15 @@ fn copy_subtree(
     entry: &tree::Entry,
     parent: Option<TreeID>,
     path: &str,
+    max_file: u64,
     made: &mut HashMap<String, TreeID>,
     hashes: &mut HashSet<String>,
 ) -> Result<(), String> {
     if made.contains_key(path) {
+        return Ok(());
+    }
+    // A file past the cap is not part of the fork: no entry, no hash a guest could ask for.
+    if !entry.dir && entry.size > max_file {
         return Ok(());
     }
     let id = tree::copy_entry(dst, parent, entry).map_err(|e| e.to_string())?;
@@ -1362,6 +1410,7 @@ fn copy_subtree(
                 &child,
                 Some(id),
                 &format!("{path}/{}", child.name),
+                max_file,
                 made,
                 hashes,
             )?;
