@@ -72,6 +72,9 @@ struct OpenDoc {
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     _sub: Subscription,
     synced: watch::Sender<bool>,
+    /// What the node said it had at its last answer to this document's
+    /// join ([`Drive::held_by_node`]).
+    node_vv: Option<VersionVector>,
     presence: Option<String>,
     /// Other peers' presence here: peer → (name, json).
     others: HashMap<Peer, (String, String)>,
@@ -261,6 +264,7 @@ impl Drive {
                 outbox,
                 _sub: sub,
                 synced: watch::channel(false).0,
+                node_vv: None,
                 presence: None,
                 others: HashMap::new(),
             },
@@ -286,6 +290,50 @@ impl Drive {
         if let Some(mut rx) = rx {
             let _ = rx.wait_for(|s| *s).await;
         }
+    }
+
+    /// Whether the node holds everything this device has of `id`, within
+    /// `within`: the document is joined again (as a reconnect does) and the
+    /// node's answer says what it has, which includes what was sent on this
+    /// connection before it. Nothing of the document is downloaded beyond
+    /// what this device lacks, so a registry of any size is as quick as a
+    /// small one. False: offline, or the node refused the change (it is
+    /// sent again each time, and refused again).
+    pub async fn held_by_node(&self, id: &str, within: Duration) -> bool {
+        let asking = async {
+            loop {
+                let Some(vv) = self
+                    .0
+                    .docs
+                    .lock()
+                    .expect("docs")
+                    .get(id)
+                    .map(|d| d.doc.oplog_vv())
+                else {
+                    return false;
+                };
+                // The answer to this ask, not an earlier one.
+                if let Some(d) = self.0.docs.lock().expect("docs").get_mut(id) {
+                    d.node_vv = None;
+                }
+                self.send(ToNode::Join {
+                    doc: id.to_string(),
+                    version_vector: vv.encode(),
+                });
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let held = self.0.docs.lock().expect("docs").get(id).and_then(|d| {
+                        d.node_vv
+                            .as_ref()
+                            .map(|theirs| theirs.includes_vv(&d.doc.oplog_vv()))
+                    });
+                    if held == Some(true) {
+                        return true;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(within, asking).await.unwrap_or(false)
     }
 
     /// Commit a document's edits, send them, and save its copy soon.
@@ -579,8 +627,8 @@ impl Drive {
                 version_vector,
             } => {
                 let (ours, presence) = {
-                    let docs = self.0.docs.lock().expect("docs");
-                    let Some(d) = docs.get(&id) else { return };
+                    let mut docs = self.0.docs.lock().expect("docs");
+                    let Some(d) = docs.get_mut(&id) else { return };
                     if !bytes.is_empty() {
                         let _ = d.doc.import(&bytes);
                     }
@@ -592,6 +640,7 @@ impl Drive {
                     if let Ok(mut o) = d.outbox.lock() {
                         o.clear();
                     }
+                    d.node_vv = Some(theirs);
                     d.synced.send_replace(true);
                     (ours, d.presence.clone())
                 };

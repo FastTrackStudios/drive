@@ -194,8 +194,8 @@ keys**: each Drive's iroh key, vouched for by the account.
   with no pairing code: `drive sign-in --node … --space … --name …` (the
   account approves the device-code link, wherever it is), then `drive join
   --node … --space … --name …`. `join` waits for the space's registry (a
-  fresh device has none until the node sends it; 30 s, then it says the
-  node did not send it), holds a current statement for this device's iroh
+  fresh device has none until the node sends it; two minutes, then it
+  says the node did not send it), holds a current statement for this device's iroh
   key (the one its agent serves with, `transfer/iroh.key`; asked of the
   issuer with the session when the agent hasn't yet), and adds the device
   to `devices` with its `iroh` endpoint id, kind and OS, approved by
@@ -207,8 +207,10 @@ keys**: each Drive's iroh key, vouched for by the account.
   list is refused, whoever vouches. A key the registry already lists is
   never listed twice (the same device joining again changes nothing; an
   entry its agent half-wrote by publishing its endpoint before the join is
-  completed). `join` reports success only after a connection of its own
-  reads the entry back from the node. Refused with a reason: not signed in
+  completed). `join` reports success only after the node says it holds
+  everything the device has of the registry (it joins the registry again
+  and reads the node's version in the answer: nothing of the registry is
+  downloaded, and a space's registry can be a hundred megabytes). Refused with a reason: not signed in
   (no session for that `--node`), no statement (the issuer won't vouch),
   an expired or another key's statement, an account outside the org, a
   denied key. The node needs nothing new: its rule (`Rooms::may_write`) is

@@ -11,9 +11,9 @@
 //!
 //! Both ways read the registry first, and a fresh device has none until
 //! the node sends it, so both wait for it ([`Agent::registry`]) and say so
-//! when it does not come. What a join or an invite wrote is read back from
-//! the node over a connection of its own ([`node_holds`]) before anything
-//! is reported as done: a code the node never got is worth nothing.
+//! when it does not come. Before anything is reported as done, the node
+//! must say it holds what was written ([`node_holds`]): a code the node
+//! never got is worth nothing.
 
 use std::time::Duration;
 
@@ -24,10 +24,11 @@ use loro::LoroDoc;
 
 use crate::agent::{Agent, Config, RegistryNotReceived, this_device};
 
-/// How long a join, or reading back what it wrote, waits for the node.
-pub const WAIT: Duration = Duration::from_secs(30);
+/// How long a join waits for the registry: a fresh device downloads all
+/// of it, and a space's can be big.
+pub const WAIT: Duration = Duration::from_secs(120);
 
-/// How long reading back what was just written waits for the node.
+/// How long confirming what was just written waits for the node.
 pub const READBACK: Duration = Duration::from_secs(10);
 
 /// Who approved a device that its account vouched for: distinguishable
@@ -155,29 +156,20 @@ pub async fn join_signed_in(a: &Agent, within: Duration) -> Result<Enrolled, Sig
     a.registry(within).await?;
     let key = crate::transfer::endpoint_id(&a.dir).map_err(SignedInError::Key)?;
     let vouched = statement(a, &key).await.map_err(SignedInError::Statement)?;
-    let (cfg, device) = {
-        let cfg = a.cfg.lock().expect("cfg").clone();
-        let device = this_device(&cfg.device_id, &cfg.device_name);
-        (cfg, device)
+    let (space_name, device) = {
+        let cfg = a.cfg.lock().expect("cfg");
+        (
+            cfg.space.clone(),
+            this_device(&cfg.device_id, &cfg.device_name),
+        )
     };
     let now = drive_files::now_ms() as u64 / 1000;
-    let enrolled = admit(&a.space, &cfg.space, &vouched, &key, device, now)?;
+    let enrolled = admit(&a.space, &space_name, &vouched, &key, device, now)?;
     if enrolled.changed {
         a.commit_space();
     }
-    let id = enrolled.device.id.clone();
-    node_holds(&cfg, &a.space_id, |d| lists_key(d, &id, &key), READBACK).await?;
+    node_holds(a, READBACK).await?;
     Ok(enrolled)
-}
-
-/// Whether the registry lists `device` with iroh key `key`.
-fn lists_key(registry: &LoroDoc, device: &str, key: &EndpointId) -> bool {
-    space::devices(registry)
-        .iter()
-        .any(|d| d.id == device && !d.name.is_empty())
-        && space::endpoints(registry)
-            .get(device)
-            .is_some_and(|(iroh, _)| *iroh == key.to_string())
 }
 
 /// This device's statement for `key`, checked against the issuer's keys:
@@ -258,35 +250,21 @@ pub struct NotOnNode {
     pub within: Duration,
 }
 
-/// Read document `id` back from the node over a connection of its own and
-/// wait until `holds` is true of it: proof that what this device wrote
-/// reached the node, which a printed pairing code needs and an exit
-/// beside a running agent does not guarantee.
+/// Wait until the node holds everything this device has of the registry,
+/// which is proof that what it just wrote (a device, a pairing code)
+/// reached the node and was not refused: a printed pairing code needs it,
+/// and an exit beside a running agent does not guarantee it. Only what
+/// the device lacks is asked of the node, so a registry of a hundred
+/// megabytes is as quick as an empty one ([`drive_native::Drive::held_by_node`]).
 ///
 /// # Errors
 /// [`NotOnNode`] when `within` runs out first.
-pub async fn node_holds(
-    cfg: &Config,
-    id: &str,
-    holds: impl Fn(&LoroDoc) -> bool,
-    within: Duration,
-) -> Result<(), NotOnNode> {
-    let scratch = std::env::temp_dir().join(format!("drive-readback-{}", space::new_id()));
-    let drive =
-        drive_native::Drive::connect_with(&cfg.node, "drive readback", &scratch, cfg.token.clone())
-            .await;
-    let doc = drive.open(id).await;
-    let arrived = tokio::time::timeout(within, async {
-        // The node's answer to the join, and what it passes on after.
-        while !holds(&doc) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
-    drop(drive);
-    let _ = std::fs::remove_dir_all(&scratch);
-    arrived.map_err(|_| NotOnNode {
-        node: cfg.node.clone(),
+pub async fn node_holds(a: &Agent, within: Duration) -> Result<(), NotOnNode> {
+    if a.drive.held_by_node(&a.space_id, within).await {
+        return Ok(());
+    }
+    Err(NotOnNode {
+        node: a.cfg.lock().expect("cfg").node.clone(),
         within,
     })
 }
