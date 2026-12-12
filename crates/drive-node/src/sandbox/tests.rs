@@ -1134,8 +1134,7 @@ async fn a_fork_that_fails_goes_back_to_the_last_good_one() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "already exists in persistent storage")]
-async fn a_node_will_not_start_over_a_space_that_is_stored() {
+async fn a_sandbox_over_a_space_that_is_stored_is_off_and_the_node_runs_on() {
     let dir = tempfile::tempdir().unwrap();
     {
         let store = crate::store::Store::open(&dir.path().join("drive.db"))
@@ -1155,7 +1154,8 @@ async fn a_node_will_not_start_over_a_space_that_is_stored() {
         sandbox: Some(config()),
         ..Options::default()
     };
-    let _ = crate::build(dir.path(), Vec::new(), opts).await;
+    let (_router, rooms) = crate::build(dir.path(), Vec::new(), opts).await;
+    assert!(rooms.sandbox.is_none(), "the sandbox is off, never over a stored space");
 }
 
 #[test]

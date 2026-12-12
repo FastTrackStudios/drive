@@ -467,14 +467,23 @@ pub(crate) async fn build(
         Some(_) => store.ids().await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let sandbox = opts.sandbox.as_ref().map(|cfg| {
-        sandbox::Sandbox::refuse_if_persisted(cfg, &persisted).unwrap_or_else(|e| panic!("sandbox: {e}"));
-        if opts.issuer.is_none() {
-            tracing::warn!("a sandbox on a node with no issuer: every request is already a member of everything");
+    // A sandbox that can't start is off, and the node runs on without it: a
+    // demo's mistake must never take the org's own server down with it.
+    let sandbox = opts.sandbox.as_ref().and_then(|cfg| {
+        let made = sandbox::Sandbox::refuse_if_persisted(cfg, &persisted).and_then(|()| sandbox::Sandbox::new(cfg.clone(), data));
+        match made {
+            Ok(sb) => {
+                if opts.issuer.is_none() {
+                    tracing::warn!("a sandbox on a node with no issuer: every request is already a member of everything");
+                }
+                auth.allow_guest(sb.clone());
+                Some(sb)
+            }
+            Err(why) => {
+                tracing::error!(sandbox.error = %why, "the sandbox is off: the node runs without it");
+                None
+            }
         }
-        let sb = sandbox::Sandbox::new(cfg.clone(), data).unwrap_or_else(|e| panic!("sandbox: {e}"));
-        auth.allow_guest(sb.clone());
-        sb
     });
     let rooms = Arc::new(Rooms::with_sandbox(store, auth, sandbox.clone()));
     if let Some(tell) = &opts.on_rooms {
