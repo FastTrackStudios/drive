@@ -23,6 +23,9 @@ out="$(cd "$out" && pwd)"
 locked="$(grep -A1 '^name = "dioxus"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
 have="$(dx --version | awk '{print $2}')"
 [ "$locked" = "$have" ] || { echo "web-bundle: dx $have on PATH, Cargo.lock has dioxus $locked (nix/dx.nix, devenv.nix)" >&2; exit 1; }
+bindgen_locked="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+bindgen_have="$(wasm-bindgen --version | awk '{print $2}')"
+[ "$bindgen_locked" = "$bindgen_have" ] || { echo "web-bundle: wasm-bindgen $bindgen_have on PATH, Cargo.lock has $bindgen_locked (devenv.nix)" >&2; exit 1; }
 
 (cd apps/drive && dx bundle --release --locked --platform web --no-default-features --features web)
 public="${CARGO_TARGET_DIR:-target}/dx/drive-app/release/web/public"
