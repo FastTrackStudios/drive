@@ -3576,6 +3576,7 @@ dependencies = [
  "drive-transfer",
  "drive-view",
  "futures",
+ "http-body-util",
  "loro",
  "opentelemetry",
  "opentelemetry-otlp",

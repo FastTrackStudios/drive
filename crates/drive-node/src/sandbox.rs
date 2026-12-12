@@ -48,8 +48,12 @@ pub const GUEST: &str = "sandbox guest";
 
 /// Most documents of `S` a guest may open (its tree, a transport, …).
 const MAX_DOCS: usize = 64;
-/// Longest document id a guest may name.
+/// Longest document id or listing prefix a guest may name, and the most a
+/// presence message may hold, bytes.
 const MAX_ID: usize = 160;
+const MAX_PRESENCE: usize = 4096;
+/// Most documents one guest connection may open.
+pub const DOCS_PER_GUEST: usize = 8;
 /// Biggest websocket message a guest may send, bytes.
 pub const GUEST_MAX_MESSAGE: usize = 8 << 20;
 /// How long a node waits past `every_s` for the timer before it resets
@@ -85,6 +89,30 @@ fn per_ip() -> usize {
 }
 fn sockets() -> usize {
     200
+}
+fn hello_wait() -> u64 {
+    10_000
+}
+fn out_budget() -> u64 {
+    16 << 20
+}
+fn write_timeout() -> u64 {
+    15
+}
+fn byte_burst() -> f64 {
+    16.0 * 1048576.0
+}
+fn byte_per_s() -> f64 {
+    2.0 * 1048576.0
+}
+fn cred_burst() -> f64 {
+    600.0
+}
+fn cred_per_s() -> f64 {
+    200.0
+}
+fn uploads() -> usize {
+    4
 }
 
 /// `--sandbox FILE`: what the sandbox is a fork of, and its bounds.
@@ -129,6 +157,30 @@ pub struct Config {
     pub sockets_per_ip: usize,
     #[serde(default = "sockets")]
     pub sockets_total: usize,
+    /// How long a browser's socket may stay open before it says who it is, ms.
+    #[serde(default = "hello_wait")]
+    pub hello_wait_ms: u64,
+    /// The most a guest's socket may have queued to send, bytes, before it
+    /// is hung up on; and the longest one write may take, seconds.
+    #[serde(default = "out_budget")]
+    pub out_budget_bytes: u64,
+    #[serde(default = "write_timeout")]
+    pub write_timeout_s: u64,
+    /// What a guest address may send in sync messages: a burst of bytes,
+    /// then this many a second.
+    #[serde(default = "byte_burst")]
+    pub byte_burst: f64,
+    #[serde(default = "byte_per_s")]
+    pub byte_per_s: f64,
+    /// An address that presents a sign-in (a person's, or junk) while the
+    /// sandbox is on: a burst of requests, then this many a second.
+    #[serde(default = "cred_burst")]
+    pub cred_burst: f64,
+    #[serde(default = "cred_per_s")]
+    pub cred_per_s: f64,
+    /// Guest uploads at once.
+    #[serde(default = "uploads")]
+    pub uploads_at_once: usize,
 }
 
 impl Config {
@@ -149,6 +201,14 @@ impl Config {
             msg_per_s: msg_per_s(),
             sockets_per_ip: per_ip(),
             sockets_total: sockets(),
+            hello_wait_ms: hello_wait(),
+            out_budget_bytes: out_budget(),
+            write_timeout_s: write_timeout(),
+            byte_burst: byte_burst(),
+            byte_per_s: byte_per_s(),
+            cred_burst: cred_burst(),
+            cred_per_s: cred_per_s(),
+            uploads_at_once: uploads(),
         }
     }
 
@@ -210,23 +270,58 @@ pub struct Phase {
     pub on: bool,
 }
 
-/// The guests' blobs: in memory, and counted.
+/// The guests' blobs: in memory, and counted. One lasts from a reset to the
+/// next; an upload that began before a reset finishes into the one it began in.
 struct Volatile {
     store: BlobStore,
-    sizes: HashMap<String, u64>,
-    total: u64,
+    sizes: Mutex<HashMap<String, u64>>,
+    /// Bytes held or being received (reserved as they stream in).
+    total: AtomicU64,
     /// The hashes of the forked tree: what a guest may ask to be signed.
     seed: HashSet<String>,
 }
 
 impl Volatile {
-    fn fresh(seed: HashSet<String>) -> Volatile {
-        Volatile {
+    fn fresh(seed: HashSet<String>) -> Arc<Volatile> {
+        Arc::new(Volatile {
             store: StorageConfig::Memory.blobs().expect("a memory store opens"),
-            sizes: HashMap::new(),
-            total: 0,
+            sizes: Mutex::new(HashMap::new()),
+            total: AtomicU64::new(0),
             seed,
+        })
+    }
+
+    /// Count `n` more bytes against `max`: `false`, and nothing counted, when it would pass it.
+    fn reserve(&self, n: u64, max: u64) -> bool {
+        self.total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+                (t + n <= max).then_some(t + n)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, n: u64) {
+        let _ = self
+            .total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+                Some(t.saturating_sub(n))
+            });
+    }
+}
+
+/// How many addresses a limit keeps track of; past it a new one is told to wait.
+const TRACKED: usize = 50_000;
+
+/// The address a limit counts: an IPv4 address, or an IPv6 /64 (what a
+/// household or a host is given), so a network cannot spread across
+/// addresses to get more.
+pub fn net_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
         }
+        v4 => v4,
     }
 }
 
@@ -235,77 +330,234 @@ struct Bucket {
     at: Instant,
 }
 
+/// Token buckets by address, bounded: idle ones are dropped (at most once
+/// a second when it is full, and by the clock), and a new address that finds
+/// it full is refused instead of searching it on every request.
+struct Buckets {
+    cap: usize,
+    inner: Mutex<(HashMap<IpAddr, Bucket>, Instant)>,
+}
+
+impl Buckets {
+    fn new(cap: usize) -> Buckets {
+        Buckets {
+            cap,
+            inner: Mutex::new((HashMap::new(), Instant::now())),
+        }
+    }
+
+    /// Take `n` tokens of `ip`'s bucket (`burst` full, `per_s` refilled a second).
+    fn take(&self, ip: IpAddr, n: f64, burst: f64, per_s: f64) -> bool {
+        let ip = net_of(ip);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, pruned) = &mut *guard;
+        let now = Instant::now();
+        if map.len() >= self.cap && !map.contains_key(&ip) {
+            if pruned.elapsed() >= Duration::from_secs(1) {
+                map.retain(|_, b| now.duration_since(b.at) < Duration::from_secs(60));
+                *pruned = now;
+            }
+            if map.len() >= self.cap {
+                return false;
+            }
+        }
+        let b = map.entry(ip).or_insert(Bucket {
+            tokens: burst,
+            at: now,
+        });
+        let refill = now.duration_since(b.at).as_secs_f64() * per_s;
+        b.tokens = (b.tokens + refill).min(burst);
+        b.at = now;
+        if b.tokens >= n {
+            b.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forget the addresses not heard from for `idle`.
+    fn prune(&self, idle: Duration) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.retain(|_, b| now.duration_since(b.at) < idle);
+        guard.1 = now;
+    }
+}
+
+/// Places taken, by address and in all.
 #[derive(Default)]
-struct Limits {
-    http: Mutex<HashMap<IpAddr, Bucket>>,
-    msgs: Mutex<HashMap<IpAddr, Bucket>>,
-    sockets: Mutex<(HashMap<IpAddr, usize>, usize)>,
+struct Seats {
+    per: HashMap<IpAddr, usize>,
+    total: usize,
 }
 
-fn take(map: &Mutex<HashMap<IpAddr, Bucket>>, ip: IpAddr, burst: f64, per_s: f64) -> bool {
-    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if m.len() > 10_000 {
-        m.retain(|_, b| now.duration_since(b.at) < Duration::from_secs(600));
-    }
-    let b = m.entry(ip).or_insert(Bucket {
-        tokens: burst,
-        at: now,
-    });
-    let refill = now.duration_since(b.at).as_secs_f64() * per_s;
-    b.tokens = (b.tokens + refill).min(burst);
-    b.at = now;
-    if b.tokens >= 1.0 {
-        b.tokens -= 1.0;
+impl Seats {
+    fn take(&mut self, ip: IpAddr, per_ip: usize, total: usize) -> bool {
+        if self.per.get(&ip).copied().unwrap_or(0) >= per_ip || self.total >= total {
+            return false;
+        }
+        *self.per.entry(ip).or_insert(0) += 1;
+        self.total += 1;
         true
-    } else {
-        false
+    }
+
+    fn give(&mut self, ip: IpAddr) {
+        if let Some(n) = self.per.get_mut(&ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per.remove(&ip);
+            }
+        }
+        self.total = self.total.saturating_sub(1);
     }
 }
 
-/// A guest's place among the open sync sockets, and its messages' budget.
-/// Given back when the socket ends, or at once when the connection turns
-/// out to be a signed-in person's.
+/// Sockets that have not yet said who they are, per address and in all.
+const PENDING_PER_IP: usize = 16;
+const PENDING_TOTAL: usize = 500;
+
+struct Limits {
+    http: Buckets,
+    creds: Buckets,
+    msgs: Buckets,
+    bytes: Buckets,
+    active: Mutex<Seats>,
+    pending: Mutex<Seats>,
+}
+
+impl Limits {
+    fn new(cap: usize) -> Limits {
+        Limits {
+            http: Buckets::new(cap),
+            creds: Buckets::new(cap),
+            msgs: Buckets::new(cap),
+            bytes: Buckets::new(cap),
+            active: Mutex::default(),
+            pending: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Nothing,
+    Pending,
+    Active,
+}
+
+/// A browser's place among the sync sockets: first among those that have not
+/// said who they are, then (if it is a guest) among the guests'. Given back
+/// when the socket ends, or at once if it is a signed-in person's.
 pub struct Slot {
     sb: Arc<Sandbox>,
     ip: IpAddr,
-    released: AtomicBool,
+    held: Mutex<Held>,
+    metered: AtomicBool,
 }
 
 impl Slot {
     /// A sync message from this address: `false` when it is past its rate.
     pub fn allow_msg(&self) -> bool {
-        take(
-            &self.sb.limits.msgs,
+        self.sb
+            .limits
+            .msgs
+            .take(self.ip, 1.0, self.sb.cfg.msg_burst, self.sb.cfg.msg_per_s)
+    }
+
+    /// `n` bytes of a sync message from this address: `false` when past its budget.
+    pub fn allow_bytes(&self, n: usize) -> bool {
+        self.sb.limits.bytes.take(
             self.ip,
-            self.sb.cfg.msg_burst,
-            self.sb.cfg.msg_per_s,
+            n as f64,
+            self.sb.cfg.byte_burst,
+            self.sb.cfg.byte_per_s,
         )
     }
 
-    /// Give the place back (a signed-in person is not a guest).
-    pub fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            let mut s = self
-                .sb
-                .limits
-                .sockets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = s.0.get_mut(&self.ip) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    s.0.remove(&self.ip);
+    /// Whether this socket's limits apply (until it is known to be a person's).
+    pub fn metered(&self) -> bool {
+        self.metered.load(Ordering::Acquire)
+    }
+
+    pub fn out_budget(&self) -> u64 {
+        self.sb.cfg.out_budget_bytes
+    }
+
+    pub fn write_timeout(&self) -> Duration {
+        Duration::from_secs(self.sb.cfg.write_timeout_s)
+    }
+
+    pub fn hello_wait(&self) -> Duration {
+        Duration::from_millis(self.sb.cfg.hello_wait_ms)
+    }
+
+    /// A guest, now it is known to be one: its place among the guests
+    /// instead of among those not yet heard from. `false`: no place.
+    pub fn promote(&self) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match *held {
+            Held::Active => true,
+            Held::Nothing => false,
+            Held::Pending => {
+                let cfg = &self.sb.cfg;
+                let took = self
+                    .sb
+                    .limits
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(self.ip, cfg.sockets_per_ip, cfg.sockets_total);
+                if took {
+                    self.sb
+                        .limits
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .give(self.ip);
+                    *held = Held::Active;
                 }
+                took
             }
-            s.1 = s.1.saturating_sub(1);
         }
+    }
+
+    /// A person's socket, not a guest's: no limits, no place.
+    pub fn exempt(&self) {
+        self.metered.store(false, Ordering::Release);
+        self.release();
+    }
+
+    /// Give the place back.
+    pub fn release(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let seats = match *held {
+            Held::Pending => Some(&self.sb.limits.pending),
+            Held::Active => Some(&self.sb.limits.active),
+            Held::Nothing => None,
+        };
+        if let Some(seats) = seats {
+            seats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(self.ip);
+        }
+        *held = Held::Nothing;
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// An upload under way, counted until it ends.
+struct Uploading<'a>(&'a AtomicUsize);
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -332,11 +584,13 @@ pub struct Sandbox {
     /// Documents of `S` a guest has named since the last reset.
     known: Mutex<HashSet<String>>,
     bytes_in: AtomicU64,
-    vol: RwLock<Volatile>,
+    vol: RwLock<Arc<Volatile>>,
     state: watch::Sender<Phase>,
     ready: AtomicBool,
     here: AtomicUsize,
     limits: Limits,
+    uploads: AtomicUsize,
+    ticks: AtomicU64,
     resetting: tokio::sync::Mutex<()>,
     last_reset: Mutex<Instant>,
     last_seed: Mutex<Option<(Vec<u8>, HashSet<String>)>>,
@@ -373,7 +627,9 @@ impl Sandbox {
             .0,
             ready: AtomicBool::new(false),
             here: AtomicUsize::new(0),
-            limits: Limits::default(),
+            limits: Limits::new(TRACKED),
+            uploads: AtomicUsize::new(0),
+            ticks: AtomicU64::new(0),
             resetting: tokio::sync::Mutex::new(()),
             last_reset: Mutex::new(Instant::now()),
             last_seed: Mutex::new(None),
@@ -480,14 +736,27 @@ impl Sandbox {
         drive_proto::org_of(id) == Some(self.cfg.space.as_str())
     }
 
-    /// Whether a guest may open or change `id`: a document of `S`, not its
-    /// registry, and one of at most [`MAX_DOCS`].
+    /// Whether a guest sees `id` in a listing: a document of `S`, not its registry.
+    pub fn shows(&self, id: &str) -> bool {
+        self.owns(id) && id != drive_files::space_doc(&self.cfg.space) && id.len() <= MAX_ID
+    }
+
+    /// Whether a guest may open or change `id`: one it may see, and one of
+    /// at most [`MAX_DOCS`] (a new one is counted when it is opened,
+    /// [`Sandbox::note_doc`]).
     pub fn admits(&self, id: &str) -> bool {
-        if !self.owns(id) || id == drive_files::space_doc(&self.cfg.space) || id.len() > MAX_ID {
-            return false;
+        self.shows(id) && {
+            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            known.contains(id) || known.len() < MAX_DOCS
         }
+    }
+
+    /// A guest opened `id`: it counts among the sandbox's documents.
+    pub fn note_doc(&self, id: &str) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        known.contains(id) || (known.len() < MAX_DOCS && known.insert(id.to_string()))
+        if known.len() < MAX_DOCS {
+            known.insert(id.to_string());
+        }
     }
 
     /// Take in `n` bytes of a guest's updates: `false` once the documents
@@ -525,100 +794,210 @@ impl Sandbox {
 
     // ---- the guests' blobs ----
 
+    fn volatile(&self) -> Arc<Volatile> {
+        self.vol.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The memory store, when it holds `hash`.
     pub async fn volatile_with(&self, hash: &str) -> Option<BlobStore> {
-        let store = self
-            .vol
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .store
-            .clone();
-        store.has(hash).await.ok()?.then_some(store)
+        let vol = self.volatile();
+        vol.store.has(hash).await.ok()?.then(|| vol.store.clone())
     }
 
     /// Whether a guest may have `hash` signed: one of the forked tree's, or
     /// one a guest put here.
     pub fn allows_hash(&self, hash: &str) -> bool {
-        let vol = self.vol.read().unwrap_or_else(|e| e.into_inner());
-        vol.seed.contains(hash) || vol.sizes.contains_key(hash)
+        let vol = self.volatile();
+        vol.seed.contains(hash)
+            || vol
+                .sizes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(hash)
     }
 
-    /// A guest's blob into memory, refused past a cap or unless its bytes
-    /// are its hash's. The answer to send.
-    pub async fn put_blob(&self, hash: &str, body: axum::body::Body) -> Response {
+    /// Guest uploads under way.
+    pub fn uploading(&self) -> usize {
+        self.uploads.load(Ordering::Acquire)
+    }
+
+    /// A guest's blob into memory: counted against the total as it streams
+    /// in, and refused (without reading the rest) when it passes a cap or
+    /// when too many uploads are under way; kept only if its bytes are its
+    /// hash's. The answer to send.
+    pub async fn put_blob(
+        &self,
+        hash: &str,
+        declared: Option<u64>,
+        body: axum::body::Body,
+    ) -> Response {
         use futures::StreamExt;
         if !valid_hash(hash) {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let max = self.cfg.max_blob_bytes as usize;
-        let mut bytes: Vec<u8> = Vec::new();
+        let max = self.cfg.max_blob_bytes;
+        if declared.is_some_and(|n| n > max) {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "a demo blob is too big").into_response();
+        }
+        let mut now = self.uploads.load(Ordering::Acquire);
+        loop {
+            if now >= self.cfg.uploads_at_once {
+                let mut r =
+                    (StatusCode::TOO_MANY_REQUESTS, "other uploads are under way").into_response();
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return r;
+            }
+            match self
+                .uploads
+                .compare_exchange(now, now + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(n) => now = n,
+            }
+        }
+        let _upload = Uploading(&self.uploads);
+        let vol = self.volatile();
+        let have = vol
+            .sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(hash);
+        let (mut bytes, mut seen, mut reserved) = (Vec::new(), 0u64, 0u64);
         let mut stream = body.into_data_stream();
         while let Some(piece) = stream.next().await {
             let Ok(piece) = piece else {
+                vol.release(reserved);
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            if bytes.len() + piece.len() > max {
+            let n = piece.len() as u64;
+            seen += n;
+            if seen > max {
+                vol.release(reserved);
                 return (StatusCode::PAYLOAD_TOO_LARGE, "a demo blob is too big").into_response();
             }
-            bytes.extend_from_slice(&piece);
-        }
-        if drive_files::hash::of_bytes(&bytes) != hash {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let store = {
-            let mut vol = self.vol.write().unwrap_or_else(|e| e.into_inner());
-            if vol.sizes.contains_key(hash) {
-                return StatusCode::CREATED.into_response();
+            if have {
+                continue;
             }
-            if vol.total + bytes.len() as u64 > self.cfg.max_total_bytes {
+            if !vol.reserve(n, self.cfg.max_total_bytes) {
+                vol.release(reserved);
                 return (
                     StatusCode::INSUFFICIENT_STORAGE,
                     "the demo is full until it resets",
                 )
                     .into_response();
             }
-            vol.total += bytes.len() as u64;
-            vol.sizes.insert(hash.to_string(), bytes.len() as u64);
-            vol.store.clone()
-        };
-        match store.put_checked(hash, bytes).await {
+            reserved += n;
+            bytes.extend_from_slice(&piece);
+        }
+        if have {
+            return StatusCode::CREATED.into_response();
+        }
+        if drive_files::hash::of_bytes(&bytes) != hash {
+            vol.release(reserved);
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        vol.sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.to_string(), seen);
+        match vol.store.put_checked(hash, bytes).await {
             Ok(()) => StatusCode::CREATED.into_response(),
-            Err(_) => StatusCode::BAD_REQUEST.into_response(),
+            Err(_) => {
+                vol.sizes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(hash);
+                vol.release(reserved);
+                StatusCode::BAD_REQUEST.into_response()
+            }
         }
     }
 
     // ---- limits ----
 
     pub fn allow_http(&self, ip: IpAddr) -> bool {
-        take(
-            &self.limits.http,
-            ip,
-            self.cfg.http_burst,
-            self.cfg.http_per_s,
-        )
+        self.limits
+            .http
+            .take(ip, 1.0, self.cfg.http_burst, self.cfg.http_per_s)
     }
 
-    /// A place among the open sync sockets for `ip`, or `None` when it or
+    /// A request that presents a sign-in (a person's, or junk).
+    pub fn allow_cred(&self, ip: IpAddr) -> bool {
+        self.limits
+            .creds
+            .take(ip, 1.0, self.cfg.cred_burst, self.cfg.cred_per_s)
+    }
+
+    /// A place among the guests' open sockets for `ip`, or `None` when it or
     /// the node is full.
     pub fn slot(self: &Arc<Self>, ip: IpAddr) -> Option<Arc<Slot>> {
-        {
-            let mut s = self
-                .limits
-                .sockets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mine = s.0.get(&ip).copied().unwrap_or(0);
-            if mine >= self.cfg.sockets_per_ip || s.1 >= self.cfg.sockets_total {
-                return None;
-            }
-            *s.0.entry(ip).or_insert(0) += 1;
-            s.1 += 1;
-        }
-        Some(Arc::new(Slot {
+        let ip = net_of(ip);
+        let took = self
+            .limits
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(ip, self.cfg.sockets_per_ip, self.cfg.sockets_total);
+        took.then(|| self.slot_of(ip, Held::Active))
+    }
+
+    /// A place for a browser's socket that has not yet said who it is: a
+    /// short wait, small and its own, so idle sockets never take a guest's.
+    pub fn pending(self: &Arc<Self>, ip: IpAddr) -> Option<Arc<Slot>> {
+        let ip = net_of(ip);
+        let took = self
+            .limits
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(ip, PENDING_PER_IP, PENDING_TOTAL);
+        took.then(|| self.slot_of(ip, Held::Pending))
+    }
+
+    fn slot_of(self: &Arc<Self>, ip: IpAddr, held: Held) -> Arc<Slot> {
+        Arc::new(Slot {
             sb: self.clone(),
             ip,
-            released: AtomicBool::new(false),
-        }))
+            held: Mutex::new(held),
+            metered: AtomicBool::new(true),
+        })
+    }
+
+    /// Forget addresses not heard from in a while.
+    pub fn prune(&self) {
+        let idle = Duration::from_secs(600);
+        for b in [
+            &self.limits.http,
+            &self.limits.creds,
+            &self.limits.msgs,
+            &self.limits.bytes,
+        ] {
+            b.prune(idle);
+        }
+    }
+
+    /// What a guest's message may hold: small names, small presence. The
+    /// refusal never repeats what it was sent.
+    ///
+    /// # Errors
+    ///
+    /// The message names something too long, or carries too much.
+    pub fn vet(&self, msg: &drive_proto::ToNode) -> Result<(), &'static str> {
+        use drive_proto::ToNode::*;
+        let long = |s: &str| s.len() > MAX_ID;
+        match msg {
+            Join { doc, .. } | Update { doc, .. } | Leave { doc } if long(doc) => {
+                Err("not allowed")
+            }
+            Presence { doc, json } if long(doc) || json.len() > MAX_PRESENCE => Err("not allowed"),
+            List { prefix } | ListSubscribe { prefix } | ListUnsubscribe { prefix }
+                if long(prefix) =>
+            {
+                Err("not allowed")
+            }
+            _ => Ok(()),
+        }
     }
 
     // ---- starting and resetting ----
@@ -661,6 +1040,10 @@ impl Sandbox {
             }
         }
         self.publish();
+        // The addresses not heard from in a while, forgotten once a minute.
+        if self.ticks.fetch_add(1, Ordering::AcqRel) % 60 == 59 {
+            self.prune();
+        }
     }
 
     fn publish(&self) {
@@ -1022,21 +1405,27 @@ pub fn client_ip(peer: Option<SocketAddr>, headers: &HeaderMap) -> IpAddr {
     peer_ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))
 }
 
-fn query_space(uri: &axum::http::Uri) -> Option<String> {
-    uri.query()?.split('&').find_map(|kv| {
-        let (k, v) = kv.split_once('=')?;
-        (k == "space").then(|| v.to_string())
-    })
-}
-
 fn refuse(status: StatusCode, why: &'static str) -> Response {
     (status, why).into_response()
 }
 
-/// The outermost layer of the node's routes: a request with no valid
-/// sign-in, while the sandbox is on, is a guest's. Closed routes answer
-/// `403`; open ones are rate limited, and carry the guest's own token so
-/// the node's guards see a member of `S` and nothing more.
+fn too_many(why: &'static str, wait: &'static str) -> Response {
+    let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, why);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static(wait));
+    r
+}
+
+/// How much of a body a route that takes only a few words is read.
+const SMALL_BODY: usize = 4096;
+
+/// The outermost layer of the node's routes. A request with **no sign-in at
+/// all**, while the sandbox is on, is a guest's: closed routes answer `403`;
+/// open ones are rate limited first, read at most a few KB where they take
+/// only words, and carry the guest's own token so the node's guards see a
+/// member of `S` and nothing more. A request that **presents** a sign-in (a
+/// person's, or junk) is never a guest's: the node's own rules answer it,
+/// `401` when it is refused, behind a limit of its own per address.
 pub async fn gate(
     State(rooms): State<Arc<Rooms>>,
     peer: crate::Remote,
@@ -1051,18 +1440,19 @@ pub async fn gate(
         return next.run(req).await;
     }
     let addr = crate::peer_addr(&peer);
-    let local = auth::is_local(addr, req.headers());
-    let token = auth::bearer(req.headers());
-    if rooms
-        .auth
-        .principal(token.as_deref(), local)
-        .await
-        .is_some()
-        || !sb.on()
-    {
+    if auth::is_local(addr, req.headers()) || !sb.on() {
         return next.run(req).await;
     }
     let ip = client_ip(addr, req.headers());
+    if auth::bearer(req.headers()).is_some() {
+        if !sb.allow_cred(ip) {
+            return too_many("slow down", "1");
+        }
+        return next.run(req).await;
+    }
+    if !sb.allow_http(ip) {
+        return too_many("slow down", "1");
+    }
     match class {
         Class::Deny => {
             tracing::warn!(auth.outcome = "denied", sandbox.ip = %ip, sandbox.route = req.uri().path(), "a guest asked for a route the sandbox keeps closed");
@@ -1071,35 +1461,33 @@ pub async fn gate(
         Class::Drop => return StatusCode::NO_CONTENT.into_response(),
         _ => {}
     }
-    if !sb.allow_http(ip) {
-        let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, "slow down");
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        return r;
+    // The space is read once, as the handlers read it, and is the sandbox's or nothing.
+    if class == Class::Space {
+        match crate::org_of_request(req.uri()) {
+            Ok(Some(space)) if space == sb.space() => {}
+            Ok(_) => return refuse(StatusCode::FORBIDDEN, "the demo opens only its own space"),
+            Err(status) => return refuse(status, "one space, named once"),
+        }
     }
-    if class == Class::Space && query_space(req.uri()).as_deref() != Some(sb.space()) {
-        return refuse(StatusCode::FORBIDDEN, "the demo opens only its own space");
-    }
-    // Only a browser (it names its origin) joins as a guest: a device or an
-    // agent with no sign-in is turned away at its first message.
+    // A browser's socket takes a short, small place until it has said who it is.
     if class == Class::Sync && req.headers().contains_key(header::ORIGIN) {
-        match sb.slot(ip) {
+        match sb.pending(ip) {
             Some(slot) => {
                 req.extensions_mut().insert(slot);
             }
-            None => {
-                let mut r = refuse(StatusCode::TOO_MANY_REQUESTS, "too many demo connections");
-                r.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-                return r;
-            }
+            None => return too_many("too many demo connections", "5"),
         }
     }
-    if class != Class::Sync
-        && let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", sb.token()))
-    {
-        req.headers_mut().insert(header::AUTHORIZATION, v);
-        req.headers_mut().remove(header::COOKIE);
+    if class != Class::Sync {
+        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", sb.token())) {
+            req.headers_mut().insert(header::AUTHORIZATION, v);
+        }
+        // Only an upload is let run long; everything else a guest sends is small.
+        if req.method() != Method::PUT {
+            let (parts, body) = req.into_parts();
+            let body = axum::body::Body::new(http_body_util::Limited::new(body, SMALL_BODY));
+            req = axum::extract::Request::from_parts(parts, body);
+        }
     }
     req.extensions_mut().insert(Guest);
     next.run(req).await
@@ -1120,7 +1508,12 @@ pub async fn blobs_gate(
     };
     match *req.method() {
         Method::PUT if req.extensions().get::<Guest>().is_some() => {
-            sb.put_blob(&hash, req.into_body()).await
+            let declared = req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            sb.put_blob(&hash, declared, req.into_body()).await
         }
         Method::GET | Method::HEAD => match sb.volatile_with(&hash).await {
             Some(_) if req.method() == Method::HEAD => StatusCode::OK.into_response(),

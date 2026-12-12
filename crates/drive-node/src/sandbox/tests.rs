@@ -163,7 +163,7 @@ struct Guest {
 impl Guest {
     async fn connect(w: &World, ip: &str, token: Option<&str>) -> Guest {
         let slot =
-            w.sb.slot(ip.parse().unwrap())
+            w.sb.pending(ip.parse().unwrap())
                 .expect("a place for the guest");
         Guest::connect_with(&w.rooms, Some(slot), token).await
     }
@@ -305,7 +305,7 @@ async fn http(
         req = req.header(*k, *v);
     }
     let mut req = req.body(Body::from(body)).unwrap();
-    let addr: SocketAddr = format!("{from}:40000").parse().unwrap();
+    let addr = SocketAddr::new(from.parse().unwrap(), 40000);
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(addr));
     let res = app.clone().oneshot(req).await.unwrap();
@@ -351,7 +351,7 @@ async fn two_guests_share_a_live_edit() {
     let w = world().await;
     let (mut a, mut b) = (
         Guest::connect(&w, "198.51.100.1", None).await,
-        Guest::connect(&w, "198.51.100.2", Some("a-stale-token")).await,
+        Guest::connect(&w, "198.51.100.2", None).await,
     );
     a.welcomed().await;
     b.welcomed().await;
@@ -538,7 +538,7 @@ async fn a_guest_has_the_sandbox_and_nothing_else() {
             // Any other document of the sandbox's space is open to a guest: it is theirs.
             assert!(matches!(g.next().await, ToClient::Synced { .. }));
         } else {
-            g.told(&format!("not allowed: {id}")).await;
+            g.told("not allowed").await;
         }
     }
     // A share link or project made in the registry: refused, and the registry stays empty.
@@ -549,8 +549,7 @@ async fn a_guest_has_the_sandbox_and_nothing_else() {
         doc: drive_files::space_doc(FORK),
         bytes: registry.export(ExportMode::Snapshot).unwrap(),
     });
-    g.told(&format!("not allowed: {}", drive_files::space_doc(FORK)))
-        .await;
+    g.told("not allowed").await;
     let projects = w
         .rooms
         .sync
@@ -564,8 +563,7 @@ async fn a_guest_has_the_sandbox_and_nothing_else() {
         space: FORK.into(),
         device: "pc".into(),
     });
-    g.told(&format!("not allowed: {}", drive_files::space_doc(FORK)))
-        .await;
+    g.told("not allowed").await;
     // What a guest may list is the sandbox's.
     g.send(ToNode::List {
         prefix: String::new(),
@@ -739,12 +737,9 @@ async fn the_routes_work_under_a_prefix_as_the_infra_container_serves_them() {
         StatusCode::FORBIDDEN
     );
     // The sync socket's gate sees `/sync` under the prefix too: a held place turns it away.
-    let _held = w.sb.slot("198.51.100.4".parse().unwrap());
-    let cfg_full = w.sb.config().sockets_per_ip;
-    let mut held = vec![_held];
-    while held.len() < cfg_full {
-        held.push(w.sb.slot("198.51.100.4".parse().unwrap()));
-    }
+    let _held: Vec<_> = (0..16)
+        .filter_map(|_| w.sb.pending("198.51.100.4".parse().unwrap()))
+        .collect();
     let r = http(
         &w.app,
         Method::GET,
@@ -1003,8 +998,10 @@ async fn an_address_that_asks_too_much_is_told_to_wait() {
         w.sb.slot("198.51.100.3".parse().unwrap()).is_some(),
         "a place given back is free"
     );
-    // A held place turns the sync request away before it upgrades.
-    let _held = w.sb.slot("198.51.100.4".parse().unwrap());
+    // Places among the sockets not yet heard from run out too, and turn the request away.
+    let _held: Vec<_> = (0..16)
+        .filter_map(|_| w.sb.pending("198.51.100.4".parse().unwrap()))
+        .collect();
     let r = http(
         &w.app,
         Method::GET,
@@ -1155,7 +1152,10 @@ async fn a_sandbox_over_a_space_that_is_stored_is_off_and_the_node_runs_on() {
         ..Options::default()
     };
     let (_router, rooms) = crate::build(dir.path(), Vec::new(), opts).await;
-    assert!(rooms.sandbox.is_none(), "the sandbox is off, never over a stored space");
+    assert!(
+        rooms.sandbox.is_none(),
+        "the sandbox is off, never over a stored space"
+    );
 }
 
 #[test]
@@ -1242,6 +1242,12 @@ async fn browser(
     tokio_tungstenite::connect_async(req)
         .await
         .map(|(socket, _)| socket)
+}
+
+/// Whether the node closes this socket (whatever it says first).
+async fn closed(socket: &mut Socket) -> bool {
+    while heard(socket).await.is_some() {}
+    true
 }
 
 async fn say(socket: &mut Socket, m: ToNode) {
@@ -1411,4 +1417,694 @@ async fn browsers_with_no_sign_in_share_the_session_over_real_sockets() {
     assert!(
         matches!(heard(&mut socket).await, Some(ToClient::Error { message }) if message == "sign in")
     );
+}
+
+// ======== the review's findings: each test first failed against the code it fixes ========
+
+async fn serve_on_loopback(w: &World) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = w.app.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    addr
+}
+
+async fn hello(socket: &mut Socket, token: Option<&str>) {
+    say(
+        socket,
+        ToNode::Hello {
+            version: drive_proto::VERSION,
+            name: "visitor".into(),
+            token: token.map(str::to_string),
+        },
+    )
+    .await;
+}
+
+/// C1: a second `space`, spelled any way, never moves a guest to another org.
+#[tokio::test]
+async fn a_second_space_key_in_any_spelling_cannot_move_a_guest_to_another_org() {
+    let w = world().await;
+    let json = [("content-type", "application/json")];
+    let hash = serde_json::json!({ "hash": w.audio })
+        .to_string()
+        .into_bytes();
+    for uri in [
+        "/tree?space=demo&sp%61ce=real&path=Studio",
+        "/tree?sp%61ce=real&space=demo&path=Studio",
+        "/tree?space=demo&space=real&path=Studio",
+        "/tree?space=real&space=demo&path=Studio",
+        "/tree?space=demo&Space=real&path=Studio",
+        "/tree?space=demo&SPACE=real&path=Studio",
+        "/tree?space=demo&org=real&path=Studio",
+        "/tree?space=demo&%6frg=real&path=Studio",
+        "/tree/file?space=demo&sp%61ce=real&path=Studio/Setlists/Demo%20Recital.setlist",
+    ] {
+        let r = get(&w, uri).await;
+        assert!(
+            r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            r.status
+        );
+        assert!(
+            !String::from_utf8_lossy(&r.body).contains("Libraries"),
+            "{uri} listed the real org"
+        );
+    }
+    for uri in [
+        "/media/sign?space=demo&sp%61ce=real",
+        "/media/sign?space=demo&space=real",
+        "/media/sign?sp%61ce=real&space=demo",
+    ] {
+        let r = http(&w.app, Method::POST, uri, GUEST_IP, &json, hash.clone()).await;
+        assert!(
+            r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            r.status
+        );
+    }
+    // And a plain one still works, `+` and escapes in the value included.
+    assert_eq!(
+        get(&w, "/tree?space=Demo&path=Studio").await.status,
+        StatusCode::FORBIDDEN,
+        "a lookalike is not the space"
+    );
+    assert_eq!(
+        get(&w, "/tree?space=%64emo&path=Studio").await.status,
+        StatusCode::OK
+    );
+}
+
+/// H1: a guest that does not read is hung up on once its queue is over budget.
+#[tokio::test]
+async fn a_guest_that_does_not_read_is_hung_up_on_before_it_eats_the_node() {
+    let mut cfg = config();
+    cfg.out_budget_bytes = 1 << 20;
+    cfg.max_doc_bytes = 1 << 30;
+    cfg.byte_burst = 1e12;
+    cfg.msg_burst = 1e6;
+    let w = world_with(cfg).await;
+    let addr = serve_on_loopback(&w).await;
+    let mut slow = browser(addr, "", "198.51.100.1").await.unwrap();
+    let mut loud = browser(addr, "", "198.51.100.2").await.unwrap();
+    for socket in [&mut slow, &mut loud] {
+        hello(socket, None).await;
+        assert!(matches!(
+            heard(socket).await,
+            Some(ToClient::Welcome { .. })
+        ));
+        say(
+            socket,
+            ToNode::Join {
+                doc: files_id(),
+                version_vector: Vec::new(),
+            },
+        )
+        .await;
+        assert!(matches!(heard(socket).await, Some(ToClient::Synced { .. })));
+    }
+    let doc = LoroDoc::new();
+    for i in 0..48 {
+        let before = doc.oplog_vv();
+        tree::create_file(&doc, None, &format!("{i}-{}", "x".repeat(400 * 1024))).unwrap();
+        doc.commit();
+        say(
+            &mut loud,
+            ToNode::Update {
+                doc: files_id(),
+                bytes: doc.export(ExportMode::updates(&before)).unwrap(),
+            },
+        )
+        .await;
+    }
+    // `slow` never read a byte: it is let go, `loud` stays.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while w.sb.here() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the guest that does not read was hung up on");
+}
+
+/// H1: a guest may only send so many bytes, not only so many messages.
+#[tokio::test]
+async fn a_guest_may_send_only_so_many_bytes() {
+    let mut cfg = config();
+    cfg.byte_burst = 100_000.0;
+    cfg.byte_per_s = 0.001;
+    let w = world_with(cfg).await;
+    let addr = serve_on_loopback(&w).await;
+    let mut b = browser(addr, "", "198.51.100.2").await.unwrap();
+    hello(&mut b, None).await;
+    assert!(matches!(
+        heard(&mut b).await,
+        Some(ToClient::Welcome { .. })
+    ));
+    say(
+        &mut b,
+        ToNode::Join {
+            doc: files_id(),
+            version_vector: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(heard(&mut b).await, Some(ToClient::Synced { .. })));
+    let doc = LoroDoc::new();
+    for i in 0..4 {
+        let before = doc.oplog_vv();
+        tree::create_file(&doc, None, &format!("{i}-{}", "y".repeat(60_000))).unwrap();
+        doc.commit();
+        say(
+            &mut b,
+            ToNode::Update {
+                doc: files_id(),
+                bytes: doc.export(ExportMode::updates(&before)).unwrap(),
+            },
+        )
+        .await;
+    }
+    assert!(
+        heard(&mut b).await.is_none(),
+        "the socket was closed on the byte budget"
+    );
+}
+
+/// H1: what a guest names is small; an oversized name is not echoed back.
+#[tokio::test]
+async fn a_guests_names_and_prefixes_are_small() {
+    let w = world().await;
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    let big = "z".repeat(5_000);
+    for m in [
+        ToNode::Join {
+            doc: format!("demo/{big}"),
+            version_vector: Vec::new(),
+        },
+        ToNode::Join {
+            doc: big.clone(),
+            version_vector: Vec::new(),
+        },
+        ToNode::List {
+            prefix: big.clone(),
+        },
+        ToNode::ListSubscribe {
+            prefix: big.clone(),
+        },
+        ToNode::Presence {
+            doc: files_id(),
+            json: big.clone(),
+        },
+    ] {
+        g.send(m);
+        match g.next().await {
+            ToClient::Error { message } => assert!(
+                message.len() < 200 && !message.contains("zzzz"),
+                "echoed: {}",
+                message.len()
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// M3: a guest opens a document before it changes it, opens it once, and only a few.
+#[tokio::test]
+async fn a_guest_opens_a_document_before_changing_it_once_and_only_a_few() {
+    let w = world().await;
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    let bytes = {
+        let d = LoroDoc::new();
+        tree::create_file(&d, None, "a.txt").unwrap();
+        d.commit();
+        d.export(ExportMode::Snapshot).unwrap()
+    };
+    g.send(ToNode::Update {
+        doc: files_id(),
+        bytes: bytes.clone(),
+    });
+    assert!(
+        matches!(g.next().await, ToClient::Error { .. }),
+        "not open yet"
+    );
+    g.join(&files_id()).await;
+    g.send(ToNode::Join {
+        doc: files_id(),
+        version_vector: Vec::new(),
+    });
+    assert!(
+        matches!(g.next().await, ToClient::Error { .. }),
+        "already open"
+    );
+    let mut opened = 1;
+    for n in 0..20 {
+        g.send(ToNode::Join {
+            doc: format!("demo/extra:{n}"),
+            version_vector: Vec::new(),
+        });
+        match g.next().await {
+            ToClient::Synced { .. } => opened += 1,
+            ToClient::Error { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(opened <= 8, "{opened} documents open at once");
+}
+
+/// H2: a guest's body is read only up to a few KB where the route takes little.
+#[tokio::test]
+async fn a_guests_media_sign_body_is_small() {
+    let w = world().await;
+    let big = format!(
+        "{{\"hash\":\"{}\",\"pad\":\"{}\"}}",
+        w.audio,
+        " ".repeat(1 << 20)
+    )
+    .into_bytes();
+    let r = http(
+        &w.app,
+        Method::POST,
+        "/media/sign?space=demo",
+        GUEST_IP,
+        &[("content-type", "application/json")],
+        big,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// H3: an upload is counted against the total as it streams, and stops there.
+#[tokio::test]
+async fn an_upload_over_the_total_stops_as_it_streams_and_uploads_at_once_are_few() {
+    use futures::StreamExt;
+    let mut cfg = config();
+    cfg.max_total_bytes = 100;
+    cfg.max_blob_bytes = 1000;
+    cfg.uploads_at_once = 2;
+    let w = world_with(cfg).await;
+    // 200 bytes, then a body that never ends: refused at the first piece, not at the end.
+    let stalled = |first: usize| {
+        let pieces = futures::stream::once(async move {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![7u8; first]))
+        })
+        .chain(futures::stream::pending());
+        Body::from_stream(pieces)
+    };
+    let hash = drive_files::hash::of_bytes(&[7u8; 200]);
+    let r = tokio::time::timeout(
+        Duration::from_secs(3),
+        http_body(
+            &w.app,
+            Method::PUT,
+            &format!("/blobs/{hash}"),
+            GUEST_IP,
+            stalled(200),
+        ),
+    )
+    .await
+    .expect("refused without waiting for the rest of the body");
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
+    // Two uploads that stall use the two places; a third is told to wait.
+    let mut held = Vec::new();
+    for n in 0..2u8 {
+        let app = w.app.clone();
+        let h = drive_files::hash::of_bytes(&[n; 50]);
+        held.push(tokio::spawn(async move {
+            http_body(
+                &app,
+                Method::PUT,
+                &format!("/blobs/{h}"),
+                GUEST_IP,
+                stalled(10),
+            )
+            .await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while w.sb.uploading() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("two uploads under way");
+    let third = http(
+        &w.app,
+        Method::PUT,
+        &format!("/blobs/{}", drive_files::hash::of_bytes(b"c")),
+        GUEST_IP,
+        &[],
+        b"c".to_vec(),
+    )
+    .await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS);
+    for h in held {
+        h.abort();
+    }
+    // A body that says it is too big is refused before it is read.
+    let big = http(
+        &w.app,
+        Method::PUT,
+        &format!("/blobs/{hash}"),
+        GUEST_IP,
+        &[("content-length", "100000")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(big.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+async fn http_body(app: &Router, method: Method, uri: &str, from: &str, body: Body) -> Reply {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "demo.example")
+        .body(body)
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(SocketAddr::new(
+            from.parse().unwrap(),
+            40000,
+        )));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    Reply {
+        status,
+        headers,
+        body: axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default()
+            .to_vec(),
+    }
+}
+
+/// H4: sockets that have not said who they are take no guest's place, and do not stay.
+#[tokio::test]
+async fn idle_sockets_do_not_lock_real_people_out_and_do_not_stay() {
+    let mut cfg = config();
+    cfg.sockets_total = 2;
+    cfg.sockets_per_ip = 2;
+    cfg.hello_wait_ms = 300;
+    let w = world_with(cfg).await;
+    w.rooms
+        .auth
+        .remember(
+            "tok",
+            Principal {
+                who: "someone".into(),
+                orgs: vec![REAL.into()],
+                all: false,
+            },
+        )
+        .await;
+    let addr = serve_on_loopback(&w).await;
+    let mut idle = Vec::new();
+    for n in 1..=5 {
+        idle.push(
+            browser(addr, "", &format!("198.51.100.{n}"))
+                .await
+                .expect("an idle socket is let in"),
+        );
+    }
+    // A real person whose token is in their Hello is not turned away.
+    let mut person = browser(addr, "", "203.0.113.50")
+        .await
+        .expect("a real person's socket is let in");
+    hello(&mut person, Some("tok")).await;
+    assert!(matches!(
+        heard(&mut person).await,
+        Some(ToClient::Welcome { .. })
+    ));
+    // The ones that never said a word are hung up on.
+    for socket in &mut idle {
+        assert!(closed(socket).await, "an idle socket was closed");
+    }
+}
+
+/// H4: a socket that sends before it says who it is is hung up on.
+#[tokio::test]
+async fn a_socket_that_chatters_before_it_says_who_it_is_is_hung_up_on() {
+    let w = world().await;
+    let addr = serve_on_loopback(&w).await;
+    let mut s = browser(addr, "", "198.51.100.1").await.unwrap();
+    for _ in 0..12 {
+        say(
+            &mut s,
+            ToNode::List {
+                prefix: String::new(),
+            },
+        )
+        .await;
+    }
+    assert!(closed(&mut s).await);
+}
+
+/// H6: a sign-in that is presented and refused is not a guest's.
+#[tokio::test]
+async fn a_refused_sign_in_is_refused_not_taken_for_a_guest() {
+    let w = world().await;
+    let junk = [("authorization", "Bearer not-a-token")];
+    let r = http(
+        &w.app,
+        Method::GET,
+        "/tree?space=demo&path=Studio",
+        GUEST_IP,
+        &junk,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let bytes = b"a real client's blob".to_vec();
+    let hash = drive_files::hash::of_bytes(&bytes);
+    let r = http(
+        &w.app,
+        Method::PUT,
+        &format!("/blobs/{hash}"),
+        GUEST_IP,
+        &junk,
+        bytes,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        w.sb.volatile_with(&hash).await.is_none(),
+        "not swallowed into the sandbox"
+    );
+    let cookie = [("cookie", "drive_token=stale")];
+    let r = http(
+        &w.app,
+        Method::GET,
+        "/tree?space=demo&path=Studio",
+        GUEST_IP,
+        &cookie,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // The same over the socket: a Hello with a token the node refuses is turned away.
+    let mut g = Guest::connect(&w, GUEST_IP, Some("not-a-token")).await;
+    g.told("sign in").await;
+    assert_eq!(g.ended().await, Ended::SignInRefused);
+}
+
+/// M1: a flood of presented sign-ins from one address is capped.
+#[tokio::test]
+async fn presented_sign_ins_from_one_address_are_capped() {
+    let mut cfg = config();
+    cfg.cred_burst = 3.0;
+    cfg.cred_per_s = 0.001;
+    let w = world_with(cfg).await;
+    let junk = [("authorization", "Bearer not-a-token")];
+    for _ in 0..3 {
+        assert_eq!(
+            http(
+                &w.app,
+                Method::GET,
+                "/tree?space=demo&path=a",
+                GUEST_IP,
+                &junk,
+                Vec::new()
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let r = http(
+        &w.app,
+        Method::GET,
+        "/tree?space=demo&path=a",
+        GUEST_IP,
+        &junk,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// The reset is this computer's: no forwarding header, and no `Connection:` that names one, makes a request look local.
+#[tokio::test]
+async fn a_reset_is_refused_for_every_proxy_style_header_set() {
+    let w = world().await;
+    let epoch = w.sb.epoch();
+    for headers in [
+        vec![("x-forwarded-for", "203.0.113.9")],
+        vec![("forwarded", "for=203.0.113.9")],
+        vec![("x-real-ip", "203.0.113.9")],
+        vec![("x-forwarded-host", "demo.example")],
+        vec![("tailscale-user-login", "someone")],
+        vec![("connection", "X-Forwarded-For")],
+        vec![("connection", "close, x-real-ip")],
+    ] {
+        let mut hs = vec![("host", "127.0.0.1:8096")];
+        hs.extend(headers.clone());
+        let r = http(
+            &w.app,
+            Method::POST,
+            "/sandbox/reset",
+            "127.0.0.1",
+            &hs,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{headers:?}");
+    }
+    assert_eq!(w.sb.epoch(), epoch);
+    // Keep-alive is no proxy.
+    let r = http(
+        &w.app,
+        Method::POST,
+        "/sandbox/reset",
+        "127.0.0.1",
+        &[("host", "127.0.0.1:8096"), ("connection", "keep-alive")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// H5: an IPv6 network is one address to the limits.
+#[tokio::test]
+async fn a_whole_ipv6_network_shares_one_allowance() {
+    let mut cfg = config();
+    cfg.http_burst = 2.0;
+    cfg.http_per_s = 0.001;
+    let w = world_with(cfg).await;
+    assert_eq!(
+        http(
+            &w.app,
+            Method::GET,
+            "/orgs",
+            "2001:db8:1:2::1",
+            &[],
+            Vec::new()
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(
+            &w.app,
+            Method::GET,
+            "/orgs",
+            "2001:db8:1:2:aaaa::2",
+            &[],
+            Vec::new()
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(
+            &w.app,
+            Method::GET,
+            "/orgs",
+            "2001:db8:1:2:bbbb::3",
+            &[],
+            Vec::new()
+        )
+        .await
+        .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        http(
+            &w.app,
+            Method::GET,
+            "/orgs",
+            "2001:db8:1:3::1",
+            &[],
+            Vec::new()
+        )
+        .await
+        .status,
+        StatusCode::OK,
+        "another /64 has its own"
+    );
+}
+
+#[test]
+fn the_limits_keep_a_bounded_table_and_count_a_network_once() {
+    use super::{Buckets, net_of};
+    let ip = |n: u8| format!("198.51.100.{n}").parse().unwrap();
+    let b = Buckets::new(4);
+    for n in 1..=4 {
+        assert!(b.take(ip(n), 1.0, 1.0, 0.0));
+    }
+    assert!(
+        !b.take(ip(5), 1.0, 1.0, 0.0),
+        "a full table makes a new address wait, with no search"
+    );
+    assert!(
+        !b.take(ip(1), 1.0, 1.0, 0.0),
+        "and a known one keeps its own count"
+    );
+    b.prune(Duration::ZERO);
+    assert!(b.take(ip(5), 1.0, 1.0, 0.0), "pruned: room again");
+    assert_eq!(
+        net_of("2001:db8:1:2:3:4:5:6".parse().unwrap()),
+        "2001:db8:1:2::".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert_eq!(
+        net_of("::ffff:198.51.100.9".parse().unwrap()),
+        "198.51.100.9".parse::<std::net::IpAddr>().unwrap()
+    );
+}
+
+/// M2: what the real org lends to the sandbox's name is not the sandbox's to list or open.
+#[tokio::test]
+async fn a_guest_lists_only_the_sandboxs_documents_even_when_the_real_org_lends_to_its_name() {
+    let w = world().await;
+    w.rooms
+        .edit(&drive_files::space_doc(REAL), "test", |d| {
+            let p = drive_files::projects::add_project(d, "Shared", "MusicRecording").unwrap();
+            drive_files::projects::share_with_org(d, &p, FORK, true).unwrap();
+        })
+        .await;
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    g.join(&files_id()).await;
+    g.send(ToNode::List {
+        prefix: String::new(),
+    });
+    match g.next().await {
+        ToClient::Docs { docs, .. } => {
+            assert!(docs.iter().all(|d| d.id.starts_with("demo/")), "{docs:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+    g.send(ToNode::Join {
+        doc: drive_files::space_doc(REAL),
+        version_vector: Vec::new(),
+    });
+    g.told("not allowed").await;
 }

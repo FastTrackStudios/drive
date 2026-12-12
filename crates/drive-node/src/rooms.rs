@@ -272,9 +272,13 @@ impl Rooms {
 
     fn refuse(out: &Outbox, who: &crate::auth::Principal, id: &str) {
         tracing::warn!(auth.outcome = "denied", auth.who = %who.who, doc.org = drive_proto::org_of(id).unwrap_or(""), "a document outside the person's orgs was asked for");
-        let _ = out.send(ToClient::Error {
-            message: format!("not allowed: {id}"),
-        });
+        // A guest is told no more than that: not a name of its own choosing back.
+        let message = if who.is_sandbox_guest() {
+            "not allowed".to_string()
+        } else {
+            format!("not allowed: {id}")
+        };
+        let _ = out.send(ToClient::Error { message });
     }
 
     /// Change a document on the node itself (a guest's comment through a
@@ -498,6 +502,22 @@ impl Rooms {
         joined: &mut HashSet<DocId>,
         msg: ToNode,
     ) -> Option<Ended> {
+        // A sandbox guest opens a document once, and a few, before it changes it.
+        if who.is_sandbox_guest() {
+            let refused = match &msg {
+                ToNode::Join { doc, .. } => {
+                    joined.contains(doc) || joined.len() >= crate::sandbox::DOCS_PER_GUEST
+                }
+                ToNode::Update { doc, .. } | ToNode::Presence { doc, .. } => !joined.contains(doc),
+                _ => false,
+            };
+            if refused {
+                let _ = out.send(ToClient::Error {
+                    message: "not allowed".into(),
+                });
+                return None;
+            }
+        }
         // Every document a message names must be the person's to touch.
         let named = match &msg {
             ToNode::Join { doc, .. }
@@ -528,11 +548,14 @@ impl Rooms {
                 ToNode::Join {
                     doc,
                     version_vector,
-                } if !self.sync.knows(doc, version_vector).await => {
-                    let _ = out.send(ToClient::Error {
-                        message: "sandbox reset".into(),
-                    });
-                    return Some(Ended::SandboxReset);
+                } => {
+                    if !self.sync.knows(doc, version_vector).await {
+                        let _ = out.send(ToClient::Error {
+                            message: "sandbox reset".into(),
+                        });
+                        return Some(Ended::SandboxReset);
+                    }
+                    sb.note_doc(doc);
                 }
                 ToNode::Update { bytes, .. } if !sb.account(bytes.len()) => {
                     let _ = out.send(ToClient::Error {
@@ -619,6 +642,23 @@ impl Rooms {
         who: &crate::auth::Principal,
         prefix: &str,
     ) -> Vec<drive_proto::DocInfo> {
+        // A guest sees the sandbox's documents and asks no one else's registry.
+        if who.is_sandbox_guest() {
+            let mut docs = Vec::new();
+            if let Some(sb) = &self.sandbox {
+                for (id, bytes) in sb.list_docs() {
+                    if sb.shows(&id) && drive_proto::under(prefix, &id) {
+                        docs.push(drive_proto::DocInfo {
+                            peers: self.sync.peers_in(&id).await as u32,
+                            id,
+                            bytes,
+                        });
+                    }
+                }
+            }
+            docs.sort_by(|a, b| a.id.cmp(&b.id));
+            return docs;
+        }
         let mut docs = self
             .visible(who, self.sync.list(prefix).await, |d| &d.id)
             .await;
@@ -638,6 +678,13 @@ impl Rooms {
     ) -> Vec<T> {
         if who.all {
             return items;
+        }
+        // A guest sees the sandbox's documents, and nobody's registry is read for it.
+        if who.is_sandbox_guest() {
+            return items
+                .into_iter()
+                .filter(|item| self.sandbox.as_ref().is_some_and(|sb| sb.shows(id(item))))
+                .collect();
         }
         let mut registries: HashMap<String, Vec<drive_files::projects::Project>> = HashMap::new();
         let mut kept = Vec::new();
@@ -763,14 +810,62 @@ pub async fn serve_with(
 ) {
     let (mut sink, stream) = socket.split();
     let (out, mut outbox) = mpsc::unbounded_channel::<ToClient>();
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = outbox.recv().await {
-            if sink
-                .send(Message::Binary(drive_proto::encode(&msg).into()))
-                .await
-                .is_err()
-            {
-                break;
+    // What is to go out is encoded and counted as it is queued, and given
+    // back as it is written: a guest that does not read is let go once what
+    // waits for it passes its budget, or one write stalls, instead of
+    // filling the node's memory.
+    let queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let kill = Arc::new(tokio::sync::Notify::new());
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wire, mut wired) = mpsc::unbounded_channel::<Vec<u8>>();
+    let drainer = tokio::spawn({
+        let (queued, kill, killed, slot) =
+            (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        async move {
+            let mut over = false;
+            while let Some(msg) = outbox.recv().await {
+                if over {
+                    continue;
+                }
+                let bytes = drive_proto::encode(&msg);
+                let n = bytes.len() as u64;
+                let waiting = queued.fetch_add(n, std::sync::atomic::Ordering::AcqRel) + n;
+                let too_many = slot
+                    .as_ref()
+                    .is_some_and(|s| s.metered() && waiting > s.out_budget());
+                if too_many {
+                    tracing::warn!(
+                        conn.waiting_bytes = waiting,
+                        "a guest is not reading: hung up on"
+                    );
+                }
+                if too_many || wire.send(bytes).is_err() {
+                    over = true;
+                    killed.store(true, std::sync::atomic::Ordering::Release);
+                    kill.notify_one();
+                }
+            }
+        }
+    });
+    let writer = tokio::spawn({
+        let (queued, kill, killed, slot) =
+            (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        async move {
+            while let Some(bytes) = wired.recv().await {
+                let n = bytes.len() as u64;
+                let send = sink.send(Message::Binary(bytes.into()));
+                let written = match slot.as_ref().filter(|s| s.metered()) {
+                    Some(s) => tokio::time::timeout(s.write_timeout(), send)
+                        .await
+                        .is_ok_and(|r| r.is_ok()),
+                    None => send.await.is_ok(),
+                };
+                queued.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
+                if !written {
+                    killed.store(true, std::sync::atomic::Ordering::Release);
+                    kill.notify_one();
+                    break;
+                }
             }
         }
     });
@@ -778,11 +873,16 @@ pub async fn serve_with(
     // connection's event: a message too big used to end it with no word.
     let (closed_tx, closed_rx) = std::sync::mpsc::channel::<String>();
     let incoming = stream
-        .scan(closed_tx, |closed, frame| {
+        .scan((closed_tx, slot.clone()), |(closed, slot), frame| {
             std::future::ready(match frame {
                 Ok(Message::Close(c)) => {
                     let why = c.map_or("1005".into(), |c| format!("{} {}", c.code, c.reason));
                     let _ = closed.send(format!("client closed: {why}"));
+                    None
+                }
+                // A guest sends only so many bytes, not only so many messages.
+                Ok(Message::Binary(b)) if slot.as_ref().is_some_and(|s| s.metered() && !s.allow_bytes(b.len())) => {
+                    let _ = closed.send("too many bytes".to_string());
                     None
                 }
                 Ok(m) => Some(m),
@@ -803,12 +903,20 @@ pub async fn serve_with(
                 },
                 _ => None,
             })
+        })
+        .take_until({
+            let kill = kill.clone();
+            async move { kill.notified().await }
         });
     let mut end = session_with(rooms, std::pin::pin!(incoming), out, local, RECHECK, slot).await;
     if let (Ended::Hangup, Ok(why)) = (&end.ended, closed_rx.try_recv()) {
         end.ended = Ended::Socket(why);
     }
     end.log();
+    let _ = drainer.await;
+    if killed.load(std::sync::atomic::Ordering::Acquire) {
+        writer.abort();
+    }
     let _ = writer.await;
 }
 
@@ -939,6 +1047,12 @@ pub(crate) async fn session_with(
     recheck: Duration,
     mut slot: Option<Arc<crate::sandbox::Slot>>,
 ) -> ConnectionEnd {
+    let mut subscribed = 0usize;
+    let mut before_hello = 0usize;
+    // A browser that may be a sandbox guest must say who it is in time.
+    let hello_by = slot
+        .as_ref()
+        .map(|s| tokio::time::Instant::now() + s.hello_wait());
     let mut watching: Option<tokio::sync::watch::Receiver<crate::sandbox::Phase>> = None;
     let mut _here: Option<crate::sandbox::Here> = None;
     let began = tokio::time::Instant::now();
@@ -959,6 +1073,10 @@ pub(crate) async fn session_with(
                 Some(m) => m,
                 None => break Ended::Hangup,
             },
+            _ = until(if who.is_none() { hello_by } else { None }) => {
+                let _ = out.send(ToClient::Error { message: "sign in".into() });
+                break Ended::SignInRefused;
+            }
             _ = until(ends) => {
                 let signed = who.as_ref().map(|p| p.who.as_str()).unwrap_or_default();
                 tracing::info!(auth.outcome = "expired", auth.who = %signed, peer, "a connection's token expired; ending it");
@@ -1010,6 +1128,16 @@ pub(crate) async fn session_with(
             }
         };
         messages_in += 1;
+        // Before it has said who it is, a browser may send a few words.
+        if who.is_none() && !matches!(msg, ToNode::Hello { .. }) {
+            before_hello += 1;
+            if slot.is_some() && before_hello > 4 {
+                let _ = out.send(ToClient::Error {
+                    message: "sign in".into(),
+                });
+                break Ended::SignInRefused;
+            }
+        }
         if let Some(slot) = &slot
             && who.as_ref().is_some_and(|p| p.is_sandbox_guest())
             && !slot.allow_msg()
@@ -1042,17 +1170,18 @@ pub(crate) async fn session_with(
             }
             name = n.clone();
             let known = rooms.auth.principal(t.as_deref(), local).await;
-            // No sign-in, or one the issuer refuses, while a sandbox is on:
-            // a guest of its space, and of nothing else.
-            let guest = match (&known, &rooms.sandbox, &slot) {
-                (None, Some(sb), Some(_)) if sb.on() => Some(sb.clone()),
+            // No sign-in at all, from a browser the gate let in, while a
+            // sandbox is on: a guest of its space, and of nothing else. A
+            // sign-in that is presented and refused is refused.
+            let guest = match (&known, &t, &rooms.sandbox, &slot) {
+                (None, None, Some(sb), Some(_)) if sb.on() => Some(sb.clone()),
                 _ => None,
             };
             match (known, guest) {
                 (Some(p), _) => {
                     // A person, not a guest: no place among the guests' sockets.
                     if let Some(slot) = slot.take() {
-                        slot.release();
+                        slot.exempt();
                     }
                     who = Some(p);
                     token = t.clone();
@@ -1063,6 +1192,14 @@ pub(crate) async fn session_with(
                     );
                 }
                 (None, Some(sb)) => {
+                    // Its place among the guests, or not.
+                    if !slot.as_ref().is_some_and(|s| s.promote()) {
+                        let _ = out.send(ToClient::Error {
+                            message: "too many demo connections".into(),
+                        });
+                        break Ended::SandboxClosed;
+                    }
+                    name = name.chars().take(40).collect();
                     who = Some(crate::auth::Principal::sandbox_guest(sb.space()));
                     watching = Some(sb.watch());
                     _here = Some(sb.arrived());
@@ -1078,6 +1215,26 @@ pub(crate) async fn session_with(
             continue;
         }
         let Some(p) = &who else { continue };
+        // What a guest names is small, and it only watches a few listings.
+        if p.is_sandbox_guest()
+            && let Some(sb) = &rooms.sandbox
+        {
+            if let Err(why) = sb.vet(&msg) {
+                let _ = out.send(ToClient::Error {
+                    message: why.into(),
+                });
+                continue;
+            }
+            if matches!(msg, ToNode::ListSubscribe { .. }) {
+                subscribed += 1;
+                if subscribed > 4 {
+                    let _ = out.send(ToClient::Error {
+                        message: "too many listings".into(),
+                    });
+                    continue;
+                }
+            }
+        }
         if matches!(
             msg,
             ToNode::ListSubscribe { .. } | ToNode::ListUnsubscribe { .. }

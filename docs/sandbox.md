@@ -31,7 +31,12 @@ drive-node … --sandbox sandbox.json      # drive serve: --server-sandbox sandb
 | `include` | more paths of the real tree to fork in (a folder, or a file) |
 | `http_burst`, `http_per_s` | a guest address's requests: a burst (300), then this many a second (100) |
 | `msg_burst`, `msg_per_s` | a guest address's sync messages (400, 100/s) |
-| `sockets_per_ip`, `sockets_total` | sync sockets open at once (8, 200) |
+| `sockets_per_ip`, `sockets_total` | guests' sync sockets open at once (8, 200) |
+| `hello_wait_ms` | how long a browser's socket may stay open before it says who it is (10 000) |
+| `out_budget_bytes`, `write_timeout_s` | the most a guest's socket may have queued to send (16 MiB), and the longest one write may take (15 s): past either it is hung up on |
+| `byte_burst`, `byte_per_s` | a guest address's sync bytes (16 MiB, then 2 MiB/s) |
+| `cred_burst`, `cred_per_s` | requests from an address that presents a sign-in while the sandbox is on (600, 200/s) |
+| `uploads_at_once` | guest uploads under way (4) |
 
 ## What it is
 
@@ -58,16 +63,19 @@ drive-node … --sandbox sandbox.json      # drive serve: --server-sandbox sandb
 
 ## What a guest is
 
-A request or a sync handshake with no sign-in, or one the issuer refuses,
-while the sandbox is on, is a **guest**: a member of `demo` and of nothing
-else. The first layer of the node's routes (`sandbox::gate`) sorts every
+A request or a sync handshake with **no sign-in at all** (no `Authorization`,
+no `drive_token` cookie, no token in the `Hello`), while the sandbox is on, is a
+**guest**: a member of `demo` and of nothing else. A sign-in that is *presented*
+and refused (expired, junk) is never taken for a guest: it is answered `401` as
+on any node, behind a limit of its own per address. (A page on the demo must
+therefore send no token and clear a stale `drive_token` cookie.) The first layer of the node's routes (`sandbox::gate`) sorts every
 request:
 
 | | |
 |---|---|
 | open to a guest | `GET /orgs` (says `signed_in: false`, `orgs: [demo]`, `sandbox: "demo"`); `GET /tree`, `GET /tree/file` and `POST /media/sign` for `?space=demo`; `GET /m/{token}`; `GET`, `HEAD`, `PUT /blobs/{hash}` (a guest's `PUT` goes to memory); `/sync` from a browser (it names an `Origin`); `GET /sandbox/status` |
 | media signing | only a hash of the fork, or one a guest put; never a location and path |
-| sync | every document of `demo/…` **except** `demo/drive:space`, the registry where projects, share links and lends are made: a guest can never make a share, add a device, or send an agent's message |
+| sync | a browser (it names an `Origin`) waits in a small, short place (10 s, 16 per address) until its `Hello`; a guest then takes one of the guests' places. It opens each document once, up to 8, before it changes it; ids, prefixes and presence are small (160 B, 4 KB); every document of `demo/…` **except** `demo/drive:space`, the registry where projects, share links and lends are made: a guest can never make a share, add a device, or send an agent's message |
 | dropped | `POST /otlp/…` (a page's own traces): answered `204`, never an error in a console |
 | `403` | everything else a node answers a member: other orgs' trees, search, `/list`, `/fetch`, `/index`, `/browse`, `/sidecars`, `/pdf`, `PUT /media`, `/orgs/…/members` |
 | as before | what needs no sign-in anyway (`/health`, `/s/…` links, `/sites/…`, reading a blob or a sidecar by its content key) |
@@ -77,9 +85,14 @@ they always did.
 
 ## Bounds
 
-- **Rate**: a token bucket per address on a guest's requests (`429` with
-  `Retry-After`), another on its sync messages (the socket ends with
-  `slow down`), and a cap on sync sockets per address and in all (`429`).
+- **Rate**: a token bucket per address (an IPv6 /64 is one address) on a
+  guest's requests (`429` with `Retry-After`), another on its sync messages
+  and another on its sync bytes (the socket ends), and a cap on sockets per
+  address and in all (`429`). The tables are bounded and pruned on a timer.
+- **Reading**: a guest's body is read at most 4 KB where a route takes words;
+  an upload is counted against the total as it streams in and stops at the
+  cap, and only a few run at once. A guest that does not read is hung up on
+  once its queue passes `out_budget_bytes`.
   The address is the peer's, or, when the peer is the proxy on this
   computer, the last `X-Forwarded-For` entry (the one the proxy wrote) or
   `X-Real-IP`.

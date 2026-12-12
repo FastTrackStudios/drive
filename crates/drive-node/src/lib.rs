@@ -141,8 +141,14 @@ async fn orgs(
         .as_ref()
         .map(|i| serde_json::json!({ "issuer": i, "client_id": "drive" }));
     let Some(who) = who else {
+        // Signed out, and told when this node has a sandbox the apps may open.
+        let sandbox = rooms
+            .sandbox
+            .as_ref()
+            .filter(|sb| sb.on())
+            .map(|sb| sb.space());
         return axum::Json(
-            serde_json::json!({ "signed_in": false, "auth": sign_in, "orgs": [], "default": "" }),
+            serde_json::json!({ "signed_in": false, "auth": sign_in, "orgs": [], "default": "", "sandbox": sandbox }),
         );
     };
     // A sandbox guest: not signed in, and told which space is the sandbox's.
@@ -220,19 +226,22 @@ async fn every_org(rooms: &Rooms) -> Vec<String> {
 /// path segment after `/index/` or `/fetch/`. Rejects duplicate or
 /// conflicting `space`/`org` query parameters so middleware and handlers
 /// can never disagree on which org a request targets.
-fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, StatusCode> {
-    let q = uri.query().unwrap_or("");
-    let mut found: Option<(&str, String)> = None;
-    for kv in q.split('&') {
-        if let Some((key, val)) = kv
-            .strip_prefix("space=")
-            .map(|v| ("space", v))
-            .or_else(|| kv.strip_prefix("org=").map(|v| ("org", v)))
-        {
-            if found.is_some() {
+pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, StatusCode> {
+    // The query is read as the handlers read it (`Query<HashMap>`: keys and
+    // values percent-decoded, `+` a space), and `space` or `org` may be named
+    // once, in any spelling: a second one, or one that only looks like it
+    // (`sp%61ce`, `Space`), is refused, so no two readers can differ on which
+    // org a request is about.
+    let mut found: Option<(String, String)> = None;
+    for kv in uri.query().unwrap_or("").split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let key = percent_decode(k);
+        let lower = key.to_ascii_lowercase();
+        if lower == "space" || lower == "org" {
+            if found.is_some() || key != lower {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            found = Some((key, percent_decode(val)));
+            found = Some((lower, percent_decode(v)));
         }
     }
     let path = uri.path();
@@ -1627,5 +1636,54 @@ mod inline_tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    //! Which org a request is about is read once, as the handlers read it.
+    use super::org_of_request;
+    use axum::http::{StatusCode, Uri};
+
+    fn of(uri: &str) -> Result<Option<String>, StatusCode> {
+        org_of_request(&uri.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn one_space_in_any_encoding_is_read_decoded() {
+        assert_eq!(of("/tree?space=a&path=x"), Ok(Some("a".into())));
+        assert_eq!(of("/tree?sp%61ce=a"), Ok(Some("a".into())));
+        assert_eq!(of("/tree?space=%64emo"), Ok(Some("demo".into())));
+        assert_eq!(
+            of("/media/sign?sp%61ce=a"),
+            Ok(Some("a".into())),
+            "a route with no listed key is still read"
+        );
+        assert_eq!(of("/stats?space=a%20b"), Ok(Some("a b".into())));
+        assert_eq!(of("/shared?org=a"), Ok(Some("a".into())));
+        assert_eq!(of("/fetch/a/loc?path=x"), Ok(Some("a".into())));
+        assert_eq!(of("/health"), Ok(None));
+    }
+
+    #[test]
+    fn a_second_or_disguised_key_is_refused_in_any_spelling() {
+        for uri in [
+            "/tree?space=a&space=b",
+            "/tree?space=a&sp%61ce=b",
+            "/tree?sp%61ce=b&space=a",
+            "/tree?space=a&SPACE=b",
+            "/tree?space=a&Space=b",
+            "/tree?space=a&org=b",
+            "/tree?space=a&%6frg=b",
+            "/tree?Space=a",
+            "/media/sign?space=a&sp%61ce=b",
+            "/shared?org=a&org=b",
+            "/shared?org=a&space=b",
+            "/search?org=a",
+            "/tree",
+            "/tree?space=",
+        ] {
+            assert_eq!(of(uri), Err(StatusCode::BAD_REQUEST), "{uri}");
+        }
     }
 }

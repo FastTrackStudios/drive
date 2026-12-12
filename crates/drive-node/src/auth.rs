@@ -520,16 +520,49 @@ pub fn is_local(addr: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     ]
     .iter()
     .any(|h| headers.contains_key(*h));
+    // A `Connection:` that names anything but keep-alive, close or upgrade
+    // names headers for a proxy to strip, as one a client wants gone.
+    let hop = headers
+        .get_all(axum::http::header::CONNECTION)
+        .iter()
+        .any(|v| {
+            v.to_str().map_or(true, |v| {
+                v.split(',')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .any(|t| !matches!(t.as_str(), "" | "close" | "keep-alive" | "upgrade"))
+            })
+        });
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    from_loopback && !forwarded && is_local_host(host)
+    from_loopback && !forwarded && !hop && is_local_host(host)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_header_naming_headers_is_no_local_request() {
+        let local = |extra: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            h.insert("host", "127.0.0.1:8096".parse().unwrap());
+            for (k, v) in extra {
+                h.append(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            is_local(Some("127.0.0.1:5000".parse().unwrap()), &h)
+        };
+        assert!(local(&[]));
+        assert!(local(&[("connection", "keep-alive")]));
+        assert!(local(&[("connection", "Upgrade")]));
+        assert!(!local(&[("connection", "X-Forwarded-For")]));
+        assert!(!local(&[("connection", "close, x-real-ip")]));
+        assert!(!local(&[("x-forwarded-for", "9.9.9.9")]));
+    }
 
     #[test]
     fn local_host_rejects_evil_suffixes() {
