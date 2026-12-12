@@ -2,10 +2,14 @@
 //!
 //! ```text
 //! drive [--dir DIR] init  --node ws://host:8096/sync --space home --name "Studio PC"
-//! drive [--dir DIR] invite                       # a pairing code for another device
+//! drive [--dir DIR] invite                       # a pairing code for another device (printed only
+//!                                   # once the node holds it)
 //! drive [--dir DIR] sign-in | sign-out             # this device signs in as its person (the node's issuer)
 //! drive [--dir DIR] sign-in --node URL --space NAME  # before joining a node that asks for a sign-in
 //! drive [--dir DIR] join  --node URL --space home --name Laptop --code K7Q2XM
+//! drive [--dir DIR] join  --node URL --space home --name Laptop   # no code: a device signed in as a
+//!                                   # member of the space's org (`sign-in` first) adds itself,
+//!                                   # approved by the account (docs/auth.md "Devices")
 //! drive [--dir DIR] devices | storages
 //! drive [--dir DIR] device rm NAME                # forget a device, its locations and storages
 //! drive [--dir DIR] device revoke NAME            # a lost device: its key is refused everywhere (drive#183)
@@ -145,6 +149,7 @@ mod fs;
 mod fuse_watch;
 mod graph;
 mod graph_share;
+mod joining;
 mod pages;
 mod pending;
 // Written by every index; read as the agent moves onto it (drive#47).
@@ -432,19 +437,35 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let a = start(dir).await?;
             let code = space::invite(&a.space, &a.device_id()).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
             let cfg = a.cfg.lock().expect("cfg").clone();
+            // A code the node never got is worth nothing (it is what the
+            // other device looks up): print it only once the node has it.
+            joining::node_holds(
+                &cfg,
+                &a.space_id,
+                |d| space::has_invite(d, &code),
+                joining::READBACK,
+            )
+            .await
+            .map_err(|e| format!("no pairing code was made: {e}"))?;
             out(format!("Pairing code: {code}   (valid ten minutes)"));
             out(format!(
                 "On the other device: drive join --node {} --space {} --name NAME --code {code}",
+                cfg.node, cfg.space
+            ));
+            out(format!(
+                "Or, if that device is signed in as a member: drive join --node {} --space {} --name NAME",
                 cfg.node, cfg.space
             ));
         }
         "join" => {
             let node = flag(args, "--node").ok_or("--node ws://host:port/sync")?;
             let space_name = flag(args, "--space").ok_or("--space NAME")?;
+            let Some(code) = flag(args, "--code") else {
+                // No code: the signed-in device's account vouches for it.
+                return join_signed_in(dir, &node, &space_name, flag(args, "--name")).await;
+            };
             let name = flag(args, "--name").unwrap_or_else(|| "Another computer".into());
-            let code = flag(args, "--code").ok_or("--code CODE")?;
             // A node that asks for a sign-in: `sign-in` first (it writes a
             // config with this node and the session), then `join` keeps it.
             let prior = Config::load(dir).ok().filter(|c| c.node == node);
@@ -469,8 +490,11 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 search: prior.as_ref().map(|c| c.search.clone()).unwrap_or_default(),
             };
             let a = Agent::start(dir, cfg.clone()).await;
-            let d = space::join(&a.space, &code, this_device(&cfg.device_id, &name))
-                .map_err(|e| format!("that code did not work: {e:?}"))?;
+            // A fresh device has no registry until the node sends it: the
+            // code is looked up only once it has.
+            let d = joining::join_with_code(&a, &code, this_device(&cfg.device_id, &name), joining::WAIT)
+                .await
+                .map_err(|e| e.to_string())?;
             a.commit_space();
             cfg.save(dir)?;
             settle(&a).await;
@@ -2330,6 +2354,36 @@ fn print_found(f: &locate::Found) {
         }
         locate::Found::Missing { .. } => out("  not in the Drive"),
     }
+}
+
+/// `drive join` without a code: this device, signed in (`drive sign-in`
+/// for the same node), adds itself to the space, approved by its account.
+async fn join_signed_in(
+    dir: &Path,
+    node: &str,
+    space_name: &str,
+    name: Option<String>,
+) -> Result<(), String> {
+    let cfg = joining::signed_in_config(Config::load(dir).ok(), node, space_name, name.as_deref())
+        .map_err(|e| e.to_string())?;
+    let a = Agent::start(dir, cfg.clone()).await;
+    let got = joining::join_signed_in(&a, joining::WAIT)
+        .await
+        .map_err(|e| e.to_string())?;
+    // What the join learned (the issuer) stays with the config.
+    let cfg = a.cfg.lock().expect("cfg").clone();
+    cfg.save(dir)?;
+    let device = got.device;
+    let by = if device.approved_by.is_empty() {
+        String::new()
+    } else {
+        format!(", approved by {}", device.approved_by)
+    };
+    out(match got.changed {
+        true => format!("Joined {} as {}{by}.", cfg.space, device.name),
+        false => format!("{} is already a device of {}{by}.", device.name, cfg.space),
+    });
+    Ok(())
 }
 
 async fn start(dir: &Path) -> Result<Agent, String> {

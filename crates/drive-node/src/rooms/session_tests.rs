@@ -256,6 +256,91 @@ async fn a_second_sign_in_on_one_connection_ends_it() {
     assert_eq!(peers_of(&rooms, "a/notes").await, 0);
 }
 
+/// What a device sends the node to add itself to its space's registry
+/// (`drive join` without a code, signed in): the registry's own rule.
+fn self_enrolment(device: &str, key: &str) -> Vec<u8> {
+    let doc = loro::LoroDoc::new();
+    let d = drive_files::space::Device {
+        id: device.into(),
+        name: device.into(),
+        kind: "computer".into(),
+        os: "linux".into(),
+        roles: vec!["client".into()],
+        approved_by: String::new(),
+        added: 1,
+    };
+    drive_files::space::enrol(&doc, d, key, "account:u-1").unwrap();
+    doc.commit();
+    doc.export(loro::ExportMode::Snapshot).unwrap()
+}
+
+async fn device_listed(rooms: &Rooms, registry: &str, device: &str) -> bool {
+    rooms
+        .read(registry, |d| {
+            drive_files::space::devices(d)
+                .iter()
+                .any(|x| x.id == device)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn a_signed_in_member_may_add_its_own_device_to_the_registry_and_an_anonymous_one_may_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    let registry = "a/drive:space";
+    let hour = Duration::from_secs(3600);
+    let enrolment = self_enrolment("vps", "7f3a5c1e");
+    rooms.auth.remember("member", person("alice", &["a"])).await;
+    rooms.auth.remember("outsider", person("bob", &["b"])).await;
+    rooms.auth.remember("no-org", person("anon", &[])).await;
+
+    // Signed in without being a member of the org, or of any: refused,
+    // the registry stays as it was.
+    for token in ["outsider", "no-org"] {
+        let mut c = Client::connect(&rooms, token, hour).await;
+        c.send(ToNode::Update {
+            doc: registry.into(),
+            bytes: enrolment.clone(),
+        });
+        assert!(
+            matches!(c.next().await, ToClient::Error { message } if message.starts_with("not allowed")),
+            "{token} was let write the registry"
+        );
+    }
+    assert!(!device_listed(&rooms, registry, "vps").await);
+
+    // No sign-in at all, from another computer: not even connected.
+    let (send, rx) = mpsc::unbounded_channel();
+    let (out, mut recv) = mpsc::unbounded_channel();
+    let done = tokio::spawn(session(rooms.clone(), Incoming(rx), out, false, hour));
+    send.send(ToNode::Hello {
+        version: drive_proto::VERSION,
+        name: "vps".into(),
+        token: None,
+    })
+    .unwrap();
+    assert!(matches!(recv.recv().await, Some(ToClient::Error { message }) if message == "sign in"));
+    assert_eq!(done.await.unwrap().ended, super::Ended::SignInRefused);
+    assert!(!device_listed(&rooms, registry, "vps").await);
+
+    // A member of the org: accepted, and everyone who has the registry
+    // open is told.
+    let mut member = Client::connect(&rooms, "member", hour).await;
+    member.join(registry).await;
+    member.send(ToNode::Update {
+        doc: registry.into(),
+        bytes: enrolment,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !device_listed(&rooms, registry, "vps").await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the member's own device is in the registry");
+}
+
 /// A JWT that expires `secs` from now (whole seconds, as `exp` is).
 fn expiring_in(secs: u64) -> String {
     let now = std::time::SystemTime::now()

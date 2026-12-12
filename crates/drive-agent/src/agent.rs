@@ -252,6 +252,21 @@ pub struct Agent {
     pub(crate) reconcile_soon: tokio::sync::Notify,
 }
 
+/// How long [`Agent::start`] waits for the node's copies before going on
+/// with this device's own (offline).
+const FIRST_SYNC: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The space's registry did not arrive from the node in time.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the node at {node} did not send the space's registry within {within:?}: is it reachable, \
+     is this device's sign-in still good for it (`drive sign-in`), and is the space name right?"
+)]
+pub struct RegistryNotReceived {
+    pub node: String,
+    pub within: std::time::Duration,
+}
+
 /// One download of [`Agent::fetch_once`], awaited by everyone asking.
 pub(crate) type InFlight =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<PathBuf, String>>>;
@@ -271,13 +286,27 @@ impl Agent {
     /// and without saying this device is here (the MCP server: an AI agent
     /// working through this device is not its agent).
     pub async fn start_with(dir: &Path, cfg: Config, author: &str, state: PathBuf) -> Agent {
+        Agent::start_waiting(dir, cfg, author, state, FIRST_SYNC).await
+    }
+
+    /// [`Agent::start_with`], waiting at most `first_sync` for the node's
+    /// copies of the files and the registry before going on with this
+    /// device's own. A fresh device has no copy: it asks
+    /// [`Agent::registry`] for the registry before it reads it.
+    pub async fn start_waiting(
+        dir: &Path,
+        cfg: Config,
+        author: &str,
+        state: PathBuf,
+        first_sync: std::time::Duration,
+    ) -> Agent {
         let drive = Drive::connect_with(&cfg.node, author, state, cfg.token.clone()).await;
         let files_id = files_doc(&cfg.space);
         let space_id = space_doc(&cfg.space);
         let files = drive.open(&files_id).await;
         let space = drive.open(&space_id).await;
         let spine = drive.open(&drive_spine::spine_doc(&cfg.space)).await;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let _ = tokio::time::timeout(first_sync, async {
             drive.synced(&files_id).await;
             drive.synced(&space_id).await;
         })
@@ -322,6 +351,22 @@ impl Agent {
             working_files: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Wait until the node has answered for the space's registry, so what
+    /// is read from [`Agent::space`] is the space's and not an empty copy
+    /// a fresh device has before it arrives.
+    ///
+    /// # Errors
+    /// [`RegistryNotReceived`] when `within` runs out first (the node is
+    /// down or slow, refused this device's sign-in, or has no such space).
+    pub async fn registry(&self, within: std::time::Duration) -> Result<(), RegistryNotReceived> {
+        tokio::time::timeout(within, self.drive.synced(&self.space_id))
+            .await
+            .map_err(|_| RegistryNotReceived {
+                node: self.cfg.lock().expect("cfg").node.clone(),
+                within,
+            })
     }
 
     /// Say this device is here (others see it online).

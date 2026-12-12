@@ -29,6 +29,13 @@ pub fn settings(relay: Option<String>) -> Settings {
     }
 }
 
+/// The iroh endpoint id of the device whose folder is `dir`: the key its
+/// agent serves files with (`transfer/iroh.key`, made here on first use),
+/// known without starting an endpoint.
+pub fn endpoint_id(dir: &Path) -> Result<drive_transfer::EndpointId, String> {
+    drive_transfer::secret_key(&dir.join("transfer").join("iroh.key")).map(|key| key.public())
+}
+
 impl Agent {
     /// Start serving files over iroh (and `extra` protocols beside them:
     /// the kache lookups) and say so in the registry.
