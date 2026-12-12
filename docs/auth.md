@@ -190,6 +190,34 @@ keys**: each Drive's iroh key, vouched for by the account.
   (`capabilities`; `drive_proto::cap::DEVICE_STATEMENT`), and from then on
   every Drive lets it in **only** with a valid statement (strict). A peer
   that didn't answer for its statement isn't asked again for ten minutes.
+- **Joining.** A device that is signed in as a member joins its space
+  with no pairing code: `drive sign-in --node … --space … --name …` (the
+  account approves the device-code link, wherever it is), then `drive join
+  --node … --space … --name …`. `join` waits for the space's registry (a
+  fresh device has none until the node sends it; 30 s, then it says the
+  node did not send it), holds a current statement for this device's iroh
+  key (the one its agent serves with, `transfer/iroh.key`; asked of the
+  issuer with the session when the agent hasn't yet), and adds the device
+  to `devices` with its `iroh` endpoint id, kind and OS, approved by
+  `account:<sub>` (a device id says a device approved it, this says the
+  account did). The rule is the one that lets a peer in
+  (`joining::admit`, `Policy::of_space`): the statement names this key, is
+  current, and its account is a member of the space's org; the account's
+  own `sub` doesn't count, since it is the one asking. A key on the deny
+  list is refused, whoever vouches. A key the registry already lists is
+  never listed twice (the same device joining again changes nothing; an
+  entry its agent half-wrote by publishing its endpoint before the join is
+  completed). `join` reports success only after a connection of its own
+  reads the entry back from the node. Refused with a reason: not signed in
+  (no session for that `--node`), no statement (the issuer won't vouch),
+  an expired or another key's statement, an account outside the org, a
+  denied key. The node needs nothing new: its rule (`Rooms::may_write`) is
+  that only a member of an org changes its registry, so a signed-in member
+  may write its own entry and a person outside the org, or a connection
+  with no sign-in, may not.
+  `drive join --code` still works as before (it now also waits for the
+  registry before looking the code up), and `drive invite` prints a code
+  only once the node holds it.
 - **Roles** aren't used yet: every device of the account or org may sync
   and fetch, as today.
 

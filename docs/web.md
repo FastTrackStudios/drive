@@ -49,9 +49,19 @@ Studio, Drive takes the parts that fit:
 ## Drive on the VPS, as a peer
 
 The VPS runs `drive serve` with the server in the same process (nix.md,
-"One process"). It is set up as a **device** of the org
-(`drive join … --name architect-vps`), not as a bare `drive serve
---server`. A device runs `crate::mesh`, so the VPS shares its rooms with
+"One process"). It is set up as a **device** of the org, signed in as the
+account and joined with no pairing code, not as a bare `drive serve
+--server`:
+
+```sh
+drive sign-in --node wss://drive.fasttrackstudio.app/sync --space codywright --name architect-vps
+#   approve the device-code link it prints, from any browser (a phone)
+drive join    --node wss://drive.fasttrackstudio.app/sync --space codywright --name architect-vps
+```
+
+The second command adds the VPS to the registry's devices (approved by the
+account, auth.md "Devices"), so the other Drives dial it and it lets them
+in. A device runs `crate::mesh`, so the VPS shares its rooms with
 battleship's Drive and the other Drive servers over `drive/sync/1` (p2p.md,
 "Drive servers peer to peer"). Without a device, the server only keeps
 what is synced to it over the websocket.
@@ -66,10 +76,11 @@ what is synced to it over the websocket.
   VPS fetches them by range from the device that holds them, over iroh,
   when a member asks (`/fetch`). It never pins them: its role is
   `workstation` with no active folders, so placement never pulls them.
-- **Trust:** the VPS has no sign-in session, so it presents no device
-  statement. Its peers let it in by id from the registry (auth.md,
-  "Transition"). **(next)** A statement for headless devices (a node
-  session, as the Architect node has `node/session`).
+- **Trust:** the VPS signs in as the account (`drive sign-in`, the
+  device-code link approved from a phone), so it holds a device statement
+  and presents it; its peers let it in as a member of the org's devices
+  (auth.md, "Devices"). Until it has joined it is not in the registry, and
+  none of them would dial it or let its dial in.
 
 ## Sign-in
 
@@ -151,8 +162,7 @@ reported, but a guest writes nothing.
 1. Share links over Drive-tree folders (Studio's files live there), and
    audiences (`org`, `invited`).
 2. Guest writes for `edit` links.
-3. A device statement for the headless VPS.
-4. Eviction and quotas in the media store, which today keeps everything
+3. Eviction and quotas in the media store, which today keeps everything
    put into it.
-5. Tier-C range reads from the VPS were tested only on the node path
+4. Tier-C range reads from the VPS were tested only on the node path
    (`/fetch`). The web app should play proxies (Studio's plan, Q3).
