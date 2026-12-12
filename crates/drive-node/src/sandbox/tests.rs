@@ -625,6 +625,13 @@ async fn a_guest_reads_the_fork_over_http_and_only_that() {
         (file.status, String::from_utf8(file.body).unwrap()),
         (StatusCode::OK, SETLIST.to_string())
     );
+    assert_eq!(
+        file.headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache"),
+        "a file by its path is read again each time: it changes under the same address"
+    );
     // Audio: signed for the forked hash, played through the signed URL.
     let sign = |hash: &str| {
         let body = serde_json::json!({ "hash": hash }).to_string().into_bytes();

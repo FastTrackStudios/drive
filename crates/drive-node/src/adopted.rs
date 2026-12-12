@@ -304,7 +304,15 @@ async fn blob(
         None => c.blobs.clone(),
     };
     match crate::get_blob_ranged(UrlPath(hash), Query(query), headers, State(store)).await {
-        Ok(r) => r,
+        Ok(mut r) => {
+            // The answer is by path, and a path's file changes (a blob by its hash never does):
+            // never kept as immutable, or a page asking again after an edit is shown the old one.
+            r.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            r
+        }
         Err(s) => s.into_response(),
     }
 }
