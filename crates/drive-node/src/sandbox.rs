@@ -1032,6 +1032,9 @@ impl Sandbox {
         if wanted || since >= due {
             if let Err(why) = self.reset(rooms).await {
                 tracing::error!(sandbox.why = %why, "a sandbox reset failed");
+                // Not again for ten seconds: a fork that cannot be made now
+                // is read from the whole tree each time it is tried.
+                *self.last_reset.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             } else if !wanted {
                 tracing::warn!(
                     sandbox.late_s = since.as_secs(),
@@ -1190,11 +1193,44 @@ pub fn song_id(song: &str) -> Option<String> {
         .map(|id| id.trim().to_string())
 }
 
-async fn read_text(blobs: &BlobStore, hash: &str) -> Result<String, String> {
-    let bytes = blobs
-        .get(hash)
-        .await
-        .map_err(|e| format!("blob {hash}: {e}"))?;
+/// The most a file may be to be pulled into the sandbox's own store from
+/// where it lives: a setlist's or song's text, never audio.
+const SEED_FILE_MAX: u64 = 1 << 20;
+
+/// A setlist's or song's text: from this node's blobs, else from the
+/// keepers (the node holds the tree but not every file's bytes), and kept
+/// here so the guests can read it.
+async fn read_text(blobs: &BlobStore, rooms: &Rooms, hash: &str) -> Result<String, String> {
+    let bytes = match blobs.get(hash).await {
+        Ok(bytes) => bytes,
+        Err(held) => {
+            let source = rooms
+                .blob_source
+                .get()
+                .ok_or_else(|| format!("blob {hash}: {held}"))?;
+            let path = source
+                .get(hash)
+                .await
+                .map_err(|why| format!("blob {hash}: {held}; the keepers: {why}"))?;
+            let size = tokio::fs::metadata(&path)
+                .await
+                .map_err(|e| format!("blob {hash}: {e}"))?
+                .len();
+            if size > SEED_FILE_MAX {
+                return Err(format!(
+                    "blob {hash}: {size} bytes is too big for the sandbox"
+                ));
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("blob {hash}: {e}"))?;
+            blobs
+                .put_checked(hash, bytes.clone())
+                .await
+                .map_err(|e| format!("blob {hash}: {e}"))?;
+            bytes
+        }
+    };
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1209,7 +1245,7 @@ async fn seed(
     // The setlist asked for, by id or name, or its file's name.
     let mut chosen = None;
     for (path, hash) in &found.setlists {
-        let text = read_text(blobs, hash).await?;
+        let text = read_text(blobs, rooms, hash).await?;
         let (id, name) = setlist_names(&text);
         let stem = path
             .rsplit('/')
@@ -1230,7 +1266,7 @@ async fn seed(
     let mut folders = Vec::new();
     for (folder, hash) in found.songs {
         let Some(hash) = hash else { continue };
-        match read_text(blobs, &hash).await {
+        match read_text(blobs, rooms, &hash).await {
             Ok(text) if song_id(&text).is_some_and(|id| wanted.contains(&id)) => {
                 folders.push(folder)
             }
