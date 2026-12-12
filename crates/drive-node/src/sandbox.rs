@@ -1046,8 +1046,7 @@ impl Sandbox {
         let wanted = !self.ready.load(Ordering::Acquire) && since >= Duration::from_secs(10);
         // A fork that keeps failing is tried again less and less often, and
         // not at all while the switch is thrown (nothing would see it).
-        let waited = Instant::now()
-            >= *self.retry_at.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = Instant::now() >= *self.retry_at.lock().unwrap_or_else(|e| e.into_inner());
         let held_off = !self.ready.load(Ordering::Acquire) && self.switched_off();
         if (wanted || since >= due) && waited && !held_off {
             match self.reset(rooms).await {
@@ -1328,14 +1327,20 @@ async fn seed(
     rooms
         .peek(&src, move |d| {
             let dst = LoroDoc::new();
-            let mut made: HashMap<String, TreeID> = HashMap::new();
-            let mut hashes = HashSet::new();
+            let mut fork = Fork {
+                src: d,
+                dst: &dst,
+                max_file,
+                made: HashMap::new(),
+                hashes: HashSet::new(),
+            };
             for path in std::iter::once(&setlist_path)
                 .chain(&folders)
                 .chain(&include)
             {
-                copy_path(d, &dst, path, max_file, &mut made, &mut hashes)?;
+                fork.copy_path(path)?;
             }
+            let hashes = fork.hashes;
             dst.commit();
             let snapshot = dst
                 .export(ExportMode::Snapshot)
@@ -1345,80 +1350,75 @@ async fn seed(
         .await
 }
 
-/// `path` of `src` into `dst`, with its folders on the way and all that is under it.
-fn copy_path(
-    src: &LoroDoc,
-    dst: &LoroDoc,
-    path: &str,
+/// A fork being made: the real documents' tree copied into `dst`.
+struct Fork<'a> {
+    src: &'a LoroDoc,
+    dst: &'a LoroDoc,
+    /// A file bigger than this is left out.
     max_file: u64,
-    made: &mut HashMap<String, TreeID>,
-    hashes: &mut HashSet<String>,
-) -> Result<(), String> {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    let mut src_parent: Option<TreeID> = None;
-    let mut dst_parent: Option<TreeID> = None;
-    let mut so_far = String::new();
-    for (i, part) in parts.iter().enumerate() {
-        let Some(entry) = tree::lookup(src, src_parent, part) else {
-            tracing::warn!(sandbox.path = %path, "a path to fork is not in the tree");
-            return Ok(());
-        };
-        if !so_far.is_empty() {
-            so_far.push('/');
-        }
-        so_far.push_str(part);
-        if i + 1 == parts.len() {
-            return copy_subtree(src, dst, &entry, dst_parent, &so_far, max_file, made, hashes);
-        }
-        dst_parent = Some(match made.get(&so_far) {
-            Some(id) => *id,
-            None => {
-                let id = tree::copy_entry(dst, dst_parent, &entry).map_err(|e| e.to_string())?;
-                made.insert(so_far.clone(), id);
-                id
-            }
-        });
-        src_parent = Some(entry.id);
-    }
-    Ok(())
+    /// The folders and files made so far, by path.
+    made: HashMap<String, TreeID>,
+    /// The blob hashes of the files taken in.
+    hashes: HashSet<String>,
 }
 
-fn copy_subtree(
-    src: &LoroDoc,
-    dst: &LoroDoc,
-    entry: &tree::Entry,
-    parent: Option<TreeID>,
-    path: &str,
-    max_file: u64,
-    made: &mut HashMap<String, TreeID>,
-    hashes: &mut HashSet<String>,
-) -> Result<(), String> {
-    if made.contains_key(path) {
-        return Ok(());
-    }
-    // A file past the cap is not part of the fork: no entry, no hash a guest could ask for.
-    if !entry.dir && entry.size > max_file {
-        return Ok(());
-    }
-    let id = tree::copy_entry(dst, parent, entry).map_err(|e| e.to_string())?;
-    made.insert(path.to_string(), id);
-    if entry.dir {
-        for child in tree::children(src, Some(entry.id)) {
-            copy_subtree(
-                src,
-                dst,
-                &child,
-                Some(id),
-                &format!("{path}/{}", child.name),
-                max_file,
-                made,
-                hashes,
-            )?;
+impl Fork<'_> {
+    /// `path` of `src` into `dst`, with its folders on the way and all that is under it.
+    fn copy_path(&mut self, path: &str) -> Result<(), String> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let mut src_parent: Option<TreeID> = None;
+        let mut dst_parent: Option<TreeID> = None;
+        let mut so_far = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let Some(entry) = tree::lookup(self.src, src_parent, part) else {
+                tracing::warn!(sandbox.path = %path, "a path to fork is not in the tree");
+                return Ok(());
+            };
+            if !so_far.is_empty() {
+                so_far.push('/');
+            }
+            so_far.push_str(part);
+            if i + 1 == parts.len() {
+                return self.copy_subtree(&entry, dst_parent, &so_far);
+            }
+            dst_parent = Some(match self.made.get(&so_far) {
+                Some(id) => *id,
+                None => {
+                    let id = tree::copy_entry(self.dst, dst_parent, &entry)
+                        .map_err(|e| e.to_string())?;
+                    self.made.insert(so_far.clone(), id);
+                    id
+                }
+            });
+            src_parent = Some(entry.id);
         }
-    } else if !entry.hash.is_empty() {
-        hashes.insert(entry.hash.clone());
+        Ok(())
     }
-    Ok(())
+
+    fn copy_subtree(
+        &mut self,
+        entry: &tree::Entry,
+        parent: Option<TreeID>,
+        path: &str,
+    ) -> Result<(), String> {
+        if self.made.contains_key(path) {
+            return Ok(());
+        }
+        // A file past the cap is not part of the fork: no entry, no hash a guest could ask for.
+        if !entry.dir && entry.size > self.max_file {
+            return Ok(());
+        }
+        let id = tree::copy_entry(self.dst, parent, entry).map_err(|e| e.to_string())?;
+        self.made.insert(path.to_string(), id);
+        if entry.dir {
+            for child in tree::children(self.src, Some(entry.id)) {
+                self.copy_subtree(&child, Some(id), &format!("{path}/{}", child.name))?;
+            }
+        } else if !entry.hash.is_empty() {
+            self.hashes.insert(entry.hash.clone());
+        }
+        Ok(())
+    }
 }
 
 // ---- the gate: what a guest may ask the node ----
