@@ -530,6 +530,221 @@ async fn a_mirror_s_file_comes_from_the_location_it_mirrors() {
     assert_eq!(&body[..], b"Crescendum");
 }
 
+/// A tree file whose bytes this node does not hold (the node keeps the
+/// tree, a library's files stay on the computers that have them) is brought
+/// from the device whose working copy it is, not answered `404`; with that
+/// device off, `503`; and a file in no working copy stays `404`.
+#[tokio::test]
+async fn a_tree_file_the_node_does_not_hold_comes_from_its_working_copys_device() {
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    let chart = b"Verse: G C D".to_vec();
+    // Its hash as the tree names it; the node's blobs have nothing under it.
+    let hash = blobs.put(chart.clone()).await.unwrap();
+    blobs.delete(&hash).await.unwrap();
+    let location = |id: &str, device: &str, mirror_of: &str| drive_files::space::Location {
+        id: id.into(),
+        name: id.into(),
+        device: device.into(),
+        path: format!("/{id}"),
+        volume: String::new(),
+        storage: String::new(),
+        mirror_of: mirror_of.into(),
+        index: String::new(),
+        files: 0,
+        bytes: 0,
+        built: 0,
+    };
+    let folder = std::sync::Mutex::new(String::new());
+    rooms
+        .edit("a/drive:files", "t", |d| {
+            let studio = drive_files::tree::mkdir(d, None, "Studio").unwrap();
+            let songs = drive_files::tree::mkdir(d, Some(studio), "Songs").unwrap();
+            let hey = drive_files::tree::mkdir(d, Some(songs), "Hey").unwrap();
+            let f = drive_files::tree::create_file(d, Some(hey), "chart.kf").unwrap();
+            drive_files::tree::set_content(d, f, chart.len() as u64, &hash).unwrap();
+            let loose = drive_files::tree::create_file(d, Some(songs), "loose.kf").unwrap();
+            drive_files::tree::set_content(d, loose, chart.len() as u64, &hash).unwrap();
+            *folder.lock().unwrap() = drive_files::tree::id_string(hey);
+        })
+        .await;
+    rooms
+        .edit("a/drive:space", "t", |d| {
+            drive_files::space::add_location(d, &location("songs", "pc", "")).unwrap();
+            drive_files::space::add_location(d, &location("songs-mirror", "nas", "songs")).unwrap();
+            drive_files::working::bind(
+                d,
+                &drive_files::working::WorkingCopy {
+                    root: folder.lock().unwrap().clone(),
+                    device: "pc".into(),
+                    location: "songs".into(),
+                    sub: "recital/hey".into(),
+                    added: 1,
+                },
+            )
+            .unwrap();
+        })
+        .await;
+    let c = crate::catalog::Catalog {
+        rooms: rooms.clone(),
+        blobs: blobs.clone(),
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let ask = |path: &str| {
+        let query: std::collections::HashMap<String, String> = [
+            ("space".to_string(), "a".to_string()),
+            ("path".to_string(), path.to_string()),
+        ]
+        .into();
+        crate::adopted::file(State(c.clone()), Query(query), axum::http::HeaderMap::new())
+    };
+    // No device is connected: told so (not "not found"); outside a working copy: not found.
+    assert_eq!(
+        ask("Studio/Songs/Hey/chart.kf").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        ask("Studio/Songs/loose.kf").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // The device is on: asked for the file where its working copy keeps it.
+    rooms.auth.remember("ta", person("agent", &["a"])).await;
+    let mut agent = Client::connect(&rooms, "ta", Duration::from_secs(3600)).await;
+    agent.send(ToNode::Agent {
+        space: "a".into(),
+        device: "pc".into(),
+    });
+    while !rooms.agent_online("a", "pc").await {
+        tokio::task::yield_now().await;
+    }
+    let got = tokio::spawn(ask("Studio/Songs/Hey/chart.kf"));
+    let (req, asked, path) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ToClient::Fetch {
+                req,
+                location,
+                path,
+            } = agent.next().await
+            {
+                break (req, location, path);
+            }
+        }
+    })
+    .await
+    .expect("the device whose working copy it is was asked");
+    assert_eq!(
+        (asked.as_str(), path.as_str()),
+        ("songs", "recital/hey/chart.kf")
+    );
+    let put = blobs.put(chart.clone()).await.unwrap();
+    agent.send(ToNode::Fetched {
+        req,
+        result: Ok(put),
+    });
+    let res = got.await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], &chart[..]);
+}
+
+/// A tree file in no working copy (a setlist, a session) is brought by hash
+/// from the devices that keep it, through what runs beside the node, and
+/// kept here; one too big to keep is not asked for at all.
+#[tokio::test]
+async fn a_tree_file_in_no_working_copy_is_brought_by_hash_from_its_keepers() {
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    struct Keepers {
+        file: std::path::PathBuf,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+    impl super::BlobSource for Keepers {
+        fn get<'a>(
+            &'a self,
+            hash: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>> {
+            self.asked.lock().unwrap().push(hash.to_string());
+            Box::pin(async move { Ok(self.file.clone()) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    let set = b"version 1\nname \"Sunday\"\n".to_vec();
+    let hash = blobs.put(set.clone()).await.unwrap();
+    blobs.delete(&hash).await.unwrap();
+    let on_disk = dir.path().join("keepers-copy");
+    std::fs::write(&on_disk, &set).unwrap();
+    rooms
+        .edit("a/drive:files", "t", |d| {
+            let studio = drive_files::tree::mkdir(d, None, "Studio").unwrap();
+            let sets = drive_files::tree::mkdir(d, Some(studio), "Setlists").unwrap();
+            let f = drive_files::tree::create_file(d, Some(sets), "sunday.setlist").unwrap();
+            drive_files::tree::set_content(d, f, set.len() as u64, &hash).unwrap();
+            let big = drive_files::tree::create_file(d, Some(sets), "huge.wav").unwrap();
+            drive_files::tree::set_content(d, big, 5 << 30, &"b".repeat(64)).unwrap();
+        })
+        .await;
+    let c = crate::catalog::Catalog {
+        rooms: rooms.clone(),
+        blobs: blobs.clone(),
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let ask = |path: &str| {
+        let query: std::collections::HashMap<String, String> = [
+            ("space".to_string(), "a".to_string()),
+            ("path".to_string(), path.to_string()),
+        ]
+        .into();
+        crate::adopted::file(State(c.clone()), Query(query), axum::http::HeaderMap::new())
+    };
+    // Nothing runs beside the node: not here, as before.
+    assert_eq!(
+        ask("Studio/Setlists/sunday.setlist").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let keepers = Arc::new(Keepers {
+        file: on_disk,
+        asked: Default::default(),
+    });
+    assert!(rooms.blob_source.set(keepers.clone()).is_ok());
+    let res = ask("Studio/Setlists/sunday.setlist").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], &set[..]);
+    assert!(blobs.has(&hash).await.unwrap(), "kept on the node now");
+    assert_eq!(*keepers.asked.lock().unwrap(), vec![hash.clone()]);
+    // Served from the node's own blobs the second time.
+    assert_eq!(
+        ask("Studio/Setlists/sunday.setlist").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(keepers.asked.lock().unwrap().len(), 1);
+    // Five GB is a multitrack's size, not a setlist's: never pulled onto the node's disk.
+    assert_eq!(
+        ask("Studio/Setlists/huge.wav").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(keepers.asked.lock().unwrap().len(), 1);
+}
+
 /// Protocol 4 (docs/p2p.md): an agent from before says nothing of what it
 /// speaks: it is version 3, still asked what version 3 had, and never
 /// sent what it cannot decode; one that says `Speaks` is recorded and

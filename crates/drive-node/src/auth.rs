@@ -32,7 +32,7 @@ use axum::http::HeaderMap;
 use tokio::sync::Mutex;
 
 pub mod device;
-mod local;
+pub(crate) mod local;
 
 /// How long an answer from the issuer is kept.
 const KEEP: Duration = Duration::from_secs(60);

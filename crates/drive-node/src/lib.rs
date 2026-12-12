@@ -25,6 +25,9 @@ pub mod zipstream;
 mod shared_tests;
 
 #[cfg(test)]
+mod sync_tests;
+
+#[cfg(test)]
 mod members_tests;
 
 pub mod telemetry;
@@ -86,6 +89,10 @@ pub struct Options {
     /// that is a volatile fork of one setlist, reset on a clock. Off
     /// unless a file names it (`--sandbox FILE`).
     pub sandbox: Option<sandbox::Config>,
+    /// Where the node gets a file's bytes it does not hold (see
+    /// [`rooms::BlobSource`]): filled in later by whoever runs beside it
+    /// (the agent, in one process).
+    pub blobs_from: Option<rooms::BlobSourceCell>,
 }
 
 /// See [`Options::on_rooms`].
@@ -494,7 +501,11 @@ pub(crate) async fn build(
             }
         }
     });
-    let rooms = Arc::new(Rooms::with_sandbox(store, auth, sandbox.clone()));
+    let mut node_rooms = Rooms::with_sandbox(store, auth, sandbox.clone());
+    if let Some(cell) = &opts.blobs_from {
+        node_rooms.blob_source = cell.clone();
+    }
+    let rooms = Arc::new(node_rooms);
     if let Some(tell) = &opts.on_rooms {
         tell(rooms.sync.clone());
     }

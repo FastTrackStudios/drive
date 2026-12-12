@@ -92,7 +92,24 @@ pub struct Rooms {
     pub transfer: std::sync::OnceLock<Arc<crate::transfer::Transfer>>,
     /// The sandbox session, when the node runs one (sandbox.rs).
     pub sandbox: Option<Arc<Sandbox>>,
+    /// Where bytes the node does not hold can be had from the devices that
+    /// keep them, once something runs beside the node that can.
+    pub blob_source: BlobSourceCell,
 }
+
+/// What can bring the node a blob it does not hold, by its hash: the
+/// agent running beside it, which asks the devices the registry says keep
+/// it (over iroh, checked against the hash).
+pub trait BlobSource: Send + Sync {
+    /// The blob as a file on this computer, fetched if need be.
+    fn get<'a>(
+        &'a self,
+        hash: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>>;
+}
+
+/// [`Rooms::blob_source`], set once.
+pub type BlobSourceCell = Arc<std::sync::OnceLock<Arc<dyn BlobSource>>>;
 
 /// Why a file could not be fetched from its device.
 #[derive(Debug)]
@@ -135,6 +152,7 @@ impl Rooms {
             browsing: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             transfer: std::sync::OnceLock::new(),
+            blob_source: BlobSourceCell::default(),
         }
     }
 

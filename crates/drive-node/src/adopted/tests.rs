@@ -303,3 +303,67 @@ async fn files_are_read_by_their_logical_path() {
     );
     assert_eq!(read(&w, "Studio/Nothing").await.0, StatusCode::NOT_FOUND);
 }
+
+fn working(root: &str, location: &str, sub: &str) -> drive_files::working::WorkingCopy {
+    drive_files::working::WorkingCopy {
+        root: root.into(),
+        device: "pc".into(),
+        location: location.into(),
+        sub: sub.into(),
+        added: 1,
+    }
+}
+
+#[test]
+fn a_tree_file_is_placed_in_the_innermost_working_copy_that_holds_it() {
+    let folders = vec![
+        ("Studio".to_string(), "1@a".to_string()),
+        ("Studio/Songs".to_string(), "2@a".to_string()),
+        ("Studio/Songs/Hey".to_string(), "3@a".to_string()),
+    ];
+    let copies = vec![
+        working("2@a", "all-songs", ""),
+        working("3@a", "hey-folder", "recital/hey"),
+    ];
+    let at = |path: &str| working_place(&copies, &folders, path);
+    assert_eq!(
+        at("Studio/Songs/Hey/Media/mix.wav"),
+        Some(("hey-folder".into(), "recital/hey/Media/mix.wav".into()))
+    );
+    // A folder in no copy of its own is in the outer one, whose folder is its location's root.
+    let outer = vec![copies[0].clone()];
+    assert_eq!(
+        working_place(&outer, &folders, "Studio/Songs/Hey/chart.kf"),
+        Some(("all-songs".into(), "Hey/chart.kf".into()))
+    );
+    assert_eq!(working_place(&copies[..0], &folders, "Studio/x"), None);
+    assert_eq!(at("Studio/loose.kf"), None);
+}
+
+#[test]
+fn a_working_copys_mirrors_are_asked_after_it() {
+    let loc = |id: &str, mirror_of: &str| Location {
+        id: id.into(),
+        name: id.into(),
+        device: "pc".into(),
+        path: format!("/{id}"),
+        volume: String::new(),
+        storage: String::new(),
+        mirror_of: mirror_of.into(),
+        index: String::new(),
+        files: 0,
+        bytes: 0,
+        built: 0,
+    };
+    let all = vec![
+        loc("a", ""),
+        loc("a-mirror", "a"),
+        loc("b", ""),
+        loc("b-mirror", "b"),
+    ];
+    assert_eq!(
+        askable(&all, "a"),
+        vec!["a".to_string(), "a-mirror".to_string()]
+    );
+    assert_eq!(askable(&all, "gone"), vec!["gone".to_string()]);
+}
