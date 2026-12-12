@@ -28,6 +28,7 @@ drive-node … --sandbox sandbox.json      # drive serve: --server-sandbox sandb
 | `every_s` | seconds between resets (300) |
 | `max_blob_bytes`, `max_total_bytes` | the most one blob, and all the guests' blobs together, may hold until the next reset |
 | `max_doc_bytes` | the most the sandbox's documents may take in as updates until the next reset (32 MiB) |
+| `max_file_bytes` | the biggest file the fork takes in (64 MiB). A bigger one (a song's multitracks) is **left out of the fork**: it is not in the tree a guest sees, and no guest can have it signed or read it. Sessions, shows and reference proxies are far below |
 | `include` | more paths of the real tree to fork in (a folder, or a file) |
 | `http_burst`, `http_per_s` | a guest address's requests: a burst (300), then this many a second (100) |
 | `msg_burst`, `msg_per_s` | a guest address's sync messages (400, 100/s) |
@@ -60,6 +61,11 @@ drive-node … --sandbox sandbox.json      # drive serve: --server-sandbox sandb
   real setlist cannot be forked just then, the last good fork is used.
   A node that has had no reset for `every_s` + 30 s does it itself, so a
   dead timer cannot leave the sandbox growing.
+- **A fork that fails** (no readable setlist of that name, the blobs not on
+  this node) leaves the sandbox off and is tried again after 10 s, 20 s, 40 s
+  … at most 5 minutes apart, said in the log when it starts and then at 2, 4,
+  8 … failures, and not tried at all while the switch is thrown. A setlist
+  file this node cannot read is skipped, not fatal to the others.
 
 ## What a guest is
 
