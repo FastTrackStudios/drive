@@ -280,11 +280,150 @@ pub async fn file(
     match e {
         Some(e) if !e.dir && !e.hash.is_empty() => {
             span.record("tree.outcome", "blob");
-            blob(&c, e.hash, query, headers).await
+            let kept = blob(&c, e.hash.clone(), query.clone(), headers.clone()).await;
+            if kept.status() != StatusCode::NOT_FOUND {
+                return kept;
+            }
+            // Not in this node's blobs: the node holds the tree, not every
+            // file's bytes (the rest stay on the devices that have them).
+            if let Some(answer) = from_working_copy(&c, &space_id, &path, &query, &headers).await {
+                span.record("tree.outcome", "working_copy");
+                return answer;
+            }
+            // Not in a working copy: whichever device the registry says
+            // keeps it (a setlist, a session, a chart).
+            if from_keepers(&c, &e.hash, e.size).await {
+                span.record("tree.outcome", "keeper");
+                return blob(&c, e.hash, query, headers).await;
+            }
+            kept
         }
         _ => {
             span.record("tree.outcome", "missing");
             StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
+/// The biggest file the node keeps in its own blobs as it passes it on from
+/// a device (a setlist, a song's chart, a session): a multitrack goes
+/// through and is not kept, so the node's disk is not its library's.
+const KEEP_UP_TO: u64 = 64 << 20;
+
+/// Where a tree file's bytes are on a device: the working copy that holds
+/// its folder (`folders`: each folder on the way to the file, outermost
+/// first, with its tree id), as the location holding it and its path there.
+/// The innermost working copy wins.
+fn working_place(
+    copies: &[drive_files::working::WorkingCopy],
+    folders: &[(String, String)],
+    path: &str,
+) -> Option<(String, String)> {
+    folders.iter().rev().find_map(|(folder, id)| {
+        let w = copies.iter().find(|w| w.root == *id)?;
+        let rel = path.strip_prefix(folder.as_str())?.trim_start_matches('/');
+        let there = if w.sub.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{}/{rel}", w.sub.trim_end_matches('/'))
+        };
+        Some((w.location.clone(), there))
+    })
+}
+
+/// The locations to ask for a working copy's file, the first being its own
+/// and the rest the storage servers' mirrors of it (a computer that is off
+/// leaves its files on them).
+fn askable(locations: &[drive_files::space::Location], location: &str) -> Vec<String> {
+    let mut out = vec![location.to_string()];
+    out.extend(
+        locations
+            .iter()
+            .filter(|l| l.mirror_of == location)
+            .map(|l| l.id.clone()),
+    );
+    out
+}
+
+/// A tree file the node holds no bytes of, brought from the device whose
+/// working copy it is (or a mirror of that), over iroh as any fetch is.
+/// `None`: it is in no working copy, or no copy could be asked.
+async fn from_working_copy(
+    c: &Catalog,
+    space_id: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let folders = c
+        .rooms
+        .read(&drive_files::files_doc(space_id), |d| {
+            (1..parts.len())
+                .filter_map(|n| {
+                    let folder = parts[..n].join("/");
+                    let id = tree::resolve(d, &folder)??.id;
+                    Some((folder, tree::id_string(id)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+    let (copies, locations) = c
+        .rooms
+        .read(&drive_files::space_doc(space_id), |d| {
+            (
+                drive_files::working::working_copies(d),
+                drive_files::space::locations(d),
+            )
+        })
+        .await;
+    let (location, there) = working_place(&copies, &folders, path)?;
+    let name = query.get("name").cloned().unwrap_or_default();
+    let inline = query.contains_key("inline");
+    let mut last = None;
+    for location in askable(&locations, &location) {
+        match crate::catalog::fetch_one(
+            c, space_id, &location, &there, &name, inline, headers, KEEP_UP_TO,
+        )
+        .await
+        {
+            Ok(r) => return Some(r),
+            Err(e) => last = Some((e, location)),
+        }
+    }
+    last.map(|(e, location)| crate::catalog::fetch_failed(e, &location))
+}
+
+/// Bring a small tree file from the devices that keep it into this node's
+/// blobs, through whatever runs beside the node (the agent, which asks
+/// them over iroh and checks the hash). `false`: nothing to ask, too big
+/// to keep here, or no device has it now.
+async fn from_keepers(c: &Catalog, hash: &str, size: u64) -> bool {
+    if size > KEEP_UP_TO {
+        return false;
+    }
+    let Some(source) = c.rooms.blob_source.get() else {
+        return false;
+    };
+    let file = match source.get(hash).await {
+        Ok(file) => file,
+        Err(why) => {
+            tracing::info!(blob.hash = %hash, blob.why = %why, "no device could give a tree file's bytes");
+            return false;
+        }
+    };
+    let kept = async {
+        let bytes = tokio::fs::read(&file).await.map_err(|e| e.to_string())?;
+        c.blobs
+            .put_checked(hash, bytes)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match kept.await {
+        Ok(()) => true,
+        Err(why) => {
+            tracing::warn!(blob.hash = %hash, blob.why = %why, "a tree file from a device could not be kept");
+            false
         }
     }
 }

@@ -519,7 +519,18 @@ pub async fn fetch(
         n => n.to_string(),
     };
     let inline = crate::wants_inline(&p);
-    let e = match fetch_one(&c, &space_id, &location, path, &name, inline, &headers).await {
+    let e = match fetch_one(
+        &c,
+        &space_id,
+        &location,
+        path,
+        &name,
+        inline,
+        &headers,
+        u64::MAX,
+    )
+    .await
+    {
         Ok(r) => return r,
         Err(e) => e,
     };
@@ -531,7 +542,18 @@ pub async fn fetch(
         return fetch_failed(e, &location);
     };
     let why = fetch_why(&e);
-    match fetch_one(&c, &space_id, &original, path, &name, inline, &headers).await {
+    match fetch_one(
+        &c,
+        &space_id,
+        &original,
+        path,
+        &name,
+        inline,
+        &headers,
+        u64::MAX,
+    )
+    .await
+    {
         Ok(r) => {
             tracing::info!(fetch.location = %location, fetch.from = %original, fetch.why = %why, "a mirror's file came from the location it mirrors");
             r
@@ -565,8 +587,11 @@ fn fetch_why(e: &FetchError) -> String {
 
 /// One file of `location`, from its device: over iroh when it serves
 /// files that way (docs/transfer.md), the ranges asked for streamed as they
-/// come; else through the node's blobs.
-async fn fetch_one(
+/// come; else through the node's blobs. A file is kept in the node's blobs
+/// as it streams only up to `keep_up_to` bytes (`u64::MAX`: always); a
+/// bigger one is passed through and not kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_one(
     c: &Catalog,
     space_id: &str,
     location: &str,
@@ -574,6 +599,7 @@ async fn fetch_one(
     name: &str,
     inline: bool,
     headers: &axum::http::HeaderMap,
+    keep_up_to: u64,
 ) -> Result<Response, FetchError> {
     let query = || {
         let mut query = HashMap::new();
@@ -610,7 +636,7 @@ async fn fetch_one(
             };
             let reply = crate::transfer::Reply {
                 name: name.to_string(),
-                cache: Some(c.blobs.clone()),
+                cache: (got.size <= keep_up_to).then(|| c.blobs.clone()),
                 inline,
             };
             return Ok(crate::transfer::respond(t, &got, src, headers, reply));
@@ -632,7 +658,7 @@ async fn fetch_one(
     )
 }
 
-fn fetch_failed(e: FetchError, location: &str) -> Response {
+pub(crate) fn fetch_failed(e: FetchError, location: &str) -> Response {
     match e {
         FetchError::NoLocation => (StatusCode::NOT_FOUND, "no such location").into_response(),
         FetchError::Offline(_) => (
