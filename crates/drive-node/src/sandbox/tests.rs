@@ -409,6 +409,38 @@ async fn the_fork_is_the_setlist_its_songs_and_what_is_included() {
     assert!(w.sb.allows_hash(&w.audio) && !w.sb.allows_hash(&w.other_song));
 }
 
+/// A node that holds the tree but not a setlist's bytes (the VPS) brings
+/// the text from the keepers, keeps it, and so can fork.
+#[tokio::test]
+async fn a_setlist_the_node_holds_no_bytes_of_is_read_from_its_keepers() {
+    struct Keepers(std::path::PathBuf);
+    impl crate::rooms::BlobSource for Keepers {
+        fn get<'a>(
+            &'a self,
+            _hash: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>> {
+            Box::pin(async move { Ok(self.0.clone()) })
+        }
+    }
+    let w = world().await;
+    w.main.delete(&w.setlist).await.unwrap();
+    let held = super::read_text(&w.main, &w.rooms, &w.setlist).await;
+    assert!(held.is_err(), "nothing to read it from: {held:?}");
+    let elsewhere = w.dir.path().join("keepers-copy");
+    std::fs::write(&elsewhere, SETLIST).unwrap();
+    assert!(
+        w.rooms
+            .blob_source
+            .set(Arc::new(Keepers(elsewhere)))
+            .is_ok()
+    );
+    let text = super::read_text(&w.main, &w.rooms, &w.setlist)
+        .await
+        .unwrap();
+    assert_eq!(text, SETLIST);
+    assert!(w.main.has(&w.setlist).await.unwrap(), "kept for the guests");
+}
+
 #[tokio::test]
 async fn a_reset_goes_back_to_the_original_and_tells_everyone() {
     let w = world().await;
