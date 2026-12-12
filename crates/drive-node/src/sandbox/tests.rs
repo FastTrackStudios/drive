@@ -461,7 +461,10 @@ async fn a_file_past_the_cap_is_not_in_the_fork_and_cannot_be_asked_for() {
     g.welcomed().await;
     g.join(&files_id()).await;
     let got = paths(&g.doc);
-    assert!(!got.contains(&"Studio/Songs/Fire/Media/ref.wav".to_string()), "{got:?}");
+    assert!(
+        !got.contains(&"Studio/Songs/Fire/Media/ref.wav".to_string()),
+        "{got:?}"
+    );
     assert!(got.contains(&"Studio/Songs/Fire/Fire.session".to_string()));
     assert!(!w.sb.allows_hash(&w.audio), "a guest cannot have it signed");
 }
@@ -475,7 +478,9 @@ async fn a_setlist_whose_file_cannot_be_read_does_not_stop_another_from_forking(
             put(d, "Studio/Setlists/Away.setlist", &"ab".repeat(32));
         })
         .await;
-    w.sb.reset(&w.rooms).await.expect("the readable setlist still forks");
+    w.sb.reset(&w.rooms)
+        .await
+        .expect("the readable setlist still forks");
     let mut g = Guest::connect(&w, GUEST_IP, None).await;
     g.welcomed().await;
     g.join(&files_id()).await;
@@ -505,13 +510,21 @@ async fn a_fork_that_never_works_is_tried_less_and_less_and_not_while_off() {
         behind();
         sb.tick(&rooms).await;
     }
-    assert_eq!(sb.fails.load(std::sync::atomic::Ordering::Acquire), 1, "tried once; then it waits");
+    assert_eq!(
+        sb.fails.load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "tried once; then it waits"
+    );
     // Its pause is over: tried again, and the next pause is longer.
     *sb.retry_at.lock().unwrap() = Instant::now();
     behind();
     sb.tick(&rooms).await;
     assert_eq!(sb.fails.load(std::sync::atomic::Ordering::Acquire), 2);
-    let pause = sb.retry_at.lock().unwrap().saturating_duration_since(Instant::now());
+    let pause = sb
+        .retry_at
+        .lock()
+        .unwrap()
+        .saturating_duration_since(Instant::now());
     assert!(pause > Duration::from_secs(10), "{pause:?}");
     // With the switch thrown it is not tried at all.
     std::fs::write(dir.path().join("sandbox.off"), b"").unwrap();
