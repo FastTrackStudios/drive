@@ -23,6 +23,10 @@ ci-wasm:
 dist out="dist" target="":
     bash scripts/dist.sh "{{target}}" "{{out}}"
 
+# Drive's web app (apps/drive, served by a node at `/`), packed into OUT/drive-web-<version>.tar.gz.
+web-bundle out="dist":
+    bash scripts/web-bundle.sh "{{out}}"
+
 # Latest release, what main holds since, the next version and its notes.
 release-plan:
     bash scripts/release.sh plan

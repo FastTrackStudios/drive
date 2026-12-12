@@ -88,6 +88,9 @@ jobs:
       - name: Guard
         run: bash scripts/release.sh guard
       - run: just dist dist
+      # The web app a node serves at `/` (drive.fasttrackstudio.app): the
+      # infra's drive-web package unpacks it (--server-app /=DIR).
+      - run: just web-bundle dist
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux
