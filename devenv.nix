@@ -1,7 +1,8 @@
 # Drive's dev environment: devenv-fleet's Rust module (the 1.99.1 pin, mold,
 # kache as the wrapper) is all the workspace needs; dx 0.8 for the web apps
 # is nix/dx.nix (the lockfile's dioxus version), with the lockfile's
-# wasm-bindgen-cli (below); brotli packs the web
+# wasm-bindgen-cli (below) and binaryen (the wasm-opt dx runs, Dioxus.toml's
+# web.wasm_opt); brotli packs the web
 # bundle (scripts/web-bundle.sh). ffmpeg makes video
 # thumbnails (the sidecars' video producer); without it videos get none.
 # fontconfig and freetype: the native app's text (Blitz), as in Studio.
@@ -27,6 +28,6 @@ let
   };
 in
 {
-  packages = [ pkgs.pkg-config pkgs.fuse3 pkgs.openssl pkgs.ffmpeg-headless pkgs.fontconfig pkgs.freetype pkgs.gh pkgs.jq pkgs.python3 pkgs.brotli (pkgs.callPackage ./nix/dx.nix { }) wasmBindgen ]
+  packages = [ pkgs.pkg-config pkgs.fuse3 pkgs.openssl pkgs.ffmpeg-headless pkgs.fontconfig pkgs.freetype pkgs.gh pkgs.jq pkgs.python3 pkgs.brotli (pkgs.callPackage ./nix/dx.nix { }) wasmBindgen pkgsDx.binaryen ]
     ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.gtk3 pkgs.webkitgtk_4_1 pkgs.libsoup_3 pkgs.glib ];
 }

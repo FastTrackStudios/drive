@@ -20,6 +20,9 @@ out="${1:-dist}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
+for tool in dx wasm-bindgen wasm-opt brotli gzip; do
+    command -v "$tool" >/dev/null || { echo "web-bundle: no $tool on PATH (devenv.nix)" >&2; exit 1; }
+done
 locked="$(grep -A1 '^name = "dioxus"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
 have="$(dx --version | awk '{print $2}')"
 [ "$locked" = "$have" ] || { echo "web-bundle: dx $have on PATH, Cargo.lock has dioxus $locked (nix/dx.nix, devenv.nix)" >&2; exit 1; }
