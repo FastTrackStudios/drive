@@ -157,6 +157,13 @@ link (design.md, "the access ladder") and a `/sync` that admits a share
 token for the project's documents only. Until then `edit` is recorded and
 reported, but a guest writes nothing.
 
+### The sandbox session
+
+A node can run one public, no-sign-in space that is a volatile, shared
+fork of a real setlist and resets itself every few minutes: a demo of the
+web apps on real content that never touches the real org
+([sandbox.md](sandbox.md)). `GET /sandbox/status` is its clock.
+
 ## Not built yet
 
 1. Share links over Drive-tree folders (Studio's files live there), and

@@ -591,6 +591,40 @@ impl Rooms {
         }
     }
 
+    /// Let go of every room whose id starts with `prefix`, peers or not and
+    /// saved or not (nothing is written: what they held is thrown away),
+    /// then run `then` while no room can be opened, so the store can be
+    /// swapped under them before anyone loads a document again. A flush
+    /// in progress finishes first and none starts meanwhile. The peers
+    /// that had them are the caller's to disconnect. How many rooms went.
+    pub async fn discard_prefix(&self, prefix: &str, then: impl FnOnce()) -> usize {
+        let _flushing = self.flushing.lock().await;
+        let mut rooms = self.rooms.lock().await;
+        let gone: Vec<DocId> = rooms
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
+        for id in &gone {
+            rooms.remove(id);
+        }
+        then();
+        drop(rooms);
+        for id in &gone {
+            self.changed(Change::Gone(id.clone()));
+        }
+        gone.len()
+    }
+
+    /// Whether this room has every operation `version_vector` names (so a
+    /// peer holding it holds nothing this node lacks).
+    pub async fn knows(&self, id: &str, version_vector: &[u8]) -> bool {
+        let theirs = VersionVector::decode(version_vector).unwrap_or_default();
+        let mut rooms = self.rooms.lock().await;
+        let room = self.ensure(&mut rooms, id).await;
+        room.doc.oplog_vv().includes_vv(&theirs)
+    }
+
     /// Save every changed document now (before a backup, before quitting).
     pub async fn flush_now(&self) {
         self.flush().await;

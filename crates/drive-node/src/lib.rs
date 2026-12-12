@@ -12,6 +12,7 @@ pub mod media;
 pub mod migrate;
 pub mod rooms;
 pub mod rules;
+pub mod sandbox;
 pub mod server;
 pub mod share;
 pub mod sidecars;
@@ -81,6 +82,10 @@ pub struct Options {
     /// phase 3): the Drive running this server shares them with its peers
     /// over iroh, so the node path and the peer path are the same rooms.
     pub on_rooms: Option<OnRooms>,
+    /// A sandbox session (sandbox.rs, docs/sandbox.md): a public space
+    /// that is a volatile fork of one setlist, reset on a clock. Off
+    /// unless a file names it (`--sandbox FILE`).
+    pub sandbox: Option<sandbox::Config>,
 }
 
 /// See [`Options::on_rooms`].
@@ -136,10 +141,23 @@ async fn orgs(
         .as_ref()
         .map(|i| serde_json::json!({ "issuer": i, "client_id": "drive" }));
     let Some(who) = who else {
+        // Signed out, and told when this node has a sandbox the apps may open.
+        let sandbox = rooms
+            .sandbox
+            .as_ref()
+            .filter(|sb| sb.on())
+            .map(|sb| sb.space());
         return axum::Json(
-            serde_json::json!({ "signed_in": false, "auth": sign_in, "orgs": [], "default": "" }),
+            serde_json::json!({ "signed_in": false, "auth": sign_in, "orgs": [], "default": "", "sandbox": sandbox }),
         );
     };
+    // A sandbox guest: not signed in, and told which space is the sandbox's.
+    if who.is_sandbox_guest() {
+        let space = who.orgs.first().cloned().unwrap_or_default();
+        return axum::Json(serde_json::json!({
+            "signed_in": false, "auth": sign_in, "orgs": [space], "default": space, "sandbox": space,
+        }));
+    }
     let mut orgs = if who.all {
         every_org(&rooms).await
     } else {
@@ -208,19 +226,22 @@ async fn every_org(rooms: &Rooms) -> Vec<String> {
 /// path segment after `/index/` or `/fetch/`. Rejects duplicate or
 /// conflicting `space`/`org` query parameters so middleware and handlers
 /// can never disagree on which org a request targets.
-fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, StatusCode> {
-    let q = uri.query().unwrap_or("");
-    let mut found: Option<(&str, String)> = None;
-    for kv in q.split('&') {
-        if let Some((key, val)) = kv
-            .strip_prefix("space=")
-            .map(|v| ("space", v))
-            .or_else(|| kv.strip_prefix("org=").map(|v| ("org", v)))
-        {
-            if found.is_some() {
+pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, StatusCode> {
+    // The query is read as the handlers read it (`Query<HashMap>`: keys and
+    // values percent-decoded, `+` a space), and `space` or `org` may be named
+    // once, in any spelling: a second one, or one that only looks like it
+    // (`sp%61ce`, `Space`), is refused, so no two readers can differ on which
+    // org a request is about.
+    let mut found: Option<(String, String)> = None;
+    for kv in uri.query().unwrap_or("").split('&') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let key = percent_decode(k);
+        let lower = key.to_ascii_lowercase();
+        if lower == "space" || lower == "org" {
+            if found.is_some() || key != lower {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            found = Some((key, percent_decode(val)));
+            found = Some((lower, percent_decode(v)));
         }
     }
     let path = uri.path();
@@ -449,7 +470,31 @@ pub(crate) async fn build(
     // The issuer's signing keys are kept with the data, so sign-ins are
     // checked after a restart with the issuer unreachable (docs/auth.md).
     let auth = auth::Auth::keys_at(opts.issuer.clone(), data.join("issuer-keys.json"));
-    let rooms = Arc::new(Rooms::new(store, auth));
+    // The sandbox's space must be nobody's: its documents live in memory
+    // only, and a stored one of the same space would be hidden by them.
+    let persisted = match &opts.sandbox {
+        Some(_) => store.ids().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // A sandbox that can't start is off, and the node runs on without it: a
+    // demo's mistake must never take the org's own server down with it.
+    let sandbox = opts.sandbox.as_ref().and_then(|cfg| {
+        let made = sandbox::Sandbox::refuse_if_persisted(cfg, &persisted).and_then(|()| sandbox::Sandbox::new(cfg.clone(), data));
+        match made {
+            Ok(sb) => {
+                if opts.issuer.is_none() {
+                    tracing::warn!("a sandbox on a node with no issuer: every request is already a member of everything");
+                }
+                auth.allow_guest(sb.clone());
+                Some(sb)
+            }
+            Err(why) => {
+                tracing::error!(sandbox.error = %why, "the sandbox is off: the node runs without it");
+                None
+            }
+        }
+    });
+    let rooms = Arc::new(Rooms::with_sandbox(store, auth, sandbox.clone()));
     if let Some(tell) = &opts.on_rooms {
         tell(rooms.sync.clone());
     }
@@ -487,6 +532,9 @@ pub(crate) async fn build(
     .blobs()
     .expect("the node's blob folder opens");
 
+    if let Some(sb) = &sandbox {
+        sb.start(rooms.clone(), blobs.clone()).await;
+    }
     let catalog = catalog::Catalog {
         rooms: rooms.clone(),
         blobs: blobs.clone(),
@@ -533,6 +581,13 @@ pub(crate) async fn build(
         .route("/sync", get(sync))
         .route("/health", get(|| async { "ok" }))
         .with_state(rooms.clone())
+        // The sandbox session's clock, for the apps' banner and the timer.
+        .merge(
+            Router::new()
+                .route("/sandbox/status", get(sandbox::status))
+                .route("/sandbox/reset", axum::routing::post(sandbox::reset))
+                .with_state(rooms.clone()),
+        )
         // A page's own spans, on to the collector this node exports to
         // (telemetry::relay): off unless the node has one.
         .merge(
@@ -668,8 +723,18 @@ pub(crate) async fn build(
                     rooms.clone(),
                     guard_writes,
                 ))
+                .layer(axum::middleware::from_fn_with_state(
+                    rooms.clone(),
+                    sandbox::blobs_gate,
+                ))
                 .with_state(blobs),
-        );
+        )
+        // The outermost layer: a request with no sign-in, while the
+        // sandbox is on, is a guest's (sandbox::gate).
+        .layer(axum::middleware::from_fn_with_state(
+            rooms.clone(),
+            sandbox::gate,
+        ));
     (mount(api, apps, &opts.api_at), rooms)
 }
 
@@ -763,11 +828,18 @@ async fn sync(
     State(rooms): State<Arc<Rooms>>,
     headers: axum::http::HeaderMap,
     peer: Remote,
+    slot: Option<axum::Extension<Arc<sandbox::Slot>>>,
 ) -> impl IntoResponse {
     let local = auth::is_local(peer_addr(&peer), &headers);
-    ws.max_message_size(drive_proto::MAX_MESSAGE)
-        .max_frame_size(drive_proto::MAX_MESSAGE)
-        .on_upgrade(move |socket: WebSocket| rooms::serve(rooms, socket, local))
+    let slot = slot.map(|s| s.0);
+    // A browser that may be a sandbox guest sends small messages.
+    let most = match slot {
+        Some(_) => sandbox::GUEST_MAX_MESSAGE,
+        None => drive_proto::MAX_MESSAGE,
+    };
+    ws.max_message_size(most)
+        .max_frame_size(most)
+        .on_upgrade(move |socket: WebSocket| rooms::serve_with(rooms, socket, local, slot))
 }
 
 /// [`get_blob`] answering a `Range: bytes=…` request with just those bytes
@@ -1564,5 +1636,54 @@ mod inline_tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    //! Which org a request is about is read once, as the handlers read it.
+    use super::org_of_request;
+    use axum::http::{StatusCode, Uri};
+
+    fn of(uri: &str) -> Result<Option<String>, StatusCode> {
+        org_of_request(&uri.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn one_space_in_any_encoding_is_read_decoded() {
+        assert_eq!(of("/tree?space=a&path=x"), Ok(Some("a".into())));
+        assert_eq!(of("/tree?sp%61ce=a"), Ok(Some("a".into())));
+        assert_eq!(of("/tree?space=%64emo"), Ok(Some("demo".into())));
+        assert_eq!(
+            of("/media/sign?sp%61ce=a"),
+            Ok(Some("a".into())),
+            "a route with no listed key is still read"
+        );
+        assert_eq!(of("/stats?space=a%20b"), Ok(Some("a b".into())));
+        assert_eq!(of("/shared?org=a"), Ok(Some("a".into())));
+        assert_eq!(of("/fetch/a/loc?path=x"), Ok(Some("a".into())));
+        assert_eq!(of("/health"), Ok(None));
+    }
+
+    #[test]
+    fn a_second_or_disguised_key_is_refused_in_any_spelling() {
+        for uri in [
+            "/tree?space=a&space=b",
+            "/tree?space=a&sp%61ce=b",
+            "/tree?sp%61ce=b&space=a",
+            "/tree?space=a&SPACE=b",
+            "/tree?space=a&Space=b",
+            "/tree?space=a&org=b",
+            "/tree?space=a&%6frg=b",
+            "/tree?Space=a",
+            "/media/sign?space=a&sp%61ce=b",
+            "/shared?org=a&org=b",
+            "/shared?org=a&space=b",
+            "/search?org=a",
+            "/tree",
+            "/tree?space=",
+        ] {
+            assert_eq!(of(uri), Err(StatusCode::BAD_REQUEST), "{uri}");
+        }
     }
 }

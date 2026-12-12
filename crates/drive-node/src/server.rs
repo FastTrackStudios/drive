@@ -62,6 +62,9 @@ pub struct Settings {
     /// always-available tier the node serves to web apps (docs/web.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<PathBuf>,
+    /// A JSON file naming the sandbox session (sandbox.rs, docs/sandbox.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<PathBuf>,
     /// `--api-at PREFIX` (repeatable): the node's routes under PREFIX too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub api_at: Vec<String>,
@@ -87,7 +90,7 @@ impl Settings {
             "no-iroh" => self.no_iroh = true,
             "iroh-local" => self.iroh_local = true,
             "listen" | "data" | "org" | "issuer" | "relay" | "space-org" | "backup-to"
-            | "media" | "api-at" | "app" => {
+            | "media" | "sandbox" | "api-at" | "app" => {
                 let v = value().ok_or(format!("--{name} needs a value"))?;
                 match name {
                     "listen" => {
@@ -99,6 +102,7 @@ impl Settings {
                     "relay" => self.relay.extend(drive_net::relay_list(&v)),
                     "backup-to" => self.backup_to = Some(v.into()),
                     "media" => self.media = Some(v.into()),
+                    "sandbox" => self.sandbox = Some(v.into()),
                     "api-at" => self.api_at.push(v.trim_end_matches('/').to_string()),
                     "space-org" => {
                         let (space, org) = v
@@ -134,6 +138,7 @@ impl Settings {
         }
         self.backup_to = over.backup_to.or(self.backup_to);
         self.media = over.media.or(self.media);
+        self.sandbox = over.sandbox.or(self.sandbox);
         if !over.api_at.is_empty() {
             self.api_at = over.api_at;
         }
@@ -171,6 +176,10 @@ impl Settings {
         };
         let backup_to = storage("backup-to", &self.backup_to)?;
         let media = storage("media", &self.media)?;
+        let sandbox = match &self.sandbox {
+            Some(f) => Some(crate::sandbox::Config::read(f).map_err(|e| format!("--sandbox {e}"))?),
+            None => None,
+        };
         Ok(Options {
             org: self.org.clone(),
             space_org: self.space_org.clone(),
@@ -186,6 +195,7 @@ impl Settings {
             no_iroh: self.no_iroh,
             search: None,
             on_rooms: None,
+            sandbox,
         })
     }
 

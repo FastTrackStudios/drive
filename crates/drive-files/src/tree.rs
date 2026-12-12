@@ -169,6 +169,25 @@ pub fn create_file(doc: &LoroDoc, parent: Option<TreeID>, name: &str) -> loro::L
     Ok(id)
 }
 
+/// A copy of `e` under `parent` in `doc`, with its name, kind, size, time,
+/// hash and type as they are: how a fork of a tree (the node's sandbox)
+/// carries entries into a document of its own, sharing the blobs they name
+/// and touching the first tree not at all. A page keeps no text here.
+pub fn copy_entry(doc: &LoroDoc, parent: Option<TreeID>, e: &Entry) -> loro::LoroResult<TreeID> {
+    let t = tree(doc);
+    let id = t.create(parent_id(parent))?;
+    let m = t.get_meta(id)?;
+    m.insert("name", e.name.as_str())?;
+    m.insert("kind", if e.dir { "dir" } else { "file" })?;
+    m.insert("mtime", e.mtime)?;
+    if !e.dir {
+        m.insert("size", e.size as i64)?;
+        m.insert("hash", e.hash.as_str())?;
+        m.insert("mime", e.mime.as_str())?;
+    }
+    Ok(id)
+}
+
 /// A page in the tree: a Markdown file whose text is the page document
 /// `page` (`drive_spine::pages`), edited live rather than uploaded.
 pub fn create_page(
