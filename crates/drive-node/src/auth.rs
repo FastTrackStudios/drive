@@ -68,6 +68,21 @@ impl Principal {
     pub fn member_of(&self, org: &str) -> bool {
         self.all || self.orgs.iter().any(|o| o == org)
     }
+
+    /// A guest of the sandbox session in `space` (sandbox.rs): in that
+    /// space and nowhere else.
+    pub fn sandbox_guest(space: &str) -> Principal {
+        Principal {
+            who: crate::sandbox::GUEST.into(),
+            orgs: vec![space.to_string()],
+            all: false,
+        }
+    }
+
+    /// Whether this is a sandbox guest (no person is ever called that).
+    pub fn is_sandbox_guest(&self) -> bool {
+        !self.all && self.who == crate::sandbox::GUEST
+    }
 }
 
 /// What the issuer says of a token asked about again (a live connection).
@@ -98,6 +113,9 @@ pub struct Auth {
     members: Mutex<HashMap<String, (Instant, Vec<drive_proto::OrgMember>)>>,
     /// The issuer's published keys, for the tokens checked here.
     keys: Option<Arc<local::Keys>>,
+    /// The sandbox's guests, when the node runs one: the token its gate
+    /// gives them, and whether the sandbox is on.
+    guest: std::sync::OnceLock<(String, Principal, Arc<crate::sandbox::Sandbox>)>,
 }
 
 impl Auth {
@@ -129,7 +147,15 @@ impl Auth {
             keep: KEEP,
             grace: GRACE,
             members: Mutex::new(HashMap::new()),
+            guest: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Take the token the sandbox's gate gives guests as theirs, for as
+    /// long as the sandbox is on.
+    pub fn allow_guest(&self, sandbox: Arc<crate::sandbox::Sandbox>) {
+        let p = Principal::sandbox_guest(sandbox.space());
+        let _ = self.guest.set((sandbox.token().to_string(), p, sandbox));
     }
 
     /// Take `token` as `p`'s for a minute without asking the issuer (tests).
@@ -163,6 +189,15 @@ impl Auth {
         let Some(issuer) = &self.issuer else {
             return Recheck::Still(Principal::everyone("anyone (no issuer)"));
         };
+        if let Some((guest, p, sandbox)) = self.guest.get()
+            && token.is_some_and(|t| t.trim() == guest)
+        {
+            return if sandbox.on() {
+                Recheck::Still(p.clone())
+            } else {
+                Recheck::Refused
+            };
+        }
         if local && token.is_none() {
             return Recheck::Still(Principal::everyone("this computer"));
         }

@@ -144,11 +144,24 @@ pub struct SignRequest {
 pub async fn sign(
     State(r): State<Routes>,
     Query(q): Query<HashMap<String, String>>,
+    guest: crate::sandbox::MaybeGuest,
     axum::Json(req): axum::Json<SignRequest>,
 ) -> Response {
     let space = q.get("space").cloned().unwrap_or_default();
     if space.is_empty() {
         return (StatusCode::BAD_REQUEST, "?space= names the org").into_response();
+    }
+    // A sandbox guest has only the forked tree's blobs, and its own, signed.
+    if guest.is_some() {
+        let allowed = req.location.is_none()
+            && req.path.is_none()
+            && match (&r.catalog.rooms.sandbox, &req.hash) {
+                (Some(sb), Some(h)) => sb.allows_hash(h),
+                _ => false,
+            };
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "the demo signs only its own files").into_response();
+        }
     }
     let target = match (req.hash, req.location, req.path) {
         (Some(h), None, None) if valid_hash(&h) => Target::Blob { s: space, h },
@@ -188,8 +201,13 @@ pub async fn get(
     }
     match target {
         Target::Blob { h, .. } => {
-            let store = match r.catalog.blobs.has(&h).await {
-                Ok(true) => r.catalog.blobs.clone(),
+            let volatile = match &r.catalog.rooms.sandbox {
+                Some(sb) => sb.volatile_with(&h).await,
+                None => None,
+            };
+            let store = match (volatile, r.catalog.blobs.has(&h).await) {
+                (Some(v), _) => v,
+                (None, Ok(true)) => r.catalog.blobs.clone(),
                 _ => match &r.store {
                     Some(s) => s.clone(),
                     None => return StatusCode::NOT_FOUND.into_response(),

@@ -295,8 +295,15 @@ async fn blob(
     query: HashMap<String, String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    match crate::get_blob_ranged(UrlPath(hash), Query(query), headers, State(c.blobs.clone())).await
-    {
+    // A blob a sandbox guest put is in the sandbox's memory, not on disk.
+    let store = match &c.rooms.sandbox {
+        Some(sb) => sb
+            .volatile_with(&hash)
+            .await
+            .unwrap_or_else(|| c.blobs.clone()),
+        None => c.blobs.clone(),
+    };
+    match crate::get_blob_ranged(UrlPath(hash), Query(query), headers, State(store)).await {
         Ok(r) => r,
         Err(s) => s.into_response(),
     }
