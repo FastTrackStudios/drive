@@ -12,6 +12,11 @@
 //!
 //! Nothing is uploaded ahead of time: what is not kept available travels
 //! from the computer that has it, through the node, when it is asked for.
+//!
+//! A part of the org's Drive tree (`location == TREE`: a folder, or one
+//! file) offers the tree's files under its path, by their tree paths
+//! (`Studio/Songs/Know Me/chart.kf`); their bytes are the node's blobs,
+//! by each file's tree hash.
 
 use std::collections::HashMap;
 
@@ -21,7 +26,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use drive_files::placement::Role;
 use drive_files::projects::{self, Available, Part, Project, Share};
-use drive_files::space;
+use drive_files::{space, tree};
 use drive_spine::comments::{self, Anchor, Target};
 use drive_spine::kinds::Kinds;
 
@@ -38,9 +43,44 @@ struct Resolved {
     /// The project's org.
     space: String,
     files: Vec<(Part, Found)>,
+    /// The Drive-tree files among `files`, by (org, tree path).
+    tree: HashMap<(String, String), TreeFile>,
     /// Each org whose locations hold parts (the project's own, and those
     /// that lend it folders): what the share needs to know of it.
     spaces: HashMap<String, SpaceView>,
+}
+
+/// What serving a Drive-tree file needs: its bytes' hash (a blob of the
+/// node's) and its tree id (where its comments are).
+struct TreeFile {
+    hash: String,
+    id: String,
+}
+
+/// A tree part's files: what the share lists, and how to serve each. A
+/// file with no bytes yet (or a page, whose text is not a blob) is left
+/// out.
+async fn tree_part(c: &Catalog, space_id: &str, part: &Part) -> Vec<(Found, TreeFile)> {
+    c.rooms
+        .peek(&drive_files::files_doc(space_id), |d| {
+            tree::files_under(d, &part.path)
+        })
+        .await
+        .into_iter()
+        .filter(|(_, e)| !e.hash.is_empty())
+        .map(|(path, e)| {
+            let found = Found::from_row(
+                projects::TREE.to_string(),
+                path,
+                false,
+                i64::try_from(e.size).unwrap_or(i64::MAX),
+                e.mtime,
+                String::new(),
+            );
+            let id = tree::id_string(e.id);
+            (found, TreeFile { hash: e.hash, id })
+        })
+        .collect()
 }
 
 /// One org's side of a share.
@@ -146,9 +186,6 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
     let mut kept_parts = Vec::new();
     for part in std::mem::take(&mut project.parts) {
         let theirs = part.space_in(space_id).to_string();
-        if part.in_tree() {
-            continue; // Drive tree folders are not offered by share links yet.
-        }
         if theirs != space_id {
             if !lent.contains_key(&theirs) {
                 let l = c
@@ -182,25 +219,39 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
     parts.sort_by_key(|p| std::cmp::Reverse(p.path.len()));
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
+    let mut tree_files = HashMap::new();
     let mut spaces = HashMap::new();
     for part in parts {
         let theirs = part.space_in(space_id);
         if !spaces.contains_key(theirs) {
             spaces.insert(theirs.to_string(), view(c, theirs).await);
         }
-        let found = c
-            .rooms
-            .store
-            .under(theirs, &part.location, &part.path)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "a share's files could not be listed");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        for f in found {
+        let found: Vec<(Found, Option<TreeFile>)> = if part.in_tree() {
+            tree_part(c, theirs, part)
+                .await
+                .into_iter()
+                .map(|(f, t)| (f, Some(t)))
+                .collect()
+        } else {
+            c.rooms
+                .store
+                .under(theirs, &part.location, &part.path)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "a share's files could not be listed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+                .into_iter()
+                .map(|f| (f, None))
+                .collect()
+        };
+        for (f, t) in found {
             if (allowed.is_empty() || allowed.contains(&kinds.of_file(&f.name, false).id))
                 && seen.insert((theirs.to_string(), f.location.clone(), f.path.clone()))
             {
+                if let Some(t) = t {
+                    tree_files.insert((theirs.to_string(), f.path.clone()), t);
+                }
                 files.push((part.clone(), f));
             }
         }
@@ -210,6 +261,7 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
         project,
         space: space_id.to_string(),
         files,
+        tree: tree_files,
         spaces,
     })
 }
@@ -218,6 +270,27 @@ impl Resolved {
     /// The org whose location a part is in.
     fn space_of<'a>(&'a self, part: &'a Part) -> &'a str {
         part.space_in(&self.space)
+    }
+
+    /// A Drive-tree file of the share; `None` for a location's.
+    fn tree_file(&self, part: &Part, f: &Found) -> Option<&TreeFile> {
+        if !part.in_tree() {
+            return None;
+        }
+        self.tree
+            .get(&(self.space_of(part).to_string(), f.path.clone()))
+    }
+
+    /// Where a file's comments are: a tree file's by its tree id (as the
+    /// Drive app keeps them), a location's by its path.
+    fn target(&self, part: &Part, f: &Found) -> Target {
+        match self.tree_file(part, f) {
+            Some(t) => Target::File(t.id.clone()),
+            None => Target::Indexed {
+                location: part.location.clone(),
+                path: f.path.clone(),
+            },
+        }
     }
 
     fn view(&self, part: &Part) -> Option<&SpaceView> {
@@ -253,6 +326,12 @@ impl Resolved {
     /// Whether a file can be had now: kept available, or some computer
     /// with a copy (its own, a storage server's mirror, …) is on.
     async fn reachable(&self, c: &Catalog, part: &Part, f: &Found) -> bool {
+        if part.in_tree() {
+            return match self.tree_file(part, f) {
+                Some(t) => c.blobs.has(&t.hash).await.unwrap_or(false),
+                None => false,
+            };
+        }
         if self.kept(part, f).is_some() || self.on(part, &part.location) {
             return true;
         }
@@ -277,6 +356,12 @@ impl Resolved {
 
 /// Bring a file's bytes to the node from the best online source; its hash.
 async fn bring(c: &Catalog, r: &Resolved, part: &Part, f: &Found) -> Result<Got, &'static str> {
+    if part.in_tree() {
+        return match r.tree_file(part, f) {
+            Some(t) if c.blobs.has(&t.hash).await.unwrap_or(false) => Ok(Got::Blob(t.hash.clone())),
+            _ => Err("this file's bytes are not on the server"),
+        };
+    }
     if let Some(a) = r.kept(part, f)
         && c.blobs.has(&a.hash).await.unwrap_or(false)
     {
@@ -513,13 +598,6 @@ fn media_of(name: &str) -> Option<&'static str> {
     }
 }
 
-fn file_target(part: &Part, f: &Found) -> Target {
-    Target::Indexed {
-        location: part.location.clone(),
-        path: f.path.clone(),
-    }
-}
-
 fn guest_name(raw: &str) -> &str {
     let mut name = raw.trim();
     loop {
@@ -552,7 +630,7 @@ pub async fn comments(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let id = drive_proto::qualify(r.space_of(part), &file_target(part, f).doc_id());
+    let id = drive_proto::qualify(r.space_of(part), &r.target(part, f).doc_id());
     let threads = c.rooms.peek(&id, comments::threads).await;
     let json: Vec<serde_json::Value> = threads
         .into_iter()
@@ -611,7 +689,7 @@ pub async fn comment(
     let Some((part, f)) = r.find(&g.part, &g.path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let id = drive_proto::qualify(r.space_of(part), &file_target(part, f).doc_id());
+    let id = drive_proto::qualify(r.space_of(part), &r.target(part, f).doc_id());
     let by = format!("{name} (guest)");
     let author = format!("guest:{name}");
     let anchor = match g.at_ms {
@@ -698,11 +776,12 @@ fn safe_zip_piece(s: &str) -> String {
     }
 }
 
-/// `/s/{space}/{token}/file?part=&path=`: one file of the share.
 /// `GET /s/{space}/{token}/grant`: what the link gives, for an app opened
 /// by it (docs/web.md): its level (view, comment, edit), the person whose
 /// parts it shows (empty: everyone's), its expiry, and its files, each
-/// read through `/s/{space}/{token}/file?part=&path=`.
+/// read through `/s/{space}/{token}/file?part=&path=`. A file's `path` is
+/// its path in its location, or for a Drive-tree part its path in the tree
+/// from the top (`Studio/Setlists/sunday.setlist`), as `/tree/file` names it.
 pub async fn grant(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
@@ -743,6 +822,7 @@ pub async fn grant(
     res
 }
 
+/// `/s/{space}/{token}/file?part=&path=`: one file of the share.
 pub async fn file(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
