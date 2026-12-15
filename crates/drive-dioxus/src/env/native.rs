@@ -78,6 +78,12 @@ pub fn remove(key: &str) {
     }
 }
 
+/// The folder this app keeps the files it opened in, one per content hash
+/// (a phone opens them again with no connection).
+pub fn blob_cache() -> Option<PathBuf> {
+    Some(drive_client::data_dir()?.join("blobs"))
+}
+
 /// The node's HTTP address stands in for the page's origin.
 pub fn origin() -> String {
     drive_client::node_http()
@@ -110,9 +116,27 @@ pub fn replace(url: &str) {
     go(url);
 }
 
+/// How an app that cannot start itself again (a phone's: iOS runs no second
+/// copy of the program) starts over in place.
+type Restart = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+static RESTART: Mutex<Option<Restart>> = Mutex::new(None);
+
+/// Say how this app starts over without a new process: [`reload`] calls
+/// `restart` instead of running the program again. The app remounts what
+/// it drew, so every provider boots as it did on launch.
+pub fn set_restart(restart: impl Fn() + Send + Sync + 'static) {
+    *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(restart));
+}
+
 /// A page reloads to start over (another org, signed out): the app starts
-/// itself again.
+/// itself again, or in place when it said how ([`set_restart`]).
 pub fn reload() {
+    let restart = RESTART.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(restart) = restart {
+        restart();
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if std::process::Command::new(exe).args(args).spawn().is_ok() {
@@ -133,20 +157,112 @@ pub fn sync_url() -> Option<String> {
     None
 }
 
-/// No page scripts natively.
+/// No page scripts natively: nothing answers one with a number.
 pub fn eval_f64(_js: &str) -> Option<f64> {
     None
 }
 
-pub fn eval(_js: &str) {}
+/// A page script: a phone's web view runs it (the file picker, focus); a
+/// native window has no page.
+pub fn eval(js: &str) {
+    #[cfg(target_os = "ios")]
+    {
+        // Fire and forget: nothing here waits for an answer.
+        let _ = dioxus::document::eval(js);
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = js;
+}
 
 fn open_in_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
+    #[cfg(target_os = "ios")]
+    crate::ios::open_url(url);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener).arg(url).spawn();
+    }
+}
+
+/// Hand a file to the system's share sheet (a phone: Save to Files, AirDrop,
+/// Open in another app): `bytes` are written to a folder of their own in
+/// the app's temporary files, named `name`, and the sheet is shown for it.
+///
+/// # Errors
+///
+/// Why there is no sheet: this is not a phone, or the file could not be
+/// written, or the sheet could not be shown.
+pub fn share_file(name: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::share_file(&keep_for_the_system(name, bytes)?)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (name, bytes);
+        Err(NO_SHEET.to_string())
+    }
+}
+
+/// Show a file full screen in the system's Quick Look (a phone), written as
+/// [`share_file`] writes it. A file Quick Look cannot show goes to the
+/// share sheet.
+///
+/// # Errors
+///
+/// As [`share_file`].
+pub fn preview_file(name: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::preview_file(&keep_for_the_system(name, bytes)?)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (name, bytes);
+        Err(NO_SHEET.to_string())
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+const NO_SHEET: &str = "there is no Quick Look or share sheet here; the file is a download link";
+
+/// `bytes` as a file called `name` in the app's temporary files, for the
+/// system to show: the path.
+#[cfg(target_os = "ios")]
+fn keep_for_the_system(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("drive-share");
+    // One file at a time: the last one's copy goes.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not keep the file ({e})"))?;
+    let path = dir.join(file_name(name));
+    std::fs::write(&path, bytes).map_err(|e| format!("could not keep the file ({e})"))?;
+    Ok(path)
+}
+
+/// `name` as one file name: no folders, nothing that starts a hidden file
+/// or climbs out of the folder, and never empty.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn file_name(name: &str) -> String {
+    let flat: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '\0') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let flat = flat.trim().trim_start_matches('.');
+    if flat.is_empty() {
+        "file".to_string()
     } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener).arg(url).spawn();
+        flat.to_string()
+    }
 }
 
 /// Text to the system clipboard. `false` when it did not get there: no
@@ -182,6 +298,14 @@ mod clipboard {
     }
 }
 
+/// The phone's pasteboard.
+#[cfg(target_os = "ios")]
+mod clipboard {
+    pub fn copy(text: &str) -> bool {
+        crate::ios::copy_text(text)
+    }
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
@@ -189,7 +313,8 @@ mod clipboard {
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd",
-    target_os = "dragonfly"
+    target_os = "dragonfly",
+    target_os = "ios"
 )))]
 mod clipboard {
     pub fn copy(_text: &str) -> bool {
@@ -373,5 +498,33 @@ mod clipboard_tests {
             })
         };
         assert!(copy_with(&mut slot, fresh, set, "link"));
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::file_name;
+
+    #[test]
+    fn a_shared_name_is_one_plain_file_name() {
+        assert_eq!(file_name("Mix v2.wav"), "Mix v2.wav");
+        assert_eq!(file_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(file_name("a/b\\c"), "a_b_c");
+        assert_eq!(file_name(".hidden"), "hidden");
+        assert_eq!(file_name("  "), "file");
+        assert_eq!(file_name(""), "file");
+    }
+
+    #[test]
+    fn a_restart_replaces_running_the_program_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+        super::set_restart(|| {
+            RESTARTS.fetch_add(1, Ordering::SeqCst);
+        });
+        super::reload();
+        super::reload_without_query();
+        assert_eq!(RESTARTS.load(Ordering::SeqCst), 2);
+        *super::RESTART.lock().expect("not poisoned") = None;
     }
 }

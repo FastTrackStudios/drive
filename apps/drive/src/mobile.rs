@@ -4,9 +4,9 @@
 //! and Quick Look full screen, swiped between files. Everything here is
 //! what a phone adds; the desktop browser is `shell.rs` and `browser.rs`.
 
-use app_shell::gestures::{Detent, Swipe};
+use app_shell::gestures::Detent;
 use app_shell::ui::{
-    Destination, MenuItem, PrimaryAction, Sheet, SheetSpec, Shell, Swipeable, icons, use_shell,
+    Destination, MenuItem, PrimaryAction, Sheet, SheetSpec, Shell, icons, use_shell,
 };
 use dioxus::html::FileData;
 use dioxus::prelude::*;
@@ -463,18 +463,20 @@ pub fn WithTab(nav: Nav, children: Element) -> Element {
 }
 
 /// Quick Look's header on a phone: swipe left for the next file, right for
-/// the one before, down to close.
+/// the one before, down to close. (In the page's viewers; a web view's Quick
+/// Look is the system's.)
+#[cfg(not(feature = "mobile"))]
 #[component]
 pub fn QuickLookSwipe(nav: Nav, children: Element) -> Element {
     let mut nav = nav;
     rsx! {
-        Swipeable {
+        app_shell::ui::Swipeable {
             style: "flex: none; min-width: 0; display: flex;".to_string(),
-            on_swipe: move |s: Swipe| match s {
-                Swipe::Left => crate::browser::quick_look_step(nav, true),
-                Swipe::Right => crate::browser::quick_look_step(nav, false),
-                Swipe::Down => nav.preview.set(false),
-                Swipe::Up => {}
+            on_swipe: move |s: app_shell::gestures::Swipe| match s {
+                app_shell::gestures::Swipe::Left => crate::browser::quick_look_step(nav, true),
+                app_shell::gestures::Swipe::Right => crate::browser::quick_look_step(nav, false),
+                app_shell::gestures::Swipe::Down => nav.preview.set(false),
+                app_shell::gestures::Swipe::Up => {}
             },
             {children}
         }
