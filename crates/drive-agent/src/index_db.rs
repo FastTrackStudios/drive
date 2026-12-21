@@ -99,6 +99,28 @@ fn entry(row: &turso::Row, at: usize) -> turso::Result<IndexEntry> {
     })
 }
 
+/// Remove the databases set aside before `newest` (`<name>.db.broken-<ms>`
+/// and their `-wal`, `-shm`, `-tshm`): one is enough to look into, each is
+/// gigabytes for a big disk's index, and all of it is built again anyway.
+fn drop_older_asides(path: &Path, newest: &Path) {
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    let (Some(stem), Some(newest), Some(dir)) = (
+        path.file_stem().and_then(|s| s.to_str()),
+        name(newest),
+        path.parent(),
+    ) else {
+        return;
+    };
+    let set_aside = format!("{stem}.db.broken-");
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old =
+            name(&f.path()).is_some_and(|n| n.starts_with(&set_aside) && !n.starts_with(&newest));
+        if old && let Err(e) = std::fs::remove_file(f.path()) {
+            tracing::warn!(path = %f.path().display(), error = %e, "an index database set aside earlier was not removed");
+        }
+    }
+}
+
 impl IndexDb {
     /// Open (or make) the database at `path`, shared with the agent's other
     /// processes (the daemon and a `drive` command run beside it).
@@ -136,6 +158,7 @@ impl IndexDb {
             let to = std::path::PathBuf::from(format!("{}{suffix}", aside.display()));
             let _ = std::fs::rename(from, to);
         }
+        drop_older_asides(path, &aside);
         Self::open_once(path).await
     }
 

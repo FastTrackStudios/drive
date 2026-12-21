@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use drive_files::index::LocationIndex;
+use drive_files::index::{IndexEntry, LocationIndex};
 use serde::Serialize;
 use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 use tracing::field::Empty;
@@ -19,6 +19,21 @@ use turso::Value;
 /// only itself (until every read connection is busy).
 const READERS: usize = 4;
 
+/// How many rows of an index one transaction writes ([`Store::put_index`]):
+/// about 200 MB of memory. For 1.77 million files (`cargo run --release
+/// --example put_index_memory`) one transaction for all of them took 1.9 GB
+/// and left a WAL of 9.6 GB beside a database of 0.8 GB, for the same time.
+const BATCH: usize = 50_000;
+
+/// One difference between a location's rows and its new index: a row's id,
+/// an entry's place in the index.
+#[derive(Clone, Copy)]
+enum Change {
+    Gone(i64),
+    Updated(i64, u32),
+    Added(u32),
+}
+
 pub struct Store {
     /// Every write, and the transactions, on one connection.
     write: Mutex<turso::Connection>,
@@ -26,6 +41,8 @@ pub struct Store {
     /// was dropped mid-way (a cancelled index upload), the very next writer
     /// rolls it back before any `save` can execute inside it.
     tx_open: AtomicBool,
+    /// See [`Store::one_index`].
+    indexing: Mutex<()>,
     reads: ReadPool,
     /// Bumped each time a space's index rows change (put, drop, rename):
     /// what is worked out from them is good while it stays the same.
@@ -248,6 +265,14 @@ impl Store {
             (),
         )
         .await?;
+        // The blobs that are a location's published index: the node made
+        // them, so it alone lets the replaced ones go (catalog.rs).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS index_blobs (space TEXT NOT NULL, location TEXT NOT NULL, \
+             hash TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (space, location, hash))",
+            (),
+        )
+        .await?;
         // A database from before the totals: counted once from its rows.
         let has = |sql: &'static str| {
             let conn = &conn;
@@ -276,6 +301,7 @@ impl Store {
         Ok(Store {
             write: Mutex::new(conn),
             tx_open: AtomicBool::new(false),
+            indexing: Mutex::new(()),
             reads: ReadPool {
                 idle: std::sync::Mutex::new(idle),
                 permits: Semaphore::new(READERS),
@@ -500,126 +526,200 @@ impl Store {
     }
 
     /// Replace a location's rows with a new index.
+    ///
+    /// Only what changed is written, [`BATCH`] rows a transaction: millions
+    /// of rows in one held every page it dirtied in memory until its commit,
+    /// and a node with a memory limit was killed before it got there, each
+    /// time the index was sent again. A write that stops half-way keeps what
+    /// it committed (each row is the old index's or the new one's), and the
+    /// next try goes on from there. Documents are saved between batches.
+    /// The caller holds [`Store::one_index`].
     #[tracing::instrument(name = "drive.store.put_index", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty, index.written = Empty))]
     pub async fn put_index(&self, space: &str, index: &LocationIndex) -> turso::Result<usize> {
+        let changes = self.index_changes(space, index).await?;
+        tracing::Span::current().record("index.written", changes.len());
+        let mut done = Ok(());
+        for batch in changes.chunks(BATCH) {
+            done = self.write_changes(space, index, batch).await;
+            if done.is_err() {
+                break;
+            }
+        }
+        if done.is_ok() {
+            done = self.write_totals(space, index).await;
+        }
+        // Also after a failure: the batches before it are in.
+        self.changed(space);
+        done.map(|()| index.entries.len())
+    }
+
+    /// Held while a location's index is unpacked and written, one at a
+    /// time: a big one takes hundreds of MB of memory.
+    pub async fn one_index(&self) -> MutexGuard<'_, ()> {
+        self.indexing.lock().await
+    }
+
+    /// What of a location's rows differs from `index`: the rows are read
+    /// in path order beside the new entries, and each difference is one
+    /// delete, update or insert (a reindex that found one new file wrote
+    /// every row of the location again before: millions, drive#47).
+    async fn index_changes(
+        &self,
+        space: &str,
+        index: &LocationIndex,
+    ) -> turso::Result<Vec<Change>> {
+        let mut order: Vec<u32> = (0..index.entries.len() as u32).collect();
+        order.sort_by(|a, b| {
+            index.entries[*a as usize]
+                .path
+                .cmp(&index.entries[*b as usize].path)
+        });
+        let mut changes = Vec::new();
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT rowid, path, dir, size, mtime, sampled FROM entries \
+                 WHERE space = ?1 AND location = ?2 ORDER BY path",
+                vec![
+                    Value::Text(space.into()),
+                    Value::Text(index.location.clone()),
+                ],
+            )
+            .await?;
+        let mut next = order.iter().copied().peekable();
+        while let Some(row) = rows.next().await? {
+            let rowid = int(row.get_value(0)?);
+            let path = text(row.get_value(1)?);
+            while let Some(i) =
+                next.next_if(|i| index.entries[*i as usize].path.as_str() < path.as_str())
+            {
+                changes.push(Change::Added(i));
+            }
+            match next.next_if(|i| index.entries[*i as usize].path == path) {
+                Some(i) => {
+                    let e = &index.entries[i as usize];
+                    let same = int(row.get_value(2)?) == e.dir as i64
+                        && int(row.get_value(3)?) == e.size as i64
+                        && int(row.get_value(4)?) == e.mtime
+                        && text(row.get_value(5)?) == e.sampled;
+                    if !same {
+                        changes.push(Change::Updated(rowid, i));
+                    }
+                }
+                // In the table, no longer in the index (or a second row for
+                // one path: only the first is kept).
+                None => changes.push(Change::Gone(rowid)),
+            }
+        }
+        changes.extend(next.map(Change::Added));
+        Ok(changes)
+    }
+
+    /// Open a transaction on the write connection.
+    async fn begin(&self) -> turso::Result<Held<'_>> {
         let conn = self.writer().await;
-        // Defensive rollback in case a raw transaction was left open on the write connection.
+        // In case a raw transaction was left open on it.
         let _ = conn.execute("ROLLBACK", ()).await;
         conn.execute("BEGIN", ()).await?;
         self.tx_open.store(true, Ordering::Release);
-        let result = async {
-            conn.execute(
-                "DELETE FROM entry_stats WHERE space = ?1 AND location = ?2",
-                vec![Value::Text(space.into()), Value::Text(index.location.clone())],
-            )
-            .await?;
-            let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
-            for e in index.entries.iter().filter(|e| !e.dir) {
-                let t = totals.entry(ext_of(e.name())).or_default();
-                t.0 += 1;
-                t.1 += e.size;
-            }
-            // Only what changed is written: the rows already there are read
-            // in path order beside the new entries, and each difference
-            // becomes one delete, update or insert. A reindex that found
-            // one new file wrote every row of the location again before
-            // (millions, drive#47).
-            let mut order: Vec<u32> = (0..index.entries.len() as u32).collect();
-            order.sort_by(|a, b| {
-                index.entries[*a as usize]
-                    .path
-                    .cmp(&index.entries[*b as usize].path)
-            });
-            let mut gone: Vec<i64> = Vec::new();
-            let mut changed: Vec<(i64, u32)> = Vec::new();
-            let mut added: Vec<u32> = Vec::new();
-            {
-                let mut rows = conn
-                    .query(
-                        "SELECT rowid, path, dir, size, mtime, sampled FROM entries \
-                         WHERE space = ?1 AND location = ?2 ORDER BY path",
-                        vec![Value::Text(space.into()), Value::Text(index.location.clone())],
-                    )
-                    .await?;
-                let mut next = order.iter().copied().peekable();
-                while let Some(row) = rows.next().await? {
-                    let rowid = int(row.get_value(0)?);
-                    let path = text(row.get_value(1)?);
-                    while let Some(&i) = next.peek() {
-                        if index.entries[i as usize].path.as_str() < path.as_str() {
-                            added.push(i);
-                            next.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    match next.peek() {
-                        Some(&i) if index.entries[i as usize].path == path => {
-                            next.next();
-                            let e = &index.entries[i as usize];
-                            let same = int(row.get_value(2)?) == e.dir as i64
-                                && int(row.get_value(3)?) == e.size as i64
-                                && int(row.get_value(4)?) == e.mtime
-                                && text(row.get_value(5)?) == e.sampled;
-                            if !same {
-                                changed.push((rowid, i));
-                            }
-                        }
-                        // In the table, no longer in the index (or a second
-                        // row for one path: only the first is kept).
-                        _ => gone.push(rowid),
-                    }
-                }
-                added.extend(next);
-            }
-            for rowid in &gone {
-                conn.execute("DELETE FROM entries WHERE rowid = ?1", vec![Value::Integer(*rowid)])
-                    .await?;
-            }
+        Ok(conn)
+    }
+
+    /// Commit [`Store::begin`]'s transaction if what was done in it went
+    /// well, else roll it back.
+    async fn end(&self, conn: Held<'_>, done: turso::Result<()>) -> turso::Result<()> {
+        let done = match done {
+            Ok(()) => conn.execute("COMMIT", ()).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if done.is_err() {
+            let _ = conn.execute("ROLLBACK", ()).await;
+        }
+        self.tx_open.store(false, Ordering::Release);
+        done
+    }
+
+    /// One batch of an index's changes, in a transaction of its own.
+    async fn write_changes(
+        &self,
+        space: &str,
+        index: &LocationIndex,
+        batch: &[Change],
+    ) -> turso::Result<()> {
+        let conn = self.begin().await?;
+        let done = async {
+            let mut delete = conn.prepare("DELETE FROM entries WHERE rowid = ?1").await?;
             let mut update = conn
                 .prepare(
                     "UPDATE entries SET dir = ?2, size = ?3, mtime = ?4, sampled = ?5, ext = ?6 WHERE rowid = ?1",
                 )
                 .await?;
-            for (rowid, i) in &changed {
-                let e = &index.entries[*i as usize];
-                let ext = if e.dir { String::new() } else { ext_of(e.name()) };
-                update
-                    .execute(vec![
-                        Value::Integer(*rowid),
-                        Value::Integer(e.dir as i64),
-                        Value::Integer(e.size as i64),
-                        Value::Integer(e.mtime),
-                        Value::Text(e.sampled.clone()),
-                        Value::Text(ext),
-                    ])
-                    .await?;
-            }
-            let mut stmt = conn
+            let mut insert = conn
                 .prepare(
                     "INSERT INTO entries (space, location, parent, path, name, lname, dir, size, mtime, sampled, ext) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )
                 .await?;
-            for i in &added {
-                let e = &index.entries[*i as usize];
-                let ext = if e.dir { String::new() } else { ext_of(e.name()) };
-                stmt.execute(vec![
-                    Value::Text(space.into()),
-                    Value::Text(index.location.clone()),
-                    Value::Text(e.parent().into()),
-                    Value::Text(e.path.clone()),
-                    Value::Text(e.name().into()),
-                    Value::Text(e.name().to_lowercase()),
-                    Value::Integer(e.dir as i64),
-                    Value::Integer(e.size as i64),
-                    Value::Integer(e.mtime),
-                    Value::Text(e.sampled.clone()),
-                    Value::Text(ext),
-                ])
-                .await?;
+            let ext = |e: &IndexEntry| if e.dir { String::new() } else { ext_of(e.name()) };
+            for change in batch {
+                match *change {
+                    Change::Gone(rowid) => {
+                        delete.execute(vec![Value::Integer(rowid)]).await?;
+                    }
+                    Change::Updated(rowid, i) => {
+                        let e = &index.entries[i as usize];
+                        update
+                            .execute(vec![
+                                Value::Integer(rowid),
+                                Value::Integer(e.dir as i64),
+                                Value::Integer(e.size as i64),
+                                Value::Integer(e.mtime),
+                                Value::Text(e.sampled.clone()),
+                                Value::Text(ext(e)),
+                            ])
+                            .await?;
+                    }
+                    Change::Added(i) => {
+                        let e = &index.entries[i as usize];
+                        insert
+                            .execute(vec![
+                                Value::Text(space.into()),
+                                Value::Text(index.location.clone()),
+                                Value::Text(e.parent().into()),
+                                Value::Text(e.path.clone()),
+                                Value::Text(e.name().into()),
+                                Value::Text(e.name().to_lowercase()),
+                                Value::Integer(e.dir as i64),
+                                Value::Integer(e.size as i64),
+                                Value::Integer(e.mtime),
+                                Value::Text(e.sampled.clone()),
+                                Value::Text(ext(e)),
+                            ])
+                            .await?;
+                    }
+                }
             }
-            tracing::Span::current().record("index.written", gone.len() + changed.len() + added.len());
+            Ok(())
+        }
+        .await;
+        self.end(conn, done).await
+    }
+
+    /// A location's files and bytes by extension, as `index` has them.
+    async fn write_totals(&self, space: &str, index: &LocationIndex) -> turso::Result<()> {
+        let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+        for e in index.entries.iter().filter(|e| !e.dir) {
+            let t = totals.entry(ext_of(e.name())).or_default();
+            t.0 += 1;
+            t.1 += e.size;
+        }
+        let conn = self.begin().await?;
+        let done = async {
+            conn.execute(
+                "DELETE FROM entry_stats WHERE space = ?1 AND location = ?2",
+                vec![Value::Text(space.into()), Value::Text(index.location.clone())],
+            )
+            .await?;
             let mut stmt = conn
                 .prepare(
                     "INSERT INTO entry_stats (space, location, ext, files, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -635,28 +735,68 @@ impl Store {
                 ])
                 .await?;
             }
-            Ok::<_, turso::Error>(index.entries.len())
+            Ok(())
         }
         .await;
-        match result {
-            Ok(n) => {
-                let committed = conn.execute("COMMIT", ()).await;
-                if committed.is_ok() {
-                    self.tx_open.store(false, Ordering::Release);
-                    self.changed(space);
-                    Ok(n)
-                } else {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    self.tx_open.store(false, Ordering::Release);
-                    Err(committed.unwrap_err())
-                }
-            }
-            Err(e) => {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                self.tx_open.store(false, Ordering::Release);
-                Err(e)
-            }
+        self.end(conn, done).await
+    }
+
+    /// Note that blob `hash` is a published index of a location, the
+    /// newest one: said before it is written, so none is kept unknown.
+    pub async fn note_index_blob(
+        &self,
+        space: &str,
+        location: &str,
+        hash: &str,
+    ) -> turso::Result<()> {
+        let conn = self.writer().await;
+        conn.execute(
+            "INSERT OR REPLACE INTO index_blobs (space, location, hash, at) VALUES (?1, ?2, ?3, \
+             (SELECT coalesce(max(at), 0) + 1 FROM index_blobs))",
+            vec![
+                Value::Text(space.into()),
+                Value::Text(location.into()),
+                Value::Text(hash.into()),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A location's published indexes noted here, the newest first.
+    pub async fn index_blobs(&self, space: &str, location: &str) -> turso::Result<Vec<String>> {
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT hash FROM index_blobs WHERE space = ?1 AND location = ?2 ORDER BY at DESC",
+                vec![Value::Text(space.into()), Value::Text(location.into())],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(text(row.get_value(0)?));
         }
+        Ok(out)
+    }
+
+    /// Forget a published index whose blob is gone.
+    pub async fn forget_index_blob(
+        &self,
+        space: &str,
+        location: &str,
+        hash: &str,
+    ) -> turso::Result<()> {
+        let conn = self.writer().await;
+        conn.execute(
+            "DELETE FROM index_blobs WHERE space = ?1 AND location = ?2 AND hash = ?3",
+            vec![
+                Value::Text(space.into()),
+                Value::Text(location.into()),
+                Value::Text(hash.into()),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     #[tracing::instrument(name = "drive.store.drop_index", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
@@ -955,7 +1095,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use drive_files::index::IndexEntry;
     use std::sync::Arc;
 
     fn file(path: &str, sampled: &str) -> IndexEntry {
@@ -1014,6 +1153,53 @@ mod tests {
         assert_eq!(counts[&("h0".to_string(), 99)], 1);
         assert_eq!(counts[&("h400".to_string(), 10)], 1);
         assert!(!counts.contains_key(&("h640".to_string(), 10)));
+    }
+
+    /// More than one batch of rows, then a mix of changes across them.
+    #[tokio::test]
+    async fn an_index_of_many_batches_is_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let n = BATCH + 7;
+        let mut entries: Vec<IndexEntry> = (0..n)
+            .map(|i| file(&format!("d/{i:06}.wav"), &format!("h{i}")))
+            .collect();
+        store
+            .put_index("home", &index("l1", entries.clone()))
+            .await
+            .unwrap();
+        assert_eq!(store.stats("home").await.unwrap().files, n as u64);
+
+        entries.remove(3);
+        entries[BATCH + 2].size = 99;
+        entries.push(file("d/new.kf", "new"));
+        let next = index("l1", entries);
+        assert_eq!(store.index_changes("home", &next).await.unwrap().len(), 3);
+        store.put_index("home", &next).await.unwrap();
+        assert!(store.index_changes("home", &next).await.unwrap().is_empty());
+        let stats = store.stats("home").await.unwrap();
+        assert_eq!((stats.files, stats.exts["kf"].0), (n as u64, 1));
+        assert_eq!(stats.bytes, (n as u64 - 1) * 10 + 99);
+    }
+
+    /// A write that stopped half-way (the node killed) is gone on with, not
+    /// begun again.
+    #[tokio::test]
+    async fn a_half_written_index_is_finished_by_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let entries = (0..10).map(|i| file(&format!("{i}.wav"), "h")).collect();
+        let whole = index("l1", entries);
+        let changes = store.index_changes("home", &whole).await.unwrap();
+        store
+            .write_changes("home", &whole, &changes[..4])
+            .await
+            .unwrap();
+        assert_eq!(store.index_changes("home", &whole).await.unwrap().len(), 6);
+        store.put_index("home", &whole).await.unwrap();
+        let found = store.search("home", "wav", &[], 100).await.unwrap();
+        assert_eq!(found.len(), 10);
+        assert_eq!(store.stats("home").await.unwrap().files, 10);
     }
 
     #[tokio::test]

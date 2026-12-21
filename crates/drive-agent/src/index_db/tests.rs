@@ -398,3 +398,38 @@ async fn duplicates_under_a_folder_are_grouped_by_the_database() {
     assert_eq!(groups("").await, [("hx".to_string(), 10, 4)]);
     assert!(groups("B").await.is_empty());
 }
+
+/// Set aside again and again (a disk that keeps filling), only the last one
+/// is kept, and nothing else in the folder is touched.
+#[test]
+fn only_the_last_database_set_aside_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexes.db");
+    for f in [
+        "indexes.db",
+        "indexes.db.broken-1",
+        "indexes.db.broken-1-tshm",
+        "indexes.db.broken-22",
+        "indexes.db.broken-22-wal",
+        "graph.db.broken-1",
+        "indexes.db.broken",
+    ] {
+        std::fs::write(dir.path().join(f), b"x").unwrap();
+    }
+    super::drop_older_asides(&path, &dir.path().join("indexes.db.broken-22"));
+    let mut left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "graph.db.broken-1",
+            "indexes.db",
+            "indexes.db.broken",
+            "indexes.db.broken-22",
+            "indexes.db.broken-22-wal",
+        ]
+    );
+}

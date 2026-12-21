@@ -2,7 +2,7 @@
 //! device's config, its cache of blobs, moving blobs to and from storage,
 //! and each file's sync state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -224,8 +224,9 @@ pub struct Agent {
     /// changes: a big disk's index is millions of entries, and placement,
     /// the view, the rules and the tags each read every index often.
     /// Locations whose index changed here but did not reach the node:
-    /// published again on their next walk, changed or not.
-    pub(crate) unpublished: Mutex<HashSet<String>>,
+    /// published again on a later walk, changed or not, each failure
+    /// waiting longer ([`crate::places::Unpublished`]).
+    pub(crate) unpublished: Mutex<HashMap<String, crate::places::Unpublished>>,
     /// Locations whose folder walk is still running, also one given up
     /// on because its filesystem stopped answering (`crate::stall`): not
     /// walked again until that walk ends.
