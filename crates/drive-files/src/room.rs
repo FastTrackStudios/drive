@@ -1,9 +1,10 @@
-//! Room left on the disk that holds the agent's data. Background work
-//! that only writes ahead of need (sidecars, media hashed ahead for
-//! serving) waits while that disk is nearly full: on a full disk every
+//! Room left on the disk that holds Drive's data. Background work that only
+//! writes ahead of need (sidecars, media hashed ahead for serving) waits,
+//! and a node keeps no more blobs ([`crate::blob::BlobStore::keeping_room`]),
+//! while that disk is nearly full: on a full disk every
 //! program writing to a mapped file dies of SIGBUS, Drive included
-//! (battleship, 2026-12-06: 47 crashes in a row). What a person asks for
-//! (an open, a fetch, a save) is never refused here.
+//! (battleship, 2026-12-06: 47 crashes in a row; the VPS, 2026-12-16 to 21:
+//! 22,000). What is left is for the documents and the databases.
 
 use std::path::Path;
 
@@ -19,6 +20,11 @@ pub fn floor(total: u64) -> u64 {
 /// `(available, total)` bytes. `None` when there is room, or the disk
 /// would not say (the work goes on then, as before).
 pub fn short(dir: &Path) -> Option<(u64, u64)> {
+    below(dir, floor)
+}
+
+/// [`short`], for a floor of the caller's (of a disk's total bytes).
+pub fn below(dir: &Path, floor: fn(u64) -> u64) -> Option<(u64, u64)> {
     let (total, available) = space(dir)?;
     (available < floor(total)).then_some((available, total))
 }

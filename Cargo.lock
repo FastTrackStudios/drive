@@ -3460,6 +3460,7 @@ dependencies = [
  "getrandom 0.3.4",
  "ignore",
  "js-sys",
+ "libc",
  "loro",
  "opendal",
  "postcard",
@@ -3468,6 +3469,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "zstd 0.14.4",
 ]
 

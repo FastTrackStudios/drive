@@ -541,7 +541,8 @@ pub(crate) async fn build(
         root: data.join("blobs").to_string_lossy().into_owned(),
     }
     .blobs()
-    .expect("the node's blob folder opens");
+    .expect("the node's blob folder opens")
+    .keeping_room(data);
 
     if let Some(sb) = &sandbox {
         sb.start(rooms.clone(), blobs.clone()).await;

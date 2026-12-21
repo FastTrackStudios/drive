@@ -168,7 +168,6 @@ mod mesh;
 mod one;
 mod placement;
 mod places;
-mod room;
 mod rules;
 mod rules_fs;
 mod search;
