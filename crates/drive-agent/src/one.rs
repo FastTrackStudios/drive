@@ -17,8 +17,8 @@ use std::ffi::OsStr;
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    Errno, FileHandle, FileType, Filesystem, Generation, INodeNo, LockOwner, OpenFlags, Owner,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    Errno, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, OpenFlags,
+    Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
     ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 
@@ -372,7 +372,42 @@ impl Filesystem for OneFs {
     ) {
         match side(ino) {
             Side::Drive => self.drive.release(req, ino, fh, flags, lock, flush, reply),
-            Side::Devices => reply.ok(),
+            Side::Devices => match self.devices() {
+                Ok(d) => d.release(req, ino, fh, flags, lock, flush, reply),
+                Err(e) => reply.error(e),
+            },
+        }
+    }
+
+    /// Only the devices' side has links.
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        match (side(ino), self.devices()) {
+            (Side::Drive, _) => reply.error(Errno::EINVAL),
+            (Side::Devices, Ok(d)) => d.readlink(req, ino, reply),
+            (Side::Devices, Err(e)) => reply.error(e),
+        }
+    }
+
+    /// Only the devices' side keeps a folder as it was opened.
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        match (side(ino), self.devices()) {
+            (Side::Drive, _) => reply.opened(FileHandle(0), FopenFlags::empty()),
+            (Side::Devices, Ok(d)) => d.opendir(req, ino, flags, reply),
+            (Side::Devices, Err(e)) => reply.error(e),
+        }
+    }
+
+    fn releasedir(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        match (side(ino), self.devices()) {
+            (Side::Devices, Ok(d)) => d.releasedir(req, ino, fh, flags, reply),
+            _ => reply.ok(),
         }
     }
 
