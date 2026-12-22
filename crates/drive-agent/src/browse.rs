@@ -264,11 +264,8 @@ pub fn list(
         };
         names.push((is_dir, name, path, target));
     }
-    names.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    // The folded name is made once an entry, not once a comparison.
+    names.sort_by_cached_key(|(dir, name, ..)| (!dir, name.to_lowercase(), name.clone()));
     let total = names.len() as u32;
     let entries = names
         .into_iter()
