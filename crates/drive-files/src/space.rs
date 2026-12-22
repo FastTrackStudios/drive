@@ -1,6 +1,8 @@
 //! A space's registry, one document (`drive:space:<space>`):
 //!
-//! - `devices`: device id → its name, kind, OS, roles, who approved it;
+//! - `devices`: device id → its name, kind, OS, roles, who approved it (a
+//!   device id, or `account:<sub>` for a device its account vouched for:
+//!   [`enrol`]), and its iroh endpoint id (`iroh`);
 //! - `storages`: storage id → its name, scheme, where (no credentials),
 //!   and the device that runs it;
 //! - `invites`: pairing code → who made it, when it expires;
@@ -344,6 +346,12 @@ pub fn invite(doc: &LoroDoc, by_device: &str) -> loro::LoroResult<String> {
     Ok(code)
 }
 
+/// Whether `code` is a pairing code the registry holds (made, not yet used
+/// or expired away).
+pub fn has_invite(doc: &LoroDoc, code: &str) -> bool {
+    child(&doc.get_map("invites"), &code.trim().to_ascii_uppercase()).is_some()
+}
+
 #[derive(Debug, PartialEq)]
 pub enum JoinError {
     NoSuchCode,
@@ -364,6 +372,102 @@ pub fn join(doc: &LoroDoc, code: &str, mut d: Device) -> Result<Device, JoinErro
     let _ = add_device(doc, &d);
     let _ = invites.delete(&code);
     Ok(d)
+}
+
+/// The registry's own rules for a device that joins because its account
+/// vouched for it (no pairing code; docs/auth.md "Devices"). Whether the
+/// account may vouch is decided by whoever holds the account's statement;
+/// this is what the registry itself refuses and keeps.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum EnrolError {
+    /// The key is on the space's deny list (`drive device revoke`): a
+    /// denied key stays denied, whoever vouches for it.
+    #[error("this device's key is on the space's deny list")]
+    Denied,
+    #[error("the registry could not be written: {0}")]
+    Write(String),
+}
+
+/// What [`enrol`] found or did.
+#[derive(Debug, PartialEq)]
+pub struct Enrolled {
+    /// The registry's entry for this device, as it is now.
+    pub device: Device,
+    /// Whether anything was written (false: it was already there).
+    pub changed: bool,
+}
+
+/// Add a device that joins with its account's word instead of a pairing
+/// code: its entry (name, kind, OS, roles), its iroh key `endpoint`, and
+/// `approved_by` (who vouched: not a device id).
+///
+/// A key the registry already lists is never listed twice: the same
+/// device joining again changes nothing, and a key listed under another
+/// device id is left to that entry. An entry of this device with no key
+/// yet (made by `join --code` or `init` before its agent served files)
+/// gets its key; one that is only a half-written entry (its agent
+/// published an endpoint before it was joined) is completed.
+///
+/// # Errors
+/// [`EnrolError::Denied`] when `endpoint` is on the deny list.
+pub fn enrol(
+    doc: &LoroDoc,
+    mut d: Device,
+    endpoint: &str,
+    approved_by: &str,
+) -> Result<Enrolled, EnrolError> {
+    if denied(doc).contains_key(endpoint) {
+        return Err(EnrolError::Denied);
+    }
+    let write = |e: loro::LoroError| EnrolError::Write(e.to_string());
+    let keyed_as = endpoints(doc)
+        .into_iter()
+        .find(|(_, (iroh, _))| iroh == endpoint)
+        .map(|(device, _)| device);
+    let listed = |id: &str| {
+        devices(doc)
+            .into_iter()
+            .find(|x| x.id == id && !x.name.is_empty())
+    };
+    // Listed under another device id: that entry is this key's.
+    if let Some(other) = keyed_as.as_deref().filter(|id| *id != d.id) {
+        let device = listed(other).unwrap_or(Device {
+            id: other.to_string(),
+            ..d
+        });
+        return Ok(Enrolled {
+            device,
+            changed: false,
+        });
+    }
+    // The address its agent published for this very key stays.
+    let addr = endpoints(doc)
+        .remove(&d.id)
+        .filter(|(iroh, _)| iroh == endpoint)
+        .map(|(_, addr)| addr)
+        .unwrap_or_default();
+    match listed(&d.id) {
+        Some(device) if keyed_as.is_some() => Ok(Enrolled {
+            device,
+            changed: false,
+        }),
+        Some(device) => {
+            set_endpoint(doc, &device.id, endpoint, &addr).map_err(write)?;
+            Ok(Enrolled {
+                device,
+                changed: true,
+            })
+        }
+        None => {
+            d.approved_by = approved_by.to_string();
+            add_device(doc, &d).map_err(write)?;
+            set_endpoint(doc, &d.id, endpoint, &addr).map_err(write)?;
+            Ok(Enrolled {
+                device: d,
+                changed: true,
+            })
+        }
+    }
 }
 
 // ── storage ─────────────────────────────────────────────────────────────
@@ -985,5 +1089,89 @@ mod tests {
         set_pin(&d, "laptop", "12@3", false).unwrap();
         assert_eq!(pins(&d, "laptop"), ["7@3"]);
         assert!(pins(&d, "nas").is_empty());
+    }
+
+    const KEY: &str = "7f3a5c1e9d2b4a6c8e0f1a3b5d7c9e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b1c3d";
+
+    #[test]
+    fn a_device_enrols_with_its_accounts_word() {
+        let d = LoroDoc::new();
+        add_device(&d, &dev("workstation")).unwrap();
+        let got = enrol(&d, dev("vps"), KEY, "account:u-1").unwrap();
+        assert!(got.changed);
+        assert_eq!(got.device.approved_by, "account:u-1");
+        let vps = devices(&d).into_iter().find(|x| x.id == "vps").unwrap();
+        assert_eq!(vps.approved_by, "account:u-1");
+        assert_eq!(vps.roles, ["client"]);
+        assert_eq!(endpoints(&d)["vps"].0, KEY);
+        // Approved by an account, never by a device id of the registry.
+        assert!(devices(&d).iter().all(|x| x.id != vps.approved_by));
+    }
+
+    #[test]
+    fn a_denied_key_does_not_enrol() {
+        let d = LoroDoc::new();
+        deny_endpoint(&d, KEY, "lost", "workstation", 1).unwrap();
+        assert_eq!(
+            enrol(&d, dev("lost"), KEY, "account:u-1"),
+            Err(EnrolError::Denied)
+        );
+        assert!(devices(&d).is_empty());
+        assert!(endpoints(&d).is_empty());
+    }
+
+    #[test]
+    fn joining_again_changes_nothing() {
+        let d = LoroDoc::new();
+        let first = enrol(&d, dev("vps"), KEY, "account:u-1").unwrap();
+        let after_first = d.oplog_vv();
+        // The same device again, even under another account's word.
+        let again = enrol(&d, dev("vps"), KEY, "account:u-2").unwrap();
+        assert!(!again.changed);
+        assert_eq!(again.device, first.device);
+        assert_eq!(again.device.approved_by, "account:u-1");
+        assert_eq!(d.oplog_vv(), after_first, "nothing was written");
+        assert_eq!(devices(&d).len(), 1);
+    }
+
+    #[test]
+    fn a_key_already_listed_is_not_listed_twice() {
+        let d = LoroDoc::new();
+        add_device(&d, &dev("laptop")).unwrap();
+        set_endpoint(&d, "laptop", KEY, "").unwrap();
+        let before = d.oplog_vv();
+        // The same key, joined under a new device id.
+        let got = enrol(&d, dev("fresh-id"), KEY, "account:u-1").unwrap();
+        assert!(!got.changed);
+        assert_eq!(got.device.id, "laptop");
+        assert_eq!(devices(&d).len(), 1);
+        assert_eq!(d.oplog_vv(), before);
+    }
+
+    #[test]
+    fn a_device_joined_by_code_before_gets_its_key_once() {
+        let d = LoroDoc::new();
+        add_device(&d, &dev("vps")).unwrap();
+        let got = enrol(&d, dev("vps"), KEY, "account:u-1").unwrap();
+        assert!(got.changed);
+        // Its entry is the one it had, approved as it was.
+        assert_eq!(got.device.approved_by, "");
+        assert_eq!(devices(&d).len(), 1);
+        assert_eq!(endpoints(&d)["vps"].0, KEY);
+    }
+
+    #[test]
+    fn an_entry_only_an_endpoint_was_published_for_is_completed() {
+        let d = LoroDoc::new();
+        // What a running agent writes before the device is joined.
+        set_endpoint(&d, "vps", KEY, "{}").unwrap();
+        assert!(devices(&d).iter().all(|x| x.name.is_empty()));
+        let got = enrol(&d, dev("vps"), KEY, "account:u-1").unwrap();
+        assert!(got.changed);
+        let all = devices(&d);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "vps");
+        assert_eq!(all[0].approved_by, "account:u-1");
+        assert_eq!(endpoints(&d)["vps"], (KEY.to_string(), "{}".to_string()));
     }
 }

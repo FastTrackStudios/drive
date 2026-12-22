@@ -133,6 +133,9 @@ pub struct Running {
     pub listen: SocketAddr,
     /// Its rooms, for the agent to share with its peers (crate::mesh).
     rooms: RoomsCell,
+    /// What brings the node a file's bytes it does not hold: the agent,
+    /// once it is attached.
+    blobs_from: drive_node::rooms::BlobSourceCell,
     /// Its `/search`, answered from this Drive's catalog once the agent
     /// is attached (None: the server's own rows answer, the hub's).
     search: Option<Arc<crate::search::ServerSearch>>,
@@ -164,6 +167,8 @@ pub async fn start_with(
         .clone()
         .map(|s| s as Arc<dyn drive_node::catalog::SearchSource>);
     let rooms = RoomsCell::default();
+    let blobs_from = drive_node::rooms::BlobSourceCell::default();
+    opts.blobs_from = Some(blobs_from.clone());
     let cell = rooms.clone();
     opts.on_rooms = Some(Arc::new(move |r| {
         let _ = cell.set(r);
@@ -193,6 +198,7 @@ pub async fn start_with(
     Ok(Some(Running {
         listen,
         rooms,
+        blobs_from,
         search,
         stop,
         task: Some(task),
@@ -207,6 +213,7 @@ impl Running {
             s.attach(a.clone());
         }
         let _ = a.server_rooms.set(self.rooms.clone());
+        let _ = self.blobs_from.set(Arc::new(KeepersOf(a.clone())));
     }
 
     /// Stop it (after the mount and the agent): requests in flight finish
@@ -306,3 +313,16 @@ pub async fn start_for(
 
 #[cfg(test)]
 mod tests;
+
+/// The agent as the node's way to a blob it does not hold: from the devices
+/// the registry says keep it.
+struct KeepersOf(Arc<Agent>);
+
+impl drive_node::rooms::BlobSource for KeepersOf {
+    fn get<'a>(
+        &'a self,
+        hash: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>> {
+        Box::pin(self.0.fetch_once(hash))
+    }
+}

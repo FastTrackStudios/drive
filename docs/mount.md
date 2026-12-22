@@ -30,12 +30,19 @@ MOUNTPOINT/
     - This device's disks are read here, under browsing's own rules:
       confined to the disk, and never `/proc`, `/sys`, `/dev` or the
       agent's own data.
+    - A link on one of them is a link here, leading to its target's
+      place under `Disks/`, so a program that walks the mount does not
+      enter it. A big folder is listed once when it is opened, and a name
+      in it is looked at by itself.
     - Another device's disks are read through the node's `/browse`
-      routes.
+      routes. A link there shows as what it leads to.
     - Disk folders are named by the disk's own name. Two disks with the
       same name get ` (2)`, ` (3)`, … added.
 - **Devices** listed are those with a location or a disk in the registry,
   so browsers that only sign in are not shown.
+- **Indexers:** an empty `Devices/.trackerignore` keeps GNOME's file
+  indexer (localsearch) out. Under `Devices/` is every disk of every
+  computer, and this one's it indexes already.
 
 ## Never hanging
 
@@ -48,9 +55,9 @@ MOUNTPOINT/
   - Inside an off device's disk you see the folders the node has seen
     before. Everything else fails at once with `EHOSTDOWN` ("Host is
     down").
-- **Caching:** listings are kept for 10 s, and a device's disks for 30 s.
-  Another device's file is read 4 MiB at a time, and the last 8 pieces
-  are kept.
+- **Caching:** another device's listings are kept for 10 s, and a
+  device's disks for 30 s. Another device's file is read 4 MiB at a time,
+  and the last 8 pieces are kept.
 - **Threads:** the mount runs 4 threads, so a slow answer holds one of
   them and not the whole folder.
 - **No loops:** Drive's own mount points are never entered. This holds

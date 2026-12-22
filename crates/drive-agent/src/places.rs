@@ -4,6 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use drive_files::index::{self, IndexEntry, WalkStats};
 use drive_files::space::{self, Location, Volume};
@@ -13,7 +14,7 @@ use crate::agent::Agent;
 /// How long a folder walk may hand nothing over (a batch is
 /// [`index::EMIT`] entries) before it is taken as stuck: generous for a
 /// slow share, short beside a day of every other pass waiting.
-const WALK_STALL: std::time::Duration = std::time::Duration::from_secs(600);
+const WALK_STALL: Duration = Duration::from_secs(600);
 use crate::index_db::IndexDb;
 
 /// Pseudo and system file systems: never volumes worth showing.
@@ -126,6 +127,40 @@ pub fn confined(root: &Path, rel: &str, agent_dir: &Path) -> Option<PathBuf> {
     let agent = std::fs::canonicalize(agent_dir).unwrap_or_else(|_| agent_dir.to_path_buf());
     let in_agent = real.starts_with(&agent) && !base.starts_with(agent.join("mirror"));
     (real.starts_with(&base) && !in_agent).then_some(real)
+}
+
+/// An index the node did not take. It is up to a hundred MB, and a node that
+/// failed at it once (out of memory, a full disk) fails again: sent every
+/// ten minutes, it kept a node down for days. So each failure waits twice as
+/// long as the one before, [`Unpublished::LONGEST`] at most.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unpublished {
+    failures: u32,
+    not_before: Instant,
+}
+
+impl Unpublished {
+    const FIRST: Duration = Duration::from_secs(10 * 60);
+    const LONGEST: Duration = Duration::from_secs(2 * 60 * 60);
+
+    /// A try begun at `now`, counted as failed until the node answers.
+    fn after(last: Option<Unpublished>, now: Instant) -> Unpublished {
+        let failures = last.map_or(0, |l| l.failures).saturating_add(1);
+        let wait = Self::FIRST
+            .saturating_mul(1u32 << (failures - 1).min(8))
+            .min(Self::LONGEST);
+        Unpublished {
+            failures,
+            not_before: now + wait,
+        }
+    }
+
+    /// How long until the next try, if it is not due.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.not_before
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+    }
 }
 
 impl Agent {
@@ -344,12 +379,17 @@ impl Agent {
         let published = space::locations(&self.space)
             .into_iter()
             .any(|l| l.id == loc.id && !l.index.is_empty());
-        let retry = self
+        let failed = self
             .unpublished
             .lock()
             .expect("unpublished")
-            .contains(&loc.id);
-        if published && written == 0 && !retry {
+            .get(&loc.id)
+            .copied();
+        if let Some(wait) = failed.and_then(|f| f.wait(Instant::now())) {
+            tracing::debug!(location.name = %loc.name, index.wait_s = wait.as_secs(), "not published yet: the last tries failed");
+            return Ok(stats);
+        }
+        if published && written == 0 && failed.is_none() {
             tracing::debug!(location.name = %loc.name, index.files = stats.files, "unchanged: nothing published");
             return Ok(stats);
         }
@@ -361,7 +401,7 @@ impl Agent {
         self.unpublished
             .lock()
             .expect("unpublished")
-            .insert(loc.id.clone());
+            .insert(loc.id.clone(), Unpublished::after(failed, Instant::now()));
         let (node, space_name) = {
             let c = self.cfg.lock().expect("cfg");
             (c.node_http(), c.space.clone())
@@ -754,6 +794,27 @@ mod tests {
             Some(canon(&mirror.join("c.wav")))
         );
         assert_eq!(confined(&mirror, "../../config.json", &agent), None);
+    }
+}
+
+#[cfg(test)]
+mod unpublished_tests {
+    use super::*;
+
+    #[test]
+    fn each_failure_waits_longer_up_to_two_hours() {
+        let now = Instant::now();
+        let mut last = None;
+        let mut waits = Vec::new();
+        for _ in 0..12 {
+            let next = Unpublished::after(last, now);
+            waits.push(next.wait(now).expect("not due at once").as_secs() / 60);
+            last = Some(next);
+        }
+        assert_eq!(waits[..6], [10, 20, 40, 80, 120, 120]);
+        assert_eq!(waits[11], 120);
+        let first = Unpublished::after(None, now);
+        assert_eq!(first.wait(now + Unpublished::FIRST), None, "due");
     }
 }
 

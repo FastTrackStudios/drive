@@ -437,4 +437,4 @@ fn vouched(c: &serde_json::Value, issuer: &str, now: u64) -> Result<Option<Princ
 
 #[cfg(test)]
 #[path = "local_tests.rs"]
-mod tests;
+pub(crate) mod tests;

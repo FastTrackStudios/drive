@@ -169,6 +169,25 @@ pub fn create_file(doc: &LoroDoc, parent: Option<TreeID>, name: &str) -> loro::L
     Ok(id)
 }
 
+/// A copy of `e` under `parent` in `doc`, with its name, kind, size, time,
+/// hash and type as they are: how a fork of a tree (the node's sandbox)
+/// carries entries into a document of its own, sharing the blobs they name
+/// and touching the first tree not at all. A page keeps no text here.
+pub fn copy_entry(doc: &LoroDoc, parent: Option<TreeID>, e: &Entry) -> loro::LoroResult<TreeID> {
+    let t = tree(doc);
+    let id = t.create(parent_id(parent))?;
+    let m = t.get_meta(id)?;
+    m.insert("name", e.name.as_str())?;
+    m.insert("kind", if e.dir { "dir" } else { "file" })?;
+    m.insert("mtime", e.mtime)?;
+    if !e.dir {
+        m.insert("size", e.size as i64)?;
+        m.insert("hash", e.hash.as_str())?;
+        m.insert("mime", e.mime.as_str())?;
+    }
+    Ok(id)
+}
+
 /// A page in the tree: a Markdown file whose text is the page document
 /// `page` (`drive_spine::pages`), edited live rather than uploaded.
 pub fn create_page(
@@ -274,6 +293,44 @@ pub fn files(doc: &LoroDoc) -> Vec<(String, Entry)> {
     out
 }
 
+/// Every file at or under a path, with its path from the top: the file
+/// itself when the path names one, every file below when it names a
+/// folder (`""`: the top, the Trash left out), nothing when it names
+/// nothing. Like [`files`], sorted by path.
+pub fn files_under(doc: &LoroDoc, path: &str) -> Vec<(String, Entry)> {
+    let path = path
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let start = match resolve(doc, &path) {
+        None => return Vec::new(),
+        Some(Some(e)) if !e.dir => return vec![(path, e)],
+        Some(start) => start.map(|e| e.id),
+    };
+    let mut out = Vec::new();
+    let mut stack = vec![(start, path)];
+    while let Some((p, prefix)) = stack.pop() {
+        for e in children(doc, p) {
+            if p.is_none() && e.dir && e.name == TRASH {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{prefix}/{}", e.name)
+            };
+            if e.dir {
+                stack.push((Some(e.id), path));
+            } else {
+                out.push((path, e));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// A tree id as text, and back (for links and the file browser).
 pub fn id_string(id: TreeID) -> String {
     id.to_string()
@@ -317,6 +374,42 @@ pub fn mime_of(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_under_a_folder_a_file_or_the_top() {
+        let a = LoroDoc::new();
+        let studio = mkdir(&a, None, "Studio").unwrap();
+        let songs = mkdir(&a, Some(studio), "Songs").unwrap();
+        let song = mkdir(&a, Some(songs), "Know Me").unwrap();
+        let chart = create_file(&a, Some(song), "chart.kf").unwrap();
+        set_content(&a, chart, 3, &"c".repeat(64)).unwrap();
+        let sets = mkdir(&a, Some(studio), "Setlists").unwrap();
+        let set = create_file(&a, Some(sets), "sunday.setlist").unwrap();
+        set_content(&a, set, 5, &"s".repeat(64)).unwrap();
+        let old = create_file(&a, None, "old.txt").unwrap();
+        trash(&a, old).unwrap();
+        a.commit();
+        let paths =
+            |p: &str| -> Vec<String> { files_under(&a, p).into_iter().map(|(p, _)| p).collect() };
+        assert_eq!(
+            paths("Studio/Songs/Know Me"),
+            ["Studio/Songs/Know Me/chart.kf"]
+        );
+        assert_eq!(paths("/Studio/Songs/"), ["Studio/Songs/Know Me/chart.kf"]);
+        assert_eq!(
+            paths("Studio/Setlists/sunday.setlist"),
+            ["Studio/Setlists/sunday.setlist"]
+        );
+        assert_eq!(
+            paths(""),
+            [
+                "Studio/Setlists/sunday.setlist",
+                "Studio/Songs/Know Me/chart.kf"
+            ],
+            "the Trash is left out"
+        );
+        assert!(paths("Studio/Nope").is_empty());
+    }
 
     #[test]
     fn folders_files_paths_and_clashes() {

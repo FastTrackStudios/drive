@@ -79,6 +79,17 @@ scripts/dev.sh down
 scripts/dev.sh reset
 ```
 
+### A node that asks for a sign-in
+
+`scripts/dev.sh up` starts a node with no issuer, which lets every
+connection in (`drive sign-in` then says "this node asks for no sign-in").
+To try sign-in, device statements or `drive join` without a pairing code,
+run a stand-in issuer of your own on a loopback port (the tests' is
+`drive_node::auth::device::stand_in`) and start the stack with
+`DRIVE_DEV_ISSUER=http://127.0.0.1:PORT scripts/dev.sh up`. A second
+device is another `--dir` (`target/debug/drive --dir .dev/second …`),
+never the system `drive`.
+
 ### Parallel worktrees / multiple agents
 
 Override `DRIVE_DEV_ROOT` and `DRIVE_DEV_PORT` so two branches or agents can

@@ -868,6 +868,34 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
         reply.ok();
     }
 
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        if Self::mine(ino) {
+            return reply.error(Errno::EINVAL);
+        }
+        self.inner.readlink(req, ino, reply);
+    }
+
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        if Self::mine(ino) {
+            return reply.opened(FileHandle(0), FopenFlags::empty());
+        }
+        self.inner.opendir(req, ino, flags, reply);
+    }
+
+    fn releasedir(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        if Self::mine(ino) {
+            return reply.ok();
+        }
+        self.inner.releasedir(req, ino, fh, flags, reply);
+    }
+
     fn readdir(
         &self,
         req: &Request,

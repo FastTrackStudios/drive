@@ -17,6 +17,12 @@ thiserror = "2"
 ignore = { version = "0.4", optional = true }
 postcard = { workspace = true, optional = true }
 zstd = { version = "0.14", optional = true }
+# What room.rs says when work waits.
+tracing = { version = "0.1", optional = true }
+
+# How much room a disk has (room.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
@@ -26,7 +32,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 # The blob store and storage configs (OpenDAL); without it, the tree, the
 # registry and hashing (what a browser needs).
 default = ["storage"]
-storage = ["dep:opendal", "dep:ignore", "dep:postcard", "dep:zstd"]
+storage = ["dep:opendal", "dep:ignore", "dep:postcard", "dep:zstd", "dep:tracing"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

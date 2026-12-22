@@ -13,6 +13,10 @@
 #
 # Multiple parallel worktrees/agents can run side-by-side by overriding:
 #   DRIVE_DEV_ROOT=/path/to/.dev-other DRIVE_DEV_PORT=18097 scripts/dev.sh up
+#
+# A node that asks for a sign-in (to try `drive sign-in`, device statements,
+# `drive join` without a code) checks tokens against a stand-in issuer you
+# run yourself: DRIVE_DEV_ISSUER=http://127.0.0.1:18161 scripts/dev.sh up
 
 set -euo pipefail
 
@@ -129,6 +133,9 @@ cmd_up() {
             --org "$SPACE"
             --iroh-local
         )
+        if [[ -n "${DRIVE_DEV_ISSUER:-}" ]]; then
+            node_args+=(--issuer "$DRIVE_DEV_ISSUER")
+        fi
         if [[ -z "$web_dir" && -d "$REPO/apps/drive/dist" ]]; then
             web_dir="$REPO/apps/drive/dist"
         fi

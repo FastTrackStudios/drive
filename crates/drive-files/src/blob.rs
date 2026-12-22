@@ -12,6 +12,8 @@ pub enum Error {
     Corrupt(String),
     #[error("not a blob hash: {0}")]
     BadHash(String),
+    #[error("the disk is nearly full: no more blobs are kept")]
+    Full,
 }
 
 pub fn valid_hash(h: &str) -> bool {
@@ -27,11 +29,43 @@ pub fn key(hash: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct BlobStore {
     op: Operator,
+    /// See [`BlobStore::keeping_room`].
+    room: Option<Room>,
+}
+
+/// The disk whose room is kept, and how much of its total.
+#[derive(Clone, Debug)]
+struct Room {
+    dir: std::sync::Arc<std::path::Path>,
+    floor: fn(u64) -> u64,
 }
 
 impl BlobStore {
     pub fn new(op: Operator) -> BlobStore {
-        BlobStore { op }
+        BlobStore { op, room: None }
+    }
+
+    /// Keep no new blob (`Error::Full`) while the disk holding `dir` is
+    /// nearly full ([`crate::room::short`]): what is beside the blobs there
+    /// (databases, documents) must still be written.
+    pub fn keeping_room(self, dir: &std::path::Path) -> BlobStore {
+        self.keeping(dir, crate::room::floor)
+    }
+
+    fn keeping(mut self, dir: &std::path::Path, floor: fn(u64) -> u64) -> BlobStore {
+        self.room = Some(Room {
+            dir: dir.into(),
+            floor,
+        });
+        self
+    }
+
+    /// Refused while there is no room for more ([`BlobStore::keeping_room`]).
+    pub fn check_room(&self) -> Result<(), Error> {
+        match &self.room {
+            Some(r) if crate::room::below(&r.dir, r.floor).is_some() => Err(Error::Full),
+            _ => Ok(()),
+        }
     }
 
     pub async fn has(&self, hash: &str) -> Result<bool, Error> {
@@ -45,6 +79,7 @@ impl BlobStore {
     pub async fn put(&self, bytes: Vec<u8>) -> Result<String, Error> {
         let hash = crate::hash::of_bytes(&bytes);
         if !self.op.exists(&key(&hash)).await? {
+            self.check_room()?;
             self.op.write(&key(&hash), bytes).await?;
         }
         Ok(hash)
@@ -59,6 +94,7 @@ impl BlobStore {
             return Err(Error::Corrupt(hash.into()));
         }
         if !self.op.exists(&key(hash)).await? {
+            self.check_room()?;
             self.op.write(&key(hash), bytes).await?;
         }
         Ok(())
@@ -83,6 +119,7 @@ impl BlobStore {
         if !valid_hash(hash) {
             return Err(Error::BadHash(hash.into()));
         }
+        self.check_room()?;
         let tmp = format!("tmp/{hash}.{}", crate::space::new_id());
         let w = self.op.writer(&tmp).await?;
         Ok(BlobWriter {
@@ -209,6 +246,30 @@ mod tests {
             s.put_checked(&h, b"wrong".to_vec()).await,
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_blob_is_kept_past_the_disks_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let op =
+            Operator::new(opendal::services::Fs::default().root(&dir.path().to_string_lossy()))
+                .unwrap();
+        let roomy = BlobStore::new(op).keeping(dir.path(), |_| 0);
+        let h = roomy.put(b"here before".to_vec()).await.unwrap();
+        let full = roomy.keeping(dir.path(), |_| u64::MAX);
+        let new = crate::hash::of_bytes(b"new");
+        assert!(matches!(full.put(b"new".to_vec()).await, Err(Error::Full)));
+        assert!(matches!(
+            full.put_checked(&new, b"new".to_vec()).await,
+            Err(Error::Full)
+        ));
+        assert!(matches!(full.writer(&new).await, Err(Error::Full)));
+        // What is there is still read, taken again as kept, and let go.
+        assert_eq!(full.get(&h).await.unwrap(), b"here before");
+        assert_eq!(full.put(b"here before".to_vec()).await.unwrap(), h);
+        full.delete(&h).await.unwrap();
+        assert!(full.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]

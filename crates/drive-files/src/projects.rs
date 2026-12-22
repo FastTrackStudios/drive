@@ -617,10 +617,13 @@ impl Part {
         self.path.is_empty() || path == self.path || path.starts_with(&format!("{}/", self.path))
     }
 
-    /// A path of its location, relative to the part (`Mixes/v3.wav`).
+    /// A path of its location, relative to the part (`Mixes/v3.wav`); a
+    /// part that is one file: its name.
     pub fn relative<'a>(&self, path: &'a str) -> &'a str {
         if self.path.is_empty() {
             path
+        } else if path == self.path {
+            path.rsplit('/').next().unwrap_or(path)
         } else {
             path.strip_prefix(&self.path)
                 .unwrap_or(path)
@@ -745,6 +748,12 @@ mod tests {
         assert!(!whole.contains("../secret.wav"));
         assert!(!whole.contains("/etc/passwd"));
         assert_eq!(part.relative("Song A/Mixes/sub/v3.wav"), "sub/v3.wav");
+        let one = Part {
+            path: "Setlists/sunday.setlist".into(),
+            ..part.clone()
+        };
+        assert!(one.contains("Setlists/sunday.setlist"));
+        assert_eq!(one.relative("Setlists/sunday.setlist"), "sunday.setlist");
     }
 
     #[test]

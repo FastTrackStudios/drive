@@ -68,33 +68,97 @@ pub async fn drop_index(
     UrlPath((space_id, location)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
 ) -> Result<StatusCode, StatusCode> {
+    let _one = c.rooms.store.one_index().await;
     c.rooms
         .store
         .drop_index(&space_id, &location)
         .await
         .map_err(fail)?;
+    release_indexes(&c, &space_id, &location, 0).await;
     tracing::info!(index.space = %space_id, index.location = %location, "an index was dropped");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Take a location's new index: kept as a blob (so devices can browse it
-/// offline) and as rows (for search).
+/// How many of a location's published indexes are kept: the newest, and the
+/// one before it, which the registry names until the publisher has said the
+/// new one's hash there.
+const INDEXES_KEPT: usize = 2;
+
+/// Let a location's replaced index blobs go: all but the newest `keep` and
+/// the one the registry names. Each is up to a hundred MB and nothing else
+/// refers to it; kept forever, they filled the disks they were on.
+async fn release_indexes(c: &Catalog, space_id: &str, location: &str, keep: usize) {
+    let store = &c.rooms.store;
+    let noted = match store.index_blobs(space_id, location).await {
+        Ok(noted) => noted,
+        Err(e) => {
+            tracing::warn!(index.location = %location, error = %e, "replaced indexes were not let go");
+            return;
+        }
+    };
+    if noted.len() <= keep {
+        return;
+    }
+    let named = c
+        .rooms
+        .read(&drive_files::space_doc(space_id), |d| {
+            space::locations(d)
+                .into_iter()
+                .find(|l| l.id == location)
+                .map(|l| l.index)
+        })
+        .await;
+    for hash in noted.into_iter().skip(keep) {
+        if named.as_ref() == Some(&hash) {
+            continue;
+        }
+        // The blob first: stopped in between, it is only asked for again.
+        let gone = match c.blobs.delete(&hash).await {
+            Ok(()) => store
+                .forget_index_blob(space_id, location, &hash)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match gone {
+            Ok(()) => {
+                tracing::info!(index.location = %location, blob.hash = %hash, "a replaced index was let go")
+            }
+            Err(e) => {
+                tracing::warn!(index.location = %location, blob.hash = %hash, error = %e, "a replaced index was not let go")
+            }
+        }
+    }
+}
+
+/// Take a location's new index: kept as rows (for search) and as a blob (so
+/// devices can browse it offline). The rows first: a node that fails at them
+/// (they are most of the work) has kept no blob for the publisher's next try
+/// to add another to.
 pub async fn put_index(
     UrlPath((space_id, location)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    if let Err(e) = c.blobs.check_room() {
+        tracing::warn!(index.location = %location, error = %e, "an index was refused");
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    let _one = c.rooms.store.one_index().await;
     let index = drive_files::index::decode(&body).ok_or(StatusCode::BAD_REQUEST)?;
     if index.location != location {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let hash = c.blobs.put(body.to_vec()).await.map_err(fail)?;
-    let n = c
-        .rooms
-        .store
-        .put_index(&space_id, &index)
+    let store = &c.rooms.store;
+    let n = store.put_index(&space_id, &index).await.map_err(fail)?;
+    drop(index);
+    let hash = drive_files::hash::of_bytes(&body);
+    store
+        .note_index_blob(&space_id, &location, &hash)
         .await
         .map_err(fail)?;
+    c.blobs.put(body.to_vec()).await.map_err(fail)?;
+    release_indexes(&c, &space_id, &location, INDEXES_KEPT).await;
     tracing::info!(index.space = %space_id, index.location = %location, index.entries = n, "an index came in");
     Ok(Json(serde_json::json!({ "hash": hash, "entries": n })))
 }
@@ -519,7 +583,18 @@ pub async fn fetch(
         n => n.to_string(),
     };
     let inline = crate::wants_inline(&p);
-    let e = match fetch_one(&c, &space_id, &location, path, &name, inline, &headers).await {
+    let e = match fetch_one(
+        &c,
+        &space_id,
+        &location,
+        path,
+        &name,
+        inline,
+        &headers,
+        u64::MAX,
+    )
+    .await
+    {
         Ok(r) => return r,
         Err(e) => e,
     };
@@ -531,7 +606,18 @@ pub async fn fetch(
         return fetch_failed(e, &location);
     };
     let why = fetch_why(&e);
-    match fetch_one(&c, &space_id, &original, path, &name, inline, &headers).await {
+    match fetch_one(
+        &c,
+        &space_id,
+        &original,
+        path,
+        &name,
+        inline,
+        &headers,
+        u64::MAX,
+    )
+    .await
+    {
         Ok(r) => {
             tracing::info!(fetch.location = %location, fetch.from = %original, fetch.why = %why, "a mirror's file came from the location it mirrors");
             r
@@ -565,8 +651,11 @@ fn fetch_why(e: &FetchError) -> String {
 
 /// One file of `location`, from its device: over iroh when it serves
 /// files that way (docs/transfer.md), the ranges asked for streamed as they
-/// come; else through the node's blobs.
-async fn fetch_one(
+/// come; else through the node's blobs. A file is kept in the node's blobs
+/// as it streams only up to `keep_up_to` bytes (`u64::MAX`: always); a
+/// bigger one is passed through and not kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_one(
     c: &Catalog,
     space_id: &str,
     location: &str,
@@ -574,6 +663,7 @@ async fn fetch_one(
     name: &str,
     inline: bool,
     headers: &axum::http::HeaderMap,
+    keep_up_to: u64,
 ) -> Result<Response, FetchError> {
     let query = || {
         let mut query = HashMap::new();
@@ -610,7 +700,7 @@ async fn fetch_one(
             };
             let reply = crate::transfer::Reply {
                 name: name.to_string(),
-                cache: Some(c.blobs.clone()),
+                cache: (got.size <= keep_up_to).then(|| c.blobs.clone()),
                 inline,
             };
             return Ok(crate::transfer::respond(t, &got, src, headers, reply));
@@ -632,7 +722,7 @@ async fn fetch_one(
     )
 }
 
-fn fetch_failed(e: FetchError, location: &str) -> Response {
+pub(crate) fn fetch_failed(e: FetchError, location: &str) -> Response {
     match e {
         FetchError::NoLocation => (StatusCode::NOT_FOUND, "no such location").into_response(),
         FetchError::Offline(_) => (
@@ -792,6 +882,74 @@ mod tests {
         let a = &got[&key("a", "Setlists/x.setlist")];
         assert_eq!((a.hash.as_str(), a.size, a.mtime), ("H", 7, 9));
         assert!(kept(&c, "home", &[]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_index_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("drive.db"))
+            .await
+            .unwrap();
+        let rooms = Arc::new(Rooms::new(store, crate::auth::Auth::new(None)));
+        let c = Catalog {
+            rooms: rooms.clone(),
+            blobs: drive_files::storage::StorageConfig::Fs {
+                root: dir.path().join("blobs").to_string_lossy().into_owned(),
+            }
+            .blobs()
+            .unwrap(),
+            names: Default::default(),
+            reports: Default::default(),
+        };
+        let doc = drive_files::space_doc("home");
+        rooms
+            .edit(&doc, "t", |d| {
+                space::add_location(d, &location("work", "/")).unwrap()
+            })
+            .await;
+        // A file kept on the node, which no index has to do with.
+        let file = c.blobs.put(b"a take".to_vec()).await.unwrap();
+        let publish = |built: i64| {
+            let c = c.clone();
+            async move {
+                let body = drive_files::index::encode(&drive_files::index::LocationIndex {
+                    built,
+                    ..index("work", &[("a.wav", "A")])
+                });
+                let at = UrlPath(("home".to_string(), "work".to_string()));
+                let Json(v) = put_index(at, State(c), body.into()).await.unwrap();
+                v["hash"].as_str().unwrap().to_string()
+            }
+        };
+        let first = publish(1).await;
+        rooms
+            .edit(&doc, "t", |d| {
+                space::set_index(d, "work", &first, 1, 1).unwrap()
+            })
+            .await;
+        // Sent again and again, the publisher never hearing back (so the
+        // registry still names the first): the newest two and that one stay.
+        let mut sent = Vec::new();
+        for built in 2..7 {
+            sent.push(publish(built).await);
+        }
+        let mut want = vec![file.clone(), first.clone()];
+        want.extend(sent[3..].iter().cloned());
+        want.sort();
+        let kept = || async {
+            let mut l = c.blobs.list().await.unwrap();
+            l.sort();
+            l
+        };
+        assert_eq!(kept().await, want);
+
+        // The location goes: so do its indexes, and only those.
+        let at = UrlPath(("home".to_string(), "work".to_string()));
+        rooms
+            .edit(&doc, "t", |d| space::remove_location(d, "work").unwrap())
+            .await;
+        drop_index(at, State(c.clone())).await.unwrap();
+        assert_eq!(kept().await, vec![file]);
     }
 
     #[tokio::test]

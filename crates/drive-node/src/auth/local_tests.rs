@@ -17,13 +17,13 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 /// An Ed25519 key, as the issuer holds it.
-struct Signer {
+pub(crate) struct Signer {
     kid: String,
     pair: Ed25519KeyPair,
 }
 
 impl Signer {
-    fn new(kid: &str) -> Signer {
+    pub(crate) fn new(kid: &str) -> Signer {
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         Signer {
@@ -53,7 +53,7 @@ impl Signer {
         format!("{signed}.{}", b64(sig.as_ref()))
     }
 
-    fn sign(&self, claims: &Value) -> String {
+    pub(crate) fn sign(&self, claims: &Value) -> String {
         self.sign_with(
             &json!({ "alg": "EdDSA", "kid": self.kid, "typ": "JWT" }),
             claims,
@@ -64,15 +64,15 @@ impl Signer {
 /// A stand-in issuer: discovery, a JWKS of `keys` (`max-age=300`), and
 /// `organization/list`, which accepts a JWT whose payload says `"ok": true`
 /// (as `church`). While `up` is false every route answers 503.
-struct Issuer {
-    url: String,
+pub(crate) struct Issuer {
+    pub(crate) url: String,
     keys: Arc<StdMutex<Vec<Value>>>,
     up: Arc<AtomicBool>,
     jwks_fetched: Arc<AtomicUsize>,
     asked: Arc<AtomicUsize>,
 }
 
-async fn issuer() -> Issuer {
+pub(crate) async fn issuer() -> Issuer {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,13 +148,13 @@ async fn issuer() -> Issuer {
 }
 
 impl Issuer {
-    fn publish(&self, keys: &[&Signer]) {
+    pub(crate) fn publish(&self, keys: &[&Signer]) {
         *self.keys.lock().unwrap() = keys.iter().map(|k| k.jwk()).collect();
     }
 
     /// An access token's claims, as the issuer mints them for a
     /// first-party client.
-    fn claims(&self) -> Value {
+    pub(crate) fn claims(&self) -> Value {
         let now = now();
         json!({
             "iss": self.url, "aud": AUDIENCE, "sub": "u-1", "sid": "s-1",

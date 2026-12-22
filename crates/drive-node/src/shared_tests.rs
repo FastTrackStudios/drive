@@ -771,3 +771,158 @@ async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() 
         StatusCode::NOT_FOUND
     );
 }
+
+/// A project whose parts are in the org's Drive tree (what FastTrackStudio
+/// sends a setlist as): a song's folder and the setlist file. The link's
+/// grant lists exactly their files by tree path, `/file` gives their bytes
+/// from the node's blobs, the zip holds them, and nothing else of the tree
+/// can be had through the link.
+#[tokio::test]
+async fn a_share_link_opens_drive_tree_parts() {
+    use std::io::Read;
+
+    use drive_files::projects::{Grant, Level, TREE};
+    use drive_files::tree;
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let blobs = drive_files::storage::StorageConfig::Memory.blobs().unwrap();
+    let setlist = b"sunday setlist".to_vec();
+    let chart = b"know me chart".to_vec();
+    let secret = b"not shared".to_vec();
+    let (h_set, h_chart, h_secret) = (
+        blobs.put(setlist.clone()).await.unwrap(),
+        blobs.put(chart.clone()).await.unwrap(),
+        blobs.put(secret.clone()).await.unwrap(),
+    );
+    w.rooms
+        .edit("church/drive:files", "t", |d| {
+            let file = |parent, name: &str, bytes: &[u8], hash: &str| {
+                let f = tree::create_file(d, Some(parent), name).unwrap();
+                tree::set_content(d, f, bytes.len() as u64, hash).unwrap();
+            };
+            let studio = tree::mkdir(d, None, "Studio").unwrap();
+            let songs = tree::mkdir(d, Some(studio), "Songs").unwrap();
+            let song = tree::mkdir(d, Some(songs), "Know Me").unwrap();
+            file(song, "Know Me.song", &chart, &h_chart);
+            let sets = tree::mkdir(d, Some(studio), "Setlists").unwrap();
+            file(sets, "sunday.setlist", &setlist, &h_set);
+            file(sets, "other.setlist", &secret, &h_secret);
+            file(songs, "Secret.song", &secret, &h_secret);
+        })
+        .await;
+    let token = "4b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f";
+    let (songs_part, set_part) = w
+        .rooms
+        .edit("church/drive:space", "t", |d| {
+            let p = projects::add_project(d, "Sunday", "Setlist").unwrap();
+            let songs = projects::add_part(d, &p, "Know Me", TREE, "Studio/Songs/Know Me").unwrap();
+            let set = projects::add_part(d, &p, "Setlist", TREE, "Studio/Setlists/sunday.setlist")
+                .unwrap();
+            let g = Grant {
+                level: Level::Edit,
+                person: String::new(),
+                expires: 0,
+                download: true,
+            };
+            projects::add_share_grant(d, token, &p, &[], "t", &g).unwrap();
+            (songs, set)
+        })
+        .await;
+    let catalog = crate::catalog::Catalog {
+        rooms: w.rooms.clone(),
+        blobs,
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let app = Router::new()
+        .route("/s/{space}/{token}/grant", get(crate::share::grant))
+        .route("/s/{space}/{token}/file", get(crate::share::file))
+        .route("/s/{space}/{token}/zip", get(crate::share::zip))
+        .with_state(catalog);
+    let ask = |url: String| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::get(url)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, body)
+        }
+    };
+
+    let (s, body) = ask(format!("/s/church/{token}/grant")).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut files: Vec<(String, String, u64)> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["part"].as_str().unwrap().to_string(),
+                f["path"].as_str().unwrap().to_string(),
+                f["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    let mut want = vec![
+        (
+            songs_part.clone(),
+            "Studio/Songs/Know Me/Know Me.song".to_string(),
+            chart.len() as u64,
+        ),
+        (
+            set_part.clone(),
+            "Studio/Setlists/sunday.setlist".to_string(),
+            setlist.len() as u64,
+        ),
+    ];
+    want.sort();
+    assert_eq!(files, want, "{v}");
+
+    let file = |part: &str, path: &str| {
+        format!(
+            "/s/church/{token}/file?part={part}&path={}",
+            path.replace(' ', "%20")
+        )
+    };
+    let (s, body) = ask(file(&set_part, "Studio/Setlists/sunday.setlist")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), setlist.as_slice());
+    let (s, body) = ask(file(&songs_part, "Studio/Songs/Know Me/Know Me.song")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), chart.as_slice());
+
+    // Outside the parts, by name or by `..`, or under the wrong part.
+    for (part, path) in [
+        (&set_part, "Studio/Setlists/other.setlist"),
+        (&songs_part, "Studio/Songs/Secret.song"),
+        (&songs_part, "Studio/Songs/Know Me/../Secret.song"),
+        (&set_part, "Studio/Setlists/sunday.setlist/../other.setlist"),
+        (&songs_part, "Studio/Setlists/sunday.setlist"),
+    ] {
+        assert_eq!(
+            ask(file(part, path)).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    let (s, body) = ask(format!("/s/church/{token}/zip")).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut a = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+    let mut names: Vec<String> = a.file_names().map(str::to_string).collect();
+    names.sort();
+    assert_eq!(names, ["Know Me/Know Me.song", "Setlist/sunday.setlist"]);
+    let mut got = Vec::new();
+    a.by_name("Setlist/sunday.setlist")
+        .unwrap()
+        .read_to_end(&mut got)
+        .unwrap();
+    assert_eq!(got, setlist);
+}

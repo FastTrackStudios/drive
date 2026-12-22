@@ -24,6 +24,15 @@
 //! through the node's `/browse/.../file` otherwise. The mount points of
 //! Drive itself are never entered.
 //!
+//! A symbolic link on one of this device's disks is one here too, leading
+//! to its target's place under `Disks/`. Shown as the folder it leads to
+//! (as it once was), a folder of links (`/nix/store`, a Wine prefix) is a
+//! tree without an end to any program that walks the mount.
+//!
+//! `Devices/` holds an empty `.trackerignore`, which tells GNOME's file
+//! indexer to leave the folder alone: under it is every disk of every
+//! computer, this one's included.
+//!
 //! Extended attributes: `user.drive.state` (`here`, `cached`, `remote`,
 //! `offline`) and, in locations, `user.drive.copies` (every location
 //! holding the same content).
@@ -33,6 +42,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -41,10 +51,14 @@ use drive_files::space::{self, Location};
 use drive_proto::{DirEntry, LIST_MAX, Root};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
-    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyXattr, Request,
+    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyStatfs, ReplyXattr, Request,
 };
 use tokio::runtime::Handle;
+
+mod here;
+
+use here::read_from;
 
 use crate::agent::Agent;
 use crate::browse::Rules;
@@ -79,10 +93,21 @@ const SOURCES_KEPT: usize = 256;
 
 pub const LOCATIONS: &str = "Locations";
 pub const DISKS: &str = "Disks";
+/// The file that keeps GNOME's indexer out of a folder (localsearch's
+/// `ignored-directories-with-content`).
+const NO_INDEXING: &str = ".trackerignore";
+
+/// A folder's rows as a program opened it: name and kind.
+type Rows = Arc<Vec<(String, FileType)>>;
 
 #[derive(Clone, Debug)]
 enum Node {
     Root,
+    /// [`NO_INDEXING`], empty.
+    NoIndexing,
+    /// A link on this device's disk: where it leads, from the folder it is
+    /// in.
+    Link(String),
     Device,
     Locations(String),
     Location(Location),
@@ -176,6 +201,13 @@ pub struct DevicesFs {
     /// taken for them until [`SLOW_REST`] has passed.
     no_direct: Mutex<HashMap<String, Instant>>,
     direct_wait: Duration,
+    /// Folders being read, each as it was when it was opened: a program
+    /// reads one a piece at a time, and it is listed once, not once a piece.
+    reading: Mutex<HashMap<u64, Rows>>,
+    /// This device's files being read, open on its disk.
+    open: Mutex<HashMap<u64, Arc<File>>>,
+    /// The next handle of either (0 is none).
+    next_fh: AtomicU64,
     uid: u32,
     gid: u32,
 }
@@ -205,6 +237,9 @@ impl DevicesFs {
             sources: Mutex::new(HashMap::new()),
             no_direct: Mutex::new(HashMap::new()),
             direct_wait: DIRECT_WAIT,
+            reading: Mutex::new(HashMap::new()),
+            open: Mutex::new(HashMap::new()),
+            next_fh: AtomicU64::new(1),
             uid,
             gid,
         }
@@ -273,6 +308,9 @@ impl DevicesFs {
         if path.is_empty() {
             return Ok(Node::Root);
         }
+        if path == NO_INDEXING {
+            return Ok(Node::NoIndexing);
+        }
         let mut parts = path.splitn(4, '/');
         let dev = self
             .view
@@ -321,6 +359,9 @@ impl DevicesFs {
                 let Some(rel) = parts.next() else {
                     return Ok(Node::Disk(dev, root));
                 };
+                if dev == self.me() {
+                    return self.here(dev, root, rel);
+                }
                 let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
                 let entry = self
                     .listing(&dev, &root, dir)?
@@ -339,47 +380,75 @@ impl DevicesFs {
         }
     }
 
-    fn children(&self, node: &Node) -> Result<Vec<(String, bool)>, Errno> {
-        let tree_list = |loc: &Location, at: &str| -> Result<Vec<(String, bool)>, Errno> {
+    fn children(&self, node: &Node) -> Result<Vec<(String, FileType)>, Errno> {
+        const FOLDER: FileType = FileType::Directory;
+        let tree_list = |loc: &Location, at: &str| -> Result<Vec<(String, FileType)>, Errno> {
             let list = within(
                 &self.rt,
                 self.deadlines.look,
                 "index listing",
                 self.agent.index_list(&loc.id, at),
             )?;
-            Ok(list.iter().map(|e| (e.name().to_string(), e.dir)).collect())
+            Ok(list
+                .iter()
+                .map(|e| (e.name().to_string(), kind_of(e.dir)))
+                .collect())
+        };
+        let disk_list = |device: &str, root: &Root, rel: &str| {
+            if device == self.me() {
+                self.list_here(root, rel)
+            } else {
+                Ok(kinds(&self.listing(device, root, rel)?))
+            }
         };
         Ok(match node {
             Node::Root => {
                 let v = self.view.read().expect("view");
-                v.devices.iter().map(|(_, n)| (n.clone(), true)).collect()
+                let devices = v.devices.iter().map(|(_, n)| (n.clone(), FOLDER));
+                std::iter::once((NO_INDEXING.into(), FileType::RegularFile))
+                    .chain(devices)
+                    .collect()
             }
-            Node::Device => vec![(LOCATIONS.into(), true), (DISKS.into(), true)],
+            Node::Device => vec![(LOCATIONS.into(), FOLDER), (DISKS.into(), FOLDER)],
             Node::Locations(d) => {
                 let v = self.view.read().expect("view");
                 v.locations
                     .iter()
                     .filter(|l| &l.device == d)
-                    .map(|l| (l.name.clone(), true))
+                    .map(|l| (l.name.clone(), FOLDER))
                     .collect()
             }
             Node::Location(l) => tree_list(l, "")?,
             Node::Entry(l, e) if e.dir => tree_list(l, &e.path)?,
-            Node::Entry(..) => Vec::new(),
             Node::Disks(d) => self
                 .disks(d)?
                 .iter()
-                .map(|(n, _)| (n.clone(), true))
+                .map(|(n, _)| (n.clone(), FOLDER))
                 .collect(),
-            Node::Disk(d, r) => names(&self.listing(d, r, "")?),
+            Node::Disk(d, r) => disk_list(d, r, "")?,
             Node::DiskEntry {
                 device,
                 root,
                 rel,
                 entry,
-            } if entry.dir => names(&self.listing(device, root, rel)?),
-            Node::DiskEntry { .. } => Vec::new(),
+            } if entry.dir => disk_list(device, root, rel)?,
+            Node::Entry(..) | Node::DiskEntry { .. } | Node::NoIndexing | Node::Link(_) => {
+                return Err(Errno::ENOTDIR);
+            }
         })
+    }
+
+    /// A folder's rows, `.` and `..` first.
+    fn rows(&self, ino: INodeNo) -> Result<Rows, Errno> {
+        let node = self.resolve(&self.path(ino)?)?;
+        let dots = [".", ".."].map(|n| (n.to_string(), FileType::Directory));
+        let mut rows = Vec::from(dots);
+        rows.extend(self.children(&node)?);
+        Ok(Arc::new(rows))
+    }
+
+    fn handle(&self) -> FileHandle {
+        FileHandle(self.next_fh.fetch_add(1, Ordering::Relaxed))
     }
 
     fn attr(&self, ino: INodeNo, node: &Node) -> FileAttr {
@@ -387,8 +456,11 @@ impl DevicesFs {
             Node::Entry(_, e) => (e.dir, e.size, e.mtime),
             Node::Location(l) => (true, 0, l.built),
             Node::DiskEntry { entry, .. } => (entry.dir, entry.size, entry.mtime),
+            Node::NoIndexing => (false, 0, 0),
+            Node::Link(to) => (false, to.len() as u64, 0),
             _ => (true, 0, 0),
         };
+        let link = matches!(node, Node::Link(_));
         let t = UNIX_EPOCH + Duration::from_millis(mtime.max(0) as u64);
         FileAttr {
             ino,
@@ -398,12 +470,16 @@ impl DevicesFs {
             mtime: t,
             ctime: t,
             crtime: t,
-            kind: if dir {
-                FileType::Directory
+            kind: if link {
+                FileType::Symlink
             } else {
-                FileType::RegularFile
+                kind_of(dir)
             },
-            perm: if dir { 0o555 } else { 0o444 },
+            perm: match (link, dir) {
+                (true, _) => 0o777,
+                (_, true) => 0o555,
+                _ => 0o444,
+            },
             nlink: if dir { 2 } else { 1 },
             uid: self.uid,
             gid: self.gid,
@@ -488,7 +564,7 @@ impl DevicesFs {
             .map_err(|why| errno_of_refusal(&why))
     }
 
-    /// A folder of a device's disk, every page of it.
+    /// A folder of another device's disk, every page of it.
     fn listing(&self, device: &str, root: &Root, rel: &str) -> Result<Listed, Errno> {
         let key = (device.to_string(), root.mount.clone(), rel.to_string());
         if let Some((at, l)) = self.lists.lock().expect("lists").get(&key)
@@ -497,56 +573,34 @@ impl DevicesFs {
             return Ok(l.clone());
         }
         let mut all: Vec<DirEntry> = Vec::new();
-        if device == self.me() {
-            let dir = self.local_path(root, rel)?;
-            let rules = self.rules()?;
-            loop {
-                let page = crate::browse::list(&rules, &dir, all.len() as u32, LIST_MAX, true)
-                    .map_err(|why| errno_of_refusal(&why))?;
-                let done = page.entries.is_empty()
-                    || all.len() + page.entries.len() >= page.total as usize;
-                all.extend(page.entries);
-                if done {
-                    break;
-                }
-            }
-            // A link back to a folder on the way here leads round in a
-            // circle (a Wine prefix's `z: -> /`): shown as a folder, every
-            // program walking the mount went round it, each level a path
-            // of its own. Left out, as links to where browsing never goes
-            // are.
-            let on_the_way = walked(Path::new(&root.mount), rel);
-            all.retain(|e| !(e.link && e.dir && leads_back(&dir.join(&e.name), &on_the_way)));
+        let wait = if self.online(device) {
+            QUICK
         } else {
-            let wait = if self.online(device) {
-                QUICK
-            } else {
-                OFF_QUICK
+            OFF_QUICK
+        };
+        #[derive(serde::Deserialize)]
+        struct Page {
+            entries: Vec<DirEntry>,
+            total: u32,
+        }
+        loop {
+            let (offset, limit) = (all.len().to_string(), LIST_MAX.to_string());
+            let q = [
+                ("root", root.mount.as_str()),
+                ("path", rel),
+                ("offset", offset.as_str()),
+                ("limit", limit.as_str()),
+                ("hidden", "1"),
+            ];
+            let page: Page = match self.ask(device, "list", &q, None, wait)? {
+                (200, body) => serde_json::from_slice(&body).map_err(|_| Errno::EIO)?,
+                (code, _) => return Err(errno_of_status(code)),
             };
-            #[derive(serde::Deserialize)]
-            struct Page {
-                entries: Vec<DirEntry>,
-                total: u32,
-            }
-            loop {
-                let (offset, limit) = (all.len().to_string(), LIST_MAX.to_string());
-                let q = [
-                    ("root", root.mount.as_str()),
-                    ("path", rel),
-                    ("offset", offset.as_str()),
-                    ("limit", limit.as_str()),
-                    ("hidden", "1"),
-                ];
-                let page: Page = match self.ask(device, "list", &q, None, wait)? {
-                    (200, body) => serde_json::from_slice(&body).map_err(|_| Errno::EIO)?,
-                    (code, _) => return Err(errno_of_status(code)),
-                };
-                let done = page.entries.is_empty()
-                    || all.len() + page.entries.len() >= page.total as usize;
-                all.extend(page.entries);
-                if done {
-                    break;
-                }
+            let done =
+                page.entries.is_empty() || all.len() + page.entries.len() >= page.total as usize;
+            all.extend(page.entries);
+            if done {
+                break;
             }
         }
         // Drive's own mount points are never shown (nor entered).
@@ -570,15 +624,7 @@ impl DevicesFs {
         size: u32,
     ) -> Result<Vec<u8>, Errno> {
         if device == self.me() {
-            let path = self.local_path(root, rel)?;
-            let f = crate::browse::open_read_only(&path).map_err(|_| Errno::EIO)?;
-            if !f.metadata().is_ok_and(|m| m.is_file()) {
-                return Err(Errno::EISDIR);
-            }
-            let mut buf = vec![0u8; size as usize];
-            let n = f.read_at(&mut buf, offset).map_err(|_| Errno::EIO)?;
-            buf.truncate(n);
-            return Ok(buf);
+            return read_from(&self.open_here(root, rel)?, offset, size);
         }
         if !self.online(device) {
             return Err(Errno::EHOSTDOWN);
@@ -952,34 +998,17 @@ impl DevicesFs {
     }
 }
 
-/// The folders from `root` down to `rel` under it, each where it really is
-/// on disk (its links followed).
-fn walked(root: &Path, rel: &str) -> Vec<PathBuf> {
-    let Ok(mut at) = std::fs::canonicalize(root) else {
-        return Vec::new();
-    };
-    let mut out = vec![at.clone()];
-    for part in rel.split('/').filter(|p| !p.is_empty()) {
-        match std::fs::canonicalize(at.join(part)) {
-            Ok(real) => {
-                at = real;
-                out.push(at.clone());
-            }
-            Err(_) => break,
-        }
+fn kind_of(dir: bool) -> FileType {
+    if dir {
+        FileType::Directory
+    } else {
+        FileType::RegularFile
     }
-    out
 }
 
-/// Whether the link `link` leads to one of the folders `walked`, or to a
-/// folder above one: entering it would come round to where it is again.
-fn leads_back(link: &Path, walked: &[PathBuf]) -> bool {
-    std::fs::canonicalize(link).is_ok_and(|to| walked.iter().any(|w| w.starts_with(&to)))
-}
-
-/// The names of a listing's entries, and whether each is a folder.
-fn names(l: &[DirEntry]) -> Vec<(String, bool)> {
-    l.iter().map(|e| (e.name.clone(), e.dir)).collect()
+/// A listing's entries, each with its kind.
+fn kinds(l: &[DirEntry]) -> Vec<(String, FileType)> {
+    l.iter().map(|e| (e.name.clone(), kind_of(e.dir))).collect()
 }
 
 /// A folder name for each disk: its own name, made unique (` (2)`, …) and
@@ -1072,36 +1101,70 @@ impl Filesystem for DevicesFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let r = (|| {
-            let path = self.path(ino)?;
-            let node = self.resolve(&path)?;
-            Ok::<_, Errno>((path.clone(), self.children(&node)?))
-        })();
-        let (path, children) = match r {
-            Ok(x) => x,
-            Err(e) => return reply.error(e),
+        let opened = self.reading.lock().expect("reading").get(&fh.0).cloned();
+        let rows = opened.map_or_else(|| self.rows(ino), Ok);
+        let (path, rows) = match (self.path(ino), rows) {
+            (Ok(path), Ok(rows)) => (path, rows),
+            (Err(e), _) | (_, Err(e)) => return reply.error(e),
         };
-        let mut rows = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (ino, FileType::Directory, "..".to_string()),
-        ];
-        for (name, dir) in children {
-            let kind = if dir {
-                FileType::Directory
-            } else {
-                FileType::RegularFile
+        for (i, (name, kind)) in rows.iter().enumerate().skip(offset as usize) {
+            let at = match i {
+                0 | 1 => ino,
+                _ => self.ino(&join(&path, name)),
             };
-            rows.push((self.ino(&join(&path, &name)), kind, name));
-        }
-        for (i, (ino, kind, name)) in rows.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(ino, (i + 1) as u64, kind, &name) {
+            if reply.add(at, (i + 1) as u64, *kind, name) {
                 break;
             }
         }
+        reply.ok();
+    }
+
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        match self.rows(ino) {
+            Ok(rows) => {
+                let fh = self.handle();
+                self.reading.lock().expect("reading").insert(fh.0, rows);
+                reply.opened(fh, FopenFlags::empty());
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.reading.lock().expect("reading").remove(&fh.0);
+        reply.ok();
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.path(ino).and_then(|p| self.resolve(&p)) {
+            Ok(Node::Link(to)) => reply.data(to.as_bytes()),
+            Ok(_) => reply.error(Errno::EINVAL),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.open.lock().expect("open").remove(&fh.0);
         reply.ok();
     }
 
@@ -1125,11 +1188,25 @@ impl Filesystem for DevicesFs {
                 Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
                 Err(err) => reply.error(err),
             },
+            Ok(Node::NoIndexing) => reply.opened(FileHandle(0), FopenFlags::empty()),
+            Ok(Node::DiskEntry {
+                device,
+                root,
+                rel,
+                entry,
+            }) if !entry.dir && device == self.me() => match self.open_here(&root, &rel) {
+                Ok(f) => {
+                    let fh = self.handle();
+                    self.open.lock().expect("open").insert(fh.0, Arc::new(f));
+                    reply.opened(fh, FopenFlags::empty())
+                }
+                Err(e) => reply.error(e),
+            },
             Ok(Node::DiskEntry { device, entry, .. }) if !entry.dir => {
-                if device != self.me() && !self.online(&device) {
-                    reply.error(Errno::EHOSTDOWN)
-                } else {
+                if self.online(&device) {
                     reply.opened(FileHandle(0), FopenFlags::empty())
+                } else {
+                    reply.error(Errno::EHOSTDOWN)
                 }
             }
             Ok(_) => reply.error(Errno::EISDIR),
@@ -1141,14 +1218,22 @@ impl Filesystem for DevicesFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let opened = self.open.lock().expect("open").get(&fh.0).cloned();
+        if let Some(f) = opened {
+            return match read_from(&f, offset, size) {
+                Ok(b) => reply.data(&b),
+                Err(e) => reply.error(e),
+            };
+        }
         let r = (|| match self.resolve(&self.path(ino)?)? {
+            Node::NoIndexing => Ok(Vec::new()),
             Node::Entry(loc, e) if !e.dir => self.read_entry(&loc, &e, offset, size),
             Node::DiskEntry {
                 device,
@@ -1368,9 +1453,8 @@ mod tests {
     /// Wine prefix's `z: -> /`, which the mount showed as a folder, so the
     /// walk never ended and every path it named stayed in the agent (68 GB
     /// resident and 161 GB of swap in three days). Walked as `find` does
-    /// (following what the listing says is a folder), through the mount as
-    /// `drive mount` builds it, the walk now ends: a link back to a folder
-    /// on the way is not shown.
+    /// (into what the listing says is a folder), through the mount as
+    /// `drive mount` builds it, the walk now ends: a link is a link.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_walk_of_a_disk_with_symlink_loops_ends() {
         if !Path::new("/dev/fuse").exists() {
@@ -1406,7 +1490,7 @@ mod tests {
         let top = path
             .iter()
             .fold(mnt.path().join(crate::one::DEVICES), |p, c| p.join(c));
-        let walked = tokio::task::spawn_blocking(move || {
+        let (walked, through_links) = tokio::task::spawn_blocking(move || {
             fn walk(at: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
                 let mut es: Vec<_> = std::fs::read_dir(at).unwrap().map(|e| e.unwrap()).collect();
                 es.sort_by_key(|e| e.file_name());
@@ -1422,7 +1506,13 @@ mod tests {
             }
             let mut out = Vec::new();
             walk(&top, "", 0, &mut out);
-            out
+            // Followed by name, they lead where they do on the disk.
+            let through = |p: &str| std::fs::read(top.join(p)).unwrap();
+            let links = (
+                through("x/l1/b.txt"),
+                through("wine/dosdevices/z:/take.wav"),
+            );
+            (out, links)
         })
         .await
         .unwrap();
@@ -1433,17 +1523,65 @@ mod tests {
                 "take.wav",
                 "wine",
                 "wine/dosdevices",
+                "wine/dosdevices/z:",
                 "x",
                 "x/a.txt",
                 "x/l1",
-                "x/l1/b.txt",
                 "y",
                 "y/b.txt",
                 "y/l2",
-                "y/l2/a.txt",
             ],
-            "the walk went round a loop"
+            "links are links, so a walk does not enter them"
         );
+        assert_eq!(through_links, (b"b".to_vec(), b"RIFF".to_vec()));
+    }
+
+    /// A big folder is opened, read to its end and looked up in without
+    /// being listed again for each piece or each name (2026-12-22: the
+    /// mount spent a core and a quarter for a day on `/nix/store`, 400 000
+    /// entries, sorted anew for every 2000 of them and every 10 seconds).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_folder_reads_in_one_go() {
+        const FILES: usize = 20_000;
+        if !Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, disk, mnt) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        for i in 0..FILES {
+            std::fs::write(disk.path().join(format!("Take {i:05}.wav")), b"RIFF").unwrap();
+        }
+        let (a, view, path, _node) = studio(dir.path(), disk.path()).await;
+        let guard = vec![mnt.path().to_path_buf()];
+        let fs = DevicesFs::new(a.clone(), view, Handle::current(), 0, guard);
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-big-test".into())];
+        config.n_threads = Some(4);
+        let Ok(session) = fuser::spawn_mount(fs, mnt.path(), &config) else {
+            return; // no FUSE here (a CI container)
+        };
+        let top = mnt.path().to_path_buf();
+        let (marked, names, last, took) = tokio::task::spawn_blocking(move || {
+            let marked = std::fs::read(top.join(NO_INDEXING));
+            let folder = path.iter().fold(top, |p, c| p.join(c));
+            let t = Instant::now();
+            let names: std::collections::HashSet<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let last = std::fs::read(folder.join(format!("Take {:05}.wav", FILES - 1)));
+            (marked, names.len(), last, t.elapsed())
+        })
+        .await
+        .unwrap();
+        drop(session);
+        eprintln!("{FILES} files listed and one read in {took:?}");
+        assert_eq!(marked.unwrap(), b"", "GNOME's indexer is told to stay out");
+        assert_eq!(names, FILES, "each file once");
+        assert_eq!(last.unwrap(), b"RIFF");
     }
 
     /// Every path a walk of `Devices/` named is let go once the kernel
@@ -1490,14 +1628,9 @@ mod tests {
                 "one inode per path"
             );
             held.push((x, 2));
-            let l1 = d.entry(x, OsStr::new("l1")).unwrap().ino;
-            held.push((l1, 1));
-            held.push((d.entry(l1, OsStr::new("b.txt")).unwrap().ino, 1));
-            assert_eq!(
-                d.entry(l1, OsStr::new("l2")).map(|a| a.ino),
-                Err(Errno::ENOENT),
-                "back round the loop: not there"
-            );
+            let l1 = d.entry(x, OsStr::new("l1")).unwrap();
+            assert_eq!(l1.kind, FileType::Symlink);
+            held.push((l1.ino, 1));
             assert_eq!(d.inodes_kept(), 1 + held.len(), "the top and each path");
             mount.forget_inode(x, 1);
             assert_eq!(d.inodes_kept(), 1 + held.len(), "x is still held once");

@@ -31,6 +31,8 @@ pub mod index;
 pub mod placement;
 pub mod projects;
 pub mod protect;
+#[cfg(feature = "storage")]
+pub mod room;
 pub mod search;
 pub mod sites;
 pub mod space;
