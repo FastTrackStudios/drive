@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -24,7 +24,12 @@ pub use drive_sync::IDLE;
 type Outbox = mpsc::UnboundedSender<ToClient>;
 type PendingFetch = (Peer, oneshot::Sender<Result<String, String>>);
 /// A connected agent: its peer, outbox, and what it said it speaks.
-type AgentConn = (Peer, Outbox, drive_proto::Speaking);
+struct AgentConn {
+    peer: Peer,
+    out: Outbox,
+    speaks: drive_proto::Speaking,
+    heard_ms: Arc<AtomicI64>,
+}
 type PendingBrowse = (Peer, oneshot::Sender<Result<drive_proto::Browsed, String>>);
 
 /// The node's database as `drive-sync`'s store of snapshots, except the
@@ -85,6 +90,7 @@ pub struct Rooms {
     /// Browse requests waiting for an agent's answer: (expected agent peer, sender).
     browsing: Mutex<HashMap<u64, PendingBrowse>>,
     next_req: AtomicU64,
+    pub(crate) rules_tick_ms: AtomicI64,
     /// Who may read and write what (the issuer's orgs).
     pub auth: crate::auth::Auth,
     /// The node's iroh endpoint for files from devices (docs/transfer.md),
@@ -151,6 +157,7 @@ impl Rooms {
             pending: Mutex::new(HashMap::new()),
             browsing: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
+            rules_tick_ms: AtomicI64::new(0),
             transfer: std::sync::OnceLock::new(),
             blob_source: BlobSourceCell::default(),
         }
@@ -343,7 +350,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.to_string()))
-            .map(|(_, _, s)| s.clone())
+            .map(|a| a.speaks.clone())
     }
 
     /// Every connected agent in `space` and what it speaks.
@@ -354,10 +361,35 @@ impl Rooms {
             .await
             .iter()
             .filter(|((s, _), _)| s == space)
-            .map(|((_, d), (_, _, sp))| (d.clone(), sp.clone()))
+            .map(|((_, d), a)| (d.clone(), a.speaks.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    pub(crate) async fn agent_status(&self, space: &str) -> Vec<serde_json::Value> {
+        let agents = self.agents.lock().await;
+        let mut out: Vec<_> = agents
+            .iter()
+            .filter(|((s, _), _)| s == space)
+            .map(|((_, device), a)| {
+                (
+                    device.clone(),
+                    a.speaks.clone(),
+                    a.heard_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        drop(agents);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter()
+            .map(|(device, speaks, heard)| {
+                serde_json::json!({
+                    "device":device, "protocol":speaks.version, "capabilities":speaks.capabilities,
+                    "last_heard_ms":heard
+                })
+            })
+            .collect()
     }
 
     /// Whether `device`'s agent is connected in `space`.
@@ -382,7 +414,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.to_string()))
-            .map(|(p, o, s)| (*p, o.clone(), s.clone()))
+            .map(|a| (a.peer, a.out.clone(), a.speaks.clone()))
             .ok_or_else(|| FetchError::Offline(device.to_string()))?;
         // Never a message it cannot decode (it would wait out `wait`).
         if !speaking.may_ask(&ask) {
@@ -472,7 +504,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.clone()))
-            .map(|(p, o, _)| (*p, o.clone()))
+            .map(|a| (a.peer, a.out.clone()))
             .ok_or_else(|| FetchError::Offline(device.clone()))?;
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -603,7 +635,12 @@ impl Rooms {
                 tracing::info!(agent.space = %space, agent.device = %device, peer, "an agent connected");
                 self.agents.lock().await.insert(
                     (space.clone(), device),
-                    (peer, out.clone(), drive_proto::Speaking::default()),
+                    AgentConn {
+                        peer,
+                        out: out.clone(),
+                        speaks: drive_proto::Speaking::default(),
+                        heard_ms: Arc::new(AtomicI64::new(drive_files::now_ms())),
+                    },
                 );
                 // Its device lets this node fetch its files once the
                 // registry names the node's endpoint.
@@ -638,10 +675,10 @@ impl Rooms {
                 capabilities,
             } => {
                 // Said after `Agent`, on the same connection.
-                for ((space, device), (p, _, s)) in self.agents.lock().await.iter_mut() {
-                    if *p == peer {
+                for ((space, device), a) in self.agents.lock().await.iter_mut() {
+                    if a.peer == peer {
                         tracing::info!(agent.space = %space, agent.device = %device, agent.protocol = version, agent.capabilities = %capabilities.join(","), "an agent said what it speaks");
-                        *s = drive_proto::Speaking {
+                        a.speaks = drive_proto::Speaking {
                             version,
                             capabilities: Some(capabilities.clone()),
                         };
@@ -1080,6 +1117,7 @@ pub(crate) async fn session_with(
     let mut token: Option<String> = None;
     let mut ends: Option<tokio::time::Instant> = None;
     let mut agent: Option<(String, String)> = None;
+    let mut heard: Option<Arc<AtomicI64>> = None;
     let mut messages_in = 0u64;
     let mut joined = HashSet::new();
     let mut listings = drive_sync::Listings::default();
@@ -1146,6 +1184,11 @@ pub(crate) async fn session_with(
             }
         };
         messages_in += 1;
+        // The timestamp belongs to this connection, even during a reconnect
+        // with the same device id. No map lock on incoming traffic.
+        if let Some(at) = &heard {
+            at.store(drive_files::now_ms(), Ordering::Relaxed);
+        }
         // Before it has said who it is, a browser may send a few words.
         if who.is_none() && !matches!(msg, ToNode::Hello { .. }) {
             before_hello += 1;
@@ -1268,20 +1311,17 @@ pub(crate) async fn session_with(
             break end;
         }
         if let Some(key) = says_agent
-            && rooms
-                .agents
-                .lock()
-                .await
-                .get(&key)
-                .is_some_and(|(p, _, _)| *p == peer)
+            && let Some(a) = rooms.agents.lock().await.get(&key)
+            && a.peer == peer
         {
+            heard = Some(a.heard_ms.clone());
             agent = Some(key);
         }
     };
     for id in joined {
         rooms.leave(peer, &name, &id).await;
     }
-    rooms.agents.lock().await.retain(|_, (p, _, _)| *p != peer);
+    rooms.agents.lock().await.retain(|_, a| a.peer != peer);
     rooms.sync.forget_peer(peer);
     ConnectionEnd {
         ended,
