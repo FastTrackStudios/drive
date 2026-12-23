@@ -265,6 +265,11 @@ impl Store {
             (),
         )
         .await?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS zip_crcs (hash TEXT PRIMARY KEY, crc INTEGER NOT NULL)",
+            (),
+        )
+        .await?;
         // The blobs that are a location's published index: the node made
         // them, so it alone lets the replaced ones go (catalog.rs).
         conn.execute(
@@ -368,6 +373,39 @@ impl Store {
             .expect("generations")
             .entry(space.to_string())
             .or_default() += 1;
+    }
+
+    /// The CRC of a completed zip entry, by its full content hash, never
+    /// a location's sampled hash. A miss means a resume needs the bytes.
+    ///
+    /// # Errors
+    /// Returns the database error if the lookup failed.
+    pub async fn zip_crc(&self, hash: &str) -> turso::Result<Option<u32>> {
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT crc FROM zip_crcs WHERE hash = ?1",
+                vec![Value::Text(hash.into())],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(match row.get_value(0)? {
+            Value::Integer(n) => u32::try_from(n).ok(),
+            _ => None,
+        })
+    }
+
+    pub(crate) async fn remember_crc(&self, hash: String, crc: u32) -> turso::Result<()> {
+        self.writer()
+            .await
+            .execute(
+                "INSERT OR IGNORE INTO zip_crcs (hash, crc) VALUES (?1, ?2)",
+                vec![Value::Text(hash), Value::Integer(i64::from(crc))],
+            )
+            .await?;
+        Ok(())
     }
 
     /// A document's last saved snapshot.

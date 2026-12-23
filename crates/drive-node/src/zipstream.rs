@@ -206,6 +206,26 @@ where
     F: Future<Output = io::Result<S>> + Send,
     S: Stream<Item = io::Result<Bytes>> + Send,
 {
+    let mut open = open;
+    recording(entries, move |i| {
+        let source = open(i);
+        async move { Ok((source.await?, |_| std::future::ready(()))) }
+    })
+}
+
+/// Like `stream`, with a receipt for each complete entry. The opener
+/// knows the verified content hash; the writer knows the final CRC.
+pub(crate) fn recording<O, F, S, C, R>(
+    entries: Vec<Entry>,
+    open: O,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static
+where
+    O: FnMut(usize) -> F + Send + 'static,
+    F: Future<Output = io::Result<(S, C)>> + Send,
+    S: Stream<Item = io::Result<Bytes>> + Send,
+    C: FnOnce(u32) -> R + Send,
+    R: Future<Output = ()> + Send,
+{
     let total = len(&entries);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(QUEUE);
     tokio::spawn(async move {
@@ -253,14 +273,16 @@ async fn send(tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>, b: Bytes) -> io
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the download was cancelled"))
 }
 
-async fn write<O, F, S>(
+async fn write<O, F, S, C, R>(
     entries: &[Entry],
     mut open: O,
     tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
 ) -> io::Result<()>
 where
     O: FnMut(usize) -> F,
-    F: Future<Output = io::Result<S>>,
+    F: Future<Output = io::Result<(S, C)>>,
+    C: FnOnce(u32) -> R,
+    R: Future<Output = ()>,
     S: Stream<Item = io::Result<Bytes>>,
 {
     let mut w = Writer::default();
@@ -271,7 +293,7 @@ where
             tracing::warn!(zip.entry = %e.name, zip.size = e.size, error = %err, "a zip's file failed; the download is cut off");
             err
         };
-        let src = open(i).await.map_err(failed)?;
+        let (src, complete) = open(i).await.map_err(failed)?;
         let mut src = std::pin::pin!(src);
         let mut crc = crc32fast::Hasher::new();
         let mut n = 0u64;
@@ -294,7 +316,9 @@ where
                 e.name, e.size
             ))));
         }
-        send(tx, w.descriptor(e, at, crc.finalize()).into()).await?;
+        let crc = crc.finalize();
+        complete(crc).await;
+        send(tx, w.descriptor(e, at, crc).into()).await?;
     }
     send(tx, w.finish().into()).await
 }
