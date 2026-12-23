@@ -956,17 +956,28 @@ pub async fn zip(
 
     let r = std::sync::Arc::new(r);
     let sizes: Vec<u64> = entries.iter().map(|e| e.size).collect();
-    let body = zipstream::stream(entries, move |i| {
+    let body = zipstream::recording(entries, move |i| {
         let (c, r, note, size) = (c.clone(), r.clone(), note.clone(), sizes[i]);
         let source = sources[i];
         async move {
-            match source {
-                None => Ok(futures::stream::iter(note.map(Ok)).boxed()),
+            let (hash, pieces) = match source {
+                None => (None, futures::stream::iter(note.map(Ok)).boxed()),
                 Some(at) => {
                     let (part, f) = &r.files[at];
-                    open(&c, &r, part, f, size).await
+                    let (hash, pieces) = open(&c, &r, part, f, size).await?;
+                    if size == 0 && hash != drive_files::hash::of_bytes(&[]) {
+                        return Err(std::io::Error::other("empty file has the wrong hash"));
+                    }
+                    (Some(hash), pieces)
                 }
-            }
+            };
+            Ok((pieces, move |crc| async move {
+                if let Some(hash) = hash
+                    && let Err(e) = c.rooms.store.remember_crc(hash, crc).await
+                {
+                    tracing::warn!(error = %e, "could not keep a zip entry's CRC for resume");
+                }
+            }))
         }
     });
 
@@ -993,7 +1004,7 @@ async fn open(
     part: &Part,
     f: &Found,
     size: u64,
-) -> std::io::Result<Pieces> {
+) -> std::io::Result<(String, Pieces)> {
     let changed = |now: u64| {
         std::io::Error::other(format!(
             "{} is {now} bytes now, not the {size} the zip was sized for",
@@ -1011,30 +1022,31 @@ async fn open(
             if now != size {
                 return Err(changed(now));
             }
-            if size == 0 {
-                return Ok(futures::stream::empty().boxed());
-            }
-            Ok(crate::checked_pieces(c.blobs.clone(), hash, size).boxed())
+            let pieces = crate::checked_pieces(c.blobs.clone(), hash.clone(), size).boxed();
+            Ok((hash, pieces))
         }
         Got::Device(got, src) => {
             if got.size != size {
                 return Err(changed(got.size));
             }
             if size == 0 {
-                return Ok(futures::stream::empty().boxed());
+                return Ok((got.hash, futures::stream::empty().boxed()));
             }
             let t = c
                 .rooms
                 .transfer
                 .get()
                 .ok_or_else(|| std::io::Error::other("transfers are not running"))?;
-            Ok(crate::transfer::tee(
-                t.clone(),
-                src.clone(),
-                c.blobs.clone(),
-                t.fetcher.stream(src, 0, size - 1),
-            )
-            .boxed())
+            Ok((
+                got.hash,
+                crate::transfer::tee(
+                    t.clone(),
+                    src.clone(),
+                    c.blobs.clone(),
+                    t.fetcher.stream(src, 0, size - 1),
+                )
+                .boxed(),
+            ))
         }
     }
 }

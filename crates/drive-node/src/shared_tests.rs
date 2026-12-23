@@ -653,6 +653,7 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
         (len, axum::body::to_bytes(res.into_body(), 64 << 20).await)
     };
 
+    assert_eq!(w.rooms.store.zip_crc(&hash).await.unwrap(), None);
     let (len, body) = get_zip().await;
     let body = body.expect("the zip ends well");
     assert_eq!(len, body.len() as u64, "Content-Length is what was sent");
@@ -664,6 +665,8 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
         .read_to_end(&mut got)
         .unwrap();
     assert!(got == big, "the kept file, whole");
+    let crc = crc32fast::hash(&big);
+    assert_eq!(w.rooms.store.zip_crc(&hash).await.unwrap(), Some(crc));
     let mut note = String::new();
     a.by_name("MISSING.txt")
         .unwrap()
@@ -679,6 +682,7 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
     std::fs::write(&on_disk, &bad).unwrap();
     let (_, body) = get_zip().await;
     assert!(body.is_err(), "a file that fails cuts the download off");
+    assert_eq!(w.rooms.store.zip_crc(&hash).await.unwrap(), Some(crc));
 }
 
 /// A link's grant (docs/web.md): its level, person and files, for the
