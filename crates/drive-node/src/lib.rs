@@ -865,8 +865,9 @@ pub(crate) async fn get_blob_ranged(
     headers: axum::http::HeaderMap,
     blobs: State<BlobStore>,
 ) -> Result<axum::response::Response, StatusCode> {
-    let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) else {
-        return Ok(with_accept_ranges(get_blob(path, query, blobs).await?));
+    let tag = format!("\"{}\"", path.0);
+    let Some(range) = requested_range(&headers, &tag) else {
+        return Ok(with_validator(get_blob(path, query, blobs).await?, &tag));
     };
     let UrlPath(hash) = path;
     let State(blobs) = blobs;
@@ -881,7 +882,7 @@ pub(crate) async fn get_blob_ranged(
         if let Ok(v) = axum::http::HeaderValue::from_str(&format!("bytes */{len}")) {
             r.headers_mut().insert("content-range", v);
         }
-        return Ok(r);
+        return Ok(with_validator(r, &tag));
     };
     let stream = futures::stream::unfold(start, move |pos| {
         let blobs = blobs.clone();
@@ -915,7 +916,7 @@ pub(crate) async fn get_blob_ranged(
         Some(name) => file_headers(h, name, wants_inline(&query.0)),
         None => nameless(h),
     }
-    Ok(with_accept_ranges(r))
+    Ok(with_validator(r, &tag))
 }
 
 /// Whether a request asks to see a file in place (`?inline=1`).
@@ -1001,7 +1002,22 @@ fn nameless(h: &mut axum::http::HeaderMap) {
     );
 }
 
-fn with_accept_ranges(mut r: axum::response::Response) -> axum::response::Response {
+// If-Range requires a strong match. We don't advertise a last-modified
+// time, so a date, weak validator or malformed field means start over.
+fn requested_range<'a>(headers: &'a axum::http::HeaderMap, tag: &str) -> Option<&'a str> {
+    if headers
+        .get("if-range")
+        .is_some_and(|v| v.as_bytes() != tag.as_bytes())
+    {
+        return None;
+    }
+    headers.get("range")?.to_str().ok()
+}
+
+fn with_validator(mut r: axum::response::Response, tag: &str) -> axum::response::Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(tag) {
+        r.headers_mut().insert("etag", v);
+    }
     r.headers_mut().insert(
         "accept-ranges",
         axum::http::HeaderValue::from_static("bytes"),

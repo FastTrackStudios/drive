@@ -790,6 +790,7 @@ async fn a_share_link_opens_drive_tree_parts() {
     let dir = tempfile::tempdir().unwrap();
     let w = world(dir.path()).await;
     let blobs = drive_files::storage::StorageConfig::Memory.blobs().unwrap();
+    let replacement_store = blobs.clone();
     let setlist = b"sunday setlist".to_vec();
     let chart = b"know me chart".to_vec();
     let secret = b"not shared".to_vec();
@@ -902,6 +903,65 @@ async fn a_share_link_opens_drive_tree_parts() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body.as_ref(), chart.as_slice());
 
+    let zip_url = format!("/s/church/{token}/zip");
+    // Before a first download there is no CRC for the skipped files.
+    let suffix = axum::http::Request::get(&zip_url)
+        .header("range", "bytes=-10")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let cold = app.clone().oneshot(suffix).await.unwrap();
+    assert_eq!(cold.status(), StatusCode::OK);
+    let original_tag = cold.headers()["etag"].clone();
+    let whole_zip = axum::body::to_bytes(cold.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let file_url = file(&set_part, "Studio/Setlists/sunday.setlist");
+    for (url, whole) in [
+        (file_url, setlist.as_slice()),
+        (zip_url, whole_zip.as_ref()),
+    ] {
+        let fetch = |range: String, tag: Option<String>| {
+            let mut req = axum::http::Request::get(&url).header("range", range);
+            if let Some(tag) = tag {
+                req = req.header("if-range", tag);
+            }
+            app.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        let mid = whole.len() / 2;
+        let first = fetch(format!("bytes=0-{}", mid - 1), None).await.unwrap();
+        assert_eq!(first.status(), StatusCode::PARTIAL_CONTENT);
+        let tag = first.headers()["etag"].to_str().unwrap().to_string();
+        assert_eq!(first.headers()["content-length"], mid.to_string());
+        let first = axum::body::to_bytes(first.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let rest = fetch(format!("bytes={mid}-"), Some(tag.clone()))
+            .await
+            .unwrap();
+        assert_eq!(rest.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(rest.headers()["etag"], tag);
+        let rest = axum::body::to_bytes(rest.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!([first.as_ref(), rest.as_ref()].concat(), whole);
+        for stale in ["\"other\"".to_string(), format!("W/{tag}")] {
+            let full = fetch("bytes=2-".into(), Some(stale)).await.unwrap();
+            assert_eq!(full.status(), StatusCode::OK);
+            assert_eq!(
+                axum::body::to_bytes(full.into_body(), 1 << 20)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                whole
+            );
+        }
+        let beyond = fetch(format!("bytes={}-", whole.len()), None)
+            .await
+            .unwrap();
+        assert_eq!(beyond.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
     // Outside the parts, by name or by `..`, or under the wrong part.
     for (part, path) in [
         (&set_part, "Studio/Setlists/other.setlist"),
@@ -929,4 +989,29 @@ async fn a_share_link_opens_drive_tree_parts() {
         .read_to_end(&mut got)
         .unwrap();
     assert_eq!(got, setlist);
+
+    // Same file name and size, different bytes: the old suffix is unsafe.
+    let replacement = b"monday setlist".to_vec();
+    assert_eq!(replacement.len(), setlist.len());
+    let hash = replacement_store.put(replacement).await.unwrap();
+    w.rooms
+        .edit("church/drive:files", "t", |d| {
+            let f = tree::resolve(d, "Studio/Setlists/sunday.setlist")
+                .unwrap()
+                .unwrap();
+            tree::set_content(d, f.id, setlist.len() as u64, &hash).unwrap();
+        })
+        .await;
+    let req = axum::http::Request::get(format!("/s/church/{token}/zip"))
+        .header("range", "bytes=1-")
+        .header("if-range", &original_tag)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let changed = app.oneshot(req).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_ne!(changed.headers()["etag"], original_tag);
+    let bytes = axum::body::to_bytes(changed.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), whole_zip.len());
 }
