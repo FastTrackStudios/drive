@@ -4,6 +4,8 @@
 //! drive [--dir DIR] init  --node ws://host:8096/sync --space home --name "Studio PC"
 //! drive [--dir DIR] invite                       # a pairing code for another device (printed only
 //!                                   # once the node holds it)
+//! drive [--dir DIR] shares [--show-tokens]        # project links; tokens grant access, keep private
+//! drive [--dir DIR] share rm TOKEN                # revoke one project link on the node
 //! drive [--dir DIR] sign-in | sign-out             # this device signs in as its person (the node's issuer)
 //! drive [--dir DIR] sign-in --node URL --space NAME  # before joining a node that asks for a sign-in
 //! drive [--dir DIR] join  --node URL --space home --name Laptop --code K7Q2XM
@@ -173,6 +175,7 @@ mod rules_fs;
 mod search;
 mod server;
 mod session;
+mod shares;
 mod sidecars;
 mod sites;
 mod stall;
@@ -433,6 +436,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let _ = std::fs::remove_file(dir.join(vouch::FILE));
             out("Signed out: this device's session is gone from its config.");
         }
+        "shares" | "share" => shares::run(dir, args).await?,
         "invite" => {
             let a = start(dir).await?;
             let code = space::invite(&a.space, &a.device_id()).map_err(|e| e.to_string())?;
