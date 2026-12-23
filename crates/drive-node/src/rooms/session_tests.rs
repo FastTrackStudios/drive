@@ -858,6 +858,12 @@ async fn agents_of_both_versions_and_what_each_is_sent() {
         asked.await.unwrap(),
         Err(super::FetchError::Refused(_))
     ));
+    let status = rooms.agent_status("a").await;
+    assert_eq!(status.len(), 2);
+    assert_eq!(status[0]["device"], "new-pc");
+    assert_eq!(status[0]["protocol"], drive_proto::VERSION);
+    assert!(status[0]["last_heard_ms"].as_i64().unwrap() > 0);
+    assert!(rooms.agent_status("other").await.is_empty());
     let all = rooms.agents_speaking("a").await;
     assert_eq!(
         all.iter()

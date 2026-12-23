@@ -336,6 +336,14 @@ impl Store {
         }
     }
 
+    /// Read a real table, not a cached listing or a constant expression.
+    pub(crate) async fn probe(&self) -> turso::Result<()> {
+        let conn = self.reader().await;
+        let mut rows = conn.query("SELECT 1 FROM docs LIMIT 1", ()).await?;
+        rows.next().await?;
+        Ok(())
+    }
+
     /// A read connection (waited for: `store.wait_ms`).
     async fn reader(&self) -> Held<'_> {
         let asked = Instant::now();

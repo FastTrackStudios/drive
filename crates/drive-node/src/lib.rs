@@ -17,6 +17,7 @@ pub mod server;
 pub mod share;
 pub mod sidecars;
 pub mod sites;
+mod status;
 pub mod store;
 pub mod transfer;
 pub mod zipstream;
@@ -329,8 +330,9 @@ async fn guard(
     // still require membership in at least one org on this node.
     if !who.all
         && who.orgs.is_empty()
-        && req.method() != axum::http::Method::GET
-        && req.method() != axum::http::Method::HEAD
+        && (req.uri().path() == "/status"
+            || (req.method() != axum::http::Method::GET
+                && req.method() != axum::http::Method::HEAD))
     {
         return (StatusCode::FORBIDDEN, "not a member of any org").into_response();
     }
@@ -593,6 +595,7 @@ pub(crate) async fn build(
         .route("/sync", get(sync))
         .route("/health", get(|| async { "ok" }))
         .with_state(rooms.clone())
+        .merge(status::routes(rooms.clone(), data.to_owned()))
         // The sandbox session's clock, for the apps' banner and the timer.
         .merge(
             Router::new()
