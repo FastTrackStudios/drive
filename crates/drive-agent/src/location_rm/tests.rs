@@ -13,7 +13,7 @@ async fn listed(a: &Agent, location: &str) -> usize {
         (c.node_http(), c.space.clone())
     };
     let v: serde_json::Value = a
-        .http
+        .http()
         .get(format!(
             "{node}/list?space={space_name}&location={location}&path="
         ))
@@ -32,7 +32,7 @@ async fn stats_locations(a: &Agent) -> serde_json::Value {
         (c.node_http(), c.space.clone())
     };
     let v: serde_json::Value = a
-        .http
+        .http()
         .get(format!("{node}/stats?space={space_name}"))
         .send()
         .await

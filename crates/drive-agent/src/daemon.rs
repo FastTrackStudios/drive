@@ -65,6 +65,8 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         (c.space.clone(), c.device_id.clone())
     };
     a.drive.register_agent(&space_name, &me);
+    crate::session::watch(&a);
+    tokio::spawn(crate::session::keep(a.clone()));
     // The build cache (docs/kache.md): its lookups are one of the
     // endpoint's protocols, so it opens first.
     let kache = match crate::kache::open(&a) {

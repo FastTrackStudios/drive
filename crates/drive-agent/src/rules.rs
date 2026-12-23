@@ -857,7 +857,7 @@ impl Engine {
         let bytes = tokio::fs::read(src).await.map_err(|e| e.to_string())?;
         let h = drive_files::hash::of_bytes(&bytes);
         let url = format!("{}/blobs/{h}", a.cfg.lock().expect("cfg").node_http());
-        match a.http.put(&url).body(bytes).send().await {
+        match a.http().put(&url).body(bytes).send().await {
             Ok(r) if r.status().is_success() => {
                 let _ = space::set_held(&a.space, "node", &h, Some("stored"));
                 Ok(h)

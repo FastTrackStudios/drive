@@ -333,7 +333,7 @@ impl Agent {
             have = 0;
         }
         let mut req = self
-            .http
+            .http()
             .get(format!("{node}/fetch/{space_name}/{}", src.id))
             .query(&[("path", e.path.as_str())]);
         if have > 0 {
