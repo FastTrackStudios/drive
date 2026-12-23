@@ -74,6 +74,62 @@ pub fn len(entries: &[Entry]) -> u64 {
         + END
 }
 
+/// The half-open byte window to emit. Earlier entries have already been
+/// verified on another download. Their CRCs reconstruct the directory.
+pub(crate) struct Window {
+    pub start: u64,
+    pub end: u64,
+    pub crcs: Vec<u32>,
+}
+
+impl Window {
+    pub fn full(len: u64) -> Self {
+        Self {
+            start: 0,
+            end: len,
+            crcs: Vec::new(),
+        }
+    }
+
+    // Intersect each record or piece with the requested window. No buffering
+    // of a skipped prefix, even if a resume starts part way through a file.
+    async fn emit(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+        at: u64,
+        b: Bytes,
+    ) -> io::Result<()> {
+        if tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let first = self.start.saturating_sub(at);
+        let last = self.end.saturating_sub(at).min(b.len() as u64);
+        if first < last {
+            tx.send(Ok(b.slice(first as usize..last as usize)))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "the download was cancelled")
+                })?;
+        }
+        Ok(())
+    }
+}
+
+/// How many entries end before the requested byte, excluding descriptors
+/// (a descriptor itself can be reconstructed from the CRC).
+pub(crate) fn completed_before(entries: &[Entry], start: u64) -> usize {
+    let mut offset = 0;
+    entries
+        .iter()
+        .take_while(|e| {
+            offset += LOCAL + name_bytes(&e.name).len() as u64 + u64::from(LOCAL_EXTRA) + e.size;
+            let skipped = offset <= start;
+            offset += DESCRIPTOR;
+            skipped
+        })
+        .count()
+}
+
 /// The zip's records, in the order they are sent.
 #[derive(Default)]
 struct Writer {
@@ -207,7 +263,8 @@ where
     S: Stream<Item = io::Result<Bytes>> + Send,
 {
     let mut open = open;
-    recording(entries, move |i| {
+    let window = Window::full(len(&entries));
+    recording(entries, window, move |i| {
         let source = open(i);
         async move { Ok((source.await?, |_| std::future::ready(()))) }
     })
@@ -217,6 +274,7 @@ where
 /// knows the verified content hash; the writer knows the final CRC.
 pub(crate) fn recording<O, F, S, C, R>(
     entries: Vec<Entry>,
+    window: Window,
     open: O,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static
 where
@@ -226,10 +284,10 @@ where
     C: FnOnce(u32) -> R + Send,
     R: Future<Output = ()> + Send,
 {
-    let total = len(&entries);
+    let total = window.end - window.start;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(QUEUE);
     tokio::spawn(async move {
-        if let Err(e) = write(&entries, open, &tx).await {
+        if let Err(e) = write(&entries, open, &tx, window).await {
             // Gone: the client left; nothing to tell.
             if e.kind() != io::ErrorKind::BrokenPipe {
                 let _ = tx.send(Err(e)).await;
@@ -267,16 +325,11 @@ where
     })
 }
 
-async fn send(tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>, b: Bytes) -> io::Result<()> {
-    tx.send(Ok(b))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the download was cancelled"))
-}
-
 async fn write<O, F, S, C, R>(
     entries: &[Entry],
     mut open: O,
     tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+    window: Window,
 ) -> io::Result<()>
 where
     O: FnMut(usize) -> F,
@@ -288,7 +341,17 @@ where
     let mut w = Writer::default();
     for (i, e) in entries.iter().enumerate() {
         let (header, at) = w.local(e);
-        send(tx, header.into()).await?;
+        window.emit(tx, at, header.into()).await?;
+        if w.offset >= window.end {
+            return Ok(());
+        }
+        if let Some(&crc) = window.crcs.get(i) {
+            w.data(e.size);
+            window
+                .emit(tx, w.offset, w.descriptor(e, at, crc).into())
+                .await?;
+            continue;
+        }
         let failed = |err: io::Error| {
             tracing::warn!(zip.entry = %e.name, zip.size = e.size, error = %err, "a zip's file failed; the download is cut off");
             err
@@ -307,8 +370,12 @@ where
                 ))));
             }
             crc.update(&piece);
+            let pos = w.offset;
             w.data(piece.len() as u64);
-            send(tx, piece).await?;
+            window.emit(tx, pos, piece).await?;
+            if w.offset >= window.end {
+                return Ok(());
+            }
         }
         if n != e.size {
             return Err(failed(io::Error::other(format!(
@@ -318,9 +385,11 @@ where
         }
         let crc = crc.finalize();
         complete(crc).await;
-        send(tx, w.descriptor(e, at, crc).into()).await?;
+        window
+            .emit(tx, w.offset, w.descriptor(e, at, crc).into())
+            .await?;
     }
-    send(tx, w.finish().into()).await
+    window.emit(tx, w.offset, w.finish().into()).await
 }
 
 #[cfg(test)]
@@ -423,6 +492,43 @@ mod tests {
                 SeekFrom::Current(d) => self.pos.checked_add_signed(d).unwrap(),
             };
             Ok(self.pos)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_skips_complete_sources_and_slices_headers_data_and_directory() {
+        let entries = vec![
+            Entry {
+                name: "one".into(),
+                size: 6,
+            },
+            Entry {
+                name: "two".into(),
+                size: 7,
+            },
+        ];
+        let data = [b"abcdef".as_slice(), b"1234567".as_slice()];
+        let open = move |i: usize| async move {
+            Ok(futures::stream::iter([Ok(Bytes::from_static(data[i]))]))
+        };
+        let (_, full, _, err) = drain(stream(entries.clone(), open), 1024, 0).await;
+        assert!(err.is_none());
+        for start in 0..full.len() {
+            let skipped = completed_before(&entries, start as u64);
+            let crcs = data[..skipped].iter().map(|s| crc32fast::hash(s)).collect();
+            let end = (start + 67).min(full.len());
+            let window = Window {
+                start: start as u64,
+                end: end as u64,
+                crcs,
+            };
+            let s = recording(entries.clone(), window, move |i| async move {
+                assert!(i >= skipped);
+                Ok((open(i).await?, |_| std::future::ready(())))
+            });
+            let (_, bytes, _, err) = drain(s, 1024, 0).await;
+            assert!(err.is_none(), "{start}: {err:?}");
+            assert_eq!(bytes, full[start..end]);
         }
     }
 
