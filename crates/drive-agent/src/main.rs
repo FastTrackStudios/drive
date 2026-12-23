@@ -116,7 +116,7 @@
 //! drive [--dir DIR] open TARGET [--hash]          # a real local path for any Drive file
 //! drive [--dir DIR] warm TARGET… [--project NAME|ORG/NAME] [--kind audio]… [--priority low|normal|high]
 //! drive [--dir DIR] pins                          # what apps hold pinned here, and why
-//! drive [--dir DIR] status                        # the app cache and its pins
+//! drive [--dir DIR] status                        # working copies, the app cache and its pins
 //! drive [--dir DIR] apps budget GIB               # the app cache's size
 //!
 //! AI agents (docs/agents.md): an MCP server on stdio, as this device:
@@ -2111,6 +2111,7 @@ async fn kache_command(dir: &Path, args: &[String]) -> Result<(), String> {
 
 /// `drive status` with no file: the app cache and what apps hold.
 fn app_status(dir: &Path) -> Result<(), String> {
+    working::status::print(dir);
     if let Ok(cfg) = Config::load(dir)
         && session::ended(&cfg, (apps::now_ms() / 1000) as i64)
     {
