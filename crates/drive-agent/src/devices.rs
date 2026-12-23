@@ -780,7 +780,7 @@ impl DevicesFs {
         );
         let _in = span.enter();
         let asked = within(&self.rt, wait + ASK_SLACK, "browse", async {
-            let mut req = self.agent.http.get(url).query(query).timeout(wait);
+            let mut req = self.agent.http().get(url).query(query).timeout(wait);
             if let Some(r) = range {
                 req = req.header(reqwest::header::RANGE, r);
             }
@@ -934,7 +934,7 @@ impl DevicesFs {
         let bytes = within(&self.rt, wait, "fetch from a location", async {
             let r = self
                 .agent
-                .http
+                .http()
                 .get(&url)
                 .query(&[("path", e.path.as_str())])
                 .timeout(wait)

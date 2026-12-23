@@ -41,7 +41,7 @@ async fn found(a: &Agent, words: &str) -> usize {
         (c.node_http(), c.space.clone())
     };
     let v: serde_json::Value = a
-        .http
+        .http()
         .get(format!("{node}/search?space={space_name}&q={words}"))
         .send()
         .await

@@ -172,6 +172,7 @@ mod rules;
 mod rules_fs;
 mod search;
 mod server;
+mod session;
 mod sidecars;
 mod sites;
 mod stall;
@@ -412,9 +413,9 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 cfg.token_expires = bundle["session"]["expires_at"].as_str().map(str::to_string);
                 cfg.signed_in_as = bundle["user"]["email"].as_str().or(bundle["user"]["name"].as_str()).map(str::to_string);
                 cfg.issuer = Some(issuer.trim_end_matches('/').to_string());
-                cfg.save(dir)?;
+                cfg.save_session(dir)?;
                 out(format!(
-                    "Signed in as {} until {}. Restart the agent (or it picks the session up on its next start).",
+                    "Signed in as {} until {}. A running agent picks up the session automatically.",
                     cfg.signed_in_as.clone().unwrap_or_default(),
                     cfg.token_expires.clone().unwrap_or_default()
                 ));
@@ -426,7 +427,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             cfg.token = None;
             cfg.token_expires = None;
             cfg.signed_in_as = None;
-            cfg.save(dir)?;
+            cfg.save_session(dir)?;
             // Its device statement too: it stops presenting it (peers that
             // saw it keep it until it runs out; `device revoke` denies it).
             let _ = std::fs::remove_file(dir.join(vouch::FILE));
@@ -476,7 +477,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 allow_evict: false,
                 relay: prior.as_ref().and_then(|c| c.relay.clone()),
                 allow_rule_moves: false,
-                issuer: None,
+                issuer: prior.as_ref().and_then(|c| c.issuer.clone()),
                 peers: Vec::new(),
                 kache: Default::default(),
                 apps: Default::default(),
@@ -551,7 +552,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .filter(|l| l.device == d.id || storages.iter().any(|s| s.id == l.storage))
                 .collect();
             for l in &locations {
-                let _ = a.http.delete(format!("{node}/index/{space_name}/{}", l.id)).send().await;
+                let _ = a.http().delete(format!("{node}/index/{space_name}/{}", l.id)).send().await;
                 space::remove_location(&a.space, &l.id).map_err(|e| e.to_string())?;
             }
             for s in &storages {
@@ -2110,6 +2111,11 @@ async fn kache_command(dir: &Path, args: &[String]) -> Result<(), String> {
 
 /// `drive status` with no file: the app cache and what apps hold.
 fn app_status(dir: &Path) -> Result<(), String> {
+    if let Ok(cfg) = Config::load(dir)
+        && session::ended(&cfg, (apps::now_ms() / 1000) as i64)
+    {
+        out("Session ended: run `drive sign-in` on this device.");
+    }
     let c = apps::client(dir, "drive status")?;
     let st = c.status().map_err(|e| e.to_string())?;
     out(format!(
