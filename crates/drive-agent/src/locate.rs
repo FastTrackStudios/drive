@@ -25,22 +25,23 @@ pub struct Copies {
 
 /// Load the copies in `<dir>/state/docs` for `space`, read-only.
 pub fn load(dir: &Path, space_id: &str) -> Result<Copies, String> {
-    let docs = dir.join("state").join("docs");
-    let read = |id: &str| -> Result<LoroDoc, String> {
-        let path = drive_native::copy_path(&docs, id);
-        // The snapshot and the changes saved after it.
-        let pieces = drive_native::copies::read(&path)
-            .map_err(|e| format!("no copy of {id} at {}: {e}", path.display()))?;
-        let doc = LoroDoc::new();
-        if !drive_native::copies::import_pieces(&doc, &pieces) {
-            return Err(format!("{} does not read", path.display()));
-        }
-        Ok(doc)
-    };
     Ok(Copies {
-        files: read(&drive_files::files_doc(space_id))?,
-        space: read(&drive_files::space_doc(space_id))?,
+        files: read_copy(dir, &drive_files::files_doc(space_id))?,
+        space: read_copy(dir, &drive_files::space_doc(space_id))?,
     })
+}
+
+pub(crate) fn read_copy(dir: &Path, id: &str) -> Result<LoroDoc, String> {
+    let docs = dir.join("state").join("docs");
+    let path = drive_native::copy_path(&docs, id);
+    // The snapshot and the changes saved after it.
+    let pieces = drive_native::copies::read(&path)
+        .map_err(|e| format!("no copy of {id} at {}: {e}", path.display()))?;
+    let doc = LoroDoc::new();
+    if !drive_native::copies::import_pieces(&doc, &pieces) {
+        return Err(format!("{} does not read", path.display()));
+    }
+    Ok(doc)
 }
 
 /// Who holds a file's bytes.
