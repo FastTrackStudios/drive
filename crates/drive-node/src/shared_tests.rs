@@ -757,6 +757,7 @@ async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() 
     assert_eq!(v["level"], "view");
     assert_eq!(v["person"], "Bass");
     assert_eq!(v["comments"], false);
+    assert_eq!(v["meets"], true, "an app may offer to work on it together");
     let names: Vec<&str> = v["files"]
         .as_array()
         .unwrap()

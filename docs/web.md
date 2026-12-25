@@ -107,7 +107,7 @@ means COOP/COEP needs no CORP header on Drive's answers.
 
 | | |
 |---|---|
-| `GET /orgs` | `{signed_in, who, orgs, default, auth:{issuer, client_id}}` |
+| `GET /orgs` | `{signed_in, who, orgs, default, auth:{issuer, client_id}, meets}` |
 | `GET /orgs/{org}/members` | the org's people (from the issuer), for lineups |
 | `GET /sync` (WebSocket) | Loro documents (`drive_proto::ToNode`/`ToClient`); `drive-client` (wasm) speaks it. Subscribe = open a document; edits and presence arrive live |
 | `GET /tree?space=ORG&path=Studio/Setlists` | a folder of the Drive tree: **list setlists**, songs, venues |
@@ -168,6 +168,9 @@ that are in the tree and that the link shares, eight at a time, and only to
   within two seconds.
 - One link has at most 32 connections, which together say about 1 MiB a
   second; past that they are made to wait.
+
+A node that does this says `"meets": true` in `/orgs` and in a link's
+`grant`; an app offers to share a song by link only where it is said.
 
 **(next)** An `edit` link's writes to files, with no member there to keep
 them. Until then a guest alone only reads.

@@ -814,6 +814,8 @@ pub async fn grant(
         "download": r.share.download,
         "comments": r.share.comments,
         "expires": r.share.expires,
+        // As `/orgs` says it: this node lets the holder meet the others here.
+        "meets": r.share.kinds.is_empty(),
         "files": files,
     }))
     .into_response();
