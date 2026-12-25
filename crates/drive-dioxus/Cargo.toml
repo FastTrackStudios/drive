@@ -39,6 +39,8 @@ tracing-opentelemetry = "0.31"
 getrandom = "0.3"
 # The loopback port a sign-in in the system's browser comes back to.
 tokio = { version = "1", features = ["net", "io-util", "time"] }
+# A phone's sign-in sheet tells its answer through one.
+futures-channel = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "time", "macros", "rt-multi-thread"] }
@@ -48,3 +50,13 @@ tempfile = "3"
 # blitz-shell uses, without image support. Phones have none here.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 arboard = { version = "3.7", default-features = false }
+
+# The phone: the system's sign-in sheet (ASWebAuthenticationSession), the
+# pasteboard, links and the share sheet (src/ios.rs).
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-authentication-services = "0.3"
+objc2-ui-kit = "0.3"

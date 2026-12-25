@@ -80,6 +80,7 @@ fn no_popout(_: app_shell::WindowId) -> Element {
 
 #[component]
 fn App() -> Element {
+    let restarts = use_restarts();
     rsx! {
         document::Title { "Drive" }
         document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
@@ -87,8 +88,33 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
-        DriveProvider { shell::Browser {} }
+        // Keys only take in a list, hence the list of one.
+        for restart in [restarts] {
+            DriveProvider { key: "{restart}", shell::Browser {} }
+        }
     }
+}
+
+/// How many times the app has started over in place. Signing out or moving
+/// to another org starts a desktop's program again; a phone cannot run a
+/// second copy of it, so there the app draws everything again, from its
+/// provider down, under a new key.
+#[cfg(feature = "mobile")]
+fn use_restarts() -> u32 {
+    let count = use_signal_sync(|| 0u32);
+    use_hook(move || {
+        drive_dioxus::env::set_restart(move || {
+            // A copy of the signal: a signal is one handle to its value.
+            let mut count = count;
+            *count.write() += 1;
+        });
+    });
+    count()
+}
+
+#[cfg(not(feature = "mobile"))]
+fn use_restarts() -> u32 {
+    0
 }
 
 use browser::app_label;

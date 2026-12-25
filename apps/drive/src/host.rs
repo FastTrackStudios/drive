@@ -86,7 +86,87 @@ pub async fn request(
     env::http_bytes(method, url, &headers, body).await
 }
 
+/// A link to another page of the node's, one that works where it is shown:
+/// in a page the path is enough, in a phone's web view (the app's own
+/// page, which follows no link to the node) it is the node's full address,
+/// which the phone opens in its browser.
+pub fn linked(href: String) -> String {
+    if cfg!(feature = "mobile") && href.starts_with('/') {
+        format!("{}{href}", origin())
+    } else {
+        href
+    }
+}
+
+/// The bytes of a file the node serves: the copy this phone kept of it when
+/// the file is one by its content (`/blobs/<hash>`) and was opened before,
+/// else the node's, which is then kept. So a file opened once opens again
+/// with no connection.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+async fn fetch_file(url: &str) -> Result<Vec<u8>, String> {
+    let kept = blob_hash(url).and_then(|hash| Some((env::blob_cache()?.join(&hash), hash)));
+    if let Some((path, hash)) = &kept
+        && let Ok(bytes) = std::fs::read(path)
+        // A copy that is not what its name says (cut short, damaged) is
+        // fetched again, never shown.
+        && drive_files::hash::of_bytes(&bytes) == *hash
+    {
+        return Ok(bytes);
+    }
+    let bytes =
+        match request("GET", url, None, None).await {
+            Some((status, bytes)) if (200..300).contains(&status) => bytes,
+            Some((status, _)) => return Err(format!("The node answered {status}.")),
+            None => return Err(
+                "Drive could not reach the node, and this file has not been opened here before."
+                    .to_string(),
+            ),
+        };
+    if let Some((path, hash)) = kept
+        && drive_files::hash::of_bytes(&bytes) == hash
+        && let Some(dir) = path.parent()
+    {
+        // Kept if it can be; opening the file does not wait on it.
+        if std::fs::create_dir_all(dir).is_ok() {
+            let _ = std::fs::write(&path, &bytes);
+        }
+    }
+    Ok(bytes)
+}
+
+/// The content hash in a node path to a blob (`/blobs/<hash>?name=…`).
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+fn blob_hash(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("/blobs/")?;
+    let hash = rest.split(['?', '/']).next()?;
+    (!hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| hash.to_string())
+}
+
+/// Show the file at `url` full screen in the system's Quick Look.
+///
+/// # Errors
+///
+/// Why not, for the person: the node could not be reached, or the system
+/// has nothing to show it with.
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub async fn preview_file(url: &str, name: &str) -> Result<(), String> {
+    let bytes = fetch_file(url).await?;
+    env::preview_file(name, &bytes)
+}
+
+/// Hand the file at `url` to the system's share sheet.
+///
+/// # Errors
+///
+/// As [`preview_file`].
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+pub async fn share_file(url: &str, name: &str) -> Result<(), String> {
+    let bytes = fetch_file(url).await?;
+    env::share_file(name, &bytes)
+}
+
 /// [`request`]'s answer as text.
+#[cfg(not(feature = "mobile"))]
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -94,6 +174,30 @@ pub fn text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blob_link_names_its_content() {
+        assert_eq!(
+            blob_hash("/blobs/ab12CD?name=x.wav").as_deref(),
+            Some("ab12CD")
+        );
+        assert_eq!(blob_hash("/blobs/ab12CD").as_deref(), Some("ab12CD"));
+        // Not by content: a file read from a computer, a sidecar.
+        assert_eq!(blob_hash("/fetch/space/loc?path=%2Fa"), None);
+        assert_eq!(blob_hash("/blobs/"), None);
+        assert_eq!(blob_hash("/blobs/../etc"), None);
+    }
+
+    #[test]
+    fn a_page_keeps_its_links_and_a_phone_makes_them_whole() {
+        let page = linked("/studio/set/a".to_string());
+        if cfg!(feature = "mobile") {
+            assert!(page.ends_with("/studio/set/a") && page.contains("://"));
+        } else {
+            assert_eq!(page, "/studio/set/a");
+        }
+        assert_eq!(linked("https://x.test/a".to_string()), "https://x.test/a");
+    }
 
     #[test]
     fn weekdays() {

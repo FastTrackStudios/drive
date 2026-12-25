@@ -7,9 +7,11 @@ no release branches, PRs or commits, and the version in `Cargo.toml` stays
 checkout.
 
 **Nothing runs CI automatically.** Pushes and pull requests start no
-workflow: the checks are local while developing. The one workflow,
+workflow: the checks are local while developing. The release workflow,
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), runs
-when a tag is pushed or when someone asks for it.
+when a tag is pushed or when someone asks for it. The one other,
+[`drive-ios.yml`](../.github/workflows/drive-ios.yml), is Drive on the
+iPhone ([below](#the-iphone-app)); a push to its branch only builds it.
 
 ## Cutting a release
 
@@ -96,3 +98,35 @@ accepts only these for this public repo:
 - a `workflow_dispatch`, which needs write access.
 
 It refuses everything else, forks included.
+
+## The iPhone app
+
+Drive's iPhone app is `apps/drive` built with the `mobile` feature: the same
+app in a web view (`dx bundle --platform ios`, [`scripts/bundle/ios.sh`](../scripts/bundle/ios.sh);
+`just bundle-ios sim` on a Mac). A phone runs no node and no agent, so the app
+reaches the hosted node (`wss://drive.fasttrackstudio.app/sync`, unless
+`DRIVE_NODE` or an agent's config names another) and signs in with the issuer
+in the system's sign-in sheet, back on `app.fasttrackstudio.drive://auth/callback`
+(client `drive`; the redirect is in infra's `auth-oidc-clients.json`). Files
+open in the system's Quick Look and share sheet, and a file opened once is kept
+on the phone (by its content hash) and opens again offline.
+
+[`drive-ios.yml`](../.github/workflows/drive-ios.yml) builds and signs it on
+airlock (the `task-release-mac` pool: the signing keychain and the App Store
+Connect key are on that Mac, never in GitHub):
+
+- a **push to `ios-testflight`** builds and signs, and uploads nothing;
+- **Run workflow** with `upload` on builds, signs and uploads to TestFlight from
+  the branch chosen, with no release tag (the marketing version is the latest
+  release's, the build number unix seconds);
+- a **release tag** (`v*.*.*`) stamps the tag's version, then builds, signs and
+  uploads, and adds a line to the Release's notes. It is a separate run from
+  the release's own jobs: a failure here does not stop a release.
+
+The upload needs an **App Store Connect app record** for
+`app.fasttrackstudio.drive`, which the API cannot create: App Store Connect,
+Apps, +, New App (iOS, name Drive, that bundle id, a SKU). The workflow looks
+for it first and stops, with these steps in its summary, when an upload is asked
+for and there is none. Its provisioning profiles are named `Drive App Store`
+(upload) and `Drive App Store Build` (build only), never one Task or Studio
+signs with.
