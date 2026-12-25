@@ -5,6 +5,8 @@
 //! merges what it is sent, keeps it, and passes it on; it never decides
 //! who wins.
 
+mod guests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -101,6 +103,8 @@ pub struct Rooms {
     /// Where bytes the node does not hold can be had from the devices that
     /// keep them, once something runs beside the node that can.
     pub blob_source: BlobSourceCell,
+    /// The share links whose holders are connected.
+    guests: guests::Guests,
 }
 
 /// What can bring the node a blob it does not hold, by its hash: the
@@ -154,6 +158,7 @@ impl Rooms {
             sandbox,
             store,
             agents: Mutex::new(HashMap::new()),
+            guests: guests::Guests::default(),
             pending: Mutex::new(HashMap::new()),
             browsing: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
@@ -872,10 +877,12 @@ pub async fn serve_with(
     let queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let kill = Arc::new(tokio::sync::Notify::new());
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guest = guests::IsGuest::default();
     let (wire, mut wired) = mpsc::unbounded_channel::<Vec<u8>>();
     let drainer = tokio::spawn({
         let (queued, kill, killed, slot) =
             (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        let guest = guest.clone();
         async move {
             let mut over = false;
             while let Some(msg) = outbox.recv().await {
@@ -887,7 +894,8 @@ pub async fn serve_with(
                 let waiting = queued.fetch_add(n, std::sync::atomic::Ordering::AcqRel) + n;
                 let too_many = slot
                     .as_ref()
-                    .is_some_and(|s| s.metered() && waiting > s.out_budget());
+                    .is_some_and(|s| s.metered() && waiting > s.out_budget())
+                    || (guest.is() && waiting > guests::WAITING);
                 if too_many {
                     tracing::warn!(
                         conn.waiting_bytes = waiting,
@@ -905,12 +913,16 @@ pub async fn serve_with(
     let writer = tokio::spawn({
         let (queued, kill, killed, slot) =
             (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        let guest = guest.clone();
         async move {
             while let Some(bytes) = wired.recv().await {
                 let n = bytes.len() as u64;
                 let send = sink.send(Message::Binary(bytes.into()));
                 let written = match slot.as_ref().filter(|s| s.metered()) {
                     Some(s) => tokio::time::timeout(s.write_timeout(), send)
+                        .await
+                        .is_ok_and(|r| r.is_ok()),
+                    None if guest.is() => tokio::time::timeout(guests::WRITE, send)
                         .await
                         .is_ok_and(|r| r.is_ok()),
                     None => send.await.is_ok(),
@@ -963,7 +975,16 @@ pub async fn serve_with(
             let kill = kill.clone();
             async move { kill.notified().await }
         });
-    let mut end = session_with(rooms, std::pin::pin!(incoming), out, local, RECHECK, slot).await;
+    let mut end = session_for(
+        rooms,
+        std::pin::pin!(incoming),
+        out,
+        local,
+        RECHECK,
+        slot,
+        guest,
+    )
+    .await;
     if let (Ended::Hangup, Ok(why)) = (&end.ended, closed_rx.try_recv()) {
         end.ended = Ended::Socket(why);
     }
@@ -1094,13 +1115,29 @@ async fn sandbox_changed(
 
 /// [`session`] for a connection that may be a sandbox guest's: with the
 /// `slot` the gate gave it.
+#[cfg(test)]
 pub(crate) async fn session_with(
+    rooms: Arc<Rooms>,
+    incoming: impl futures::Stream<Item = ToNode> + Unpin,
+    out: Outbox,
+    local: bool,
+    recheck: Duration,
+    slot: Option<Arc<crate::sandbox::Slot>>,
+) -> ConnectionEnd {
+    let guest = guests::IsGuest::default();
+    session_for(rooms, incoming, out, local, recheck, slot, guest).await
+}
+
+/// A connection's messages, `guest` told if it turns out to be a share
+/// link's holder's.
+async fn session_for(
     rooms: Arc<Rooms>,
     mut incoming: impl futures::Stream<Item = ToNode> + Unpin,
     out: Outbox,
     local: bool,
     recheck: Duration,
     mut slot: Option<Arc<crate::sandbox::Slot>>,
+    guest: guests::IsGuest,
 ) -> ConnectionEnd {
     let mut subscribed = 0usize;
     let mut before_hello = 0usize;
@@ -1228,6 +1265,19 @@ pub(crate) async fn session_with(
                     message: "already signed in: reconnect".into(),
                 });
                 break Ended::SecondHello;
+            }
+            // A share link's holder, who may also be nobody signed in.
+            if let Some(link) = guests::GuestLink::of(t.as_deref()) {
+                guest.say();
+                if let Some(slot) = slot.take() {
+                    // Held to what a link lets them, not to the sandbox's budget.
+                    slot.exempt();
+                }
+                name = "share link".into();
+                let (ended, said) =
+                    guests::session(&rooms, &mut incoming, &out, peer, link, recheck).await;
+                messages_in += said;
+                break ended;
             }
             name = n.clone();
             let known = rooms.auth.principal(t.as_deref(), local).await;

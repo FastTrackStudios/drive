@@ -872,3 +872,182 @@ async fn agents_of_both_versions_and_what_each_is_sent() {
         [("new-pc", drive_proto::VERSION), ("old-pc", 3)]
     );
 }
+
+const LINK: &str = "0123456789abcdef-link";
+const ROOM: &str = "a/studio:room:Studio/Songs/Paper Boats/Paper Boats.session";
+
+/// Org `a`'s registry with a project of one song's folder and a link to it.
+async fn a_link(rooms: &Rooms, level: drive_files::projects::Level, expires: i64) {
+    use drive_files::projects::{self, Grant};
+    use drive_files::tree;
+    rooms
+        .edit(&drive_files::space_doc("a"), "test", |d| {
+            let project = projects::add_project(d, "Paper Boats", "").unwrap();
+            projects::add_part(
+                d,
+                &project,
+                "Song",
+                projects::TREE,
+                "Studio/Songs/Paper Boats",
+            )
+            .unwrap();
+            let grant = Grant {
+                level,
+                person: String::new(),
+                expires,
+                download: true,
+            };
+            projects::add_share_grant(d, LINK, &project, &[], "test", &grant).unwrap();
+        })
+        .await;
+    rooms
+        .edit(&drive_files::files_doc("a"), "test", |d| {
+            let mut folder = None;
+            for name in ["Studio", "Songs", "Paper Boats"] {
+                folder = Some(tree::mkdir(d, folder, name).unwrap());
+            }
+            let song = tree::create_file(d, folder, "Paper Boats.session").unwrap();
+            tree::set_content(d, song, 3, "abc").unwrap();
+        })
+        .await;
+}
+
+/// `said` as the others hear it from a link's holder.
+fn from_guest(link: drive_proto::GuestLevel, said: &str) -> String {
+    drive_proto::GuestSays {
+        link,
+        said: said.into(),
+    }
+    .encode()
+}
+
+fn says(doc: &str, json: &str) -> ToNode {
+    ToNode::Presence {
+        doc: doc.into(),
+        json: json.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_links_holder_meets_the_others_and_the_node_says_what_they_may_do() {
+    use drive_files::projects::{Level, remove_share};
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    a_link(&rooms, Level::View, 0).await;
+    rooms.auth.remember("t", person("alice", &["a"])).await;
+    let slow = Duration::from_secs(60);
+    let mut alice = Client::connect(&rooms, "t", slow).await;
+    alice.join(ROOM).await;
+    let mut guest = Client::connect(&rooms, &drive_proto::link_token("a", LINK), slow).await;
+    guest.join(ROOM).await;
+    guest.send(says(ROOM, "\"hello\""));
+    let ToClient::Presence { json, .. } = alice.next().await else {
+        panic!("the guest is heard")
+    };
+    let view = drive_proto::GuestLevel::View;
+    assert_eq!(json, Some(from_guest(view, "\"hello\"")));
+    // What they say of a level themselves is only what they said. A carrier's
+    // largest piece fits.
+    let own = from_guest(drive_proto::GuestLevel::Edit, &"x".repeat(360 * 1024));
+    guest.send(says(ROOM, &own));
+    assert!(
+        matches!(alice.next().await, ToClient::Presence { json: Some(j), .. } if j == from_guest(view, &own))
+    );
+    alice.send(says(ROOM, "\"welcome\""));
+    assert!(
+        matches!(guest.next().await, ToClient::Presence { json: Some(j), .. } if j == "\"welcome\"")
+    );
+    // Nothing else of the org: no other song, no registry, no listing, and nothing written.
+    let join = |doc: &str| ToNode::Join {
+        doc: doc.into(),
+        version_vector: Vec::new(),
+    };
+    for refused in [
+        join("a/studio:room:Studio/Songs/Harbor/Harbor.session"),
+        join("a/studio:room:Studio/Songs/Paper Boats/../Harbor/Harbor.session"),
+        join("a/studio:room:Studio/Songs/Paper Boats 2/x.session"),
+        join("a/studio:room:Studio/Songs/Paper Boats/made up.session"),
+        join("a/studio:room:Studio/Songs/Paper Boats"),
+        says(ROOM, &"x".repeat(500 * 1024)),
+        join("b/studio:room:Studio/Songs/Paper Boats/Paper Boats.session"),
+        join(&drive_files::space_doc("a")),
+        join("a/drive:files"),
+        ToNode::Update {
+            doc: ROOM.into(),
+            bytes: Vec::new(),
+        },
+        ToNode::List {
+            prefix: "a/".into(),
+        },
+        ToNode::ListSubscribe {
+            prefix: "a/".into(),
+        },
+        ToNode::Agent {
+            space: "a".into(),
+            device: "d".into(),
+        },
+        says("a/drive:files", "1"),
+    ] {
+        let what: String = format!("{refused:?}").chars().take(120).collect();
+        guest.send(refused);
+        assert!(
+            matches!(guest.next().await, ToClient::Error { message } if message == "not allowed"),
+            "{what}"
+        );
+    }
+    // Taken back: they are out, though they said nothing more.
+    rooms
+        .edit(&drive_files::space_doc("a"), "test", |d| {
+            remove_share(d, LINK).unwrap();
+        })
+        .await;
+    guest
+        .ended("access changed: reconnect", super::Ended::AccessNarrowed)
+        .await;
+    assert!(matches!(
+        alice.next().await,
+        ToClient::Presence { json: None, .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_link_run_out_or_changed_ends_there_and_then() {
+    use drive_files::projects::{Level, share};
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    a_link(&rooms, Level::Edit, 0).await;
+    let mut guest = Client::connect(&rooms, &drive_proto::link_token("a", LINK), FAST).await;
+    guest.join(ROOM).await;
+    // Its time comes while nobody says anything.
+    rooms
+        .edit(&drive_files::space_doc("a"), "test", |d| {
+            let project = share(d, LINK).unwrap().project;
+            let grant = drive_files::projects::Grant {
+                level: Level::Edit,
+                person: String::new(),
+                expires: 1,
+                download: true,
+            };
+            drive_files::projects::add_share_grant(d, LINK, &project, &[], "test", &grant).unwrap();
+        })
+        .await;
+    guest
+        .ended("access changed: reconnect", super::Ended::AccessNarrowed)
+        .await;
+    // Nor does it let anyone in any more, or one that never was.
+    for token in [LINK, "0123456789abcdef-none"] {
+        let (send, rx) = mpsc::unbounded_channel();
+        let (out, mut recv) = mpsc::unbounded_channel();
+        let done = tokio::spawn(session(rooms.clone(), Incoming(rx), out, false, FAST));
+        send.send(ToNode::Hello {
+            version: drive_proto::VERSION,
+            name: "t".into(),
+            token: Some(drive_proto::link_token("a", token)),
+        })
+        .unwrap();
+        assert!(
+            matches!(recv.recv().await, Some(ToClient::Error { message }) if message == "sign in")
+        );
+        assert_eq!(done.await.unwrap().ended, super::Ended::SignInRefused);
+    }
+}

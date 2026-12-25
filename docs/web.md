@@ -152,10 +152,25 @@ A link is made in the org's registry with `projects::add_share_grant`
 (level, person, expiry, downloads). Studio's "Share" dialog writes it
 through `drive-client`, as the Drive app does.
 
-**(next)** An `edit` link's writes. A guest's edits need a key tied to the
-link (design.md, "the access ladder") and a `/sync` that admits a share
-token for the project's documents only. Until then `edit` is recorded and
-reported, but a guest writes nothing.
+**Meeting the others.** A link's holder may also join `/sync`, with the
+token `link:{org}:{token}` in its `Hello` (`drive_proto::link_token`). It
+gets in only to the meeting documents (`{org}/studio:room:<path>`) of files
+that are in the tree and that the link shares, eight at a time, and only to
+`Join` one and send `Presence`; it writes, lists and subscribes to nothing.
+
+- What it says is handed on as a `GuestSays` (`{"link":"view","said":"…"}`).
+  Only the node writes `link`, so the members' apps know whose changes to
+  take; one that knows nothing of guests can't read it, and takes nothing.
+- It hears what everyone in the room says, as they say it: the names they
+  go by and the song as it is edited, also through a link whose downloads
+  are off.
+- A link that is taken back, runs out or changes level ends its connections
+  within two seconds.
+- One link has at most 32 connections, which together say about 1 MiB a
+  second; past that they are made to wait.
+
+**(next)** An `edit` link's writes to files, with no member there to keep
+them. Until then a guest alone only reads.
 
 ### The sandbox session
 
@@ -166,9 +181,9 @@ web apps on real content that never touches the real org
 
 ## Not built yet
 
-1. Share links over Drive-tree folders (Studio's files live there), and
-   audiences (`org`, `invited`).
-2. Guest writes for `edit` links.
+1. Share links' audiences (`org`, `invited`).
+2. An `edit` link's writes to files (it changes a song only through a
+   member who has it open).
 3. Eviction and quotas in the media store, which today keeps everything
    put into it.
 4. Tier-C range reads from the VPS were tested only on the node path
