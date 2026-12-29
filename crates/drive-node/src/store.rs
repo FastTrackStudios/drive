@@ -25,6 +25,14 @@ const READERS: usize = 4;
 /// and left a WAL of 9.6 GB beside a database of 0.8 GB, for the same time.
 const BATCH: usize = 50_000;
 
+/// How many of a location's latest files are kept at hand
+/// ([`Store::newest`]).
+const NEWEST: usize = 24;
+
+/// A file dated further ahead than this is from a camera or a computer
+/// whose clock is wrong, not the latest there is.
+const AHEAD_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// One difference between a location's rows and its new index: a row's id,
 /// an entry's place in the index.
 #[derive(Clone, Copy)]
@@ -159,6 +167,23 @@ fn int(v: Value) -> i64 {
     }
 }
 
+/// The latest [`NEWEST`] files of an index, the latest first. Of a million
+/// entries only those few are put in order.
+fn latest(index: &LocationIndex, now: i64) -> Vec<&IndexEntry> {
+    let later = |a: &&IndexEntry, b: &&IndexEntry| (b.mtime, &a.path).cmp(&(a.mtime, &b.path));
+    let mut files: Vec<&IndexEntry> = index
+        .entries
+        .iter()
+        .filter(|e| !e.dir && e.mtime <= now.saturating_add(AHEAD_MS))
+        .collect();
+    if files.len() > NEWEST {
+        files.select_nth_unstable_by(NEWEST, later);
+        files.truncate(NEWEST);
+    }
+    files.sort_unstable_by(later);
+    files
+}
+
 /// Wait for a lock another connection holds (a checkpoint, the writer)
 /// instead of failing at once.
 async fn busy_wait(conn: &turso::Connection) {
@@ -262,6 +287,16 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS entry_stats (space TEXT NOT NULL, location TEXT NOT NULL, \
              ext TEXT NOT NULL, files INTEGER NOT NULL, bytes INTEGER NOT NULL, \
              PRIMARY KEY (space, location, ext))",
+            (),
+        )
+        .await?;
+        // Each location's latest files, kept the same way: asking the rows
+        // would read and sort every file of the space. A database from
+        // before them has a location's once its next index comes in.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS newest (space TEXT NOT NULL, location TEXT NOT NULL, \
+             path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sampled TEXT NOT NULL, \
+             PRIMARY KEY (space, location, path))",
             (),
         )
         .await?;
@@ -499,6 +534,14 @@ impl Store {
                 vec![Value::Text(to.into())],
             )
             .await?;
+            conn.execute(
+                "DELETE FROM newest WHERE space = ?1 \
+                 AND location IN (SELECT DISTINCT location FROM newest WHERE space = ?2)",
+                names(),
+            )
+            .await?;
+            conn.execute("UPDATE newest SET space = ?2 WHERE space = ?1", names())
+                .await?;
             conn.execute("COMMIT", ()).await
         }
         .await;
@@ -751,7 +794,8 @@ impl Store {
         self.end(conn, done).await
     }
 
-    /// A location's files and bytes by extension, as `index` has them.
+    /// A location's files and bytes by extension, and its latest files, as
+    /// `index` has them.
     async fn write_totals(&self, space: &str, index: &LocationIndex) -> turso::Result<()> {
         let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
         for e in index.entries.iter().filter(|e| !e.dir) {
@@ -778,6 +822,28 @@ impl Store {
                     Value::Text(ext),
                     Value::Integer(files as i64),
                     Value::Integer(bytes as i64),
+                ])
+                .await?;
+            }
+            conn.execute(
+                "DELETE FROM newest WHERE space = ?1 AND location = ?2",
+                vec![Value::Text(space.into()), Value::Text(index.location.clone())],
+            )
+            .await?;
+            let mut stmt = conn
+                .prepare(
+                    "INSERT OR REPLACE INTO newest (space, location, path, size, mtime, sampled) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .await?;
+            for e in latest(index, drive_files::now_ms()) {
+                stmt.execute(vec![
+                    Value::Text(space.into()),
+                    Value::Text(index.location.clone()),
+                    Value::Text(e.path.clone()),
+                    Value::Integer(e.size as i64),
+                    Value::Integer(e.mtime),
+                    Value::Text(e.sampled.clone()),
                 ])
                 .await?;
             }
@@ -848,7 +914,7 @@ impl Store {
     #[tracing::instrument(name = "drive.store.drop_index", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn drop_index(&self, space: &str, location: &str) -> turso::Result<()> {
         let conn = self.writer().await;
-        for table in ["entries", "entry_stats"] {
+        for table in ["entries", "entry_stats", "newest"] {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE space = ?1 AND location = ?2"),
                 vec![Value::Text(space.into()), Value::Text(location.into())],
@@ -861,8 +927,18 @@ impl Store {
 
     /// A space's files and bytes, by extension and by location: read from
     /// the totals kept as indexes come in, not from the files.
-    #[tracing::instrument(name = "drive.store.stats", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn stats(&self, space: &str) -> turso::Result<Stats> {
+        self.stats_of(space, |_| true).await
+    }
+
+    /// [`Store::stats`] of the locations `counts` says yes to: the rows of
+    /// one the space no longer has may still be here.
+    #[tracing::instrument(name = "drive.store.stats", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
+    pub async fn stats_of(
+        &self,
+        space: &str,
+        counts: impl Fn(&str) -> bool + Send,
+    ) -> turso::Result<Stats> {
         let conn = self.reader().await;
         let mut rows = conn
             .query(
@@ -872,14 +948,44 @@ impl Store {
             .await?;
         let mut s = Stats::default();
         while let Some(row) = rows.next().await? {
+            let location = text(row.get_value(0)?);
+            if !counts(&location) {
+                continue;
+            }
             s.add(
-                &text(row.get_value(0)?),
+                &location,
                 &text(row.get_value(1)?),
                 int(row.get_value(2)?).max(0) as u64,
                 int(row.get_value(3)?).max(0) as u64,
             );
         }
         Ok(s)
+    }
+
+    /// The latest files of a space, the latest first, out of the few kept
+    /// of each location (a location's own latest: [`NEWEST`]).
+    #[tracing::instrument(name = "drive.store.newest", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
+    pub async fn newest(&self, space: &str) -> turso::Result<Vec<Found>> {
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT location, path, size, mtime, sampled FROM newest WHERE space = ?1",
+                vec![Value::Text(space.into())],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(Found::from_row(
+                text(row.get_value(0)?),
+                text(row.get_value(1)?),
+                false,
+                int(row.get_value(2)?),
+                int(row.get_value(3)?),
+                text(row.get_value(4)?),
+            ));
+        }
+        out.sort_by(|a, b| (b.mtime, &a.path).cmp(&(a.mtime, &b.path)));
+        Ok(out)
     }
 
     fn found(row: &turso::Row) -> turso::Result<Found> {
@@ -964,7 +1070,9 @@ impl Store {
         Ok(plan.finish(out))
     }
 
-    /// One entry of a location's index.
+    /// One entry of a location's index: looked for in its folder, which is
+    /// what the rows are indexed by (`entries_dir`). By its path alone it
+    /// read every row of the location, for each file asked about.
     #[tracing::instrument(name = "drive.store.entry", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn entry(
         &self,
@@ -972,14 +1080,16 @@ impl Store {
         location: &str,
         path: &str,
     ) -> turso::Result<Option<Found>> {
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         let conn = self.reader().await;
         let mut rows = conn
             .query(
                 "SELECT location, path, name, dir, size, mtime, sampled FROM entries \
-                 WHERE space = ?1 AND location = ?2 AND path = ?3 LIMIT 1",
+                 WHERE space = ?1 AND location = ?2 AND parent = ?3 AND path = ?4 LIMIT 1",
                 vec![
                     Value::Text(space.into()),
                     Value::Text(location.into()),
+                    Value::Text(parent.into()),
                     Value::Text(path.into()),
                 ],
             )
@@ -1500,6 +1610,112 @@ mod tests {
         assert_stats_match(&store, "home").await;
         assert_stats_match(&store, "work").await;
         assert_eq!(store.stats("home").await.unwrap().files, 6);
+    }
+
+    fn dated(path: &str, mtime: i64) -> IndexEntry {
+        IndexEntry {
+            mtime,
+            ..file(path, "")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_latest_files_are_kept_as_indexes_come_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let paths = |found: Vec<Found>| -> Vec<String> {
+            found
+                .into_iter()
+                .map(|f| format!("{}:{}", f.location, f.path))
+                .collect()
+        };
+        let folder = IndexEntry {
+            dir: true,
+            ..dated("Song", 99)
+        };
+        let ahead = drive_files::now_ms() + 10 * AHEAD_MS;
+        let of_l1 = vec![
+            folder,
+            dated("Song/old.wav", 1),
+            dated("Song/new.wav", 30),
+            dated("camera clock.jpg", ahead),
+        ];
+        store.put_index("home", &index("l1", of_l1)).await.unwrap();
+        store
+            .put_index("home", &index("l2", vec![dated("mid.pdf", 20)]))
+            .await
+            .unwrap();
+        store
+            .put_index("work", &index("l3", vec![dated("other.wav", 40)]))
+            .await
+            .unwrap();
+        assert_eq!(
+            paths(store.newest("home").await.unwrap()),
+            ["l1:Song/new.wav", "l2:mid.pdf", "l1:Song/old.wav"]
+        );
+
+        // A file gone from its location is gone from here; so is a location.
+        store
+            .put_index("home", &index("l1", vec![dated("Song/old.wav", 1)]))
+            .await
+            .unwrap();
+        store.drop_index("home", "l2").await.unwrap();
+        assert_eq!(
+            paths(store.newest("home").await.unwrap()),
+            ["l1:Song/old.wav"]
+        );
+        store.rename_space("work", "home").await.unwrap();
+        assert_eq!(
+            paths(store.newest("home").await.unwrap()),
+            ["l3:other.wav", "l1:Song/old.wav"]
+        );
+    }
+
+    #[test]
+    fn only_the_latest_of_a_big_location_are_picked() {
+        let files = (0..500).map(|i| dated(&format!("{i:03}.wav"), i)).collect();
+        let index = index("l1", files);
+        let picked: Vec<i64> = latest(&index, 1_000).iter().map(|e| e.mtime).collect();
+        let want: Vec<i64> = (500 - NEWEST as i64..500).rev().collect();
+        assert_eq!(picked, want);
+    }
+
+    #[tokio::test]
+    async fn one_entry_is_found_by_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let entries = vec![sized("top.wav", 1), sized("A/B/deep.wav", 2)];
+        store
+            .put_index("home", &index("l1", entries))
+            .await
+            .unwrap();
+        for (path, size) in [("top.wav", 1), ("A/B/deep.wav", 2)] {
+            let e = store.entry("home", "l1", path).await.unwrap().unwrap();
+            assert_eq!((e.path.as_str(), e.size), (path, size));
+        }
+        assert!(
+            store
+                .entry("home", "l1", "deep.wav")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn totals_leave_out_a_location_the_space_no_longer_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        for (l, size) in [("kept", 10), ("gone", 5)] {
+            store
+                .put_index("home", &index(l, vec![sized("a.wav", size)]))
+                .await
+                .unwrap();
+        }
+        let s = store.stats_of("home", |l| l == "kept").await.unwrap();
+        assert_eq!((s.files, s.bytes), (1, 10));
+        assert_eq!(s.exts["wav"], (1, 10));
+        assert_eq!(s.locations.len(), 1);
     }
 
     #[tokio::test]
