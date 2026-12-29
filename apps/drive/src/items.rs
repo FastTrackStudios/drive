@@ -290,8 +290,11 @@ pub fn Items(
         list
     });
     // What is picked follows the list, and the one item selected.
-    use_effect(move || select::keep_listed(nav, &sorted.read()));
+    use_effect(use_reactive!(|loading| {
+        select::keep_listed(nav, &sorted.read(), loading);
+    }));
     use_effect(move || select::follow_selected(nav));
+    use_drop(move || select::gone(nav, &sorted.peek()));
     let list = sorted.read().clone();
     if list.is_empty() {
         return rsx! {
@@ -502,7 +505,7 @@ fn Rows(
                 want.set(None);
             },
             if !grid {
-                ListHead { on_height: move |height| head.set(height) }
+                ListHead { on_height: move |height: f64| head.set(height) }
             }
             if above > 0.0 {
                 div { class: "unseen", style: "height: {above - gap}px" }

@@ -152,7 +152,10 @@ pub fn Acts(space: String) -> Element {
     let items = picked(nav);
     let f = files.loro();
     let targets = Rc::new(targets_of(&items));
-    let ids = tree_ids(&items).filter(|ids| !ids.iter().any(|id| tree::in_trash(&f, *id)));
+    // The Trash itself stays where it is, and what is in it.
+    let ids = tree_ids(&items)
+        .map(|ids| tree::trashable(&f, &ids))
+        .filter(|ids| !ids.is_empty());
     // Another org's project is looked at, not put into one's own.
     let pieces = pieces_of(&items, &f)
         .filter(|_| (nav.within)().is_none())
@@ -228,7 +231,9 @@ fn to_trash(shell: Shell, nav: Nav, files: &Doc, ids: &[TreeID]) {
     let words = format!("{} moved to Trash", counted(gone.len(), "item"));
     let files = files.clone();
     undo_later(shell, words, move |()| {
-        let _ = files.edit(|d| tree::untrash(d, &gone));
+        if files.edit(|d| tree::untrash(d, &gone)).is_err() {
+            shell.toast("Some could not be put back.");
+        }
     });
 }
 
@@ -672,7 +677,7 @@ pub fn Together(space: String) -> Element {
     let targets = Rc::new(targets_of(&items));
     let left_out = items.iter().filter(|i| target_of(i).is_none()).count();
     rsx! {
-        aside { class: "inspector",
+        aside { class: "inspector many",
             div { class: "ihead",
                 button {
                     class: "x",

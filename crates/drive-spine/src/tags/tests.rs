@@ -170,7 +170,7 @@ fn many_things_are_tagged_in_one_go() {
     d.commit();
 
     let began = std::time::Instant::now();
-    let got = tag_all(&d, &files, &mix, "cody@example.com", 9).unwrap();
+    let got = tag_all(&d, &files, &mix, "noor@example.com", 9).unwrap();
     d.commit();
     // A bound a slow machine keeps in a debug build; reading the library
     // for each file takes many minutes.
@@ -180,7 +180,7 @@ fn many_things_are_tagged_in_one_go() {
     let lib = Library::load(&d);
     assert_eq!(lib.tagged(&mix).len(), 5_000);
     assert_eq!(lib.on(&files[7]).tags[0].by, "mia@example.com");
-    assert_eq!(lib.on(&files[8]).tags[0].by, "cody@example.com");
+    assert_eq!(lib.on(&files[8]).tags[0].by, "noor@example.com");
 
     // Off all of them, and back as it was.
     let was = untag_all(&d, &files, &mix).unwrap();
