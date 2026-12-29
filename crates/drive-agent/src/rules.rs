@@ -1372,7 +1372,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             } else {
                 out(format!("{} does not run on this device; asked the devices it runs on", r.name));
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         "journal" => {
             let only = match rest.first() {
@@ -1414,7 +1414,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 a.drive.commit(&e.journal_id);
                 out(format!("asked {} to undo it (it does so when it is on)", dev(&owner)));
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         "add" => {
             let file = rest.first().ok_or("rules add FILE.json")?;
@@ -1426,14 +1426,14 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             let id = doc::save(&e.rules, &r, &who, drive_files::now_ms()).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{} ({id}): off, a dry run. Look at it with `rules run {}`, then `rules on` and `rules live`.", r.name, r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "on" | "off" => {
             let r = find(&e, rest.first().ok_or("rules on|off NAME")?)?;
             doc::set_enabled(&e.rules, &r.id, sub == "on").map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{}: {sub}", r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "live" | "dry-run" => {
             let r = find(&e, rest.first().ok_or("rules live|dry-run NAME")?)?;
@@ -1441,14 +1441,14 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             doc::set_mode(&e.rules, &r.id, mode).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{}: {}", r.name, mode.label()));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "rm" => {
             let r = find(&e, rest.first().ok_or("rules rm NAME")?)?;
             doc::remove(&e.rules, &r.id).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{} removed (its journal stays)", r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         _ => return Err("rules ls|show NAME|run NAME [--live]|journal [NAME]|undo ID|add FILE|on|off|live|dry-run|rm NAME".into()),
     }

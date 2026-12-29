@@ -44,6 +44,8 @@ decides; the agent then acts:
 | unchanged | new or changed | its bytes fetched and written into place (whole file, then renamed) |
 | changed | changed | if the bytes are the same, nothing; otherwise **both kept**: the disk's version as `name (conflict DEVICE DATE).ext` (also put in the tree), the tree's at the name |
 | gone | unchanged | the tree file goes to the Drive's Trash |
+| changed | moved or renamed | moved on disk the same way, the edit with it, then sent up |
+| new or changed | there, with no bytes yet (another computer is sending it) | left alone for a day, then the disk's version goes up |
 | unchanged | gone | the file goes to the folder's `.drive-trash` (a rename, never a delete) |
 | gone | changed (or changed / gone) | the change wins |
 | unchanged | moved or renamed | moved or renamed on disk the same way |
@@ -62,14 +64,23 @@ tree changes, and every ten minutes.
 - **No reconcile from a copy behind the last sync.** If the last-sync view
   names a tree file this process's copy of the tree does not have yet, it
   does nothing; otherwise it would read those files as gone.
-- **The tree is committed before the last-sync view is saved**, so a crash
-  leaves the view behind the tree (redone next time), never ahead of it.
+- **On the disk, in this order**: the file's bytes (fsync), the tree, the
+  folders' own lists of names, the last-sync view. A crash or a power cut
+  leaves the view behind the tree (redone next time), never ahead of it. A
+  view that cannot be written (a full disk) is kept in memory for the next
+  pass, which would otherwise take its own work for somebody else's.
 - **Every file is checked again right before it is acted on.** A file
   being written is left for the next pass, and is recorded from its size
   and time before the read. A file that changed on disk or in the Drive
   since the walk is left alone.
 - **Nothing on disk is overwritten without a copy.** A file replaced by
-  the Drive's version is moved into `.drive-trash` first.
+  the Drive's version is moved into `.drive-trash` first, and nothing is
+  ever renamed over something that turned up meanwhile.
+- **Two saves made apart are both kept**, wherever they were made: see
+  *Two saves of one file* below.
+- **Another disk is not a deletion.** The folder's own identity on the file
+  system is noted: when more than half of the files are gone and the folder
+  is another one (a mount point with nothing mounted), nothing is trashed.
 - **No pass sends more than max(20, 5 %) of the files to a trash.** A
   folder that went missing, or a copy of the tree that is wrong, is caught.
   The pass says so and leaves them.
@@ -86,6 +97,22 @@ the adoption, makes a tree folder in its place, records the binding, and
 reconciles once. That first reconcile puts every file in the tree. No file
 on disk is moved or changed.
 
+## Two saves of one file
+
+The tree has one content per file, and of two concurrent writes a document
+keeps one. So a device that replaces a version also notes, in the file's
+metadata, what it saved and which saves of the others it had seen
+(`drive_files::conflicts`). Where a device notices that the version there is
+not the one it had, it keeps that one beside the file at once. What only
+shows when the changes meet, the node puts right
+(`drive-node/src/keeper.rs`), a couple of seconds after they arrive:
+
+- a save that no other save had seen, and that the tree dropped, comes back
+  as `name (conflict DEVICE DATE).ext`;
+- a file made, saved or moved into a folder that somebody else put in the
+  Trash meanwhile comes back where it was, alone; the rest stays in the
+  Trash (`drive_files::rescue`).
+
 ## Finding files with Drive down
 
 `drive where` ([where.md](where.md)) knows working copies. For a path
@@ -94,9 +121,6 @@ holds the bytes.
 
 ## Not yet
 
-- Files are read whole into memory to hash and upload them. That is fine
-  for session folders (the largest file in today's songs is 120 MB); big
-  media should stream.
 - A folder emptied on one side stays, empty, on the other.
 - `.drive-trash` is never pruned. Every version replaced from the Drive is
   kept.

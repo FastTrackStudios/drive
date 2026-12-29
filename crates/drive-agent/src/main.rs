@@ -328,7 +328,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             d.approved_by = "created the space".into();
             space::add_device(&a.space, &d).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "Created space {} with this device, {name} ({}).",
                 cfg.space, cfg.device_id
@@ -498,7 +498,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             a.commit_space();
             cfg.save(dir)?;
-            settle(&a).await;
+            settle(&a).await?;
             let by = space::devices(&a.space)
                 .into_iter()
                 .find(|x| x.id == d.approved_by)
@@ -533,7 +533,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             space::deny_endpoint(&a.space, &endpoint, &name, &me, drive_files::now_ms())
                 .map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             let shown = if name.is_empty() { endpoint.clone() } else { format!("{name} ({endpoint})") };
             out(format!(
                 "Revoked {shown}: every Drive of this space refuses its key from now on, statement or not. \
@@ -566,7 +566,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             }
             space::remove_device(&a.space, &d.id).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "Removed {} ({} locations, {} storages). Its files stay where they are; this space no longer knows it.",
                 d.name,
@@ -656,7 +656,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "Added {name} ({}: {}). Its credentials stay on this device.",
                 config.scheme(),
@@ -684,29 +684,22 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     Some(p) => format!("{}/{name}", p.trim_matches('/')),
                     None => name.clone(),
                 };
-                let mut stack = vec![(src.clone(), base)];
-                let mut n = 0;
-                while let Some((local, at)) = stack.pop() {
-                    let parent = a.ensure_folder(&at)?;
-                    let entries = std::fs::read_dir(&local).map_err(|e| format!("{}: {e}", local.display()))?;
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        let file = entry.file_name().to_string_lossy().into_owned();
-                        if p.is_dir() {
-                            stack.push((p, format!("{at}/{file}")));
-                        } else if p.is_file() {
-                            a.put(&p, parent, &file).await?;
-                            n += 1;
-                        }
-                    }
-                }
+                // One that cannot be read holds up none of the others, and is
+                // said at the end.
+                let (n, failed) = put_folder(&a, &src, &base).await;
                 a.commit_files();
-                settle(&a).await;
-                out(format!("{n} files put under /{}", args.get(2).map_or(name.clone(), |p| format!("{}/{name}", p.trim_matches('/')))));
-                return Ok(());
+                settle(&a).await?;
+                out(format!("{n} files put under /{base}"));
+                for e in &failed {
+                    out(format!("  not put: {e}"));
+                }
+                return match failed.len() {
+                    0 => Ok(()),
+                    many => Err(format!("{many} files or folders were not put")),
+                };
             }
             let e = a.put(&src, folder, &name).await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{} · {} bytes · {}",
                 tree::path_of(&a.files, e.id),
@@ -802,7 +795,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .ok_or(format!("no {p}"))?
                 .ok_or("the top folder")?;
             a.pin(&e, cmd == "pin").await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!("{}  {}", a.state(&e).as_str(), p));
         }
         #[cfg(not(feature = "mount"))]
@@ -948,7 +941,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .ok_or(format!("no location {who}"))?;
             space::set_paused(&a.space, &l.id, pause).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(if pause {
                 format!("{} is paused: its last index stays searchable; it is not walked or watched until `drive location resume`.", l.name)
             } else {
@@ -980,7 +973,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 Ask::Unignore(who, p) => (who, p, false),
             };
             let c = a.set_location_ignores(&who, &patterns, on)?;
-            settle(&a).await;
+            settle(&a).await?;
             let same = patterns.len() - c.changed.len();
             out(match (on, c.changed.is_empty()) {
                 (true, false) => format!(
@@ -1015,7 +1008,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let a = start(dir).await?;
             match a.remove_location(&who, force).await {
                 Ok(r) => {
-                    settle(&a).await;
+                    settle(&a).await?;
                     let place = if r.location.storage.is_empty() {
                         r.location.path.clone()
                     } else {
@@ -1080,7 +1073,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 None => a.add_location(&name, std::path::Path::new(&raw))?,
             };
             let st = a.index_location(&loc).await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{name}: {} files, {} folders, {} ({} read)",
                 st.files,
@@ -1120,7 +1113,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
         "volumes" => {
             let a = start(dir).await?;
             a.report_volumes();
-            settle(&a).await;
+            settle(&a).await?;
             let devices = space::devices(&a.space);
             for v in space::volumes(&a.space) {
                 let dev = devices
@@ -1154,7 +1147,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     st.hashed
                 ));
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         "adopt" if args.iter().any(|x| x == "--list") => {
             let a = start(dir).await?;
@@ -1189,7 +1182,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let folder = folder.ok_or(usage)?;
             let a = start(dir).await?;
             let r = a.adopt(Path::new(&folder), &at).await?;
-            settle(&a).await;
+            settle(&a).await?;
             let how = if r.new_location {
                 format!("a new location, {}", r.location.name)
             } else {
@@ -1221,7 +1214,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let at = args.get(1).ok_or("unadopt LOGICAL/PATH")?.clone();
             let a = start(dir).await?;
             let ad = a.unadopt(&at)?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{} is no longer adopted; its folder, files and location are as they were.",
                 ad.at
@@ -1274,7 +1267,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            settle(&a).await;
+            settle(&a).await?;
             // Let the last edits go out and the copies be saved.
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             if failed > 0 {
@@ -1459,7 +1452,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             roles.push(role.clone());
             space::set_roles(&a.space, &me, &roles).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(match role.as_str() {
                 "storage-server" => {
                     "This device keeps everything it has room for, and mirrors other computers' locations."
@@ -1483,7 +1476,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     }
                     space::set_active(&a.space, &me, &p, op == "add").map_err(|e| e.to_string())?;
                     a.commit_space();
-                    settle(&a).await;
+                    settle(&a).await?;
                 }
                 (None, _) => {}
                 _ => return Err("active [add|rm PATH]".into()),
@@ -1496,7 +1489,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let a = start(dir).await?;
             let n = a.make_available().await;
             let p = a.publish_available().await;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{n} files put on the node, {p} published to public storage"
             ));
@@ -1504,7 +1497,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
         "place" => {
             let a = std::sync::Arc::new(start(dir).await?);
             let d = a.place().await;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{:?}: {} fetched, {} let go, {} mirrored{}",
                 a.role(),
@@ -1531,7 +1524,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let url = if url == "off" { "" } else { url.as_str() };
             space::set_public(&a.space, &id, url).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(if url.is_empty() {
                 format!("{who} no longer serves available files")
             } else {
@@ -1563,7 +1556,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 .ok_or(format!("no device or storage {who}"))?;
             space::set_site(&a.space, &id, site).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!("{who} is at {site}"));
         }
         "policy" if args.get(1).map(String::as_str) == Some("add") => {
@@ -1593,7 +1586,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             };
             space::set_policy(&a.space, &p).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{name}: {} copies, {} media, {} offsite",
                 p.copies, p.media, p.offsite
@@ -1722,7 +1715,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 }
             };
             a.index_location(&loc).await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{lname} → {}: {sent} files copied ({}), {kept} already there",
                 own.name,
@@ -1790,7 +1783,7 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
         "theme-init" => {
             let folder = args.get(2).map_or(sites::DEFAULT_THEME, String::as_str);
             let n = a.theme_init(folder).await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{folder}: {n} theme files added (templates/, sass/, static/). Edit them there, or give a site an override folder."
             ));
@@ -1847,7 +1840,7 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
             a.drive.commit(&doc_id);
             dsites::set_listed(&a.space, &id, Some(title)).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "Site {id} ({title}) from {}; build it with `drive site build {id}`{}.",
                 site.source,
@@ -1934,7 +1927,7 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
             let id = args.get(2).ok_or("site rm ID")?;
             dsites::set_listed(&a.space, id, None).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             out(format!(
                 "{id} is no longer listed; what it published stays until it is deleted there."
             ));
@@ -1959,7 +1952,7 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         _ => return Err("site theme-init|create|ls|show|rm|build".into()),
     }
@@ -2031,7 +2024,7 @@ async fn kache_command(dir: &Path, args: &[String]) -> Result<(), String> {
             let a = start(dir).await?;
             space::set_build_group(&a.space, &a.device_id(), &group).map_err(|e| e.to_string())?;
             a.commit_space();
-            settle(&a).await;
+            settle(&a).await?;
             if group.is_empty() {
                 out(
                     "This device shares no build cache now; its agent stops serving kache's remote within a minute.",
@@ -2397,11 +2390,60 @@ async fn start(dir: &Path) -> Result<Agent, String> {
     Ok(Agent::start(dir, Config::load(dir)?).await)
 }
 
-/// Let edits reach the node before a one-off command exits.
-async fn settle(a: &Agent) {
+/// Everything in folder `src` put at `base` in the tree: how many files, and
+/// what could not be.
+async fn put_folder(a: &Agent, src: &Path, base: &str) -> (usize, Vec<String>) {
+    let mut stack = vec![(src.to_path_buf(), base.to_string())];
+    let (mut n, mut failed) = (0, Vec::new());
+    while let Some((local, at)) = stack.pop() {
+        let said = |e: &dyn std::fmt::Display| format!("{}: {e}", local.display());
+        let (parent, entries) = match (a.ensure_folder(&at), std::fs::read_dir(&local)) {
+            (Ok(parent), Ok(entries)) => (parent, entries),
+            (Err(e), _) => {
+                failed.push(said(&e));
+                continue;
+            }
+            (_, Err(e)) => {
+                failed.push(said(&e));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    failed.push(said(&e));
+                    continue;
+                }
+            };
+            let p = entry.path();
+            let Ok(file) = entry.file_name().into_string() else {
+                failed.push(format!("{}: its name is not text", p.display()));
+                continue;
+            };
+            if p.is_dir() {
+                stack.push((p, format!("{at}/{file}")));
+            } else if p.is_file() {
+                match a.put(&p, parent, &file).await {
+                    Ok(_) => n += 1,
+                    Err(e) => failed.push(format!("{}: {e}", p.display())),
+                }
+            } else if !p.exists() {
+                failed.push(format!("{}: a link that leads nowhere", p.display()));
+            }
+        }
+    }
+    (n, failed)
+}
+
+/// Let edits reach this disk, and the node, before a one-off command exits:
+/// it does not say it did something that is gone when it ends.
+async fn settle(a: &Agent) -> Result<(), String> {
+    let saved = a.drive.save_now().await;
     if a.drive.is_online() {
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     }
+    saved.map_err(|e| format!("not saved on this computer: {e}"))
 }
 
 fn human(n: u64) -> String {
