@@ -9,8 +9,8 @@ use drive_files::space::{self, Device, Location, Volume};
 use drive_files::space_doc;
 
 use crate::browser::{Place, device_icon, icon, needs_update, online, speaking, use_nav};
-use crate::common::{Nothing, Waiting, counted, human};
-use crate::page::{Head, Meter, quoted, use_connected};
+use crate::common::{Nothing, counted, human};
+use crate::page::{Head, Meter, NotYet, quoted, use_connected};
 
 /// Computers, storages, and the switch for developers.
 #[component]
@@ -53,14 +53,16 @@ pub fn DevicesPage(space: String) -> Element {
                 AddOne { space: space.clone(), reg: reg.clone(), connected }
             }
             if !known {
-                Waiting { rows: 3 }
+                NotYet { doc: reg.clone(), rows: 3 }
             } else if devices.is_empty() {
                 Nothing { icon: "Laptop", words: "No computers yet" }
             } else {
                 Devices { reg: reg.clone(), connected }
             }
-            h2 { "Storage" }
-            Storage { reg: reg.clone(), connected }
+            if known {
+                h2 { "Storage" }
+                Storage { reg: reg.clone(), connected }
+            }
             if ctx.signed_in {
                 h2 { "Account" }
                 div { class: "pgrows",
@@ -251,7 +253,7 @@ fn Storage(reg: Doc, connected: bool) -> Element {
                         "{kept(\"node\")}"
                         if connected {
                             " · "
-                            OnOff { on: true, seen: None }
+                            OnOff { on: true, seen: None::<i64> }
                         }
                     }
                 }
@@ -274,7 +276,7 @@ fn Storage(reg: Doc, connected: bool) -> Element {
                                     "{what} · {kept(&s.id)}"
                                     if connected {
                                         " · "
-                                        OnOff { on: live, seen: None }
+                                        OnOff { on: live, seen: None::<i64> }
                                     }
                                 }
                             }

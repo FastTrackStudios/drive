@@ -4,7 +4,7 @@
 //! whether or not the devices are on. `GET /fetch/…` brings one file's
 //! bytes from its device, through that device's agent connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use drive_files::blob::BlobStore;
-use drive_files::protect::{LocationReport, Report, Short};
+use drive_files::protect::{FileRow, LocationReport, Report, Short};
 use drive_files::space::{self, Location, Policy};
 use serde::Serialize;
 
@@ -92,6 +92,32 @@ struct Checked {
     all: Together,
 }
 
+impl Checked {
+    fn of(asked: &Asked, rows: &[FileRow]) -> Checked {
+        let check = |policies: &[Policy], limit: usize| {
+            drive_files::protect::check(policies, &asked.locations, &asked.sites, rows, limit)
+        };
+        let (mut reports, all) = if asked.policies.len() == 1 {
+            // To meet the one policy is to meet them all: one pass says both.
+            let reports = check(&asked.policies, usize::MAX);
+            let all = Together::of(&reports);
+            (reports, all)
+        } else {
+            let together = merged(&asked.policies, &asked.locations);
+            (
+                check(&asked.policies, SHORT_KEPT),
+                Together::of(&check(&together, usize::MAX)),
+            )
+        };
+        for r in &mut reports {
+            r.short.truncate(SHORT_KEPT);
+            // Kept in memory: without the room every short file took.
+            r.short.shrink_to_fit();
+        }
+        Checked { reports, all }
+    }
+}
+
 /// How a space's files stand against every policy that covers them: a file
 /// short of two policies is one file, which adding up the policies' own
 /// reports would count twice.
@@ -109,21 +135,22 @@ struct Together {
 
 impl Together {
     /// From one report per group of [`merged`] policies (no location is in
-    /// two of them).
-    fn of(reports: Vec<Report>) -> Together {
+    /// two of them), each naming all its short files.
+    fn of(reports: &[Report]) -> Together {
         let mut all = Together::default();
         for r in reports {
             all.files += r.files;
             all.ok += r.ok;
             all.bytes += r.bytes;
             all.bytes_ok += r.bytes_ok;
-            all.locations.extend(r.locations);
-            for short in r.short {
+            all.locations.extend(r.locations.iter().cloned());
+            for short in &r.short {
                 match all.short.get_mut(&short.location) {
-                    Some(kept) if kept.len() < SHORT_KEPT => kept.push(short),
+                    Some(kept) if kept.len() < SHORT_KEPT => kept.push(short.clone()),
                     Some(_) => {}
                     None => {
-                        all.short.insert(short.location.clone(), vec![short]);
+                        all.short
+                            .insert(short.location.clone(), vec![short.clone()]);
                     }
                 }
             }
@@ -637,14 +664,7 @@ async fn checked(c: &Catalog, space_id: &str) -> Result<Arc<Checked>, StatusCode
     let rows = c.rooms.store.files(space_id).await.map_err(fail)?;
     span.record("protection.files", rows.len());
     let (asked, checked) = tokio::task::spawn_blocking(move || {
-        let check = |policies: &[Policy], limit: usize| {
-            drive_files::protect::check(policies, &asked.locations, &asked.sites, &rows, limit)
-        };
-        let together = merged(&asked.policies, &asked.locations);
-        let checked = Checked {
-            all: Together::of(check(&together, usize::MAX)),
-            reports: check(&asked.policies, SHORT_KEPT),
-        };
+        let checked = Checked::of(&asked, &rows);
         (asked, Arc::new(checked))
     })
     .await
@@ -673,16 +693,17 @@ pub async fn at_risk(
     let limit: usize = q(&p, "limit").parse().unwrap_or(200).clamp(1, SHORT_KEPT);
     let checked = checked(&c, space_id).await?;
     let (short, total, bytes) = short_of(&checked, q(&p, "policy"), q(&p, "location"), limit);
+    let at: Vec<(&str, &str)> = short
+        .iter()
+        .map(|s| (s.location.as_str(), s.path.as_str()))
+        .collect();
+    let store = &c.rooms.store;
+    let mut entries = store.entries_at(space_id, &at).await.map_err(fail)?;
     let mut found = Vec::new();
     let mut kept = Vec::new();
     for short in short {
-        if let Some(f) = c
-            .rooms
-            .store
-            .entry(space_id, &short.location, &short.path)
-            .await
-            .map_err(fail)?
-        {
+        let at = (short.location.clone(), short.path.clone());
+        if let Some(f) = entries.remove(&at) {
             found.push(f);
             kept.push(serde_json::to_value(&short.kept).unwrap_or_default());
         }
@@ -740,6 +761,19 @@ fn short_of<'a>(
 /// How many of a space's latest files `/stats` names.
 const LATEST: usize = 12;
 
+/// The [`LATEST`] of these files, each once: a copy made of a new file (by
+/// a backup, a mirror, or by hand on another computer) is not another one.
+fn news(mut found: Vec<Found>, locations: &HashMap<String, Location>) -> Vec<Found> {
+    let own = |l: &Location| l.storage.is_empty() && l.mirror_of.is_empty();
+    let mut seen = HashSet::new();
+    found.retain(|f| {
+        locations.get(&f.location).is_some_and(own)
+            && (f.sampled.is_empty() || seen.insert((f.name.clone(), f.sampled.clone(), f.size)))
+    });
+    found.truncate(LATEST);
+    found
+}
+
 /// `?space=`: how many files and bytes of each extension, and in each
 /// location, across every index, and the latest files (`newest`, as
 /// `/search`'s hits). A location the space no longer has counts for
@@ -756,10 +790,8 @@ pub async fn stats(
         .stats_of(space_id, |l| doc.locations.contains_key(l))
         .await
         .map_err(fail)?;
-    let mut newest = c.rooms.store.newest(space_id).await.map_err(fail)?;
-    newest.retain(|f| doc.locations.contains_key(&f.location));
-    newest.truncate(LATEST);
-    let newest = hits(&c, space_id, newest).await;
+    let newest = c.rooms.store.newest(space_id).await.map_err(fail)?;
+    let newest = hits(&c, space_id, news(newest, &doc.locations)).await;
     Ok(Json(serde_json::json!({
         "files": s.files,
         "bytes": s.bytes,
@@ -1430,5 +1462,89 @@ mod tests {
         let newest = v["newest"].as_array().unwrap();
         assert_eq!(newest.len(), 2);
         assert!(newest.iter().all(|h| h["location_name"] == "work"));
+    }
+
+    #[test]
+    fn a_new_file_and_its_copies_are_one_new_file() {
+        let of = |location: &str, path: &str, sampled: &str| {
+            Found::from_row(
+                location.into(),
+                path.into(),
+                false,
+                10,
+                1,
+                sampled.to_string(),
+            )
+        };
+        let backup = Location {
+            storage: "disk".into(),
+            ..location("backup", "")
+        };
+        let mirror = Location {
+            mirror_of: "work".into(),
+            ..location("mirror", "/")
+        };
+        let places: HashMap<String, Location> =
+            [location("work", "/"), location("ext", "/e"), backup, mirror]
+                .into_iter()
+                .map(|l| (l.id.clone(), l))
+                .collect();
+        let found = vec![
+            of("backup", "a.wav", "A"),
+            of("mirror", "a.wav", "A"),
+            of("work", "Songs/a.wav", "A"),
+            of("ext", "a.wav", "A"),
+            // Contents not known yet: nothing says these are the same.
+            of("work", "new.wav", ""),
+            of("ext", "new.wav", ""),
+            of("gone", "c.wav", "C"),
+        ];
+        let got: Vec<(String, String)> = news(found, &places)
+            .into_iter()
+            .map(|f| (f.location, f.path))
+            .collect();
+        let want = [
+            ("work", "Songs/a.wav"),
+            ("work", "new.wav"),
+            ("ext", "new.wav"),
+        ];
+        assert_eq!(got, want.map(|(l, p)| (l.to_string(), p.to_string())));
+    }
+
+    /// The one pass over one policy says what a pass over the merged ones
+    /// does.
+    #[test]
+    fn one_policy_says_how_all_the_files_stand() {
+        let row = |location: &str, path: &str, size: u64, sampled: &str| FileRow {
+            location: location.into(),
+            path: path.into(),
+            size,
+            sampled: sampled.into(),
+        };
+        let rows = [
+            row("work", "a.wav", 5, "A"),
+            row("work", "b.wav", 7, "B"),
+            row("ext", "a.wav", 5, "A"),
+            row("other", "c.wav", 9, "C"),
+        ];
+        let asked = |policies: Vec<Policy>| Asked {
+            policies,
+            locations: vec![
+                location("work", "/"),
+                location("ext", "/e"),
+                location("other", "/o"),
+            ],
+            sites: HashMap::new(),
+        };
+        let two = || policy("two", &["work", "ext", "gone"], 2, 2, 0);
+        let one = Checked::of(&asked(vec![two()]), &rows);
+        // Asked twice over, it goes the way several policies do.
+        let twice = Checked::of(&asked(vec![two(), two()]), &rows);
+        let json = |t: &Together| serde_json::to_value(t).unwrap();
+        assert_eq!(json(&one.all), json(&twice.all));
+        assert_eq!((one.all.files, one.all.ok, one.all.bytes), (3, 2, 17));
+        assert_eq!(one.all.largest(9).len(), 1);
+        assert_eq!(one.all.largest(9)[0].path, "b.wav");
+        assert_eq!(one.reports[0].short.len(), 1);
     }
 }
