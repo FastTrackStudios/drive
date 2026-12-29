@@ -18,6 +18,7 @@
 //!   noticing new versions.
 
 pub mod cache;
+mod known;
 pub mod leases;
 pub mod peer;
 pub mod resolve;
@@ -120,6 +121,17 @@ impl Apps {
         locks.entry(hash.to_string()).or_default().clone()
     }
 
+    /// What a connecting app is told of this agent.
+    fn info(&self) -> drive_local::AgentInfo {
+        use drive_local::proto::can;
+        drive_local::AgentInfo {
+            version: env!("CARGO_PKG_VERSION").into(),
+            device: self.a.device_id(),
+            name: self.a.cfg.lock().expect("cfg").device_name.clone(),
+            can: [can::ANSWERS_ALL].map(String::from).to_vec(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         let (files, bytes) = self.cache.stats();
         let (pf, pb) = self.cache.partial_stats();
@@ -147,7 +159,8 @@ impl Apps {
         on_bytes: resolve::OnBytes<'_>,
     ) -> Result<drive_local::LocalFile, String> {
         let src = self.resolve(target).await?;
-        let f = self.materialize(&src, opts, on_bytes).await?;
+        let mut f = self.materialize(&src, opts, on_bytes).await?;
+        self.name_it(target, &src, &mut f, why == "open").await;
         if opts.lease {
             self.hold_file(conn, target, why, &f)?;
         }
@@ -446,7 +459,7 @@ where
             let _ = tx.send(
                 serde_json::to_string(&Message::Answer {
                     id,
-                    ok: Some(serde_json::json!({ "agent": env!("CARGO_PKG_VERSION"), "device": apps.a.device_id() })),
+                    ok: Some(json(apps.info())),
                     err: None,
                 })
                 .expect("a message"),
@@ -470,8 +483,17 @@ where
     });
     let mut running = tokio::task::JoinSet::new();
     while let Some(line) = read_line(&mut lines, &mut buf).await {
-        let Ok(req) = serde_json::from_str::<Request>(&line) else {
-            continue;
+        let req = match serde_json::from_str::<Request>(&line) {
+            Ok(r) => r,
+            // A newer app's request: answered all the same, so it never
+            // waits for an answer that does not come.
+            Err(e) => {
+                tracing::debug!(apps.app = %app, error = %e, "a request this agent does not know");
+                if let Some(id) = id_of(&line) {
+                    ctx.answer(id, Err(drive_local::proto::UNKNOWN_REQUEST.into()));
+                }
+                continue;
+            }
         };
         while running.try_join_next().is_some() {}
         let c = ctx.clone();
@@ -486,6 +508,14 @@ where
     tracing::info!(apps.app = %app, apps.conn = conn_id, apps.leases_ended = ended, "an app disconnected");
     drop(ctx);
     let _ = writer.await;
+}
+
+/// The id of a request line that did not parse as one.
+fn id_of(line: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("id")?
+        .as_u64()
 }
 
 async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut String) -> Option<String> {
