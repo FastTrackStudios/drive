@@ -23,7 +23,10 @@ fn under<'a>(path: &'a str, base: &str) -> Option<&'a str> {
 }
 
 fn base_name(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
 }
 
 impl Apps {
@@ -100,8 +103,7 @@ impl Apps {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.location_of(path)
-                    .map(|(l, rel)| (l.id, rel))
+                self.location_of(path).map(|(l, rel)| (l.id, rel))
             }
             Source::Remote {
                 ask: Ask::ProvideLocation { location, path },

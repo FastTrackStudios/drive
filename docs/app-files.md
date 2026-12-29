@@ -18,11 +18,16 @@ local path at disk speed, wherever the file lives (#48). Written
   serde_json only; no async runtime). It finds the agent by its folder
   (`DRIVE_AGENT_DIR`, else the agent's default). When no agent answers, it
   fails at once with `Error::NotRunning` ("start it with `drive serve`").
-- **`open(target)`** gives `LocalFile { path, size, hash, how }`:
+- **`open_progress(target)`** gives the same as `open`, and says how it goes
+  while it does: how much is here, how quick, from which computer. It can
+  be given up at any moment. An app's screen uses this one.
+- **`open(target)`** gives `LocalFile { path, size, hash, how, name, id,
+  key, drive_path }`:
 
   | Where the file is | The path | `how` |
   |---|---|---|
   | one of this device's locations, or a path on its disks | the file itself, never copied. Read it, never write it: it is the owner's file. | `local` |
+  | the Drive tree, in a working copy or an adopted folder of this device | the file itself: saving it there is saving it to Drive | `local` |
   | the Drive tree, its bytes in the agent's cache | `<agent>/cache/<blake3>`, the copy the mount and `drive status PATH` see | `cached` |
   | the Drive tree, not here | fetched into that cache: from a device that keeps it (iroh), else the node (HTTP, by range), else one of this device's storages | `fetched` |
   | another computer | that computer makes it fetchable, and it comes over iroh-blobs into the app cache (`<agent>/app-cache/objects/…`) | `fetched`, then `cached` |
@@ -31,6 +36,13 @@ local path at disk speed, wherever the file lives (#48). Written
   The mount is never the answer. It is FUSE without passthrough, so
   reading through it is not disk speed. A cached file is the same bytes at
   a plain path.
+- **What Drive knows it as** comes with the file: its `name` (a cached
+  path is named by its hash), its `id` in the Drive tree, which stays
+  through renames and moves, where it is there now (`drive_path`), and the
+  `key` its tags, fields and comments are kept under: `file:<id>` for a
+  file of the tree, `content:<sampled hash>` for a file of a computer's own
+  folder. It is what `drive tag` and the Drive app use, so an app that
+  shows or sets a file's tags needs nothing else.
 - **Targets** are the names the MCP tools take: `drive:PATH`,
   `LOCATION:PATH`, `content:HASH` (a full BLAKE3, or the sampled hash an
   index has), `file:<tree id>`, an absolute path here, and `DEVICE:/path`
@@ -41,6 +53,9 @@ local path at disk speed, wherever the file lives (#48). Written
   come and the hash checks out, so a partial file is never handed out. A
   fetch that stopped (the app cancelled, the agent was killed, the network
   went) continues from the partial's length the next time anyone asks.
+- **Nothing waits for ever.** A fetch no byte of which comes for 30 s has
+  failed, and says so; what came is kept. A computer that is off is an
+  error within ten seconds, never a wait.
 - **Leases.** Whatever an app opens or warms is pinned while its
   connection lives (or until it releases it). The app cache's eviction
   and the placement pass never let go of a pinned file. `drive status`
@@ -55,7 +70,18 @@ Code: `crates/drive-local` (the client and the wire types) and
 ```rust
 let drive = drive_local::Client::connect("studio")?;        // or connect_in(dir, app)
 
-drive.open("Samples:Kits/Acoustic/kick.wav")?;               // LocalFile
+drive.agent();                                               // its version, this computer's id and name
+drive.can(can::ANSWERS_ALL);                                 // what this agent knows beyond the first requests
+
+drive.open("Samples:Kits/Acoustic/kick.wav")?;               // LocalFile, once every byte is here
+let o = drive.open_progress(target)?;                        // or step by step:
+match o.next(Duration::from_millis(16)) {                    // None: nothing new
+    Some(Step::Fetching { done, size, rate, eta, from }) => {}
+    Some(Step::Ready(file)) => {}
+    Some(Step::Failed(why)) => {}
+    None => {}
+}
+o.wait(|step| keep_going(step))?;                            // or to the end, on a thread of its own
 drive.open_with(target, OpenOptions { lease: true, hash: true })?;
 drive.resolve_many(&media_list)?;                            // Vec<Resolved>, in order
 
@@ -71,6 +97,7 @@ job.cancel()?;
 
 let w = drive.watch("drive:Songs/Amazing Grace/Take 3.wav")?;
 w.recv();                                                    // Event::Changed { size, hash } | Event::Gone
+                                                             // | Event::Unreachable { device } | Event::Reachable
 
 drive.release(target)?; drive.release_all()?;
 drive.pins()?; drive.status()?;
@@ -97,6 +124,11 @@ request's id (`job`, `watch`), and a job's answer always comes before its
 first event. The first request must be `hello` (the app's name, and the
 token on a port). Anything else first closes the connection.
 
+The answer to `hello` says who the agent is and what it can do beyond the
+first version (`can`). An app newer than the agent asks `Client::can`
+first; a request the agent does not know is answered with an error, so
+nothing waits for an answer that never comes.
+
 ```text
 {"id":1,"op":"hello","app":"studio"}
 {"id":2,"op":"open","target":"Samples:Kits/kick.wav"}
@@ -113,7 +145,7 @@ the database itself only when no agent answers (drive#157).
 ## For an audio engine
 
 ```rust
-use drive_local::{Client, Event, Priority, Warm};
+use drive_local::{Client, Event, LocalFile, Priority, Step, Warm};
 
 /// Load a session: every clip's media as a path the engine can mmap.
 fn load_session(clips: &[String]) -> Result<Vec<std::path::PathBuf>, drive_local::Error> {
@@ -137,6 +169,12 @@ fn load_session(clips: &[String]) -> Result<Vec<std::path::PathBuf>, drive_local
         }
     }
     Ok(paths)
+}
+
+/// Open one file with a bar and a Cancel button: called on a thread of its
+/// own, `show` draws and answers whether to go on.
+fn open(drive: &Client, target: &str, show: impl Fn(&Step) -> bool) -> Result<LocalFile, drive_local::Error> {
+    drive.open_progress(target)?.wait(|step| show(step))
 }
 
 /// Before a gig: bring a whole setlist's audio here, with a progress bar.
@@ -231,7 +269,9 @@ The first ask for a file hashes it there, once per size and time.
   the file again only when its size or time changed.
 
 Each new version sends `Event::Changed { size, hash }`. A file that is gone
-sends `Event::Gone`. A computer that is off sends nothing until it is back.
+sends `Event::Gone`. A computer that does not answer sends
+`Event::Unreachable` once, and `Event::Reachable` when it is back; what
+changed meanwhile then comes as `Event::Changed`.
 
 ## The command line
 
@@ -264,6 +304,10 @@ came stays in the cache, unpinned.
 | `warming_a_project_streams_progress_and_watches_see_new_versions` | a project's audio (3 `.wav`, not the note) warmed from the other computer at high priority: fetching and ready events per file, totals, done. Warmed again, all are here and held. A local file's new version and a tree file's new hash reach their watchers. |
 | `warming_a_project_takes_its_drive_tree_parts` | a project with a Drive-tree part and a location part warms the tree folder's files (not its neighbours) and the location folder's. |
 | `warming_another_orgs_project_takes_its_parts_on_this_orgs_computers` | `church/Amazing Grace`, whose part is lent from this org's location, warms that folder; its part on another org's computer is left out; an unknown project is an error. |
+| `opening::an_opened_file_carries_the_key_its_tags_are_under` | a tree file by path and by id, another computer's file by name and by content, a file on this disk outside every location: each with its name and the key its tags are under. |
+| `opening::a_drive_file_in_a_working_copy_here_is_the_real_file` | `drive:` paths inside an adopted folder and a working copy open the file on disk, not a copy of it, and the file by its path on disk has the same id. |
+| `opening::an_open_says_how_far_it_is_and_is_given_up` | 64 MB from the other computer: steps with its name, given up part way, opened again from there. |
+| `opening::a_request_the_agent_does_not_know_is_answered`, `opening::a_watch_says_once_that_its_computer_is_off` | a newer app's request gets an error at once; a computer that goes off is said once, and that it is back once. |
 | `apps::cache::tests::*`, `apps::leases::tests::*` | LRU skips pinned entries; over budget rather than evict held ones; removals outside the cache refused; a planted symlink not followed; names and partials survive a restart; leases end by release or disconnect. |
 | `drive-local` `no_agent_is_a_clear_error`, `proto::tests::lines_round_trip` | no agent (or a stale socket) is `NotRunning`; the wire's shapes. |
 
