@@ -1183,8 +1183,10 @@ pub fn Inspector(space: String) -> Element {
     };
     let away = look::lookable(&item) && download.is_none() && !item.online;
     let big_thumb = sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024);
-    rsx! {
-        aside { class: "inspector",
+    let page = rsx! {
+        // Another item is another page: at its top, and with none of the
+        // words begun on the last one.
+        aside { key: "{item.key()}", class: "inspector",
             div { class: "ihead",
                 button { class: "x", title: "Close", onclick: move |_| nav.selected.set(None), "✕" }
             }
@@ -1244,7 +1246,9 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 if let Src::Doc { peers, .. } = &item.src {
-                    Row { k: "Open now", v: format!("{peers}") }
+                    if *peers > 0 {
+                        Row { k: "Open now", v: format!("{peers}") }
+                    }
                 }
                 match item.src.clone() {
                     Src::Index { sampled, .. } if !item.dir && !sampled.is_empty() => rsx! {
@@ -1279,6 +1283,9 @@ pub fn Inspector(space: String) -> Element {
                 ItemComments { item: item.clone(), player }
             }
         }
+    };
+    rsx! {
+        {page}
     }
 }
 
@@ -1447,7 +1454,14 @@ const onKey = (e) => {
     if (on) on.scrollIntoView({ block: 'nearest' });
   }));
 };
-const onBack = () => { if (!history.state?.driveLook) dioxus.send('Back:1'); };
+const onBack = () => {
+  if (history.state?.driveLook) return;
+  const ours = window.__driveLookGone;
+  window.__driveLookGone = false;
+  // Another file is open by now, or words are half written: still a step.
+  if (open() && (ours || open().querySelector('.dv-edit'))) history.pushState({ ...history.state, driveLook: true }, '');
+  else if (!ours) dioxus.send('Back:1');
+};
 // Zoomed in with two fingers, one finger moves the photo about.
 const onZoom = () => document.body.toggleAttribute('data-zoomed', visualViewport.scale > 1.02);
 for (const [on, name, f] of window.__driveQuickLook || []) on.removeEventListener(name, f);
@@ -1462,7 +1476,8 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
     const at = e.touches[0];
     const cell = at.target.closest?.('[role="option"]');
     if (e.touches.length > 1 || !cell) return;
-    from = at;
+    // Copied: an iPhone moves the very touch it gave along with the finger.
+    from = { clientX: at.clientX, clientY: at.clientY };
     wait = setTimeout(() => {
       held = true;
       const { clientX, clientY } = from;
@@ -1478,7 +1493,9 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
   heard.push([window, 'touchstart', down], [window, 'touchmove', move], [window, 'touchend', up], [window, 'touchcancel', let_go]);
 }
 window.__driveQuickLook = heard;
-for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: name !== 'touchend' });
+// Only a finger on its way is just watched: the others stop what the page
+// would do on its own (an arrow key scrolls it, a tap presses).
+for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: ['touchstart', 'touchmove'].includes(name) });
 await new Promise(() => {});
 "#;
 
@@ -1486,8 +1503,9 @@ await new Promise(() => {});
 /// (a phone's back gesture too) and does not leave Drive.
 const LOOK_OPENED_JS: &str =
     "if (!history.state?.driveLook) history.pushState({ ...history.state, driveLook: true }, '')";
-/// Closed another way: that step is taken back.
-const LOOK_CLOSED_JS: &str = "if (history.state?.driveLook) history.back()";
+/// Closed another way: that step is taken back, and is not the person's.
+const LOOK_CLOSED_JS: &str =
+    "if (history.state?.driveLook) { window.__driveLookGone = true; history.back() }";
 
 /// Quick Look on the active tab.
 pub fn use_quick_look(navs: crate::nav::Navs) {
@@ -1617,7 +1635,7 @@ pub fn Preview(space: String) -> Element {
     // The file (its key) being saved, and the one (its URL) being edited.
     let mut saving = use_signal(|| None::<String>);
     let mut editing = use_signal(|| None::<String>);
-    // Gone from it with the browser's Back: nothing is edited any more.
+    // Left another way than by Save or Cancel: nothing is edited any more.
     use_effect(move || {
         if !(nav.preview)() && editing.peek().is_some() {
             editing.set(None);
@@ -1843,6 +1861,7 @@ fn ShareLink(hash: String, name: String) -> Element {
     // The link copied, not just "something was": the same panel showing
     // another file's link says "Copy link" again (drive#64).
     let mut copied = use_signal(|| None::<String>);
+    let shell = app_shell::ui::use_shell();
     let done = copied().as_deref() == Some(url.as_str());
     rsx! {
         button {
@@ -1850,6 +1869,8 @@ fn ShareLink(hash: String, name: String) -> Element {
             onclick: move |_| {
                 if crate::host::copy_text(&url) {
                     copied.set(Some(url.clone()));
+                } else {
+                    shell.toast("The link could not be copied");
                 }
             },
             if done { "Copied" } else { "Copy link" }
@@ -1969,7 +1990,11 @@ fn TreeCopies(reg: Doc, hash: String, up: Vec<String>) -> Element {
     };
     let holders: Vec<(bool, String)> = space::holders(&r, &hash)
         .iter()
-        .map(|(who, _)| (who == "node" || up.contains(who), name_of(who)))
+        .map(|(who, _)| {
+            // A disk or a bucket is there while the computer it is on is.
+            let on = who == "node" || up.contains(&look::runner(&r, who));
+            (on, name_of(who))
+        })
         .collect();
     let on: Vec<String> = holders.iter().map(|(_, name)| name.clone()).collect();
     if on.is_empty() {
