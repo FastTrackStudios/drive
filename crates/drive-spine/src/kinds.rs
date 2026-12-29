@@ -8,6 +8,10 @@
 //! id prefix, `studio:song:`) and Meals its meal plan. A kind an app
 //! registers for an extension Drive already knows wins, so an app can
 //! claim the files it opens.
+//!
+//! A Dioxus app names its kinds in `DriveProvider { kinds }`
+//! (`drive_dioxus`), which registers them; anything else calls
+//! [`register`] once it has the spine as the node holds it.
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 

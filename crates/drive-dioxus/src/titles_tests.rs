@@ -109,7 +109,7 @@ async fn a_listed_document_goes_by_its_id_until_its_title_comes() {
     let dir = tempfile::tempdir().unwrap();
     drive_client::set_data_dir(dir.path());
     let mut vdom = VirtualDom::new(app);
-    vdom.rebuild_to_vec();
+    vdom.rebuild_in_place();
     assert_eq!(
         shown(&mut vdom, READING * 4).await,
         ["dinner · one", "Dinner on Friday"]

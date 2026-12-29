@@ -11,6 +11,7 @@ mod host;
 mod mobile;
 mod nav;
 mod notes;
+mod open;
 mod orgs;
 mod projects;
 mod rules;
@@ -21,7 +22,7 @@ mod tags;
 #[cfg(feature = "desktop")]
 mod desktop;
 use dioxus::prelude::*;
-use drive_dioxus::{DriveProvider, use_doc, use_docs, use_drive};
+use drive_dioxus::{DriveProvider, doc_name, use_doc, use_docs, use_drive};
 use drive_spine as spine;
 
 const STYLE: Asset = asset!("/assets/drive.css");
@@ -465,6 +466,7 @@ fn document_app_groups_are_unique_for_interleaved_documents() {
 fn Everything() -> Element {
     let docs = use_docs("");
     let list = docs();
+    let kinds = spine::kinds::Kinds::load(&use_doc(spine::SPINE).loro());
     let apps = document_apps(list.iter().map(|doc| doc.id.as_str()));
     rsx! {
         section { class: "pane",
@@ -479,7 +481,7 @@ fn Everything() -> Element {
                     div { class: "cards",
                         for d in list.iter().filter(|d| d.id.split(':').next() == Some(app)) {
                             a { key: "{d.id}", class: "card", href: "{link_for(&d.id)}",
-                                b { "{name_for(&d.id)}" }
+                                b { "{doc_name(Some(kinds.of_doc(&d.id)), d)}" }
                                 span { class: "meta",
                                     if d.peers > 0 {
                                         span { class: "live" }
@@ -507,11 +509,6 @@ fn link_for(id: &str) -> String {
         ),
         _ => "/".into(),
     }
-}
-
-fn name_for(id: &str) -> String {
-    id.split_once(':')
-        .map_or(id.to_string(), |(_, rest)| rest.replace(':', " · "))
 }
 
 fn kb(bytes: u64) -> String {

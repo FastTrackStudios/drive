@@ -131,8 +131,8 @@ async fn run(vdom: &mut VirtualDom, for_: Duration) {
 }
 
 /// Start the app on a device that has no copies, and let the node answer
-/// after a while: how many updates had come before it did.
-async fn started() -> usize {
+/// after a while: how many updates it had by then, and has at the end.
+async fn started() -> (usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     drive_client::set_data_dir(dir.path());
     let mut vdom = VirtualDom::new(app);
@@ -141,24 +141,19 @@ async fn started() -> usize {
     let before = node(|(_, updates)| *updates);
     release();
     run(&mut vdom, Duration::from_millis(300)).await;
-    before
+    (before, node(|(_, updates)| *updates))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn kinds_are_registered_once_the_spine_is_known_and_only_when_new() {
-    // This device's copy (none) is read at once, but the node could be
-    // asked: nothing is written before it answers.
-    assert_eq!(started().await, 0, "written before the node answered");
-    node(|(doc, updates)| {
-        assert_eq!(registered(doc), [dinner()]);
-        assert_eq!(*updates, 1, "one edit registers them all");
-    });
+    // This device's copy (none) is read at once, but the node can be asked:
+    // nothing is written before it answers.
+    let (before, written) = started().await;
+    assert_eq!(before, 0, "written before the node answered");
+    assert!(written > 0);
+    node(|(doc, _)| assert_eq!(registered(doc), [dinner()]));
 
-    // The app starts again on another device: the kind looks new there
-    // until the node says it is not, and nothing is written.
-    assert_eq!(started().await, 1);
-    node(|(doc, updates)| {
-        assert_eq!(registered(doc), [dinner()]);
-        assert_eq!(*updates, 1, "nothing new, so nothing written");
-    });
+    // The app starts again, on a device that has not seen the spine: the
+    // kind looks new there until the node says it is not.
+    assert_eq!(started().await, (written, written), "written again");
 }

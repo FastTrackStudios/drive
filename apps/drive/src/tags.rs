@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
-use drive_dioxus::{use_doc, use_docs, use_drive};
+use drive_dioxus::{DocInfo, doc_name, use_doc, use_docs, use_drive};
 use drive_files::{files_doc, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
@@ -621,15 +621,15 @@ fn Results(space: String, wanted: Wanted) -> Element {
             match t {
                 Target::Doc(id) => {
                     let kind = kinds.of_doc(&id).clone();
-                    let info = all_docs.iter().find(|d| d.id == id);
+                    let listed = all_docs.iter().find(|d| d.id == id).cloned();
+                    let info = listed.unwrap_or_else(|| DocInfo {
+                        id: id.clone(),
+                        ..DocInfo::default()
+                    });
                     let it = Item {
-                        name: if kind.doc_prefix.is_empty() {
-                            id.clone()
-                        } else {
-                            id.trim_start_matches(&kind.doc_prefix).replace('-', " ")
-                        },
+                        name: doc_name(Some(&kind), &info),
                         dir: false,
-                        size: info.map_or(0, |i| i.bytes),
+                        size: info.bytes,
                         mtime: 0,
                         at: app_label(&kind.app),
                         online: true,
@@ -638,7 +638,7 @@ fn Results(space: String, wanted: Wanted) -> Element {
                         available: None,
                         src: Src::Doc {
                             id: id.clone(),
-                            peers: info.map_or(0, |i| i.peers),
+                            peers: info.peers,
                         },
                         kind,
                     };

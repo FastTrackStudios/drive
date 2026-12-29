@@ -193,9 +193,7 @@ fn taken_here(scheme: &str) -> bool {
     let data = home("XDG_DATA_HOME", ".local/share")
         .into_iter()
         .chain(dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
-        .flat_map(|d| {
-            ["mimeapps.list", "mimeinfo.cache"].map(|f| d.join("applications").join(f))
-        });
+        .flat_map(|d| ["mimeapps.list", "mimeinfo.cache"].map(|f| d.join("applications").join(f)));
     config
         .chain(data)
         .filter_map(|p| std::fs::read_to_string(p).ok())
