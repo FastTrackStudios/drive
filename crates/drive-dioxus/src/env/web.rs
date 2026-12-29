@@ -413,8 +413,11 @@ const DRAGS: &str = r#"(function (tell) {
       if (!e.relatedTarget) setTimeout(() => { if (Date.now() - last > 200) say(false); }, 250);
     },
     drop: (e) => {
+      const given = files(e);
+      // A row dropped into a folder is gone before it could tell its end.
+      own = false;
       say(false);
-      if (e.defaultPrevented || !files(e)) return;
+      if (e.defaultPrevented || !given) return;
       e.preventDefault();
       take(e.dataTransfer).then(tell);
     },
