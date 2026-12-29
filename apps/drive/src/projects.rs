@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use app_shell::ui::{Icon, IconView, MenuItem, SheetSpec, Shell, icons, use_shell};
+use app_shell::ui::{FormFactor, Icon, IconView, MenuItem, SheetSpec, Shell, icons, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::comments::{CommentsPanel, ago};
 use drive_dioxus::{Doc, use_doc, use_docs};
@@ -43,7 +43,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
         .find(|p| p.id == id);
     if let Some(project) = found {
         return rsx! {
-            ProjectPage { from, project }
+            ProjectPage { key: "{project.id}", from, project }
         };
     }
     rsx! {
@@ -61,6 +61,37 @@ pub fn ProjectView(space: String, id: String) -> Element {
             } else {
                 Waiting {}
             }
+        }
+    }
+}
+
+/// What a project's page holds. A window shows it all, one under the other;
+/// a phone, one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Files,
+    New,
+    Comments,
+    Share,
+    Details,
+}
+
+impl Section {
+    const EACH: [Section; 5] = [
+        Section::Files,
+        Section::New,
+        Section::Comments,
+        Section::Share,
+        Section::Details,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Section::Files => "Files",
+            Section::New => "New",
+            Section::Comments => "Comments",
+            Section::Share => "Share",
+            Section::Details => "Details",
         }
     }
 }
@@ -94,6 +125,14 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
         })
         .collect();
     let others: Vec<String> = orgs.into_iter().filter(|o| *o != space).collect();
+    let phone = shell.form() == FormFactor::Phone;
+    let mut section = use_signal(|| Section::Files);
+    let shows = move |s: Section| !phone || section() == s;
+    // The newest picture in it is its cover.
+    let cover = newest
+        .iter()
+        .find(|i| phone && crate::items::is_picture(i))
+        .and_then(|i| sidecar_url(i, &space, drive_sidecars::Kind::Thumb1024));
     let delete = {
         let (reg, id, name) = (reg.clone(), p.id.clone(), p.name.clone());
         move |_: MouseEvent| {
@@ -122,7 +161,11 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
     rsx! {
         div { class: "pane wide project",
             div { class: "projhead",
-                img { src: icon(project_icon(&p.kind)), alt: "", draggable: false }
+                if cover.is_some() {
+                    KindIcon { class: "cover", icon: icon(project_icon(&p.kind)), thumb: cover }
+                } else {
+                    img { src: icon(project_icon(&p.kind)), alt: "", draggable: false }
+                }
                 div { class: "pmain",
                     Name { reg: reg.clone(), id: p.id.clone(), name: p.name.clone(), mine }
                     div { class: "projfacts",
@@ -138,55 +181,87 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
                     }
                 }
             }
-            crate::history::SinceHere { space: space.clone(), project: p.id.clone() }
-            h2 { class: "sec", "Folders" }
-            if p.parts.is_empty() {
-                NoFolders { places: holders.places(), mine }
-            }
-            div { class: "parts",
-                for (part , spot) in p.parts.iter().cloned().zip(spots) {
-                    PartRow {
-                        key: "{part.id}",
-                        from: from.clone(),
-                        project: p.id.clone(),
-                        called: p.name.clone(),
-                        part,
-                        spot,
-                        mine,
+            if phone {
+                div { class: "seg projtabs", role: "tablist",
+                    for s in Section::EACH {
+                        button {
+                            key: "{s.name()}",
+                            class: if section() == s { "on" } else { "" },
+                            role: "tab",
+                            "aria-selected": section() == s,
+                            onclick: move |_| section.set(s),
+                            "{s.name()}"
+                        }
                     }
                 }
             }
-            if looking || !newest.is_empty() {
-                h2 { class: "sec", "Newest files" }
-                if looking {
-                    Waiting { rows: 3 }
-                } else {
-                    NewestFiles { items: newest, space: space.clone() }
+            if shows(Section::New) {
+                crate::history::SinceHere { space: space.clone(), project: p.id.clone() }
+            }
+            if shows(Section::Files) {
+                if !phone {
+                    h2 { class: "sec", "Folders" }
+                }
+                if p.parts.is_empty() {
+                    NoFolders { places: holders.places(), mine }
+                }
+                div { class: "parts",
+                    for (part , spot) in p.parts.iter().cloned().zip(spots) {
+                        PartRow {
+                            key: "{part.id}",
+                            from: from.clone(),
+                            project: p.id.clone(),
+                            called: p.name.clone(),
+                            part,
+                            spot,
+                            mine,
+                        }
+                    }
                 }
             }
-            if !documents.is_empty() {
+            if shows(Section::New) {
+                if looking || !newest.is_empty() {
+                    if !phone {
+                        h2 { class: "sec", "Newest files" }
+                    }
+                    if looking {
+                        Waiting { rows: 3 }
+                    } else {
+                        NewestFiles { items: newest, space: space.clone() }
+                    }
+                } else if phone {
+                    Nothing { icon: "Folder", words: "Nothing new" }
+                }
+            }
+            if shows(Section::Files) && !documents.is_empty() {
                 h2 { class: "sec", "Documents" }
                 Items { items: documents, show_at: true, empty: "", loading: false }
             }
-            h2 { class: "sec", "Tags" }
-            crate::tags::TargetTags {
-                space: space.clone(),
-                target: Tagged::Project(p.id.clone()),
-                note: None,
-            }
-            div { class: "projsec",
-                CommentsPanel { target: Commented::Project(p.id.clone()), space: space.clone() }
-            }
-            if mine {
-                SharedWith {
-                    reg: reg.clone(),
-                    project: p.id.clone(),
-                    orgs: others,
-                    with: p.shared_with.clone(),
+            if shows(Section::Details) {
+                h2 { class: "sec", "Tags" }
+                crate::tags::TargetTags {
+                    space: space.clone(),
+                    target: Tagged::Project(p.id.clone()),
+                    note: None,
                 }
             }
-            ShareLinks { reg: reg.clone(), space: space.clone(), project: p.id.clone(), mine }
-            if mine {
+            if shows(Section::Comments) {
+                div { class: "projsec",
+                    CommentsPanel { target: Commented::Project(p.id.clone()), space: space.clone() }
+                }
+            }
+            if shows(Section::Share) {
+                if mine {
+                    SharedWith {
+                        reg: reg.clone(),
+                        project: p.id.clone(),
+                        orgs: others,
+                        with: p.shared_with.clone(),
+                    }
+                }
+                ShareLinks { reg: reg.clone(), space: space.clone(), project: p.id.clone(), mine }
+            }
+            if mine && shows(Section::Details) {
                 button { class: "primary ghost projdelete", onclick: delete, "Delete project" }
             }
         }

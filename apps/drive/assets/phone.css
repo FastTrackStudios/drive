@@ -109,6 +109,23 @@
   .projcard .s1, .placerow .s1, .partmain .s1, .pgunder, .pgwhen, .projcard .projin { font-size: 13px; color: var(--second); }
   .projnew { display: none; }
 
+  /* ── a project: its cover, its name, one thing at a time ── */
+  .projhead { flex-direction: column; align-items: center; gap: 16px; margin: 8px 0 14px; text-align: center; }
+  .projhead > img { width: 112px; height: 112px; }
+  .projhead .cover { width: 184px; height: 184px; }
+  .projhead .cover .thumb { border-radius: 14px; object-fit: cover; }
+  .projhead .cover .kicon { width: 112px; height: 112px; }
+  .projhead .pmain { align-items: center; gap: 4px; max-width: 100%; }
+  .pname { font-size: 28px; line-height: 1.18; font-weight: 700; letter-spacing: -.02em; text-align: center; }
+  .pname button { min-height: 0; text-align: center; }
+  .pname button svg { display: none; }
+  .projfacts { justify-content: center; gap: 0 10px; font-size: 15px; color: var(--second); }
+  .projfacts .s1, .reach { font-size: 15px; color: var(--second); }
+  .projfacts select { min-height: 44px; padding: 0; border: 0; background: none; color: var(--second); font-size: 15px; text-align: center; appearance: none; -webkit-appearance: none; }
+  .projtabs { justify-content: center; gap: 20px; margin: 0 calc(-1 * var(--edge)) 4px; padding: 0 var(--edge); overflow-x: auto; scrollbar-width: none; }
+  .projtabs button { flex: none; }
+  .project .list.newest { margin: 0 calc(-1 * var(--edge)); }
+
   /* ── buttons: white says do it, glass says you may ── */
   .content .primary { height: 44px; border-radius: 22px; padding: 0 20px; font-size: 15px; font-weight: 600; }
   .content .primary.ghost, .panehead .primary, .projects-head .newproj { background: var(--glass); color: var(--ink); border: 0; }

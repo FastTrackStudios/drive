@@ -328,7 +328,7 @@ fn mostly_pictures(list: &[Item]) -> bool {
     pictures >= 3 && pictures * 4 >= list.len() * 3
 }
 
-fn is_picture(i: &Item) -> bool {
+pub fn is_picture(i: &Item) -> bool {
     !i.dir && (i.kind.id == "image" || i.kind.parent == "image")
 }
 
