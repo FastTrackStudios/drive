@@ -19,6 +19,7 @@
 //! [`Client`] lives (its lease): the agent never evicts it. Dropping the
 //! client (or the process ending) ends every lease it held.
 
+mod arriving;
 mod opening;
 mod private;
 pub mod proto;
@@ -33,10 +34,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use arriving::{Arriving, Reader, Stream};
 pub use opening::{Opening, Step};
 pub use proto::{
-    AgentInfo, Event, FileProgress, FileState, FpChanges, FpFetched, FpItem, FpPage, Holder, How,
-    LocalFile, OpenOptions, Pin, Priority, Progress, Resolved, Started, Status, Warm,
+    AgentInfo, CHUNK, Event, FileFailed, FileProgress, FileState, FpChanges, FpFetched, FpItem,
+    FpPage, Holder, How, LocalFile, OpenOptions, Part, Pin, Priority, Progress, Resolved, Started,
+    Status, StreamFile, StreamProgress, Streaming, Streams, Warm, chunks,
 };
 use proto::{Message, Op, PortFile, Request};
 
@@ -260,6 +263,7 @@ fn read_loop(inner: Arc<Inner>, conn: Conn) {
                     | Event::Gone { watch, .. }
                     | Event::Unreachable { watch, .. }
                     | Event::Reachable { watch, .. } => (*watch, false),
+                    Event::Stream(p) => (p.stream, false),
                 };
                 let mut subs = inner.subs.lock().expect("subs");
                 if let Some(tx) = subs.get(&id)
@@ -416,6 +420,16 @@ impl Client {
     /// kept, and the next open goes on from there.
     pub fn open_progress(&self, target: &str) -> Result<Opening> {
         Opening::start(self, target)
+    }
+
+    /// Read files while they arrive: a song's tracks on another computer
+    /// play as soon as their first seconds are here. Every file is on this
+    /// disk at its full size at once ([`Stream::files`]), its header comes
+    /// first; then say when each part of it plays ([`Stream::plan`]) and
+    /// the bytes come in that order. [`Stream::next`] says how much can be
+    /// played already, and when it is safe to start.
+    pub fn stream(&self, what: Streaming) -> Result<Stream> {
+        Stream::start(self, what)
     }
 
     /// Many files in one call (a session's media list), in order; each
