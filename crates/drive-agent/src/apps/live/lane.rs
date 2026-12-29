@@ -13,6 +13,7 @@ use iroh::endpoint::{ReadError, RecvStream};
 use tokio::task::JoinSet;
 
 use super::file::{Asked, LiveFile};
+use super::plan::{RUN_MOST, Want};
 use super::{Live, Order, Origin, Rate, Track};
 use crate::apps::peer::{Answer, Ask, UNKNOWN};
 
@@ -39,9 +40,14 @@ enum Fault {
     Away(String),
     /// It has not got them, or not of that file: from elsewhere, or never.
     Refused(String),
+    /// It ended before all of it came, though the line is fine.
+    Short,
     /// This computer's disk takes no more.
     Disk(String),
 }
+
+/// An answer that ends early this often will not come whole.
+const SHORT_MOST: u32 = 3;
 
 fn away(e: impl std::fmt::Display) -> Fault {
     Fault::Away(e.to_string())
@@ -75,9 +81,15 @@ fn load_for(rate: u64) -> u64 {
     }
 }
 
-/// Bytes that play `ms` from now go before those that play later.
-fn rank_of(ms: u64) -> i32 {
-    -(ms / 250).min(1_000_000).try_into().unwrap_or(1_000_000)
+/// What plays sooner from `at` on goes first; what has been played by, or
+/// never is, last.
+fn rank_of(w: &Want, at: u64) -> i32 {
+    const LAST: i32 = 1_000_000;
+    if w.over() <= at {
+        return -LAST;
+    }
+    let ms = w.due.saturating_sub(at);
+    -i32::try_from(ms / 250).unwrap_or(LAST).min(LAST)
 }
 
 impl Live {
@@ -97,16 +109,21 @@ impl Live {
                 i += 1;
                 continue;
             };
-            needs.swap_remove(i);
             // (Also when it is on its way already: that may be far back in
             // a long run.)
+            let end = b.min(from + RUN_MOST);
+            if end < b {
+                needs[i] = (file, end, b);
+            } else {
+                needs.swap_remove(i);
+            }
             return Some(Run {
                 file,
                 track: t.clone(),
                 origin,
-                chunks: from..b,
+                chunks: from..end,
                 rank: 1,
-                _asked: t.live.ask(from, b),
+                _asked: t.live.ask(from, end),
             });
         }
         None
@@ -140,7 +157,7 @@ impl Live {
                 track: t.clone(),
                 origin,
                 chunks: w.chunk..end,
-                rank: rank_of(w.due.saturating_sub(at)),
+                rank: rank_of(w, at),
                 _asked: t.live.ask(w.chunk, end),
             });
         }
@@ -236,6 +253,15 @@ pub(super) async fn run(s: Arc<Live>, key: String) {
                     i = 0;
                     None
                 }
+                Ok((file, Err(Fault::Short))) => {
+                    if let Some(t) = s.track(file)
+                        && t.short.fetch_add(1, Ordering::AcqRel) + 1 >= SHORT_MOST
+                    {
+                        s.turned_down(file, &key, "only a part of it comes".into());
+                    }
+                    i = 0;
+                    None
+                }
                 Ok((_, Err(Fault::Away(why)))) => {
                     tracing::debug!(error = %why, "a line of a stream failed");
                     Some(format!("{} can't be reached", line_name(&s, &key)))
@@ -265,10 +291,9 @@ pub(super) async fn run(s: Arc<Live>, key: String) {
                     (seen, last, tries) = (came, Instant::now(), 0);
                     s.back(&key);
                 }
-                if set.is_empty() && !s.whole() {
-                    // What did not come, or another stream gave up on.
-                    i = 0;
-                }
+                // What did not come, or another stream asked for and gave
+                // up on.
+                i = 0;
                 (!set.is_empty() && last.elapsed() > s.silent_after(&key))
                     .then(|| format!("{} doesn't answer", line_name(&s, &key)))
             }
@@ -377,7 +402,7 @@ impl Fill {
         if self.left == 0 {
             return Ok(());
         }
-        Err(away("the answer ended early"))
+        Err(Fault::Short)
     }
 }
 
@@ -526,7 +551,9 @@ async fn from_node(s: &Live, hash: &str, fill: &mut Fill) -> Result<(), Fault> {
                 "Drive doesn't let this computer have it".into(),
             ));
         }
-        n => return Err(away(format!("the node answered {n}"))),
+        // Too busy, or not well: later. Any other no is about this file.
+        n @ (408 | 429 | 500..) => return Err(away(format!("the node answered {n}"))),
+        n => return Err(Fault::Refused(format!("Drive answered {n}"))),
     }
     while let Some(b) = resp.chunk().await.map_err(away)? {
         fill.push(&b).await?;
@@ -547,9 +574,21 @@ mod tests {
     }
 
     #[test]
-    fn what_plays_sooner_goes_first() {
-        assert_eq!(rank_of(0), 0);
-        assert!(rank_of(500) > rank_of(5000));
-        assert!(rank_of(u64::MAX) >= i32::MIN + 1);
+    fn what_plays_sooner_goes_first_and_what_has_been_played_last() {
+        let rank = |due: u64| {
+            let w = Want {
+                file: 0,
+                chunk: 0,
+                last: 0,
+                due,
+                ms: 200,
+            };
+            rank_of(&w, 10_000)
+        };
+        assert_eq!(rank(10_000), 0);
+        assert_eq!(rank(9_900), 0, "it is playing");
+        assert!(rank(10_500) > rank(15_000));
+        assert!(rank(15_000) > rank(9_000), "played by");
+        assert_eq!(rank(9_000), rank(super::super::plan::UNPLAYED));
     }
 }

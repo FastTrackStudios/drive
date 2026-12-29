@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ pub struct Stream {
     files: Vec<Result<Arriving>>,
     rx: Receiver<Event>,
     inner: Arc<Inner>,
+    /// The last request that said what plays when, or from where.
+    told: AtomicU64,
 }
 
 impl Stream {
@@ -45,6 +47,7 @@ impl Stream {
             files,
             rx,
             inner: client.inner.clone(),
+            told: AtomicU64::new(0),
         })
     }
 
@@ -59,27 +62,38 @@ impl Stream {
     }
 
     /// Say when each part is needed, once the files' headers tell. The
-    /// parts nearest after `at` come first.
+    /// parts nearest after `at` come first. An error when a part names no
+    /// file of the stream; what was planned before then stands.
     pub fn plan(&self, parts: Vec<Part>, at: Duration) -> Result<()> {
-        self.inner.send(Op::StreamPlan {
-            stream: self.id,
-            parts,
-            at_ms: at.as_millis() as u64,
-        })?;
+        let id = self.inner.new_id();
+        self.inner.call_as(
+            id,
+            Op::StreamPlan {
+                stream: self.id,
+                parts,
+                at_ms: at.as_millis() as u64,
+            },
+            Some(Duration::from_secs(30)),
+        )?;
+        self.told.fetch_max(id, Ordering::AcqRel);
         Ok(())
     }
 
     /// The song plays from here now (it was located, or it has moved on):
-    /// what comes next is what is needed from here.
+    /// what comes next is what is needed from here. Say it about once a
+    /// second while it plays. It does not wait for an answer.
     pub fn play_from(&self, at: Duration) -> Result<()> {
-        self.inner.send(Op::StreamAt {
+        let id = self.inner.send(Op::StreamAt {
             stream: self.id,
             at_ms: at.as_millis() as u64,
         })?;
+        self.told.fetch_max(id, Ordering::AcqRel);
         Ok(())
     }
 
-    /// The next news of it, waiting at most `wait`.
+    /// The next news of it, waiting at most `wait`. Right after
+    /// [`Stream::play_from`] it may still be about where it played before
+    /// ([`StreamProgress::at_ms`]).
     pub fn next(&self, wait: Duration) -> Result<Option<StreamProgress>> {
         match self.rx.recv_timeout(wait) {
             Ok(Event::Stream(p)) => Ok(Some(p)),
@@ -104,6 +118,10 @@ impl Stream {
                 return Err(Error::Failed("not here in time".into()));
             }
             if let Some(p) = self.next(left)? {
+                // (From before it was located, or planned.)
+                if p.told < self.told.load(Ordering::Acquire) {
+                    continue;
+                }
                 if p.ready_ms >= ahead.as_millis() as u64 || p.done {
                     return Ok(p);
                 }

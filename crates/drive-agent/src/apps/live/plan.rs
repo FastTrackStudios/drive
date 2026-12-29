@@ -6,7 +6,7 @@ use drive_local::{CHUNK, Part, chunks};
 /// No part names it: it comes after everything that is played.
 pub const UNPLAYED: u64 = u64::MAX;
 /// The most chunks asked for at once: 4 MiB.
-const RUN_MOST: u32 = 64;
+pub const RUN_MOST: u32 = 64;
 /// The most chunks a plan names (a hundred hours of audio, many times
 /// over): a plan past it is a mistake.
 const PLAN_MOST: u64 = 8_000_000;
@@ -28,7 +28,8 @@ pub struct Want {
 }
 
 impl Want {
-    fn over(&self) -> u64 {
+    /// When it has been played.
+    pub fn over(&self) -> u64 {
         self.due.saturating_add(self.ms)
     }
 
@@ -131,14 +132,12 @@ impl Plan {
         let mut out = Vec::new();
         // The fronts keep the time they are played at, if they are.
         let mut fronts: Vec<Want> = (0..self.sizes.len() as u32)
-            .filter(|f| self.sizes[*f as usize] > 0)
             .map(|file| unplayed(file, 0, 0))
             .collect();
         for w in coming.iter().rev().filter(|w| w.chunk == 0) {
-            if let Some(f) = fronts.iter_mut().find(|f| f.file == w.file) {
-                *f = Want { last: 0, ..**w };
-            }
+            fronts[w.file as usize] = Want { last: 0, ..**w };
         }
+        fronts.retain(|w| self.sizes[w.file as usize] > 0);
         out.extend(fronts.into_iter().filter(|w| fresh(w)));
         out.extend(coming.into_iter().filter(|w| fresh(*w)).copied());
         out.extend(gone.into_iter().filter(|w| fresh(*w)).copied());
