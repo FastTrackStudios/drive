@@ -311,6 +311,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Lists of files as they travel: a folder of ten thousand is 4 MB of
+/// JSON and a tenth of that packed.
+fn packed() -> tower_http::compression::CompressionLayer {
+    tower_http::compression::CompressionLayer::new()
+}
+
 /// Every catalog request: signed in, and about an org (or a project
 /// shared with one) the person is in.
 async fn guard(
@@ -632,15 +638,16 @@ pub(crate) async fn build(
                     match opts.search.clone() {
                         Some(source) => catalog::search_routes(source),
                         None => get(catalog::search).post(catalog::search_post),
-                    },
+                    }
+                    .layer(packed()),
                 )
-                .route("/list", get(catalog::list))
+                .route("/list", get(catalog::list).layer(packed()))
                 // The Drive tree with its adopted folders (docs/adopt.md).
-                .route("/tree", get(adopted::list))
+                .route("/tree", get(adopted::list).layer(packed()))
                 .route("/tree/file", get(adopted::file))
                 .route("/copies", get(catalog::copies))
                 .route("/protection", get(catalog::protection))
-                .route("/at-risk", get(catalog::at_risk))
+                .route("/at-risk", get(catalog::at_risk).layer(packed()))
                 .route("/stats", get(catalog::stats))
                 .route("/shared", get(catalog::shared))
                 .route("/fetch/{space}/{location}", get(catalog::fetch))
