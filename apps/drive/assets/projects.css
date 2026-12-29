@@ -39,8 +39,11 @@
 .projhead .pmain { gap: 8px; }
 .pname { margin: 0; font-size: 26px; font-weight: 750; line-height: 1.2; letter-spacing: -0.02em; overflow-wrap: anywhere; }
 .pname button { display: inline-flex; align-items: center; gap: 10px; min-width: 0; text-align: left; font: inherit; letter-spacing: inherit; }
-.pname button svg { color: var(--ink-3); opacity: 0; transition: opacity .12s; }
+.pname button svg { flex: none; color: var(--ink-3); opacity: 0; transition: opacity .12s; }
 .pname button:hover svg, .pname button:focus-visible svg { opacity: 1; }
+/* Every field has 16 px on a touch screen (common.css): the name is written
+   as large as it is read. */
+.project .projhead input.pname { font-size: 26px; }
 input.pname { width: 100%; padding: 0 0 2px; background: none; border: 0; border-bottom: 1px solid var(--accent); outline: none; }
 .projfacts { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
 .projfacts .s1 { color: var(--ink-3); font-size: 13px; }
@@ -78,12 +81,13 @@ input.pname { width: 100%; padding: 0 0 2px; background: none; border: 0; border
 .sharebar { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin-top: 8px; }
 .sharebar .primary { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; white-space: nowrap; }
 
-.projdelete { display: block; margin-top: 34px; height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; white-space: nowrap; color: #fca5a5; }
+.projdelete { display: block; margin-top: 34px; height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; white-space: nowrap; }
+.primary.projdelete { color: #fca5a5; }
 
 @media (max-width: 599px) {
   .projhead { gap: 12px; }
   .projhead > img { width: 44px; height: 44px; }
-  .pname { font-size: 22px; }
+  .pname, .project .projhead input.pname { font-size: 22px; }
   /* Its name and place have the row; keeping a copy, the line under it. */
   .part { grid-template-columns: minmax(0, 1fr) auto; }
   .part .pin { grid-row: 2; grid-column: 1 / -1; margin-left: 60px; }
@@ -92,8 +96,9 @@ input.pname { width: 100%; padding: 0 0 2px; background: none; border: 0; border
 @media (max-width: 599px), (pointer: coarse) {
   .projects-head .newproj { height: 44px; }
   .projfind, .projname input { height: 44px; }
-  .pname button { min-height: 44px; }
+  .pname button, input.pname { min-height: 44px; }
   .part .x, .sharelink .x { width: 44px; height: 44px; }
   .part .pin, .sharebar .pin, .project .orgpicks .pin { min-height: 44px; }
   .sharelink .primary, .sharebar .primary, .projdelete { height: 44px; }
+  .projsec .dcm-act button, .projsec .dcm-compose button { min-height: 44px; padding: 0 14px; }
 }

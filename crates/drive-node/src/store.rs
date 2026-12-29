@@ -1172,6 +1172,10 @@ impl Store {
         since: i64,
         limit: usize,
     ) -> turso::Result<Vec<Found>> {
+        /// A page of projects asks for the newest files of all of them at
+        /// once, and a whole location is a long read: half of the readers
+        /// at most, so the others are there for whoever opens a folder.
+        static TURNS: Semaphore = Semaphore::const_new(READERS / 2);
         let path = path.trim_matches('/');
         let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
         let text_of = |t: &str| Value::Text(t.to_string());
@@ -1191,6 +1195,7 @@ impl Store {
                 ),
             ]
         };
+        let _turn = TURNS.acquire().await;
         let conn = self.reader().await;
         let mut out = Vec::new();
         for (within, more) in asks {
