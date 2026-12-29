@@ -87,6 +87,7 @@ const CSS: &str = "
 .dcm-row label{font-size:12.5px;color:var(--ink-3,#8b8b94);display:flex;align-items:center;gap:5px}
 .dcm-row button.send{margin-left:auto;background:var(--ink,#f4f4f5);color:#000}
 .dcm-empty{color:var(--ink-3,#8b8b94);font-size:13px}
+@media (max-width:599px),(pointer:coarse){.dcm-compose textarea{font-size:16px}.dcm button{min-height:44px}.dcm-row label{min-height:44px}.dcm-row input{width:20px;height:20px}}
 ";
 
 /// A thing's comments. `version`: the file version on show (its content
@@ -212,7 +213,7 @@ pub fn CommentsPanel(
         document::Style { {CSS} }
         div { class: "dcm",
             div { class: "dcm-head",
-                b { "Comments · {open}" }
+                b { if open > 0 { "Comments · {open}" } else { "Comments" } }
                 if resolved > 0 {
                     button {
                         class: "dcm-old",
@@ -236,7 +237,7 @@ pub fn CommentsPanel(
                             class: if rstate == "changes" { "on-no" } else { "" },
                             title: "Ask for changes to this version",
                             onclick: move |_| changes("changes"),
-                            "Changes"
+                            "Ask for changes"
                         }
                     }
                 }
@@ -245,9 +246,6 @@ pub fn CommentsPanel(
                 span { class: "dcm-empty",
                     if r.state == "approved" { "Approved by {r.by}, {ago(r.at)}" } else { "Changes asked by {r.by}, {ago(r.at)}" }
                 }
-            }
-            if shown.is_empty() {
-                span { class: "dcm-empty", "No comments yet." }
             }
             for t in shown {
                 {
@@ -363,15 +361,11 @@ fn Comment1(c: comments::Comment, older: bool, on_seek: Option<EventHandler<i64>
     rsx! {
         div { class: "dcm-c",
             div { class: "dcm-meta",
-                if let (Some(ms), Some(label)) = (at, where_.clone()) {
+                if let (Some(ms), Some(label), Some(seek)) = (at, where_.clone(), on_seek) {
                     button {
                         class: "dcm-at",
                         title: "Play from here",
-                        onclick: move |_| {
-                            if let Some(h) = on_seek {
-                                h.call(ms)
-                            }
-                        },
+                        onclick: move |_| seek.call(ms),
                         "{label}"
                     }
                 } else if let Some(label) = where_ {
