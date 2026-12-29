@@ -14,6 +14,7 @@ mod notes;
 mod orgs;
 mod projects;
 mod rules;
+mod saves;
 mod shell;
 mod sites;
 mod tags;

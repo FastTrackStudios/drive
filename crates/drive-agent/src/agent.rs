@@ -1137,6 +1137,26 @@ impl Agent {
         }
         Ok(())
     }
+
+    /// File `from` renamed over file `onto` by a program that had the
+    /// version `base` of it ([`drive_files::conflicts::replace`]). Not
+    /// committed.
+    pub(crate) fn replace_file(
+        &self,
+        onto: TreeID,
+        from: TreeID,
+        base: Option<&str>,
+    ) -> Result<(), String> {
+        use drive_files::conflicts::{Saver, device_names, replace};
+        let (device, names) = (self.device_id(), device_names(&self.space));
+        let by = Saver {
+            device: &device,
+            names: &names,
+        };
+        replace(&self.files, onto, from, base, by)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Write `bytes` to `dest` whole or not at all: through a temp file of

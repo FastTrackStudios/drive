@@ -534,6 +534,17 @@ impl Rooms {
         f(&room.doc)
     }
 
+    /// The version of each document open here now whose id ends in
+    /// `suffix`. It loads none and keeps none loaded.
+    pub async fn versions(&self, suffix: &str) -> Vec<(DocId, VersionVector)> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .iter()
+            .filter(|(id, _)| id.ends_with(suffix))
+            .map(|(id, r)| (id.clone(), r.doc.oplog_vv()))
+            .collect()
+    }
+
     /// Read a document without opening a room for it: its room if it has
     /// one open, else its stored snapshot (empty when there is none).
     pub async fn inspect<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {

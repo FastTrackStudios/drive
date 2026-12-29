@@ -198,6 +198,34 @@ pub fn save(
     Ok(beside)
 }
 
+/// File `from` takes the place of file `onto`, as a program saves that
+/// writes a new file and renames it over the old one. `onto` stays the file
+/// it was, with its tags and links, and gets the new content (over the
+/// version `base`, as in [`save`]); the entry `from` goes to the Trash with
+/// the content that was replaced. Returns the copies [`save`] made.
+pub fn replace(
+    doc: &LoroDoc,
+    onto: TreeID,
+    from: TreeID,
+    base: Option<&str>,
+    by: Saver<'_>,
+) -> LoroResult<Vec<TreeID>> {
+    let (Some(old), Some(new)) = (tree::entry(doc, onto), tree::entry(doc, from)) else {
+        return Ok(Vec::new());
+    };
+    let beside = if new.hash.is_empty() {
+        Vec::new()
+    } else {
+        save(doc, onto, Content::of(&new), base, by)?
+    };
+    if !old.hash.is_empty() {
+        tree::set_content_at(doc, from, old.size, &old.hash, old.mtime)?;
+    }
+    tree::rename(doc, from, tree::parent_of(doc, onto), &old.name)?;
+    tree::trash(doc, from)?;
+    Ok(beside)
+}
+
 impl<'a> Content<'a> {
     fn of(e: &'a Entry) -> Content<'a> {
         Content {
@@ -205,6 +233,15 @@ impl<'a> Content<'a> {
             size: e.size,
         }
     }
+}
+
+/// Whether file `id` has a displaced save ([`keep_displaced`] would keep
+/// it).
+pub fn has_displaced(doc: &LoroDoc, id: TreeID) -> bool {
+    let e = tree::entry(doc, id).filter(|e| !e.dir);
+    let m = tree::meta(doc, id).ok();
+    e.zip(m)
+        .is_some_and(|(e, m)| !Records::of(&m).displaced(&e.hash).is_empty())
 }
 
 /// Put the displaced saves of `files` beside them; the copies made. Done in
@@ -264,7 +301,12 @@ fn put_beside(
     if there.iter().any(|x| x.hash == version.hash && is_copy(x)) {
         return Ok(None);
     }
-    let device = names.get(device).map_or(ANOTHER, String::as_str);
+    let unnamed = if device.starts_with(BROWSER) {
+        "a browser"
+    } else {
+        ANOTHER
+    };
+    let device = names.get(device).map_or(unnamed, String::as_str);
     let name = free_name(&e.name, device, &date(at), |n| {
         there.iter().any(|x| x.name == n)
     });
@@ -275,6 +317,22 @@ fn put_beside(
 
 /// In a name, for a device that is not known.
 const ANOTHER: &str = "another computer";
+
+/// What the ids of browsers start with (the registry does not list them).
+pub const BROWSER: &str = "browser-";
+
+/// Every file that has a record of a save.
+pub fn all_saved(doc: &LoroDoc) -> Vec<TreeID> {
+    let has_record = |id: TreeID| {
+        tree::meta(doc, id).is_ok_and(|m| {
+            let mut has = false;
+            m.for_each(|key, _| has |= key.starts_with(SAVED));
+            has
+        })
+    };
+    let files = tree::files(doc).into_iter().map(|(_, e)| e.id);
+    files.filter(|id| has_record(*id)).collect()
+}
 
 /// Every file saved by a device that knows this module since version `vv` of
 /// the document: those [`keep_displaced`] is to look at.
@@ -617,5 +675,39 @@ mod tests {
             assert_eq!(parse(other), None, "{other}");
         }
         assert_eq!(date(1_798_502_400_000), "2026-12-29");
+    }
+
+    #[test]
+    fn a_file_renamed_over_another_leaves_it_the_same_file() {
+        let doc = LoroDoc::new();
+        let names = names();
+        let by = Saver {
+            device: "a",
+            names: &names,
+        };
+        let song = tree::mkdir(&doc, None, "Song").unwrap();
+        let mix = tree::create_file(&doc, Some(song), "mix.rpp").unwrap();
+        tree::set_content(&doc, mix, 3, &h('1')).unwrap();
+        let tmp = tree::create_file(&doc, Some(song), ".mix.rpp.tmp").unwrap();
+        tree::set_content(&doc, tmp, 4, &h('2')).unwrap();
+        let beside = replace(&doc, mix, tmp, Some(&h('1')), by).unwrap();
+        assert!(beside.is_empty());
+        let now = tree::entry(&doc, mix).unwrap();
+        assert_eq!((now.size, now.hash), (4, h('2')));
+        assert_eq!(tree::path_of(&doc, mix), "Song/mix.rpp");
+        // The version it replaced is in the Trash, under its own name.
+        let gone = tree::entry(&doc, tmp).unwrap();
+        assert_eq!((gone.size, gone.hash), (3, h('1')));
+        assert_eq!(tree::path_of(&doc, tmp), "Trash/mix.rpp");
+
+        // A version from elsewhere that the program had not read is in the
+        // folder too, not only in the Trash.
+        tree::set_content(&doc, mix, 5, &h('3')).unwrap();
+        let tmp = tree::create_file(&doc, Some(song), ".mix.rpp.tmp").unwrap();
+        tree::set_content(&doc, tmp, 6, &h('4')).unwrap();
+        let beside = replace(&doc, mix, tmp, Some(&h('2')), by).unwrap();
+        assert_eq!(beside.len(), 1);
+        assert_eq!(tree::entry(&doc, beside[0]).unwrap().hash, h('3'));
+        assert_eq!(tree::entry(&doc, mix).unwrap().hash, h('4'));
     }
 }

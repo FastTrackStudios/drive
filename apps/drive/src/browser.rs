@@ -9,6 +9,7 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_files::conflicts::Content;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
@@ -1519,26 +1520,25 @@ pub fn Preview(space: String) -> Element {
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
     let mut status = use_signal(String::new);
+    // An edit the node did not take: kept here until it does.
+    let mut unsaved = use_signal(|| None::<(Item, Vec<u8>)>);
     let mut anchor = use_signal(|| None::<drive_view::Anchor>);
-    let Some(item) = (nav.selected)() else {
-        return rsx! {};
-    };
-    let Some(url) = file_url(&item, &space) else {
-        return rsx! {};
-    };
     // A new version of a tree file: point its entry at `hash`.
     let commit = {
         let files = files.clone();
         let reg = reg.clone();
         move |item: Item, hash: String, size: u64| {
-            let Src::Tree { id, .. } = &item.src else {
+            let Src::Tree { id, hash: base } = &item.src else {
                 return;
             };
             let Some(tid) = tree::parse_id(id) else {
                 return;
             };
+            let names = crate::saves::names(&reg.peek());
             files.edit(|d| {
-                let _ = tree::set_content(d, tid, size, &hash);
+                let new = Content { hash: &hash, size };
+                let by = crate::saves::device();
+                let _ = crate::saves::new_version(d, tid, new, base, &by, &names);
             });
             reg.edit(|d| {
                 let _ = space::set_held(d, "node", &hash, Some("stored"));
@@ -1553,24 +1553,36 @@ pub fn Preview(space: String) -> Element {
             sel.set(Some(next));
         }
     };
-    let editable = matches!(item.src, Src::Tree { .. });
-    let on_save = editable.then(|| {
-        let item = item.clone();
+    let save = {
         let commit = commit.clone();
-        EventHandler::new(move |bytes: Vec<u8>| {
-            let item = item.clone();
+        use_callback(move |(item, bytes): (Item, Vec<u8>)| {
             let commit = commit.clone();
             spawn(async move {
                 status.set("Saving…".into());
                 match put_blob(&bytes).await {
                     Ok(hash) => {
                         commit(item, hash, bytes.len() as u64);
+                        unsaved.set(None);
                         status.set("Saved".into());
                     }
-                    Err(e) => status.set(format!("Not saved: {e}")),
+                    Err(e) => {
+                        unsaved.set(Some((item, bytes)));
+                        status.set(format!("Not saved: {e}"));
+                    }
                 }
             });
         })
+    };
+    let Some(item) = (nav.selected)() else {
+        return rsx! {};
+    };
+    let Some(url) = file_url(&item, &space) else {
+        return rsx! {};
+    };
+    let editable = matches!(item.src, Src::Tree { .. });
+    let on_save = editable.then(|| {
+        let item = item.clone();
+        EventHandler::new(move |bytes: Vec<u8>| save.call((item.clone(), bytes)))
     });
     let on_pdf_edit = match &item.src {
         Src::Tree { hash, .. } if editable => {
@@ -1607,6 +1619,13 @@ pub fn Preview(space: String) -> Element {
             }
             if !status().is_empty() {
                 span { class: "fvstatus", "{status}" }
+            }
+            if let Some(edit) = unsaved() {
+                button {
+                    class: "primary",
+                    onclick: move |_| save.call(edit.clone()),
+                    "Try again"
+                }
             }
             a { class: "primary ghost", href: "{url}", "Download" }
             button { class: "x", title: "Close (Esc)", onclick: close, "✕" }

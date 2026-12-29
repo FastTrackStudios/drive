@@ -187,6 +187,8 @@ mod transfer;
 mod view;
 mod vouch;
 mod working;
+#[cfg(all(unix, any(test, feature = "mount")))]
+mod writing;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
