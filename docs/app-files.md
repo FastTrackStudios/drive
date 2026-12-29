@@ -22,7 +22,7 @@ local path at disk speed, wherever the file lives (#48). Written
 
   | Where the file is | The path | `how` |
   |---|---|---|
-  | one of this device's locations, or a path on its disks | the file itself, never copied. Read it, never write it: it is the owner's file. | `local` |
+  | one of this device's locations, or a path on its disks | the file itself, never copied. Read it, never write it: it is the owner's file. A new version goes through `save`. | `local` |
   | the Drive tree, its bytes in the agent's cache | `<agent>/cache/<blake3>`, the copy the mount and `drive status PATH` see | `cached` |
   | the Drive tree, not here | fetched into that cache: from a device that keeps it (iroh), else the node (HTTP, by range), else one of this device's storages | `fetched` |
   | another computer | that computer makes it fetchable, and it comes over iroh-blobs into the app cache (`<agent>/app-cache/objects/…`) | `fetched`, then `cached` |
@@ -45,10 +45,13 @@ local path at disk speed, wherever the file lives (#48). Written
   connection lives (or until it releases it). The app cache's eviction
   and the placement pass never let go of a pinned file. `drive status`
   and `drive pins` show what is pinned, by which app, and why.
+- **`save`** puts a file the app has written into the Drive, with or
+  without a network, and **`state`** says where a file is saved ([Saving](#saving),
+  [Where the file is](#where-the-file-is)).
 
 Code: `crates/drive-local` (the client and the wire types) and
 `crates/drive-agent/src/apps/` (the server: `resolve.rs`, `cache.rs`,
-`leases.rs`, `peer.rs`, `warm.rs`, `watch.rs`).
+`leases.rs`, `peer.rs`, `warm.rs`, `watch.rs`, `saving.rs`, `state.rs`).
 
 ## The API
 
@@ -71,6 +74,16 @@ job.cancel()?;
 
 let w = drive.watch("drive:Songs/Amazing Grace/Take 3.wav")?;
 w.recv();                                                    // Event::Changed { size, hash } | Event::Gone
+
+let saved = drive.save(SaveAs {                              // Saved { id, hash, path, state, conflict, … }
+    target: "drive:Songs/Amazing Grace/mix.wav".into(),
+    from: "/tmp/export.wav".into(),
+    base: Some(opened_hash),                                 // the version the app opened
+    take: false,                                             // true: remove `from` once it is saved
+})?;
+let s = drive.watch_state("drive:Songs/Amazing Grace/mix.wav")?; // or state(target), once
+s.next(Duration::from_secs(1))?;                             // Some(SaveStatus) when it changed
+drive.keep(Path::new("/home/me/New song"), "Songs/New song")?;  // a whole folder, where it is
 
 drive.release(target)?; drive.release_all()?;
 drive.pins()?; drive.status()?;
@@ -103,6 +116,9 @@ token on a port). Anything else first closes the connection.
 {"id":3,"op":"warm","project":"Amazing Grace","kinds":["audio"],"priority":"high"}
 {"event":"progress","job":3,"files":3,"files_done":1,"bytes":3090000,"bytes_done":1200000,"rate":…,"eta_ms":…,"file":{…}}
 {"event":"done","job":3,…}
+{"id":4,"op":"save","target":"drive:Songs/mix.wav","from":"/tmp/export.wav","base":"<blake3>"}
+{"id":5,"op":"state","target":"drive:Songs/mix.wav","watch":true}
+{"event":"state","watch":5,"now":{"target":"…","state":{"is":"on_drive","computers":1},"computers":["Studio PC"]}}
 ```
 
 The `drive` command line uses the same socket for the location indexes
@@ -233,6 +249,80 @@ The first ask for a file hashes it there, once per size and time.
 Each new version sends `Event::Changed { size, hash }`. A file that is gone
 sends `Event::Gone`. A computer that is off sends nothing until it is back.
 
+## Saving
+
+`save` takes a file the app has written (`from`, an absolute path on this
+computer) and a place in the Drive (`target`: `drive:Folder/name.ext`, or
+`file:<id>` for one that is there). The bytes are kept on this computer's
+disk, and the file is changed, before it answers. It never waits for a
+network: with the node down the bytes stay queued and go when it is back.
+The app's own file is copied and left alone, unless `take` says the app has
+no more use for it.
+
+| Where `target` is | What a save does |
+|---|---|
+| the Drive tree (new, or there already) | the bytes go into the agent's cache and the queue for the node, as a save in the mount does; then the tree entry (made with its folders when it is new) points at them |
+| a working copy on this disk | the real file is replaced, and the folder's next sync, asked for at once, brings the Drive along |
+| an adopted folder on this disk | the real file is replaced |
+| a folder of another computer | refused, naming the computer |
+| `LOCATION:PATH`, `DEVICE:/path`, an absolute path | refused: what is only in a computer's own folders is not changed for an app |
+| a folder, a page, something in the Trash | refused |
+
+A real file is replaced safely: the new bytes are written beside it and
+fsynced, the earlier file moves to the folder's `.drive-trash`, and the new
+one takes its name (never over anything that appeared there meanwhile).
+
+**Nothing the app has not seen is replaced.** `base` is the hash of the
+version the app opened. When the file is another version by now, it is left
+as it is and the app's version is put beside it, as `name (conflict DEVICE
+DATE).ext`. The answer's `conflict` is that name, and the rest of the answer
+(`id`, `hash`, `path`, `drive_path`) is about that file, which is the one
+the app goes on with. Without a `base` the save replaces the version that is
+there when it starts (not one the Drive has and this disk has not got yet:
+that one is kept, too). The bytes the file has already are no new version,
+and no conflict.
+
+The answer's `hash` is the next save's `base`. Saves sent on one connection
+go one after another in the order they were sent, so the last one is what is
+there in the end. (Each version of a tree file still goes to the node, also
+one that was replaced before it was sent.)
+
+`id` is missing for a new file in a working copy, which gets one when the
+folder is synced (seconds), and for a file of an adopted folder, which is
+not in the tree.
+
+`keep(folder, at)` makes a whole folder of this disk (a song an app has just
+made) part of the Drive at `at`, where it is: `drive adopt` and `drive own`
+in one ([adopt.md](adopt.md), [working-copies.md](working-copies.md)).
+Nothing in it moves. It answers once the folder has been read, and the files
+go up after that. A folder that is in the Drive already answers where it is.
+
+An agent older than this has neither: `drive_local::proto::can::SAVE` and
+`can::STATE` are missing from its hello, and the calls fail at once, asking
+for Drive to be updated.
+
+## Where the file is
+
+`state(target)` says how far the newest version of a file is on its way, and
+`watch_state(target)` also says each change, about a second after it
+happens. It takes every target `open` does, and asks no other computer.
+
+| `SaveState` | Means |
+|---|---|
+| `Here` | only on this computer's disk, and nothing is going to send it: a location's file, one of an adopted folder, a path |
+| `Sending` | on its way to the Drive: in the queue, or changed in a working copy that has not synced it yet |
+| `NotSent { why }` | kept here and tried again by itself; it has not gone because "Drive can't be reached", "no space left on Drive", "sign in again" and the like, said to be shown as it is |
+| `OnDrive { computers }` | the node or a storage has it, and so do this many computers |
+| `Waiting { device }` | the newest version is on that computer, which is off or has not sent it |
+| `Unknown` | something a newer agent says |
+
+`computers` names the computers that have the newest version, this one
+first. A connection's files are all looked at once a second, together, from
+what the agent has: the tree, who holds what, the queue, and the size and
+time of the file on this disk. Following a hundred files is one task. A file
+that is gone (or in the Trash) is said once, and followed on in case it
+comes back.
+
 ## The command line
 
 ```bash
@@ -264,8 +354,12 @@ came stays in the cache, unpinned.
 | `warming_a_project_streams_progress_and_watches_see_new_versions` | a project's audio (3 `.wav`, not the note) warmed from the other computer at high priority: fetching and ready events per file, totals, done. Warmed again, all are here and held. A local file's new version and a tree file's new hash reach their watchers. |
 | `warming_a_project_takes_its_drive_tree_parts` | a project with a Drive-tree part and a location part warms the tree folder's files (not its neighbours) and the location folder's. |
 | `warming_another_orgs_project_takes_its_parts_on_this_orgs_computers` | `church/Amazing Grace`, whose part is lent from this org's location, warms that folder; its part on another org's computer is left out; an unknown project is an error. |
+| `apps::tests::saving::*` | a new file and one over it reach the tree, the queue and then the other computer; the same bytes make no version; `take`. Five saves sent at once end with the last. Another version than the `base` is kept beside, in the tree and on disk. Locations, folders, pages, the Trash and the agent's own files are refused, with nothing changed. In a working copy the real file changes, the earlier one is in `.drive-trash` and the sync brings the Drive along; over a version not on this disk yet it goes to the tree first. An adopted folder's file is saved only on its own computer. With no node at all a save is kept and says so. A kept folder stays as it was, and comes into the tree. |
+| `apps::tests::state::*` | with the node down a save is `Sending`, then `NotSent`, then `OnDrive`, each said once and nothing in between; in the Trash it is gone. A version only the other computer has is `Waiting`. A location's file is `Here`. A change on the disk of a working copy is `Sending` before any sync. A watch ends with its app. |
+| `apps::saving::tests::*`, `apps::state::tests::*` | what a save on disk does for each mix of versions; why a blob did not go, in words. |
 | `apps::cache::tests::*`, `apps::leases::tests::*` | LRU skips pinned entries; over budget rather than evict held ones; removals outside the cache refused; a planted symlink not followed; names and partials survive a restart; leases end by release or disconnect. |
 | `drive-local` `no_agent_is_a_clear_error`, `proto::tests::lines_round_trip` | no agent (or a stale socket) is `NotRunning`; the wire's shapes. |
+| `drive-local` `saving::tests::*`, `proto::saving::tests::*` | an older agent is named at once instead of waited for; the wire's shapes, and a state from a newer agent is `Unknown`. |
 
 ## Measured (a workstation, 2026-11-22)
 

@@ -119,9 +119,7 @@ impl Apps {
         let entry = tree::resolve(&self.a.files, path).flatten();
         match self.a.spot(path) {
             Some(Spot::Above) => Err(format!("{path} is a folder")),
-            Some(Spot::Elsewhere {
-                location, path, ..
-            }) => self.look_in_location(&location, &path),
+            Some(Spot::Elsewhere { location, path, .. }) => self.look_in_location(&location, &path),
             Some(Spot::Here {
                 adoption,
                 path: real,
@@ -280,7 +278,7 @@ impl Apps {
         (SaveState::Here, vec![self.this_computer()])
     }
 
-    fn this_computer(&self) -> String {
+    pub(super) fn this_computer(&self) -> String {
         self.a.cfg.lock().expect("cfg").device_name.clone()
     }
 }
