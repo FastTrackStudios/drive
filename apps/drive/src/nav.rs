@@ -72,6 +72,9 @@ pub enum Place {
 pub enum View {
     Grid,
     List,
+    /// A list with the folders above beside it ([`crate::columns`]); where
+    /// there is no room or no folder above, a list.
+    Columns,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

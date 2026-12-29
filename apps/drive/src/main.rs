@@ -6,6 +6,7 @@
 mod browse;
 mod browser;
 mod catalog;
+mod columns;
 mod common;
 mod computer;
 mod files;

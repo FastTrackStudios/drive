@@ -182,6 +182,18 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 /* A tab: its place, and the inspector beside it. */
 .tab { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); font: 400 15px/1.45 var(--font); user-select: text; }
 .tab.inspecting { grid-template-columns: minmax(0, 1fr) 300px; }
+/* The column view: the folders above, the nearest beside the files
+   (src/columns.rs lists them nearest first, so the row runs backwards and
+   starts at its right end). */
+.tab.columned { grid-template-columns: fit-content(55%) minmax(0, 1fr); }
+.tab.columned.inspecting { grid-template-columns: fit-content(45%) minmax(0, 1fr) 300px; }
+.above { display: flex; flex-direction: row-reverse; min-width: 0; min-height: 0; overflow-x: auto; overflow-y: hidden; background: var(--sheet); }
+.column { flex: none; width: 210px; overflow-y: auto; padding: 8px 6px 24px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 1px; }
+.colrow { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 7px; text-align: left; font-size: 13.5px; color: var(--ink-2); }
+.colrow:hover { background: var(--surface); }
+.colrow.on { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.colrow .sicon { width: 18px; height: 18px; }
+.colrow .sep { color: var(--ink-3); }
 .content { min-height: 0; overflow-y: auto; container: files / inline-size; }
 
 .viewhead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 18px 4px; }

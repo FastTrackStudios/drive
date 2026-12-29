@@ -813,6 +813,23 @@ async fn read_folder(space: &str, loc: &str, path: &str) -> Folder {
     Some(Rc::new(answer.entries))
 }
 
+/// The names of the folders in a location's folder: as it was read lately,
+/// or read now.
+pub async fn folders_of(space: &str, loc: &str, path: &str) -> Vec<String> {
+    let key = format!("{space}/{loc}/{path}");
+    let folder = match lately(&key) {
+        Some(known) => Some(known),
+        None => read_folder(space, loc, path).await,
+    };
+    let Some(folder) = folder else {
+        return Vec::new();
+    };
+    let dirs = folder.iter().filter(|h| h.dir).map(|h| h.name.clone());
+    let dirs = dirs.collect();
+    keep_lately(key, folder);
+    dirs
+}
+
 /// A folder of a location's index (the computer may be off).
 #[component]
 fn LocationFolder(space: String, loc: String, path: String) -> Element {

@@ -25,7 +25,7 @@ use crate::browser::{
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
-    At, InTab, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
+    At, InTab, Nav, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
     use_nav,
 };
 
@@ -58,6 +58,11 @@ fn theme() -> Theme {
 }
 
 const SORT: Icon = Icon(&["m3 16 4 4 4-4", "M7 20V4", "m21 8-4-4-4 4", "M17 4v16"]);
+const COLUMNS: Icon = Icon(&[
+    "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z",
+    "M9 3v18",
+    "M15 3v18",
+]);
 const CHECK: Icon = Icon(&["M20 6 9 17l-5-5"]);
 const SIDEBAR_KEY: &str = "drive.sidebar";
 
@@ -222,6 +227,12 @@ pub fn Browser() -> Element {
 
 // ── a tab ───────────────────────────────────────────────────────────────
 
+/// Whether the tab can show the folders above beside its files: in one, with
+/// the room for them, and not over the results of a search.
+fn columned(nav: Nav, narrow: bool) -> bool {
+    !narrow && (nav.query)().is_empty() && crate::columns::has_columns(&(nav.place)())
+}
+
 /// One tab: its place, the inspector beside it, Quick Look over it.
 #[component]
 fn PlaceTab(pane: String, active: bool) -> Element {
@@ -236,8 +247,10 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     let phone = shell.form() == FormFactor::Phone;
     // The column beside a page with nothing to pick would stay empty.
     let details = picked || lists_files(&(nav.place)()) || !(nav.query)().is_empty();
+    let columns = !phone && (nav.view)() == View::Columns && columned(nav, narrow(shell));
     let class = format!(
-        "tab{}{}",
+        "tab{}{}{}",
+        if columns { " columned" } else { "" },
         if details && nav.inspecting(narrow(shell)) {
             " inspecting"
         } else {
@@ -247,6 +260,9 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     );
     rsx! {
         div { class: "{class}", "data-active-tab": if active { "1" } else { "0" },
+            if columns {
+                crate::columns::Above { key: "{view}", space: view.clone() }
+            }
             crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
@@ -422,7 +438,7 @@ fn machine_name(registry: &loro::LoroDoc, id: &str) -> String {
 }
 
 /// The path to a place, each step with where it goes (`None`: nowhere).
-fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
+pub fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
     let files = use_doc(files_doc(space));
     let reg = use_doc(space_doc(space));
     let tag_doc = use_doc(spine::tags::tags_doc(space));
@@ -710,8 +726,10 @@ fn DriveTopBar() -> Element {
     let searches = browsable(&place) || place == Place::Overview || searching;
     // Over an open file these would change the list behind it.
     let lists = (lists_files(&place) || searching) && !(nav.preview)();
-    let grid = (nav.view)() == View::Grid;
     let narrow = narrow(shell);
+    let can_columns = columned(nav, narrow);
+    let grid = (nav.view)() == View::Grid;
+    let columns = can_columns && (nav.view)() == View::Columns;
     let inspecting = nav.inspecting(narrow);
     let (sort, desc) = (nav.sort)();
     let sort_menu = move |x: f64, y: f64| {
@@ -763,7 +781,10 @@ fn DriveTopBar() -> Element {
                 if lists {
                     ToolbarGroup {
                         ToolbarButton { icon: icons::GRID, label: "Grid", active: grid, on_press: move |()| nav.set_view(View::Grid) }
-                        ToolbarButton { icon: icons::LIST, label: "List", active: !grid, on_press: move |()| nav.set_view(View::List) }
+                        ToolbarButton { icon: icons::LIST, label: "List", active: !grid && !columns, on_press: move |()| nav.set_view(View::List) }
+                        if can_columns {
+                            ToolbarButton { icon: COLUMNS, label: "Columns", active: columns, on_press: move |()| nav.set_view(View::Columns) }
+                        }
                     }
                     div {
                         class: "tbwrap",

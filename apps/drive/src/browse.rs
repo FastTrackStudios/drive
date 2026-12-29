@@ -37,6 +37,22 @@ async fn get_any(url: String) -> Option<(u16, Value)> {
     Some((status, v))
 }
 
+/// The names of the folders in a folder on a computer's disk.
+pub async fn folders_of(space: &str, device: &str, root: &str, path: &str) -> Vec<String> {
+    let url = format!(
+        "{}/list?root={}&path={}&limit={PAGE}",
+        base(space, device),
+        enc(root),
+        enc(path)
+    );
+    let answer = get_any(url).await.map(|(_, v)| v).unwrap_or(Value::Null);
+    let entries = answer["entries"].as_array().into_iter().flatten();
+    entries
+        .filter(|e| e["dir"] == true)
+        .map(|e| s(e, "name"))
+        .collect()
+}
+
 /// Where a browsed file's bytes are read (its device online), as a
 /// download of its name.
 pub fn file_url(space: &str, device: &str, root: &str, path: &str, name: &str) -> String {
