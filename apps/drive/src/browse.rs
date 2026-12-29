@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::browser::{
     Crumbs, Item, Items, Place, Src, enc, human, needs_update, s, speaking, use_nav,
 };
+use crate::nav::{storage_get, storage_set};
 
 const STYLE: Asset = asset!("/assets/browse.css");
 
@@ -85,7 +86,10 @@ pub(crate) fn volume_crumbs(
     root_name: &str,
 ) -> Vec<(String, Option<Place>)> {
     let mut crumbs = vec![
-        (device_name.to_string(), None),
+        (
+            device_name.to_string(),
+            Some(Place::Computer(device.to_string())),
+        ),
         (
             root_name.to_string(),
             Some(Place::Volume {
@@ -115,7 +119,7 @@ fn last(path: &str) -> &str {
 }
 
 /// A root's icon: home, a plugged-in drive, the system disk, another disk.
-fn root_icon(r: &Value) -> &'static str {
+pub(crate) fn root_icon(r: &Value) -> &'static str {
     if r["home"].as_bool() == Some(true) {
         "Home"
     } else if r["removable"].as_bool() == Some(true) {
@@ -128,7 +132,10 @@ fn root_icon(r: &Value) -> &'static str {
 }
 
 /// The roots of a device: (online, roots, why).
-fn use_roots(space: String, device: String) -> Resource<Option<(bool, Vec<Value>, String)>> {
+pub(crate) fn use_roots(
+    space: String,
+    device: String,
+) -> Resource<Option<(bool, Vec<Value>, String)>> {
     use_resource(use_reactive!(|(space, device)| async move {
         let (_, v) = get_any(format!("{}/roots", base(&space, &device))).await?;
         Some((
@@ -150,13 +157,23 @@ pub fn DeviceVolumes(space: String, device: String, live: bool) -> Element {
         was.set(live);
         roots.clone().restart();
     }
-    let asking = roots().is_none();
-    let list = roots().flatten().map(|(_, r, _)| r).unwrap_or_default();
+    // Until it answers, the disks it had the last time (kept in the
+    // browser): the rows under them stay where they are.
+    let key = format!("drive.disks.{space}.{device}");
+    let list = match roots() {
+        Some(Some((_, list, _))) => {
+            let now = serde_json::to_string(&list).unwrap_or_default();
+            if storage_get(&key).as_deref() != Some(now.as_str()) {
+                storage_set(&key, &now);
+            }
+            list
+        }
+        _ => storage_get(&key)
+            .and_then(|kept| serde_json::from_str(&kept).ok())
+            .unwrap_or_default(),
+    };
     rsx! {
         document::Stylesheet { href: STYLE }
-        if asking {
-            div { class: "vol loading", "Asking…" }
-        }
         for r in list {
             {
                 let mount = s(&r, "mount");

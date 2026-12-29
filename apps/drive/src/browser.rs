@@ -399,6 +399,9 @@ pub fn Content(space: String) -> Element {
         Place::Volume { device, root, path } => rsx! {
             crate::browse::VolumeFolder { key: "{device}{root}/{path}", space, device, root, path }
         },
+        Place::Computer(id) => rsx! {
+            crate::computer::ComputerPage { key: "{id}", space, id }
+        },
         Place::Kind(kind) => rsx! {
             KindView { space, kind }
         },

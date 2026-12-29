@@ -226,9 +226,10 @@ pub fn destination_of(p: &Place) -> Option<String> {
         | Place::Adopted(_)
         | Place::Location { .. }
         | Place::Volume { .. }
+        | Place::Computer(_)
         | Place::Kind(_)
         | Place::App(_) => "drive",
-        Place::Overview | Place::AllOrgs | Place::Everything => "search",
+        Place::Overview => "search",
         Place::Tags | Place::Tag(_) => "tags",
         Place::Project(_) => "projects",
         _ => return None,

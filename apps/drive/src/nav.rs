@@ -31,6 +31,9 @@ pub enum Place {
         loc: String,
         path: String,
     },
+    /// One computer, or one storage: its folders and its disks (its id in
+    /// the space).
+    Computer(String),
     /// A folder on a computer's disk, browsed live (`crate::browse`).
     Volume {
         device: String,
@@ -77,6 +80,28 @@ pub enum Sort {
     Kind,
     Size,
     Modified,
+}
+
+impl Place {
+    /// Whether the sidebar's row for this place is the one for being at
+    /// `now`: the place itself, or a folder somewhere in it.
+    pub fn holds(&self, now: &Place) -> bool {
+        match (self, now) {
+            (Place::Location { loc, .. }, Place::Location { loc: at, .. }) => loc == at,
+            (
+                Place::Volume { device, root, .. },
+                Place::Volume {
+                    device: at,
+                    root: on,
+                    ..
+                },
+            ) => device == at && root == on,
+            (Place::Drive(None), Place::Drive(_) | Place::Adopted(_))
+            | (Place::Rules, Place::Rule(_))
+            | (Place::Protection, Place::AtRisk(_)) => true,
+            _ => self == now,
+        }
+    }
 }
 
 /// A place in an org: `within` names another org whose project (shared
@@ -155,7 +180,11 @@ pub struct Nav {
     pub query: Signal<String>,
     pub view: Signal<View>,
     pub sort: Signal<(Sort, bool)>,
-    pub inspector: Signal<bool>,
+    /// The details column beside the files, in a wide window and in a
+    /// narrow one ([`Nav::inspecting`]); shared by every tab.
+    details: (Signal<bool>, Signal<bool>),
+    /// The place its own place is in, to go up to ([`crate::shell`] says).
+    pub up: Signal<Option<Place>>,
     /// The picked file, full screen.
     pub preview: Signal<bool>,
     /// The items on screen, in their order (what the arrow keys walk).
@@ -170,7 +199,8 @@ pub struct Nav {
 }
 
 impl Nav {
-    fn new(pane: &str, state: TabState, store: Store, debug: Signal<bool>, owner: ScopeId) -> Nav {
+    fn new(pane: &str, state: TabState, navs: &Navs) -> Nav {
+        let (store, debug, owner) = (navs.store, navs.debug, navs.owner);
         Nav {
             pane: CopyValue::new_in_scope(pane.to_string(), owner),
             store,
@@ -181,7 +211,8 @@ impl Nav {
             query: Signal::new_in_scope(String::new(), owner),
             view: Signal::new_in_scope(state.view, owner),
             sort: Signal::new_in_scope(state.sort, owner),
-            inspector: Signal::new_in_scope(true, owner),
+            details: navs.details,
+            up: Signal::new_in_scope(None, owner),
             preview: Signal::new_in_scope(false, owner),
             visible: CopyValue::new_in_scope(Rc::default(), owner),
             page: PageBox::new(owner),
@@ -265,6 +296,25 @@ impl Nav {
         });
     }
 
+    /// Whether the details column shows: beside the files of a wide window
+    /// until it is closed, in a narrow one only once it is asked for.
+    pub fn inspecting(&self, narrow: bool) -> bool {
+        if narrow {
+            (self.details.1)()
+        } else {
+            (self.details.0)()
+        }
+    }
+
+    pub fn set_inspecting(mut self, narrow: bool, on: bool) {
+        if narrow {
+            self.details.1.set(on);
+        } else {
+            self.details.0.set(on);
+            storage_set(DETAILS_KEY, if on { "1" } else { "0" });
+        }
+    }
+
     pub fn can_step(&self, forward: bool) -> bool {
         if forward {
             !self.fwd.read().is_empty()
@@ -310,7 +360,13 @@ pub struct Navs {
     map: CopyValue<HashMap<String, Nav>>,
     owner: ScopeId,
     debug: Signal<bool>,
+    /// [`Nav::inspecting`]: in a wide window (kept in the browser), in a
+    /// narrow one.
+    details: (Signal<bool>, Signal<bool>),
 }
+
+/// Whether the details column was closed in a wide window.
+const DETAILS_KEY: &str = "drive.details";
 
 impl Navs {
     pub fn new(store: Store) -> Navs {
@@ -319,6 +375,10 @@ impl Navs {
             map: CopyValue::new(HashMap::new()),
             owner: dioxus::core::current_scope_id(),
             debug: Signal::new(false),
+            details: (
+                Signal::new(storage_get(DETAILS_KEY).as_deref() != Some("0")),
+                Signal::new(false),
+            ),
         }
     }
 
@@ -334,7 +394,7 @@ impl Navs {
             .pane(&PaneId::new(pane))
             .map(|p| TabState::parse(&p.state))
             .unwrap_or_default();
-        let nav = Nav::new(pane, state, self.store, self.debug, self.owner);
+        let nav = Nav::new(pane, state, self);
         let mut map = self.map;
         map.write().insert(pane.to_string(), nav);
         nav
@@ -407,6 +467,19 @@ mod tests {
     #[test]
     fn panes_opened_in_the_same_millisecond_get_distinct_ids() {
         assert_ne!(pane_id(42), pane_id(42));
+    }
+
+    #[test]
+    fn a_folder_lights_the_row_it_is_under() {
+        let at = |loc: &str, path: &str| Place::Location {
+            loc: loc.into(),
+            path: path.into(),
+        };
+        assert!(at("l1", "").holds(&at("l1", "Drums/Kick")));
+        assert!(!at("l1", "").holds(&at("l2", "Drums")));
+        assert!(Place::Drive(None).holds(&Place::Drive(Some("1@2".into()))));
+        assert!(!Place::Computer("d1".into()).holds(&at("l1", "")));
+        assert!(!Place::Drive(None).holds(&Place::Overview));
     }
 
     #[test]

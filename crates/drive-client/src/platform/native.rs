@@ -293,6 +293,9 @@ extern "C" fn run_exit_hooks() {
         .map(|t| t.join());
 }
 
+/// Natively nobody says when the network goes: the socket's own end does.
+pub(crate) fn on_network(_: impl Fn(bool) + Send + 'static) {}
+
 /// Nothing hides natively; a native app's last moment is its exit. `f`
 /// runs then (`exit`, or returning from `main`), so edits from just
 /// before quitting are kept even when the app never calls

@@ -7,6 +7,7 @@ mod browse;
 mod browser;
 mod catalog;
 mod common;
+mod computer;
 mod files;
 mod host;
 mod items;
