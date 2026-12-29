@@ -9,6 +9,7 @@ mod calendar;
 mod catalog;
 mod common;
 mod day;
+mod documents;
 mod files;
 mod host;
 mod inbox;
@@ -26,9 +27,10 @@ mod tags;
 #[cfg(feature = "desktop")]
 mod desktop;
 use dioxus::prelude::*;
-use drive_dioxus::{DriveProvider, use_docs};
+use drive_dioxus::DriveProvider;
 
 use calendar::Calendar;
+use documents::Everything;
 use inbox::Inbox;
 
 const STYLE: Asset = asset!("/assets/drive.css");
@@ -97,88 +99,5 @@ fn App() -> Element {
         document::Stylesheet { href: mobile::STYLE }
         document::Stylesheet { href: day::STYLE }
         DriveProvider { shell::Browser {} }
-    }
-}
-
-use browser::app_label;
-
-fn document_apps<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut apps: Vec<_> = ids
-        .into_iter()
-        .map(|id| id.split(':').next().unwrap_or(""))
-        .collect();
-    apps.sort_unstable();
-    apps.dedup();
-    apps
-}
-
-#[cfg(test)]
-#[test]
-fn document_app_groups_are_unique_for_interleaved_documents() {
-    assert_eq!(
-        document_apps(["studio:set:one", "meals:recipe:two", "studio:set:three"]),
-        ["meals", "studio"]
-    );
-}
-
-/// Everything the node keeps, by app, with who is in it right now.
-#[component]
-fn Everything() -> Element {
-    let docs = use_docs("");
-    let list = docs();
-    let apps = document_apps(list.iter().map(|doc| doc.id.as_str()));
-    rsx! {
-        section { class: "pane",
-            div { class: "panehead",
-                h1 { "Raw documents" }
-                span { class: "count", "{list.len()} documents" }
-            }
-            p { class: "hint", "Every document on this node, from every app. Live: the dot shows who has it open." }
-            for app in apps {
-                div { key: "{app}", class: "group",
-                    h2 { "{app_label(app)}" }
-                    div { class: "cards",
-                        for d in list.iter().filter(|d| d.id.split(':').next() == Some(app)) {
-                            a { key: "{d.id}", class: "card", href: "{link_for(&d.id)}",
-                                b { "{name_for(&d.id)}" }
-                                span { class: "meta",
-                                    if d.peers > 0 {
-                                        span { class: "live" }
-                                        "{d.peers} here · "
-                                    }
-                                    "{kb(d.bytes)}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn link_for(id: &str) -> String {
-    let mut parts = id.splitn(3, ':');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("studio"), Some("set"), Some(set)) => format!("/studio/set/{set}"),
-        (Some("meals"), _, _) => "/meals/".into(),
-        (Some("frame"), Some(rest), more) => format!(
-            "/frame/?doc={}",
-            more.map_or(rest.to_string(), |m| format!("{rest}:{m}"))
-        ),
-        _ => "/".into(),
-    }
-}
-
-fn name_for(id: &str) -> String {
-    id.split_once(':')
-        .map_or(id.to_string(), |(_, rest)| rest.replace(':', " · "))
-}
-
-fn kb(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
     }
 }

@@ -76,3 +76,11 @@
   .evfield { font-size: 16px; }
   .dayopen { display: inline-flex; align-items: center; min-height: 44px; margin: -8px 0; }
 }
+
+/* The raw documents. */
+.docs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 8px; }
+.doc { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 12px 14px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 12px; text-decoration: none; overflow-wrap: anywhere; }
+a.doc:hover { border-color: var(--rule); background: var(--surface-2); }
+.doc b { font-weight: 650; line-height: 1.35; }
+.docwhat { font-size: 13px; line-height: 1.35; color: var(--ink-2); }
+.docmeta { display: flex; align-items: center; gap: 4px; margin-top: auto; padding-top: 4px; font-size: 12px; color: var(--ink-3); }
