@@ -1160,8 +1160,10 @@ pub fn Inspector(space: String) -> Element {
     };
     let away = look::lookable(&item) && download.is_none() && !item.online;
     let big_thumb = sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024);
-    rsx! {
-        aside { class: "inspector",
+    let page = rsx! {
+        // Another item is another page: at its top, and with none of the
+        // words begun on the last one.
+        aside { key: "{item.key()}", class: "inspector",
             div { class: "ihead",
                 button { class: "x", title: "Close", onclick: move |_| nav.selected.set(None), "✕" }
             }
@@ -1254,6 +1256,9 @@ pub fn Inspector(space: String) -> Element {
                 ItemComments { item: item.clone(), player }
             }
         }
+    };
+    rsx! {
+        {page}
     }
 }
 
