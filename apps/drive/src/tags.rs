@@ -594,13 +594,11 @@ fn NewTagForm(space: String, on_done: EventHandler<()>) -> Element {
     // A color of its own to start with: the next of the palette.
     let mut color = use_signal(|| Color::ALL[1 + lib.all().len() % (Color::ALL.len() - 1)]);
     let typed = name().trim().to_string();
-    let taken = lib
-        .all()
-        .into_iter()
-        .any(|t| !typed.is_empty() && t.name.eq_ignore_ascii_case(&typed));
+    let same = typed.to_lowercase();
+    let taken = !typed.is_empty() && lib.all().into_iter().any(|t| t.name.to_lowercase() == same);
     let add = move || {
         let name = name.peek().trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || taken {
             return;
         }
         let new = NewTag {
@@ -635,7 +633,7 @@ fn NewTagForm(space: String, on_done: EventHandler<()>) -> Element {
             if taken {
                 p { class: "searcherr", "There is already a tag named “{typed}”" }
             }
-            button { class: "primary", disabled: typed.is_empty(), onclick: move |_| add(), "Add tag" }
+            button { class: "primary", disabled: typed.is_empty() || taken, onclick: move |_| add(), "Add tag" }
         }
     }
 }
@@ -651,7 +649,7 @@ fn Swatches(color: Color, on_pick: EventHandler<Color>) -> Element {
                     class: if c == color { "swatch on" } else { "swatch" },
                     style: "--tag: {c.hex()}",
                     role: "radio",
-                    "aria-checked": c == color,
+                    "aria-checked": if c == color { "true" } else { "false" },
                     "aria-label": c.label(),
                     title: c.label(),
                     onclick: move |_| on_pick.call(c),
@@ -686,6 +684,11 @@ fn TagEditor(
         return rsx! {};
     };
     let count = counts.get(&id).copied().unwrap_or(0);
+    let files = lib
+        .tagged(&id)
+        .iter()
+        .all(|t| matches!(t, Target::File(_) | Target::Content(_)));
+    let things = counted(count, if files { "file" } else { "item" });
     let edit = {
         let doc = doc.clone();
         move |f: TagEdit| match doc.edit(f) {
@@ -702,14 +705,16 @@ fn TagEditor(
         .take(5)
         .map(|p| (p.id.clone(), lib.label(&p.id)))
         .collect();
+    // What is on a tag under it stays tagged so: not counted as its own.
+    let alone = lib.children(&id).is_empty();
     // Gone at once, with everything it was on; Undo puts it all back.
     let remove = {
-        let (doc, id, label) = (doc.clone(), id.clone(), lib.label(&id));
+        let (doc, id, label, things) = (doc.clone(), id.clone(), lib.label(&id), things.clone());
         move |_| match doc.edit(|d| tags::take_away(d, &id)) {
             Ok(gone) => {
                 on_done.call(());
-                let said = if count > 0 {
-                    format!("Deleted “{label}”, it was on {}", counted(count, "file"))
+                let said = if count > 0 && alone {
+                    format!("Deleted “{label}”, it was on {things}")
                 } else {
                     format!("Deleted “{label}”")
                 };
@@ -929,7 +934,7 @@ fn TagEditor(
             }
             div { class: "tagedacts",
                 if count > 0 {
-                    button { class: "primary ghost", onclick: move |_| nav.go(Place::Tag(id2.clone())), "Show {crate::common::number(count)}" }
+                    button { class: "primary ghost", onclick: move |_| nav.go(Place::Tag(id2.clone())), "Show {things}" }
                 }
                 if !t.builtin {
                     button { class: "primary ghost tagdanger", onclick: remove, "Delete" }

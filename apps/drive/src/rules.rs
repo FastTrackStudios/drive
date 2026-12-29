@@ -526,9 +526,10 @@ fn PreviewBlock(
             for (i , r) in rows.iter().take(shown).enumerate() {
                 div { key: "{i}", class: if turn(r) == 2 { "prevrow already" } else { "prevrow" },
                     FileAt { item: r.item.clone() }
-                    for s in r.steps.iter() {
+                    for (j , s) in r.steps.iter().enumerate() {
                         if !same || s.noop || s.blocked.is_some() {
                             div {
+                                key: "{j}",
                                 class: if s.blocked.is_some() { "step held" } else if s.noop { "step noop" } else { "step" },
                                 if !same {
                                     span { "{capital(&plain(&s.says))}" }
@@ -1310,7 +1311,7 @@ fn ConditionRow(
                     }
                 },
             }
-            span { "MiB" }
+            span { "MB" }
         },
         Test::Date { of, range } => {
             let (kind, n, unit, day) = match &range {
