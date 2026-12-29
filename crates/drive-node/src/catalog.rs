@@ -35,8 +35,8 @@ pub struct Catalog {
 /// space, with the version of the space document they were read from.
 pub type NameCache = Arc<std::sync::Mutex<HashMap<String, (loro::Frontiers, Arc<DocNames>)>>>;
 
-/// What checking a space's files found, by space, with the version of the
-/// space document and the generation of its index rows it was worked out
+/// What checking a space's files found, by space, with what the space
+/// document asked and the generation of its index rows it was worked out
 /// from: checking every file against every policy is a scan of the whole
 /// space, done again only when one of the two has moved. The lock lets one
 /// request work it out while the others wait for its answer instead of
@@ -49,9 +49,37 @@ pub struct ReportCache {
 
 #[derive(Clone)]
 struct Reports {
-    version: loro::Frontiers,
+    asked: Asked,
     generation: u64,
     checked: Arc<Checked>,
+}
+
+/// What a check goes by besides the rows. A space document changes all the
+/// time (a file kept, a disk's free space): only a change to these makes a
+/// check out of date.
+#[derive(Clone, PartialEq)]
+struct Asked {
+    policies: Vec<Policy>,
+    locations: Vec<Location>,
+    sites: HashMap<String, String>,
+}
+
+impl Asked {
+    fn of(d: &loro::LoroDoc) -> Asked {
+        // What a location's index holds is the rows' to say.
+        let bare = |l: Location| Location {
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+            ..l
+        };
+        Asked {
+            policies: space::policies(d),
+            locations: space::locations(d).into_iter().map(bare).collect(),
+            sites: space::sites(d),
+        }
+    }
 }
 
 /// How many short files are kept of each policy and of each location, the
@@ -552,25 +580,23 @@ pub async fn protection(
 }
 
 /// Every policy checked against every indexed file of a space: from the
-/// cache while neither the space document nor its rows have changed. One
+/// cache while neither what is asked nor the rows have changed. One
 /// check serves the summary and the lists of files, however long.
 #[tracing::instrument(name = "drive.protection", skip_all, fields(protection.cached = tracing::field::Empty, protection.files = tracing::field::Empty))]
 async fn checked(c: &Catalog, space_id: &str) -> Result<Arc<Checked>, StatusCode> {
     let span = tracing::Span::current();
-    let current = |version: &loro::Frontiers, generation: u64| {
+    let current = |asked: &Asked, generation: u64| {
         c.reports
             .done
             .lock()
             .expect("reports")
             .get(space_id)
-            .filter(|r| r.version == *version && r.generation == generation)
+            .filter(|r| r.asked == *asked && r.generation == generation)
             .map(|r| r.checked.clone())
     };
-    let version = c
-        .rooms
-        .read(&drive_files::space_doc(space_id), |d| d.oplog_frontiers())
-        .await;
-    if let Some(r) = current(&version, c.rooms.store.generation(space_id)) {
+    let doc = drive_files::space_doc(space_id);
+    let asked = c.rooms.read(&doc, Asked::of).await;
+    if let Some(r) = current(&asked, c.rooms.store.generation(space_id)) {
         span.record("protection.cached", true);
         return Ok(r);
     }
@@ -578,41 +604,32 @@ async fn checked(c: &Catalog, space_id: &str) -> Result<Arc<Checked>, StatusCode
     // The generation before the rows: rows changed meanwhile make the
     // answer stale at once, never a stale answer kept as fresh.
     let generation = c.rooms.store.generation(space_id);
-    let (version, policies, locations, sites) = c
-        .rooms
-        .read(&drive_files::space_doc(space_id), |d| {
-            (
-                d.oplog_frontiers(),
-                space::policies(d),
-                space::locations(d),
-                space::sites(d),
-            )
-        })
-        .await;
+    let asked = c.rooms.read(&doc, Asked::of).await;
     // Someone else worked it out while this one waited.
-    if let Some(r) = current(&version, generation) {
+    if let Some(r) = current(&asked, generation) {
         span.record("protection.cached", true);
         return Ok(r);
     }
     span.record("protection.cached", false);
     let rows = c.rooms.store.files(space_id).await.map_err(fail)?;
     span.record("protection.files", rows.len());
-    let checked = tokio::task::spawn_blocking(move || {
-        let check = |policies: &[Policy], limit| {
-            drive_files::protect::check(policies, &locations, &sites, &rows, limit)
+    let (asked, checked) = tokio::task::spawn_blocking(move || {
+        let check = |policies: &[Policy], limit: usize| {
+            drive_files::protect::check(policies, &asked.locations, &asked.sites, &rows, limit)
         };
-        Checked {
-            all: Together::of(check(&merged(&policies, &locations), usize::MAX)),
-            reports: check(&policies, SHORT_KEPT),
-        }
+        let together = merged(&asked.policies, &asked.locations);
+        let checked = Checked {
+            all: Together::of(check(&together, usize::MAX)),
+            reports: check(&asked.policies, SHORT_KEPT),
+        };
+        (asked, Arc::new(checked))
     })
     .await
     .map_err(fail)?;
-    let checked = Arc::new(checked);
     c.reports.done.lock().expect("reports").insert(
         space_id.to_string(),
         Reports {
-            version,
+            asked,
             generation,
             checked: checked.clone(),
         },
@@ -1208,6 +1225,14 @@ mod tests {
         assert_eq!(checked(&c, "home").await.unwrap().reports[0].ok, 0);
         // Asked again with nothing changed: the same answer, not a new one.
         let first = checked(&c, "home").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &checked(&c, "home").await.unwrap()));
+        // Nor does a change to the document that no policy asks about.
+        rooms
+            .edit(&doc, "t", |d| {
+                space::set_index(d, "work", "H", 2, 20).unwrap();
+                space::set_held(d, "pc", "H", Some("local")).unwrap();
+            })
+            .await;
         assert!(Arc::ptr_eq(&first, &checked(&c, "home").await.unwrap()));
 
         // A copy comes in on another disk: a.wav is now kept.
