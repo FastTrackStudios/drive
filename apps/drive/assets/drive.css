@@ -424,7 +424,7 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
   .lhead { height: 40px; }
   .lhead .lname { padding-left: 42px; }
   /* A long press asks for the menu, not for the system's own. */
-  .cell, .row { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+  :is(.cell, .row)[role=option] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation; }
 }
 @media (max-width: 599px), (pointer: coarse) {
   .fvbtn, .ihead .x { width: 44px; height: 44px; }
