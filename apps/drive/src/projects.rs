@@ -3,11 +3,13 @@
 //! which parts are kept available on the node.
 
 use dioxus::prelude::*;
+use drive_dioxus::tags::{TagsPanel, Thing};
 use drive_dioxus::{Doc, use_doc, use_docs};
 use drive_files::projects as proj;
 use drive_files::{space, space_doc};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
+use drive_spine::tags::Target;
 
 use crate::browser::{Item, Items, Place, Src, app_label, icon, online, project_icon, use_nav};
 
@@ -131,11 +133,11 @@ pub fn ProjectView(space: String, id: String) -> Element {
                 }
             }
             h2 { class: "sec", "Tags" }
-            crate::tags::TargetTags {
+            TagsPanel {
                 key: "{pid}",
-                space: space.clone(),
-                target: drive_spine::tags::Target::Project(pid.clone()),
-                note: None,
+                target: Thing::in_org(&space, Target::Project(pid.clone())),
+                on_open: move |id: String| nav.go(Place::Tag(id)),
+                fields: true,
             }
             h2 { class: "sec", "Parts" }
             if p.parts.is_empty() {
@@ -287,7 +289,7 @@ pub fn AddToProject(reg: Doc, location: String, path: String, label: String) -> 
         if !inside.is_empty() {
             span { class: "chip ok", "In {inside.join(\", \")}" }
         }
-        crate::shell::AddPick {
+        drive_dioxus::ui::AddPick {
             class: "sortpick",
             prompt: "Add to project…",
             on_pick: {
