@@ -1,0 +1,83 @@
+/* A folder's page (src/folder.rs): the one row over its files, their names,
+   and icons that can be seen on black. */
+
+/* The row is one height whatever it holds, so nothing under it moves when
+   the last of it comes in. Badges that do not fit are left out whole. */
+.fhead { display: flex; align-items: center; gap: 8px; height: 48px; padding: 6px 14px 0 18px; box-sizing: border-box; }
+.famount { flex: none; color: var(--ink-3); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fbadges { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 6px; height: 26px; overflow: hidden; }
+.fbadge { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 100%; padding: 0 10px; border-radius: 13px; background: var(--surface); color: var(--ink-2); font-size: 12.5px; font-weight: 600; white-space: nowrap; flex: none; }
+.fbadge span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
+.fbadge img { width: 16px; height: 16px; }
+.fbadge.warn { background: rgba(240,194,75,.14); color: #f5d68a; }
+.fdot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
+.fdot.on { background: #4ade80; }
+.fhead .primary { flex: none; height: 36px; padding: 0 14px; border-radius: 10px; }
+.fhead .newfolder { flex: none; width: 180px; }
+.fmore { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 10px; color: var(--ink-2); }
+.fmore:hover { background: var(--surface); color: var(--ink); }
+.fmore svg { pointer-events: none; }
+.fkind { width: 26px; height: 26px; flex: none; }
+.fnext { display: flex; justify-content: center; padding: 14px 0 24px; }
+.fnext .primary { height: 36px; border-radius: 10px; }
+.fnext .primary:disabled { opacity: .5; }
+
+/* What search leaves out, in a sheet. */
+.leftout { display: flex; flex-direction: column; gap: 2px; padding: 0 4px 12px; }
+.leftname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leftout .x { flex: none; width: 34px; height: 34px; border-radius: 9px; color: var(--ink-3); }
+.leftout .x:hover { background: var(--surface-2); color: var(--ink); }
+.leftadd { display: flex; gap: 8px; padding-top: 10px; }
+.leftadd .nameinput { flex: 1; min-width: 0; }
+.leftadd .primary { flex: none; height: 44px; }
+
+@media (max-width: 599px), (pointer: coarse) {
+  .fhead { height: 52px; }
+  .fmore { width: 44px; height: 44px; }
+  .fhead .primary, .fhead .newfolder, .fnext .primary { height: 44px; }
+  .leftout .x { width: 44px; height: 44px; }
+}
+@media (max-width: 599px) {
+  .fhead { height: 48px; padding: 2px 4px 0 14px; }
+  /* The round button makes folders and uploads here. */
+  .fhead .fnew, .fhead .newfolder, .fhead .uploadbtn { display: none; }
+}
+
+/* A long name: its start may be cut short, its end always shows (what
+   tells two takes apart). Two lines in the grid, one in the list. */
+.cname.cut { display: flex; flex-direction: column; align-items: center; width: 100%; }
+.cut .nstart { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cut .nend { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm.cut { display: flex; }
+.nm.cut .nstart, .nm.cut .nend { white-space: pre; }
+.nm.cut .nend { flex: none; }
+
+/* An icon goes only once its picture is there: never a blank in between. */
+.kbox.has .kicon { visibility: visible; opacity: 0; transition: opacity .15s ease .12s; }
+
+/* A sound's waveform is dark blue: lighter, on black. */
+.kbox.sound .thumb { filter: brightness(1.7) saturate(.85); }
+
+/* Icons drawn nearly black get light enough to be seen on it. */
+:is(img[src$="/PC.webp"], img[src$="/Document.webp"], img[src$="/Drive.webp"], img[src$="/Undefined.webp"],
+  img[src$="/FolderGrey.webp"], img[src$="/Image.webp"], img[src$="/Server.webp"], img[src$="/Archive.webp"],
+  img[src$="/Devices.webp"], img[src$="/HDD.webp"], img[src$="/Document_pdf.webp"], img[src$="/Drive-AmazonS3.webp"],
+  img[src$="/Audio.webp"], img[src$="/Drive-DAV.webp"], img[src$="/Document_xls.webp"], img[src$="/Scrapbook.webp"],
+  img[src$="/Executable.webp"], img[src$="/Node.webp"], img[src$="/TextAlt.webp"], img[src$="/Text_txt.webp"],
+  img[src$="/Album.webp"], img[src$="/Search.webp"]) { filter: brightness(1.9) saturate(.9); }
+
+/* A finger leaves no hover behind, and its long press is the menu's. */
+@media (hover: none) {
+  .cell:not(.on):hover, .row:not(.on):hover { background: none; }
+}
+.cell, .row { -webkit-touch-callout: none; }
+
+/* The menu beside a thing shown alone, and the sheets it opens. */
+.iacts .imore { padding: 0 10px; justify-content: center; }
+.imore svg { pointer-events: none; }
+.tagsheet { padding: 0 6px 14px; }
+.renaming .primary:disabled { opacity: .45; cursor: default; }
+@media (max-width: 599px), (pointer: coarse) {
+  .iacts .imore { min-width: 44px; }
+}
