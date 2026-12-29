@@ -269,11 +269,6 @@ impl Nav {
         });
     }
 
-    /// Whether a file is open over the page.
-    pub fn looking(&self) -> bool {
-        (self.preview)() && self.selected.read().is_some()
-    }
-
     pub fn can_step(&self, forward: bool) -> bool {
         if forward {
             !self.fwd.read().is_empty()
@@ -304,6 +299,11 @@ impl Nav {
         self.preview.set(false);
         self.info.set(false);
         self.remember();
+    }
+
+    /// Whether a file is open over the page.
+    pub fn looking(&self) -> bool {
+        (self.preview)() && self.selected.read().is_some()
     }
 
     pub fn set_view(mut self, v: View) {
