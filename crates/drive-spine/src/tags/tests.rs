@@ -159,6 +159,57 @@ fn tagging_follows_the_target_and_records_who() {
 }
 
 #[test]
+fn many_things_are_tagged_in_one_go() {
+    let d = LoroDoc::new();
+    let mix = new(&d, "Mix", &[]);
+    let files: Vec<Target> = (0..5_000)
+        .map(|n| Target::Content(format!("{n:064x}")))
+        .collect();
+    // One of them has it already: whose it was stays.
+    tag(&d, &files[7], &mix, "mia@example.com", 5).unwrap();
+    d.commit();
+
+    let began = std::time::Instant::now();
+    let got = tag_all(&d, &files, &mix, "cody@example.com", 9).unwrap();
+    d.commit();
+    // A bound a slow machine keeps in a debug build; reading the library
+    // for each file takes many minutes.
+    assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    assert_eq!(got.len(), 4_999);
+    assert!(!got.contains(&files[7]));
+    let lib = Library::load(&d);
+    assert_eq!(lib.tagged(&mix).len(), 5_000);
+    assert_eq!(lib.on(&files[7]).tags[0].by, "mia@example.com");
+    assert_eq!(lib.on(&files[8]).tags[0].by, "cody@example.com");
+
+    // Off all of them, and back as it was.
+    let was = untag_all(&d, &files, &mix).unwrap();
+    d.commit();
+    assert_eq!(was.len(), 5_000);
+    assert!(Library::load(&d).tagged(&mix).is_empty());
+    assert!(untag_all(&d, &files, &mix).unwrap().is_empty());
+    retag_all(&d, &was).unwrap();
+    d.commit();
+    let lib = Library::load(&d);
+    assert_eq!(lib.tagged(&mix).len(), 5_000);
+    assert_eq!(lib.on(&files[7]).tags[0].by, "mia@example.com");
+    assert_eq!(lib.on(&files[7]).tags[0].at, 5);
+}
+
+#[test]
+fn only_a_tag_that_is_there_goes_on_many() {
+    let d = LoroDoc::new();
+    let song = [Target::Doc("song".into())];
+    assert_eq!(
+        tag_all(&d, &song, "nope", "x", 1),
+        Err(TagError::NotFound("nope".into()))
+    );
+    // Drive's own tags are there without having been written.
+    assert_eq!(tag_all(&d, &song, FAVORITE, "x", 1).unwrap(), song);
+    assert_eq!(Library::load(&d).tagged(FAVORITE), song);
+}
+
+#[test]
 fn deleting_a_tag_takes_it_off_everything() {
     let d = LoroDoc::new();
     let p = new(&d, "Parent", &[]);

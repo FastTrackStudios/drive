@@ -632,6 +632,75 @@ pub fn untag(doc: &LoroDoc, target: &Target, tag_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Put a tag on many things at once: the tag is looked up once, however
+/// many they are ([`tag`] reads the whole library each time). What has it
+/// already keeps who put it there and when. Returns the things that got
+/// it: what an undo takes it off again.
+pub fn tag_all(
+    doc: &LoroDoc,
+    targets: &[Target],
+    tag_id: &str,
+    by: &str,
+    now: i64,
+) -> Result<Vec<Target>> {
+    let there = child(&tags_map(doc), tag_id).is_some();
+    if !there && !builtins().iter().any(|t| t.id == tag_id) {
+        return Err(TagError::NotFound(tag_id.into()));
+    }
+    let mut got = Vec::new();
+    for target in targets {
+        let on = target_map(doc, target)?.ensure_mergeable_map("tags")?;
+        if on.get(tag_id).is_some() {
+            continue;
+        }
+        let m = on.ensure_mergeable_map(tag_id)?;
+        m.insert("by", by)?;
+        m.insert("at", now)?;
+        got.push(target.clone());
+    }
+    Ok(got)
+}
+
+/// Take a tag off many things at once. Returns the things it was on, each
+/// with who had put it there and when: what [`retag_all`] puts back.
+pub fn untag_all(
+    doc: &LoroDoc,
+    targets: &[Target],
+    tag_id: &str,
+) -> Result<Vec<(Target, Assigned)>> {
+    let all = targets_map(doc);
+    let mut was = Vec::new();
+    for target in targets {
+        let Some(on) = child(&all, &target.key()).and_then(|m| child(&m, "tags")) else {
+            continue;
+        };
+        if on.get(tag_id).is_none() {
+            continue;
+        }
+        let a = child(&on, tag_id);
+        let assigned = Assigned {
+            tag: tag_id.to_string(),
+            by: a.as_ref().map(|a| s(a, "by")).unwrap_or_default(),
+            at: a.as_ref().map(|a| n(a, "at")).unwrap_or_default(),
+        };
+        on.delete(tag_id)?;
+        was.push((target.clone(), assigned));
+    }
+    Ok(was)
+}
+
+/// Put back what [`untag_all`] took off, as it was.
+pub fn retag_all(doc: &LoroDoc, was: &[(Target, Assigned)]) -> Result<()> {
+    for (target, a) in was {
+        let m = target_map(doc, target)?
+            .ensure_mergeable_map("tags")?
+            .ensure_mergeable_map(&a.tag)?;
+        m.insert("by", a.by.as_str())?;
+        m.insert("at", a.at)?;
+    }
+    Ok(())
+}
+
 /// A field's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FieldKind {

@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+pub use drive_client::sleep;
 pub use drive_client::{DocState, Drive, Event, Me, Status, loro};
 pub use drive_proto::{DocInfo, OrgMember, Peer};
 use futures_util::StreamExt;
