@@ -228,7 +228,7 @@ pub fn new_action(
 /// A new note, open; back from it is the Notes page.
 fn new_note(navs: Navs) {
     navs.active_now().go_home(Place::Notes);
-    navs.active_now().go(Place::Note(crate::notes::new_id()));
+    crate::notes::new_note(navs.active_now());
 }
 
 /// What the naming sheet makes.

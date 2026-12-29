@@ -436,6 +436,42 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_series_goes_back_as_it_was() {
+        let d = LoroDoc::new();
+        let weekly = Event {
+            id: "choir".into(),
+            title: "Choir".into(),
+            app: "drive".into(),
+            date: "2026-11-01".into(),
+            time: "6:00 PM".into(),
+            repeat: "FREQ=WEEKLY;BYDAY=SU".into(),
+            except: vec!["2026-11-15".into()],
+            ..Event::default()
+        };
+        let moved = Event {
+            id: "choir-in-town".into(),
+            title: "Choir, in town".into(),
+            date: "2026-11-09".into(),
+            place: "Town hall".into(),
+            series: "choir".into(),
+            occurrence: "2026-11-08".into(),
+            ..Event::default()
+        };
+        put_event(&d, &weekly);
+        put_event(&d, &moved);
+        d.commit();
+        let before = events(&d);
+        assert_eq!(before, [weekly, moved]);
+        remove_series(&d, "choir");
+        d.commit();
+        assert!(events(&d).is_empty());
+        for e in &before {
+            put_event(&d, e);
+        }
+        assert_eq!(events(&d), before);
+    }
+
+    #[test]
     fn a_recurring_event_shows_every_meeting_in_a_range() {
         let d = LoroDoc::new();
         // Sunday service, weekly from November.

@@ -367,6 +367,17 @@ impl Nav {
         self.remember();
     }
 
+    /// Back to `p` when it was there just before, else there like anywhere:
+    /// a way back that stepping back again does not undo.
+    pub fn back_to(self, p: Place) {
+        let came_from = self.back.peek().last().map(|(at, _)| at.place.clone());
+        if came_from.as_ref() == Some(&p) {
+            self.step(false);
+        } else {
+            self.go(p);
+        }
+    }
+
     /// Where Back leads: where it was, or with nowhere it came from the
     /// place its own is in.
     pub fn behind(&self) -> Option<At> {
