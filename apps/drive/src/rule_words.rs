@@ -19,6 +19,9 @@ pub struct Names {
     pub projects: Vec<(String, String)>,
     pub tags: Vec<(String, String)>,
     kinds: Vec<(String, String)>,
+    /// Whether the lists are here: what is not in a list still on its way
+    /// is not gone.
+    pub here: bool,
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -156,7 +159,13 @@ impl Names {
                 .iter()
                 .map(|k| (k.id.clone(), k.name.clone()))
                 .collect(),
+            here: true,
         }
+    }
+
+    /// What to call something that is in no list.
+    fn missing(&self, gone: &'static str) -> &'static str {
+        if self.here { gone } else { "…" }
     }
 
     /// A computer's name; the server's own place is the Drive.
@@ -166,10 +175,10 @@ impl Names {
             "" => return "…".into(),
             _ => {}
         }
-        self.devices
-            .iter()
-            .find(|d| d.id == id)
-            .map_or_else(|| "a removed computer".to_string(), |d| d.name.clone())
+        self.devices.iter().find(|d| d.id == id).map_or_else(
+            || self.missing("a removed computer").to_string(),
+            |d| d.name.clone(),
+        )
     }
 
     /// `Studio PC › Music`.
@@ -177,16 +186,16 @@ impl Names {
         match self.locations.iter().find(|l| l.id == id) {
             Some(l) => format!("{} › {}", self.device(&l.device), l.name),
             None if id.is_empty() => "…".into(),
-            None => "a removed folder".into(),
+            None => self.missing("a removed folder").into(),
         }
     }
 
     fn project(&self, id: &str) -> String {
-        named(&self.projects, id, "a removed project")
+        named(&self.projects, id, self.missing("a removed project"))
     }
 
     fn tag(&self, id: &str) -> String {
-        named(&self.tags, id, "a removed tag")
+        named(&self.tags, id, self.missing("a removed tag"))
     }
 
     fn tag_list(&self, tags: &[String]) -> String {
@@ -585,6 +594,7 @@ mod tests {
             projects: vec![pair("p1", "Harbor Lights")],
             tags: vec![pair("t1", "Needs review"), pair("t2", "Final")],
             kinds: vec![pair("audio", "Audio")],
+            here: true,
         }
     }
 
@@ -689,6 +699,9 @@ mod tests {
         assert_eq!(n.location("l9"), "a removed folder");
         assert_eq!(n.device("d9"), "a removed computer");
         assert_eq!(n.tag("t9"), "a removed tag");
+        // Nothing is gone while the lists are still on their way.
+        let n = Names { here: false, ..n };
+        assert_eq!(n.tag("t9"), "…");
     }
 
     #[test]

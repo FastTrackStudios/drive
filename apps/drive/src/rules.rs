@@ -68,7 +68,10 @@ fn use_names(space: &str) -> Names {
     let reg = use_doc(space_doc(space));
     let tags = use_doc(drive_spine::tags::tags_doc(space));
     let spine = use_doc(drive_spine::spine_doc(space));
-    Names::load(&reg.loro(), &tags.loro(), &Kinds::load(&spine.loro()))
+    let offline = use_offline();
+    let mut names = Names::load(&reg.loro(), &tags.loro(), &Kinds::load(&spine.loro()));
+    names.here = arrived(&reg, offline) && arrived(&tags, offline);
+    names
 }
 
 // ── the list ────────────────────────────────────────────────────────────
@@ -427,7 +430,7 @@ fn Previews(space: String, rule: Rule) -> Element {
         );
         found.push(("node".into(), 0, n, rows));
     }
-    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.sort_by_key(|f| std::cmp::Reverse(f.2));
     let none: Vec<String> = found
         .iter()
         .filter(|f| f.2 == 0)

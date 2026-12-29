@@ -9,7 +9,6 @@
 .rules input.num, .redit input.num { width: 76px; }
 .rules input.short, .redit input.short { width: 110px; }
 .rules .muted, .redit .muted { color: var(--ink-3); }
-.rules .hint.warn { color: #f5d68a; }
 
 .rulelist { display: flex; flex-direction: column; }
 .rulerow { display: flex; align-items: center; gap: 14px; padding: 14px 2px; border-top: 1px solid var(--rule); }
