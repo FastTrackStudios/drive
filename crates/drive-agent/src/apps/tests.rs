@@ -18,6 +18,8 @@ use crate::agent::{Agent, Config};
 pub(super) mod line;
 mod live;
 mod opening;
+mod saving;
+mod state;
 
 #[cfg(unix)]
 fn mode_of(p: &Path) -> u32 {

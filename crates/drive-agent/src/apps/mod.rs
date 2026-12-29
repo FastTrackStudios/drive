@@ -16,7 +16,9 @@
 //! - [`peer`]: asking another computer to make a file fetchable;
 //! - [`live`]: files read while they arrive (a song on another computer);
 //! - [`warm`] and [`watch`]: bringing many files here ahead of use, and
-//!   noticing new versions.
+//!   noticing new versions;
+//! - [`saving`] and [`state`]: an app's file into the Drive, and where a
+//!   file is saved.
 
 pub mod cache;
 mod known;
@@ -24,6 +26,8 @@ pub mod leases;
 pub mod live;
 pub mod peer;
 pub mod resolve;
+mod saving;
+mod state;
 pub mod warm;
 pub mod watch;
 
@@ -154,7 +158,9 @@ impl Apps {
             version: env!("CARGO_PKG_VERSION").into(),
             device: self.a.device_id(),
             name: self.a.cfg.lock().expect("cfg").device_name.clone(),
-            can: [can::ANSWERS_ALL, can::STREAM].map(String::from).to_vec(),
+            can: [can::ANSWERS_ALL, can::STREAM, can::SAVE, can::STATE]
+                .map(String::from)
+                .to_vec(),
         }
     }
 
@@ -409,6 +415,9 @@ pub(crate) struct ConnCtx {
     pub tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     /// Files it reads while they arrive, by the request's id.
     pub streams: Mutex<HashMap<u64, Arc<live::Live>>>,
+    /// The files whose state it follows, and its saves in their order.
+    states: state::Watched,
+    saves: saving::Line,
 }
 
 impl ConnCtx {
@@ -509,6 +518,8 @@ where
         apps: apps.clone(),
         tasks: Mutex::new(HashMap::new()),
         streams: Mutex::new(HashMap::new()),
+        states: Default::default(),
+        saves: Default::default(),
     });
     let mut running = tokio::task::JoinSet::new();
     while let Some(line) = read_line(&mut lines, &mut buf).await {
@@ -526,7 +537,11 @@ where
         };
         while running.try_join_next().is_some() {}
         let c = ctx.clone();
-        running.spawn(async move { handle(c, req).await });
+        let mut turn = ctx.saves.turn(&req.op);
+        running.spawn(async move {
+            turn.come().await;
+            handle(c, req).await;
+        });
     }
     // Gone: everything it started stops; its leases end.
     running.abort_all();
@@ -603,6 +618,7 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             if let Some(t) = c.tasks.lock().expect("tasks").remove(&watch) {
                 t.abort();
             }
+            c.states.end(watch);
             c.answer(id, Ok(serde_json::Value::Null));
         }
         Op::Release { target } => {
@@ -674,6 +690,9 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             live::end(&c, stream);
             c.answer(id, Ok(serde_json::Value::Null));
         }
+        Op::Save(s) => saving::start(c.clone(), id, s).await,
+        Op::Keep { folder, at } => saving::keep(c.clone(), id, folder, at).await,
+        Op::State { target, watch } => state::start(&c, id, target, watch),
         Op::FpDelete { item } => c.answer(
             id,
             apps.a.fp_delete(&item).map(|()| serde_json::Value::Null),

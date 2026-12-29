@@ -23,6 +23,7 @@ mod arriving;
 mod opening;
 mod private;
 pub mod proto;
+mod saving;
 
 pub use private::write_private;
 
@@ -38,10 +39,12 @@ pub use arriving::{Arriving, Reader, Stream};
 pub use opening::{Opening, Step};
 pub use proto::{
     AgentInfo, CHUNK, Event, FileFailed, FileProgress, FileState, FpChanges, FpFetched, FpItem,
-    FpPage, Holder, How, LocalFile, OpenOptions, Part, Pin, Priority, Progress, Resolved, Started,
-    Status, StreamFile, StreamProgress, Streaming, Streams, Warm, chunks,
+    FpPage, Holder, How, Kept, LocalFile, OpenOptions, Part, Pin, Priority, Progress, Resolved,
+    SaveAs, SaveState, SaveStatus, Saved, Started, Status, StreamFile, StreamProgress, Streaming,
+    Streams, Warm, chunks,
 };
 use proto::{Message, Op, PortFile, Request};
+pub use saving::StateWatch;
 
 /// The socket's name in the agent's folder.
 pub const SOCKET: &str = "app.sock";
@@ -270,7 +273,8 @@ fn read_loop(inner: Arc<Inner>, conn: Conn) {
                     Event::Changed { watch, .. }
                     | Event::Gone { watch, .. }
                     | Event::Unreachable { watch, .. }
-                    | Event::Reachable { watch, .. } => (*watch, false),
+                    | Event::Reachable { watch, .. }
+                    | Event::State { watch, .. } => (*watch, false),
                     Event::Stream(p) => (p.stream, false),
                 };
                 let mut subs = inner.subs.lock().expect("subs");
