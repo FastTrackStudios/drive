@@ -957,7 +957,8 @@ async fn a_links_holder_meets_the_others_and_the_node_says_what_they_may_do() {
     assert!(
         matches!(guest.next().await, ToClient::Presence { json: Some(j), .. } if j == "\"welcome\"")
     );
-    // Nothing else of the org: no other song, no registry, no listing, and nothing written.
+    // Nothing else of the org: no other song, no registry, no listing or
+    // titles, and nothing written.
     let join = |doc: &str| ToNode::Join {
         doc: doc.into(),
         version_vector: Vec::new(),
@@ -980,6 +981,9 @@ async fn a_links_holder_meets_the_others_and_the_node_says_what_they_may_do() {
             prefix: "a/".into(),
         },
         ToNode::ListSubscribe {
+            prefix: "a/".into(),
+        },
+        ToNode::Titles {
             prefix: "a/".into(),
         },
         ToNode::Agent {

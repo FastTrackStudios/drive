@@ -9,11 +9,9 @@ pub(crate) fn song_kind() -> Kind {
         parent: "doc".into(),
         icon: "Audio".into(),
         app: "studio".into(),
-        extensions: vec![],
         doc_prefix: "studio:song:".into(),
         open: "/studio/song/{id}".into(),
-        available: false,
-        max_available: 0,
+        ..Kind::default()
     }
 }
 

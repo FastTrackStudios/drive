@@ -29,6 +29,7 @@ mod listings;
 mod rooms;
 mod serve;
 mod store;
+mod titles;
 
 #[cfg(feature = "iroh")]
 pub mod net;
@@ -39,6 +40,7 @@ pub use listings::{Heard, Listings};
 pub use rooms::{Change, IDLE, Outbox, Rooms};
 pub use serve::{Access, serve};
 pub use store::{BoxFuture, DirStore, MemStore, Store};
+pub use titles::Titled;
 
 #[cfg(test)]
 mod tests;

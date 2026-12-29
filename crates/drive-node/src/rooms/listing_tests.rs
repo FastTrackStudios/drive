@@ -106,6 +106,25 @@ impl Client {
         }
         out
     }
+
+    /// Ask what the documents of a listing it follows are called.
+    fn ask_titles(&self, prefix: &str) {
+        self.send(ToNode::Titles {
+            prefix: prefix.into(),
+        });
+    }
+
+    /// The titles that arrive until it is quiet, by document.
+    async fn titles(&mut self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(Some(m)) = tokio::time::timeout(QUIET, self.recv.recv()).await {
+            if let ToClient::Titles { titles, .. } = m {
+                out.extend(titles);
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 /// The ids a run of deltas named: (entries, removed), each in order.
@@ -243,6 +262,76 @@ async fn a_subscriber_hears_only_what_it_may_see() {
         doc: "church/studio:song:lent".into(),
     });
     assert!(carol.listings().await.is_empty());
+}
+
+/// What documents are called (drive#277) is said only of what the listing
+/// shows: a member of another org hears it of the song they are lent, and
+/// never of the org's other songs.
+#[tokio::test]
+async fn titles_are_said_only_of_what_the_listing_shows() {
+    const LENT: &str = "church/studio:song:lent";
+    const PRIVATE: &str = "church/studio:song:private";
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path()).await;
+    let registry = drive_files::space_doc("church");
+    rooms
+        .edit(&registry, "t", |d| {
+            let p = drive_files::projects::add_project(d, "Sunday", "Event").unwrap();
+            drive_files::projects::link_doc(d, &p, "studio:song:lent", true).unwrap();
+            drive_files::projects::share_with_org(d, &p, "band", true).unwrap();
+        })
+        .await;
+    let name = async |lent: &str, private: &str| {
+        for (id, title) in [(LENT, lent), (PRIVATE, private)] {
+            rooms
+                .edit(id, "t", |d| drive_spine::schema::set_title(d, title))
+                .await;
+        }
+        rooms.flush_now().await;
+    };
+    let called = |id: &str, title: &str| (id.to_string(), title.to_string());
+    name("An opening song", "A surprise").await;
+
+    let mut carol = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+    let mut pastor = Client::connect(&rooms, "pastor", &["church"], drive_proto::VERSION).await;
+    carol.subscribe("*/studio:").await;
+    carol.ask_titles("*/studio:");
+    pastor.subscribe("church/studio:").await;
+    pastor.ask_titles("church/studio:");
+    assert_eq!(carol.titles().await, [called(LENT, "An opening song")]);
+    assert_eq!(
+        pastor.titles().await,
+        [
+            called(LENT, "An opening song"),
+            called(PRIVATE, "A surprise")
+        ]
+    );
+
+    // Renamed while they list them.
+    name("A closing song", "Still a surprise").await;
+    assert_eq!(carol.titles().await, [called(LENT, "A closing song")]);
+    assert_eq!(
+        pastor.titles().await,
+        [
+            called(LENT, "A closing song"),
+            called(PRIVATE, "Still a surprise")
+        ]
+    );
+
+    // Titles of a listing it does not follow are not said.
+    carol.ask_titles("church/");
+    assert!(carol.titles().await.is_empty());
+
+    // The lend withdrawn, a new name is not heard.
+    rooms
+        .edit(&registry, "t", |d| {
+            let p = drive_files::projects::projects(d)[0].id.clone();
+            drive_files::projects::share_with_org(d, &p, "band", false).unwrap();
+        })
+        .await;
+    name("A song of ours", "A surprise").await;
+    assert!(carol.titles().await.is_empty());
+    assert_eq!(pastor.titles().await.len(), 2);
 }
 
 #[tokio::test]

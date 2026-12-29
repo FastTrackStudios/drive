@@ -63,6 +63,34 @@ pub fn query_param(search: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Schemes no app has for itself: a web page's, a file's, and those that
+/// run what they carry.
+const NEVER_AN_APP: [&str; 9] = [
+    "about",
+    "blob",
+    "data",
+    "file",
+    "http",
+    "https",
+    "javascript",
+    "vbscript",
+    "view-source",
+];
+
+/// `url` when it is a link into an app installed here, by a scheme of the
+/// app's own (`meals://open/…`): never a page, a file or a script, never
+/// something a command would read as an option, and all of it printable
+/// ASCII. [`open_app`] opens nothing else.
+pub fn app_link(url: &str) -> Option<&str> {
+    let (scheme, _) = url.split_once(':')?;
+    let named = scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b));
+    let printable = url.bytes().all(|b| b.is_ascii_graphic());
+    (named && printable && !NEVER_AN_APP.contains(&scheme)).then_some(url)
+}
+
 /// (month 0–11, day of the month, year) of a time in ms since the epoch,
 /// in UTC.
 pub fn date_parts_utc(ms: f64) -> (u32, u32, i64) {
@@ -112,6 +140,54 @@ mod tests {
             query_param("?org=my%20org&x=1", "org").as_deref(),
             Some("my org")
         );
+    }
+
+    #[test]
+    fn an_app_link_is_an_apps_own_scheme_and_nothing_else() {
+        for ok in [
+            "meals://open/home/dinner",
+            "meals:dinner",
+            "studio+dev.2-x://open/home/a%20song",
+        ] {
+            assert_eq!(app_link(ok), Some(ok));
+        }
+        for bad in [
+            "",
+            "meals",
+            "/meals/dinner",
+            "//evil.example/x",
+            ":dinner",
+            "https://a.example/x",
+            "http://a.example/x",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "vbscript:x",
+            "blob:x",
+            "about:blank",
+            "view-source:x",
+            "-meals://open",
+            "--help:x",
+            "2meals://open",
+            " meals://open",
+            "meals://open/a song",
+            "meals://open\n",
+            "meals://open\u{7f}",
+            "meals://open/é",
+        ] {
+            assert_eq!(app_link(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Only links that are refused: anything else would open an app on the
+    /// computer the tests run on.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nothing_but_an_app_link_is_opened() {
+        for bad in ["https://a.example", "file:///x", "-x:y", "/x", ""] {
+            assert!(!open_app(bad), "{bad:?}");
+        }
     }
 
     #[test]

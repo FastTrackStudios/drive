@@ -104,6 +104,11 @@ pub async fn serve(
                 let _ = out.send(ToClient::Docs { prefix, docs });
             }
             ToNode::ListUnsubscribe { prefix } => listings.unsubscribe(&prefix),
+            ToNode::Titles { prefix } => {
+                if listings.want_titles(&rooms, &prefix) {
+                    let _ = out.send(titles(&rooms, &access, &prefix).await);
+                }
+            }
             ToNode::Hello { .. }
             | ToNode::Agent { .. }
             | ToNode::Fetched { .. }
@@ -128,9 +133,26 @@ async fn listing(rooms: &Rooms, access: &Access, prefix: &str) -> Vec<drive_prot
         .collect()
 }
 
+/// What the documents under `prefix` this connection may have are called, as
+/// far as it is known now ([`Rooms::titles`]).
+async fn titles(rooms: &Arc<Rooms>, access: &Access, prefix: &str) -> ToClient {
+    let docs = listing(rooms, access, prefix).await;
+    ToClient::Titles {
+        prefix: prefix.to_string(),
+        titles: rooms.titles(docs.into_iter().map(|d| d.id)),
+    }
+}
+
 /// Pass on what a connection's listings heard: a change to a document it
-/// may have, or (when it missed some) every listing again.
-async fn tell(rooms: &Rooms, out: &Outbox, listings: &Listings, access: &Access, heard: Heard) {
+/// may have or what one is called now, or (when it missed some) every
+/// listing again.
+async fn tell(
+    rooms: &Arc<Rooms>,
+    out: &Outbox,
+    listings: &Listings,
+    access: &Access,
+    heard: Heard,
+) {
     match heard {
         Heard::Change(c) => {
             let deltas = listings.deltas(&c);
@@ -141,6 +163,13 @@ async fn tell(rooms: &Rooms, out: &Outbox, listings: &Listings, access: &Access,
                 let _ = out.send(m);
             }
         }
+        Heard::Titles(titles) => {
+            let mut titles = listings.wanted(titles);
+            titles.retain(|(id, _)| access(id, false));
+            for m in listings.say(&titles) {
+                let _ = out.send(m);
+            }
+        }
         Heard::Missed => {
             for prefix in listings.prefixes() {
                 let docs = listing(rooms, access, prefix).await;
@@ -148,6 +177,9 @@ async fn tell(rooms: &Rooms, out: &Outbox, listings: &Listings, access: &Access,
                     prefix: prefix.to_string(),
                     docs,
                 });
+            }
+            for prefix in listings.titled() {
+                let _ = out.send(titles(rooms, access, prefix).await);
             }
         }
     }

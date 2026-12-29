@@ -21,6 +21,12 @@
 //! `?org=`, then the last one used here, then the node's default), and
 //! `use_docs` lists within it, ids without the org. An id that already
 //! names an org (`other/studio:library`) is used as it is.
+//!
+//! What an app keeps shows in Drive under its own name and opens in the
+//! app when it says two things: what its documents are
+//! (`DriveProvider { kinds: vec![…], App {} }`), and what each is called
+//! (`doc.edit(|d| set_title(d, "Friday's dinner"))`, with
+//! `drive_spine::schema::set_title`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,6 +35,7 @@ use std::rc::Rc;
 use dioxus::prelude::*;
 pub use drive_client::{DocState, Drive, Event, Me, Status, loro};
 pub use drive_proto::{DocInfo, OrgMember, Peer};
+pub use drive_spine::kinds::Kind;
 use futures_util::StreamExt;
 use serde::Serialize;
 
@@ -36,8 +43,11 @@ pub mod auth;
 pub mod comments;
 pub mod env;
 mod keyed;
+mod kinds;
 pub mod mount;
+mod names;
 mod nesting;
+pub use names::doc_name;
 #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
 pub mod p2p;
 #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
@@ -273,8 +283,26 @@ fn offline(_token: Option<String>) -> Boot {
 
 /// Connects to the Drive node this page was served from, and provides it,
 /// once the org is known; signs in first when the node asks for it.
+///
+/// `kinds`: what the app's documents are, so Drive shows them with the
+/// right name and icon and opens them in the app. They are registered in
+/// the org's spine when the app starts, and nothing is written when they
+/// are there already:
+///
+/// ```ignore
+/// let dinner = Kind {
+///     id: "meals.dinner".into(),
+///     name: "Dinner".into(),
+///     app: "meals".into(),
+///     doc_prefix: "meals:dinner:".into(),
+///     open: "/meals/dinner/{id}".into(),
+///     open_native: "meals://open/{org}/{id}".into(),
+///     ..Kind::default()
+/// };
+/// rsx! { DriveProvider { kinds: vec![dinner], App {} } }
+/// ```
 #[component]
-pub fn DriveProvider(children: Element) -> Element {
+pub fn DriveProvider(#[props(default)] kinds: Vec<Kind>, children: Element) -> Element {
     // The last boot when it still holds, so the apps draw at once; the
     // node's answer follows and replaces it only when it differs.
     let mut state = use_signal(|| remembered().unwrap_or(Boot::Loading));
@@ -301,7 +329,7 @@ pub fn DriveProvider(children: Element) -> Element {
             issuer,
             guessed,
         } => rsx! {
-            Connected { key: "{org}", org, token, who, issuer, guessed, {children} }
+            Connected { key: "{org}", org, token, who, issuer, guessed, kinds, {children} }
         },
         Boot::SignIn(i) => rsx! {
             SignInScreen { issuer: i, on_signed_in: move |()| booting.restart() }
@@ -459,6 +487,7 @@ fn Connected(
     who: String,
     issuer: bool,
     guessed: bool,
+    kinds: Vec<Kind>,
     children: Element,
 ) -> Element {
     let ctx = use_context_provider(|| {
@@ -507,6 +536,9 @@ fn Connected(
     });
     rsx! {
         {children}
+        if !kinds.is_empty() {
+            kinds::AppKinds { kinds: kinds.clone() }
+        }
         if guessed {
             FirstRun { org: org.clone() }
         }
@@ -762,7 +794,9 @@ fn open_doc(ctx: &DriveCtx, id: &str) -> Doc {
 }
 
 /// The documents the node holds under a prefix, kept up to date as they
-/// are made, change and go: the node pushes each change (drive#159).
+/// are made, change and go: the node pushes each change (drive#159). Each
+/// says what it is called ([`DocInfo::title`]) once the node has read it;
+/// [`doc_name`] is what to show, title or not.
 pub fn use_docs(prefix: impl Into<String>) -> Signal<Vec<DocInfo>> {
     let ctx = use_drive();
     let prefix: String = ctx.qualify(&prefix.into());
@@ -847,6 +881,9 @@ pub async fn members(org: &str) -> Result<Vec<OrgMember>, String> {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod kinds_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod listing_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -854,3 +891,6 @@ mod nested_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod status_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod titles_tests;

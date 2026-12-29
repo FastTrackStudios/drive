@@ -11,6 +11,7 @@ use loro::{ExportMode, LoroDoc, VersionVector};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::Store;
+use crate::titles::{Titled, Titles};
 
 /// Where a connection's messages to its peer go.
 pub type Outbox = mpsc::UnboundedSender<ToClient>;
@@ -58,6 +59,9 @@ impl Change {
 /// missed some (and lists again).
 const CHANGES: usize = 1024;
 
+/// How many documents' titles are read before they are said.
+const TOGETHER: usize = 64;
+
 /// How long a room nobody has open stays loaded after its last use.
 pub const IDLE: Duration = Duration::from_secs(60);
 
@@ -87,6 +91,7 @@ impl Room {
             id: id.to_string(),
             peers: self.peers.len() as u32,
             bytes: self.stored.unwrap_or(0),
+            ..DocInfo::default()
         }
     }
 }
@@ -128,6 +133,8 @@ pub struct Rooms {
     book: std::sync::Mutex<Book>,
     /// What changes in listings, for whoever listens.
     changes: broadcast::Sender<Change>,
+    /// What the documents are called.
+    titles: Titles,
 }
 
 impl Rooms {
@@ -139,6 +146,7 @@ impl Rooms {
             next_peer: AtomicU64::new(1),
             book: std::sync::Mutex::new(Book::default()),
             changes: broadcast::channel(CHANGES).0,
+            titles: Titles::default(),
         }
     }
 
@@ -465,6 +473,7 @@ impl Rooms {
                     peers: open.get(id).copied().unwrap_or(0),
                     id: id.clone(),
                     bytes: *bytes,
+                    ..DocInfo::default()
                 })
                 .collect(),
             Err(_) => Vec::new(),
@@ -474,12 +483,50 @@ impl Rooms {
                 docs.push(DocInfo {
                     id,
                     peers,
-                    bytes: 0,
+                    ..DocInfo::default()
                 });
             }
         }
         docs.sort_by(|a, b| a.id.cmp(&b.id));
         docs
+    }
+
+    /// Hear what documents are called, as it is learnt and as it changes.
+    pub fn titled(&self) -> broadcast::Receiver<Titled> {
+        self.titles.hear()
+    }
+
+    /// What `ids` are called, as far as it is known now. The rest are read
+    /// in the background, each once, and said to whoever listens
+    /// ([`Rooms::titled`]: listen before asking). Drive's own documents and
+    /// comments have no title and are left out.
+    pub fn titles(self: &Arc<Self>, ids: impl IntoIterator<Item = DocId>) -> Titled {
+        let (known, unread) = self.titles.part(ids);
+        if !unread.is_empty() {
+            let rooms = self.clone();
+            tokio::spawn(async move { rooms.read_titles(&unread).await });
+        }
+        known
+    }
+
+    /// Read what `ids` are called and say it, some at a time.
+    async fn read_titles(&self, ids: &[DocId]) {
+        for some in ids.chunks(TOGETHER) {
+            for id in some {
+                self.read_title(id).await;
+            }
+            self.titles.say(some);
+        }
+    }
+
+    /// Read what a document is called, unless that is known by now.
+    async fn read_title(&self, id: &str) {
+        // Nothing is saved or discarded meanwhile, so what is read here
+        // never replaces something newer.
+        let _still = self.flushing.lock().await;
+        if !self.titles.knows(id) {
+            self.inspect(id, |doc| self.titles.keep(id, doc)).await;
+        }
     }
 
     /// Change a document here (a guest's comment through a share link):
@@ -587,6 +634,7 @@ impl Rooms {
             keep
         });
         for id in gone {
+            self.titles.forget(&id);
             self.changed(Change::Gone(id));
         }
     }
@@ -608,6 +656,7 @@ impl Rooms {
         for id in &gone {
             rooms.remove(id);
         }
+        self.titles.forget_under(prefix);
         then();
         drop(rooms);
         for id in &gone {
@@ -654,6 +703,7 @@ impl Rooms {
                         if r.stored.replace(size) != Some(size) {
                             self.changed(Change::Entry(r.info(&id)));
                         }
+                        self.titles.learn(&id, &r.doc);
                     }
                 }
                 Err(e) => {
