@@ -363,23 +363,25 @@ pub fn hold_page(on: bool) {
 }
 
 /// Listens for files dragged in from the computer, calling `tell` with
-/// `true` or `false` as they come over the page and leave it, and with
-/// `[file, path]` pairs once they are dropped (a folder's files with their
-/// folders). What the page itself drags, and what an element of it has
-/// already taken, is left alone. Gives what stops it.
+/// `true` or `false` as they come over the page and leave it, with `null`
+/// when they are dropped, and then with their `[file, path]` pairs (a
+/// folder's files with their folders; no file: it could not be read), for
+/// every drop in turn. What the page itself drags, and what an element of
+/// it has already taken, is left alone. Gives what stops it.
 const DRAGS: &str = r#"(function (tell) {
-  let own = false, over = false, last = 0;
+  let own = false, over = false, last = 0, line = Promise.resolve();
   const say = (on) => { if (on !== over) { over = on; tell(on); } };
   const files = (e) => !own && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
   const walk = async (entry, at, out) => {
     if (entry.isFile) {
       const file = await new Promise((ok) => entry.file(ok, () => ok(null)));
-      if (file) out.push([file, at + entry.name]);
+      out.push([file, at + entry.name]);
     } else if (entry.isDirectory) {
       const reader = entry.createReader();
       for (;;) {
-        const some = await new Promise((ok) => reader.readEntries(ok, () => ok([])));
-        if (!some.length) break;
+        const some = await new Promise((ok) => reader.readEntries(ok, () => ok(null)));
+        if (!some) out.push([null, at + entry.name]);
+        if (!some || !some.length) break;
         for (const e of some) await walk(e, at + entry.name + '/', out);
       }
     }
@@ -419,7 +421,9 @@ const DRAGS: &str = r#"(function (tell) {
       say(false);
       if (e.defaultPrevented || !given) return;
       e.preventDefault();
-      take(e.dataTransfer).then(tell);
+      tell(null);
+      const taken = take(e.dataTransfer).catch(() => [[null, '']]);
+      line = line.then(() => taken).then(tell);
     },
   };
   for (const k in on) window.addEventListener(k, on[k]);
@@ -472,7 +476,11 @@ fn dragged(v: &JsValue) -> Dragged {
     if let Some(on) = v.as_bool() {
         return Dragged::Over(on);
     }
-    let files = js_sys::Array::from(v)
+    if v.is_null() {
+        return Dragged::LetGo;
+    }
+    let pairs = js_sys::Array::from(v);
+    let files: Vec<(LocalFile, String)> = pairs
         .iter()
         .filter_map(|pair| {
             let pair = js_sys::Array::from(&pair);
@@ -480,5 +488,6 @@ fn dragged(v: &JsValue) -> Dragged {
             Some((LocalFile(file), pair.get(1).as_string()?))
         })
         .collect();
-    Dragged::Dropped(files)
+    let missed = (pairs.length() as usize).saturating_sub(files.len());
+    Dragged::Dropped { files, missed }
 }
