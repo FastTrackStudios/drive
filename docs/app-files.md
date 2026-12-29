@@ -490,6 +490,7 @@ came stays in the cache, unpinned.
 | `live::a_song_plays_from_its_first_seconds` | 8 tracks over a line of 12 MB/s: all there at full size at once, headers first, two seconds of every track readable with less than half of the song here, "start now" said, the whole song right at the end, kept in the cache once and the files' times never moved. |
 | `live::located_the_song_comes_from_there` | a jump to 40 s brings a second of every track from there within 4 s, not the 30 MB before it; bytes at a file's end, in no plan, come at once when asked for. |
 | `live::it_goes_on_after_the_line_drops_and_from_what_came_before` | closed at a quarter, it goes on from there; the connection is cut, and it goes on by itself. |
+| `live::what_has_been_played_by_comes_last` | playing on, what was passed over comes after everything still to be played. |
 | `live::a_track_that_changes_meanwhile_fails_alone`, `live::an_older_agent_gives_its_files_as_blobs`, `live::a_file_of_the_tree_comes_from_the_node_and_stays` | as they say. |
 | `live::plan::tests::*`, `live::file::tests::*` | the order, what can play and when to start, as arithmetic; chunks in any order, only synced ones believed after a crash. |
 | `apps::tests::saving::*` | a new file and one over it reach the tree, the queue and then the other computer; the same bytes make no version; `take`. Five saves sent at once end with the last. Another version than the `base` is kept beside, in the tree and on disk. Locations, folders, pages, the Trash and the agent's own files are refused, with nothing changed. In a working copy the real file changes, the earlier one is in `.drive-trash` and the sync brings the Drive along; over a version not on this disk yet it goes to the tree first. An adopted folder's file is saved only on its own computer. With no node at all a save is kept and says so. A kept folder stays as it was, and comes into the tree. |
@@ -519,8 +520,35 @@ socket.
 | warm 40 × 2 MB files from the second agent | 0.27 s |
 | a watched file of the other computer changed | event within one 5 s poll |
 
+### A song that plays while it arrives (Airlock, 2026-12-29)
+
+A song of 60 tracks of 100 MB each (5 min 47 s of stereo, 24-bit, 48 kHz;
+6 GB) on one agent, streamed by another with nothing of it here. Both and
+their node in one process over iroh, the line held at the given rate with
+30 ms there and back inside the test
+(`live::how_long_until_a_song_plays`, @@PROFILE@@). The song itself plays at
+138 Mbit/s.
+
+@@TABLE@@
+
+The first bar is two seconds (4/4 at 120) of all 60 tracks, 35 MB. On a
+line slower than the song the first bar comes just as it should and then the
+song would run dry, so `wait_ms` says how long to wait.
+
+What this cannot show, and two real computers have to:
+
+- a line that loses packets or changes its speed, as Wi-Fi does, and one
+  that goes through a relay because no direct way was found;
+- a home line's way up, which is often a tenth of its way down: it is the
+  sending computer's that counts;
+- a cold disk on the sending side: 60 files read side by side from a
+  spinning one;
+- the sound: that an app's playback stays whole while the files fill in.
+
 ## Next
 
+- On a line slower than the song (60 stereo tracks need 138 Mbit/s), a
+  lighter version of each track to play from while the real ones arrive.
 - `open` and `warm` of a file that is arriving for a stream fetch it on
   their own; they could go on from what the stream has.
 - A cached file of another computer is checked with that computer on
