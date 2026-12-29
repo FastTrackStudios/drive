@@ -1001,21 +1001,25 @@ fn LocationIgnores(reg: Doc, loc: String) -> Element {
 fn KindView(space: String, kind: String) -> Element {
     let spine_doc = use_doc(spine::SPINE);
     let reg = use_doc(space_doc(&space));
-    let rev = reg.rev();
+    let r = reg.loro();
+    // Both are asked again once a computer has sent what it has now.
+    let built = space::locations(&r)
+        .iter()
+        .fold(0u64, |sum, l| sum.wrapping_add(l.built as u64));
     let own = crate::catalog::use_own_files(&space);
     let kinds = Kinds::load(&spine_doc.loro());
     let exts = kinds.extensions_of(&kind);
-    let mut rows = crate::page::use_answer::<Value>(
+    let (answer, again) = crate::page::use_answer::<Value>(
         format!(
             "/search?space={}&exts={}&limit={LISTED}",
             enc(&space),
             enc(&exts.join(","))
         ),
-        0,
+        built,
     );
     // The list ends at a limit; how many there are is the totals' to say.
-    let stats = crate::page::use_answer::<Value>(format!("/stats?space={}", enc(&space)), rev);
-    let r = reg.loro();
+    let (stats, _) =
+        crate::page::use_answer::<Value>(format!("/stats?space={}", enc(&space)), built);
     let up = online(&reg);
     let family: Vec<String> = kinds.family(&kind).iter().map(|k| k.id.clone()).collect();
     let mut items: Vec<Item> = own
@@ -1024,7 +1028,6 @@ fn KindView(space: String, kind: String) -> Element {
         .map(|(p, e)| tree_item(e, p, &r, &up, &kinds))
         .collect();
     let mine = items.len();
-    let answer = rows();
     let found = answer.as_ref().and_then(|a| a.as_ref());
     items.extend(
         found
@@ -1034,7 +1037,7 @@ fn KindView(space: String, kind: String) -> Element {
             .map(|h| hit_item(h, &kinds)),
     );
     let k = kinds.get(&kind).clone();
-    let total = stats().flatten().map(|v| {
+    let total = stats.flatten().map(|v| {
         let of = |e: &String| v["exts"][e.as_str()][0].as_u64().unwrap_or(0) as usize;
         mine + exts.iter().map(of).sum::<usize>()
     });
@@ -1051,7 +1054,7 @@ fn KindView(space: String, kind: String) -> Element {
             }
         }
         if matches!(answer, Some(None)) {
-            crate::common::Failed { words: "Drive can't be reached", on_again: move |()| rows.restart() }
+            crate::common::Failed { words: crate::page::UNREACHABLE, on_again: again }
         } else if answer.is_none() && items.is_empty() {
             div { class: "pg",
                 crate::common::Waiting { rows: 8 }

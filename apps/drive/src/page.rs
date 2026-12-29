@@ -4,33 +4,78 @@
 //! once it is back.
 
 use dioxus::prelude::*;
-use drive_dioxus::{Status, use_drive};
+use drive_dioxus::{Doc, DocState, Status, use_drive};
 use serde::de::DeserializeOwned;
 
 use crate::browser::icon;
-use crate::common::ask;
+use crate::common::{Nothing, Waiting, ask};
 
 pub const STYLE: Asset = asset!("/assets/pages.css");
 
-/// The node's answer to `url`: `None` while it is asked, `Some(None)` when
-/// it did not answer. Asked again when `rev` moves, and after a failure once
-/// this app is connected again.
+/// Said when the node does not answer.
+pub const UNREACHABLE: &str = "Drive can't be reached";
+
+/// What the node said: `None` while it is asked, `Some(None)` when it did
+/// not answer.
+pub type Answer<T> = Option<Option<T>>;
+
+/// The node's answer to `url`, and a way to ask it again. It is asked again
+/// by itself when `rev` moves (the last answer stays until the next is
+/// there), and after a failure once this app is connected again. The answer
+/// to another `url` is never given for this one's.
 pub fn use_answer<T: DeserializeOwned + Clone + 'static>(
     url: String,
     rev: u64,
-) -> Resource<Option<T>> {
+) -> (Answer<T>, Callback<()>) {
     let status = use_drive().status;
-    let mut answer = use_resource(use_reactive!(|(url, rev)| async move {
+    let wanted = url.clone();
+    let mut asked = use_resource(use_reactive!(|(url, rev)| async move {
         let _ = rev;
-        ask::<T>(url).await
+        let said = ask::<T>(url.clone()).await;
+        (url, said)
     }));
+    let again = use_callback(move |()| {
+        asked.clear();
+        asked.restart();
+    });
     use_effect(move || {
         let back = status() == Status::Online;
-        if back && matches!(*answer.peek(), Some(None)) {
-            answer.restart();
+        if back && matches!(&*asked.peek(), Some((_, None))) {
+            again.call(());
         }
     });
-    answer
+    let said = match &*asked.read() {
+        Some((of, said)) if *of == wanted => Some(said.clone()),
+        _ => None,
+    };
+    (said, again)
+}
+
+/// A number that moves when `doc` does, and once more when the node has
+/// what was changed here: asked before that, it answers without it.
+pub fn node_rev(doc: &Doc) -> u64 {
+    doc.rev() * 2 + u64::from(doc.state() == DocState::Saved)
+}
+
+/// In place of what a document has not said yet: rows on their way, or that
+/// Drive can't be reached (this app keeps trying by itself).
+#[component]
+pub fn NotYet(doc: Doc, #[props(default = 4)] rows: usize) -> Element {
+    let status = use_drive().status;
+    let mut lost = use_signal(|| false);
+    use_effect(move || match status() {
+        Status::Offline => lost.set(true),
+        Status::Online => lost.set(false),
+        // Trying again: what is said stays until that has gone well.
+        Status::Connecting => {}
+    });
+    rsx! {
+        if lost() && doc.restored() {
+            Nothing { words: UNREACHABLE }
+        } else {
+            Waiting { rows }
+        }
+    }
 }
 
 /// Whether this app is connected: while it is not, it cannot say who is.
