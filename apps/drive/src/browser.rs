@@ -500,6 +500,16 @@ pub fn copies_label(i: &Item) -> Option<(String, &'static str)> {
     })
 }
 
+/// A folder before anything of it is known: its rows come in where they
+/// will be, under the head's height.
+#[component]
+fn NotYet() -> Element {
+    rsx! {
+        FolderHead { amount: "" }
+        Waiting {}
+    }
+}
+
 /// The space's synced tree at a folder: upload here, make folders.
 #[component]
 fn DriveFolder(space: String, folder: Option<String>) -> Element {
@@ -545,7 +555,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
                     button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
                 }
             } else {
-                Waiting {}
+                NotYet {}
             }
         };
     }
@@ -768,7 +778,13 @@ fn AdoptedFolder(space: String, path: String) -> Element {
                 button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
             }
         } else {
-            Failed { words: "This folder could not be read", on_again: move |()| listing.restart() }
+            Failed {
+                words: "This folder could not be read",
+                on_again: move |()| {
+                    listing.clear();
+                    listing.restart();
+                },
+            }
         }
     }
 }
@@ -878,7 +894,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
                     button { class: "primary ghost", onclick: move |_| nav.go(Place::Devices), "All computers" }
                 }
             } else {
-                Waiting {}
+                NotYet {}
             }
         };
     };
@@ -912,7 +928,13 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
             }
         }
         if failed {
-            Failed { words: "This folder could not be read", on_again: move |()| rows.restart() }
+            Failed {
+                words: "This folder could not be read",
+                on_again: move |()| {
+                    rows.clear();
+                    rows.restart();
+                },
+            }
         } else if nothing && out {
             Nothing { icon: "Folder", words: "This folder is left out of search",
                 button {
