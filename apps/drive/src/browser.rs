@@ -28,8 +28,11 @@ pub fn icon(name: &str) -> String {
 }
 
 pub use crate::common::human;
+use crate::common::{Failed, Nothing, Waiting};
+use crate::folder::{FolderHead, InProjects, KeptOn, NewFolder, amount, at_least, files_and_size};
 pub use crate::items::Items;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
+use crate::projects::AsPart;
 use crate::shell::browsable;
 
 // ── items ───────────────────────────────────────────────────────────────
@@ -400,7 +403,7 @@ pub fn Content(space: String) -> Element {
             crate::browse::VolumeFolder { key: "{device}{root}/{path}", space, device, root, path }
         },
         Place::Kind(kind) => rsx! {
-            KindView { space, kind }
+            KindView { key: "{kind}", space, kind }
         },
         Place::App(app) => rsx! {
             AppDocs { key: "{app}", app }
@@ -497,64 +500,116 @@ pub fn copies_label(i: &Item) -> Option<(String, &'static str)> {
     })
 }
 
+/// The space's synced tree at a folder: upload here, make folders.
 #[component]
-pub fn Crumbs(parts: Vec<(String, Option<Place>)>) -> Element {
+fn DriveFolder(space: String, folder: Option<String>) -> Element {
     let nav = use_nav();
+    let files = use_doc(files_doc(&space));
+    let reg = use_doc(space_doc(&space));
+    let spine_doc = use_doc(spine::SPINE);
+    let hands = crate::item_menu::use_hands(&space);
+    // The folder itself (`None`: the top, or it is gone).
+    let own = use_memo({
+        let (files, reg, spine_doc) = (files.clone(), reg.clone(), spine_doc.clone());
+        use_reactive!(|folder| {
+            let f = files.loro();
+            let e = folder.as_deref().and_then(tree::parse_id);
+            let e = e.and_then(|id| tree::entry(&f, id))?;
+            let kinds = Kinds::load(&spine_doc.loro());
+            let path = tree::path_of(&f, e.id);
+            Some(tree_item(&e, &path, &reg.loro(), &online(&reg), &kinds))
+        })
+    });
+    let items = use_memo({
+        let (files, reg) = (files.clone(), reg.clone());
+        use_reactive!(|folder| {
+            let cur = folder.as_deref().and_then(tree::parse_id);
+            let kinds = Kinds::load(&spine_doc.loro());
+            in_drive(&files.loro(), &reg.loro(), &online(&reg), &kinds, cur)
+        })
+    });
+    let on_menu = use_callback(move |at: (f64, f64)| {
+        if let Some(own) = own.peek().as_ref() {
+            hands.drive_folder_menu(own, at);
+        }
+    });
+    // Through the shared uploads: their progress is the phone's accessory
+    // too (crate::mobile).
+    let uploads = crate::mobile::use_uploads();
+    let cur = folder.as_deref().and_then(tree::parse_id);
+    let synced = files.synced();
+    if folder.is_some() && own.read().is_none() {
+        return rsx! {
+            if synced {
+                Nothing { icon: "Folder", words: "This folder is gone",
+                    button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
+                }
+            } else {
+                Waiting {}
+            }
+        };
+    }
+    let upload = {
+        let files = files.clone();
+        let reg = reg.clone();
+        move |e: FormEvent| {
+            crate::mobile::upload_files(files.clone(), reg.clone(), cur, e.files(), uploads)
+        }
+    };
+    let f = files.loro();
+    // Offline, what was kept of the Drive is as good as an answer.
+    let known = synced || tree::count(&f, None) > 0;
+    let trash = cur.is_some_and(|c| tree::in_trash(&f, c));
+    let bin = trash && cur.is_some_and(|c| tree::parent_of(&f, c).is_none());
+    let path = cur.map(|c| tree::path_of(&f, c)).unwrap_or_default();
+    let copies = cur.map(|c| crate::folder::working_copies_of(&reg.loro(), &f, c));
     rsx! {
-        div { class: "crumbs",
-            for (i , (name , p)) in parts.into_iter().enumerate() {
-                Fragment { key: "{i}",
-                    if i > 0 {
-                        span { class: "sep", "›" }
-                    }
-                    match p {
-                        Some(p) => rsx! {
-                            button { onclick: move |_| nav.go(p.clone()), "{name}" }
-                        },
-                        None => rsx! {
-                            span { class: "crumbtext", "{name}" }
-                        },
+        FolderHead {
+            amount: amount(&items.read()),
+            on_menu: (cur.is_some() && !bin && nav.within.read().is_none()).then_some(on_menu),
+            span { class: "fbadges",
+                if !path.is_empty() {
+                    InProjects { reg: reg.clone(), folder: AsPart::new(drive_files::projects::TREE, &path, "") }
+                }
+                for name in copies.unwrap_or_default() {
+                    span { key: "{name}", class: "fbadge",
+                        span { "Working copy on {name}" }
                     }
                 }
             }
+            if !trash {
+                NewFolder { key: "{path}", files: files.clone(), cur }
+                label { class: "primary uploadbtn",
+                    "Upload"
+                    input { r#type: "file", multiple: true, onchange: upload }
+                }
+            }
+        }
+        Items {
+            items,
+            show_at: false,
+            empty: if bin { "The trash is empty" } else { "This folder is empty" },
+            icon: if bin { "Trash" } else { "Folder" },
+            loading: !known,
         }
     }
 }
 
-/// The space's synced tree at a folder: upload here, make folders.
-#[component]
-fn DriveFolder(space: String, folder: Option<String>) -> Element {
-    let files = use_doc(files_doc(&space));
-    let reg = use_doc(space_doc(&space));
-    let spine_doc = use_doc(spine::SPINE);
-    let mut new_folder = use_signal(String::new);
-    let f = files.loro();
-    let r = reg.loro();
-    let kinds = Kinds::load(&spine_doc.loro());
-    let up = online(&reg);
-    let cur = folder.as_deref().and_then(tree::parse_id);
-    let base = cur.map(|c| tree::path_of(&f, c)).unwrap_or_default();
-    let items: Vec<Item> = tree::children(&f, cur)
+/// What a folder of the space's tree holds (`None`: the top), with the
+/// folders adoptions put there (docs/adopt.md): an adopted folder hides a
+/// tree entry of the same name, as in the mount.
+fn in_drive(
+    files: &loro::LoroDoc,
+    reg: &loro::LoroDoc,
+    up: &[String],
+    kinds: &Kinds,
+    cur: Option<loro::TreeID>,
+) -> Vec<Item> {
+    let base = cur.map(|c| tree::path_of(files, c)).unwrap_or_default();
+    let added = adopt::names_in(&adopt::adoptions(reg), &base);
+    let mut items: Vec<Item> = tree::children(files, cur)
         .iter()
-        .map(|e| {
-            tree_item(
-                e,
-                &if base.is_empty() {
-                    e.name.clone()
-                } else {
-                    format!("{base}/{}", e.name)
-                },
-                &r,
-                &up,
-                &kinds,
-            )
-        })
-        .collect();
-    // The folders adoptions put here (docs/adopt.md): an adopted folder
-    // hides a tree entry of the same name, as in the mount.
-    let added = adopt::names_in(&adopt::adoptions(&r), &base);
-    let mut items: Vec<Item> = items
-        .into_iter()
+        .map(|e| tree_item(e, &adopt::join(&base, &e.name), reg, up, kinds))
         .filter(|i| !added.iter().any(|(n, point)| *point && *n == i.name))
         .collect();
     for (name, point) in added {
@@ -563,68 +618,13 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
         }
         let path = adopt::join(&base, &name);
         let at = if point {
-            adopted_where(&r, &path).map_or(String::new(), |w| format!("on {w}"))
+            adopted_where(reg, &path).map_or(String::new(), |w| format!("on {w}"))
         } else {
             String::new()
         };
-        items.push(logical_folder(name, path, at, &kinds));
+        items.push(logical_folder(name, path, at, kinds));
     }
-
-    // Through the shared uploads: their progress is the phone's accessory
-    // too (crate::mobile).
-    let uploads = crate::mobile::use_uploads();
-    let upload = {
-        let files = files.clone();
-        let reg = reg.clone();
-        move |e: FormEvent| {
-            crate::mobile::upload_files(files.clone(), reg.clone(), cur, e.files(), uploads)
-        }
-    };
-    // Read from the uploads, not kept in a signal written while rendering
-    // (which re-renders the folder in a loop, drive#64).
-    let up_state = (uploads.0)();
-    let status = if up_state.busy() {
-        format!("Uploading {}…", up_state.current)
-    } else {
-        up_state.said.clone()
-    };
-    rsx! {
-        div { class: "viewhead",
-            div { class: "actions",
-                input {
-                    class: "newfolder",
-                    placeholder: "New folder",
-                    value: "{new_folder}",
-                    oninput: move |e| new_folder.set(e.value()),
-                    onkeydown: {
-                        let files = files.clone();
-                        move |e: KeyboardEvent| {
-                            if e.key().to_string() == "Enter" && !new_folder().trim().is_empty() {
-                                let n = new_folder().trim().to_string();
-                                files.edit(|d| {
-                                    let _ = tree::mkdir(d, cur, &n);
-                                });
-                                new_folder.set(String::new());
-                            }
-                        }
-                    },
-                }
-                label { class: "primary uploadbtn",
-                    "Upload"
-                    input { r#type: "file", multiple: true, onchange: upload }
-                }
-            }
-        }
-        if !status.is_empty() {
-            p { class: "status", "{status}" }
-        }
-        Items {
-            items,
-            show_at: false,
-            empty: "Empty. Upload here, or drop files into the Drive folder on a computer.",
-            loading: !files.synced(),
-        }
-    }
+    items
 }
 
 /// Where an adopted folder's files are: `Studio PC · Songs` (its
@@ -634,7 +634,12 @@ fn adopted_where(r: &loro::LoroDoc, at: &str) -> Option<String> {
     let l = space::locations(r)
         .into_iter()
         .find(|l| l.id == a.location)?;
-    let holder = if l.storage.is_empty() {
+    Some(format!("{} · {}", holder_of(r, &l), l.name))
+}
+
+/// The computer, or the storage, that has a location's files.
+fn holder_of(r: &loro::LoroDoc, l: &space::Location) -> String {
+    if l.storage.is_empty() {
         space::devices(r)
             .into_iter()
             .find(|d| d.id == l.device)
@@ -644,8 +649,7 @@ fn adopted_where(r: &loro::LoroDoc, at: &str) -> Option<String> {
             .into_iter()
             .find(|s| s.id == l.storage)
             .map_or(l.storage.clone(), |s| s.name)
-    };
-    Some(format!("{holder} · {}", l.name))
+    }
 }
 
 /// A folder of the Drive tree by its path (adopted, or on the way).
@@ -671,6 +675,8 @@ fn logical_folder(name: String, path: String, at: String, kinds: &Kinds) -> Item
 /// download as a computer's files do.
 #[component]
 fn AdoptedFolder(space: String, path: String) -> Element {
+    let nav = use_nav();
+    let hands = crate::item_menu::use_hands(&space);
     let reg = use_doc(space_doc(&space));
     let spine_doc = use_doc(spine::SPINE);
     let kinds = Kinds::load(&spine_doc.loro());
@@ -678,14 +684,17 @@ fn AdoptedFolder(space: String, path: String) -> Element {
     // Refetched when the space document moves (an index came in, an
     // adoption changed).
     let version = format!("{:?}", reg.loro().oplog_vv());
-    let listing = use_resource(use_reactive!(|(sp, pt, version)| async move {
+    let mut listing = use_resource(use_reactive!(|(sp, pt, version)| async move {
         let _ = version;
-        get(format!("/tree?space={}&path={}", enc(&sp), enc(&pt))).await
+        let url = format!("/tree?space={}&path={}", enc(&sp), enc(&pt));
+        crate::browse::get_any(url).await
     }));
-    let v = listing().flatten();
-    let items: Vec<Item> = v
-        .as_ref()
-        .and_then(|v| v["entries"].as_array().cloned())
+    let answer = listing();
+    let waiting = answer.is_none();
+    let (code, v) = answer.flatten().unwrap_or((0, Value::Null));
+    let items: Vec<Item> = v["entries"]
+        .as_array()
+        .cloned()
         .unwrap_or_default()
         .iter()
         .map(|e| {
@@ -730,35 +739,36 @@ fn AdoptedFolder(space: String, path: String) -> Element {
             }
         })
         .collect();
-    // Where the adopted folder's files are, for its badge.
-    let here = v
-        .as_ref()
-        .map(|v| v["where"].clone())
-        .filter(Value::is_object)
-        .map(|w| {
-            (
-                format!("on {} · {}", s(&w, "device_name"), s(&w, "location_name")),
-                s(&w, "real"),
-                w["online"] == true,
-            )
-        });
-    let failed = listing().is_some() && v.is_none();
+    // Which computer the adopted folder is on, and where there.
+    let here = Some(v["where"].clone()).filter(Value::is_object);
+    let on_menu = use_callback({
+        let (here, path) = (here.clone(), path.clone());
+        move |at: (f64, f64)| {
+            if let Some(w) = &here {
+                let name = path.rsplit('/').next().unwrap_or_default();
+                hands.location_menu(&s(w, "location"), &s(w, "path"), name, at);
+            }
+        }
+    });
     rsx! {
-        if let Some((label, real, up)) = here {
-            div { class: "viewhead",
-                div { class: "actions",
-                    span { class: "badge", title: "{real}", "{label}" }
-                    span { class: if up { "badge on" } else { "badge" },
-                        if up { "online" } else { "offline · browsing its index" }
-                    }
+        FolderHead {
+            amount: amount(&items),
+            on_menu: here.is_some().then_some(on_menu),
+            span { class: "fbadges",
+                if let Some(w) = &here {
+                    KeptOn { name: s(w, "device_name"), on: w["online"] == true, path: s(w, "real") }
+                    InProjects { reg: reg.clone(), folder: AsPart::new(&s(w, "location"), &s(w, "path"), "") }
                 }
             }
         }
-        Items {
-            items,
-            show_at: false,
-            empty: if failed { "This folder is not there (or its index has not come in yet)." } else { "Empty." },
-            loading: listing().is_none(),
+        if waiting || (200..300).contains(&code) {
+            Items { items, show_at: false, empty: "This folder is empty", loading: waiting }
+        } else if code == 404 {
+            Nothing { icon: "Folder", words: "This folder is gone",
+                button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
+            }
+        } else {
+            Failed { words: "This folder could not be read", on_again: move |()| listing.restart() }
         }
     }
 }
@@ -813,6 +823,8 @@ async fn read_folder(space: &str, loc: &str, path: &str) -> Folder {
 /// A folder of a location's index (the computer may be off).
 #[component]
 fn LocationFolder(space: String, loc: String, path: String) -> Element {
+    let nav = use_nav();
+    let hands = crate::item_menu::use_hands(&space);
     let reg = use_doc(space_doc(&space));
     let spine_doc = use_doc(spine::SPINE);
     let r = reg.loro();
@@ -823,7 +835,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     let key = format!("{space}/{loc}/{path}");
     let kept = use_hook(|| CopyValue::new(lately(&key)));
     let (sp, lc, pt) = (space.clone(), loc.clone(), path.clone());
-    let rows = use_resource(use_reactive!(|(sp, lc, pt, index)| {
+    let mut rows = use_resource(use_reactive!(|(sp, lc, pt, index)| {
         let key = key.clone();
         async move {
             let _ = index;
@@ -846,141 +858,87 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     let read = items.read().is_some();
     let failed = !read && rows.read().is_some();
     let listed = use_memo(move || items.read().clone().unwrap_or_default());
-    let Some(l) = l else {
-        return rsx! {
-            p { class: if reg.synced() { "empty" } else { "empty waiting" },
-                if reg.synced() { "This location is gone." } else { "Loading…" }
-            }
-        };
-    };
-    let holder_up = online(&reg).contains(&l.device);
-    let folder_name = path
+    let top = path.trim_matches('/').is_empty();
+    let name = path
         .rsplit('/')
         .next()
         .filter(|x| !x.is_empty())
-        .map_or(l.name.clone(), str::to_string);
-    rsx! {
-        div { class: "viewhead",
-            div { class: "actions",
-                crate::projects::AddToProject { reg: reg.clone(), location: loc.clone(), path: path.clone(), label: folder_name }
-                if !path.trim_matches('/').is_empty() {
-                    DontIndex { reg: reg.clone(), loc: loc.clone(), path: path.clone() }
+        .or(l.as_ref().map(|l| l.name.as_str()))
+        .unwrap_or_default()
+        .to_string();
+    let on_menu = use_callback({
+        let (loc, path) = (loc.clone(), path.clone());
+        move |at: (f64, f64)| hands.location_menu(&loc, &path, &name, at)
+    });
+    let synced = reg.synced();
+    let Some(l) = l else {
+        return rsx! {
+            if synced {
+                Nothing { icon: "Folder", words: "This folder is no longer in Drive",
+                    button { class: "primary ghost", onclick: move |_| nav.go(Place::Devices), "All computers" }
                 }
-                span { class: if holder_up { "badge on" } else { "badge" },
-                    if holder_up { "online" } else { "offline · browsing its index" }
-                }
-                span { class: "count", "{l.files} files · {human(l.bytes.max(0) as u64)}" }
-            }
-        }
-        if path.trim_matches('/').is_empty() {
-            LocationIgnores { reg: reg.clone(), loc: loc.clone() }
-        }
-        Items {
-            items: listed,
-            show_at: false,
-            empty: if failed {
-                "This folder could not be read."
-            } else if l.index.is_empty() {
-                "Not indexed yet."
             } else {
-                "This folder is empty."
-            },
-            loading: !read && !failed,
-        }
-    }
-}
-
-/// "Don't index this folder", on a folder of a location: its pattern goes
-/// into the location's ignore list (the registry); its computer walks it
-/// again and the folder leaves the index. Nothing on disk is touched.
-#[component]
-fn DontIndex(reg: Doc, loc: String, path: String) -> Element {
-    let pattern = space::folder_pattern(&path);
-    let on = space::ignores(&reg.loro(), &loc).contains(&pattern);
-    rsx! {
-        button {
-            class: "primary ghost",
-            title: if on {
-                "Index this folder again (its computer walks the location again)"
-            } else {
-                "Leave this folder out of the index, search and duplicates. Its files stay as they are; the location's ignore list takes it back."
-            },
-            onclick: move |_| {
-                reg.edit(|d| {
-                    let _ = space::set_ignored(d, &loc, &pattern, !on);
-                });
-            },
-            if on { "Index this folder again" } else { "Don't index this folder" }
-        }
-    }
-}
-
-/// A location's ignore list, at its root: gitignore lines from the root
-/// that its index leaves out, each with a way to take it back, and a
-/// field to add one.
-#[component]
-fn LocationIgnores(reg: Doc, loc: String) -> Element {
-    let ignores = space::ignores(&reg.loro(), &loc);
-    let mut draft = use_signal(String::new);
-    let add = {
-        let (reg, loc) = (reg.clone(), loc.clone());
-        move || {
-            if let Some(p) = space::ignore_pattern(&draft()) {
-                reg.edit(|d| {
-                    let _ = space::set_ignored(d, &loc, &p, true);
-                });
-                draft.set(String::new());
+                Waiting {}
             }
-        }
+        };
+    };
+    let up = online(&reg).contains(&l.device);
+    let holder = holder_of(&r, &l);
+    let out = !top && crate::folder::left_out(&r, &loc, &path);
+    let held = if !top {
+        amount(&listed.read())
+    } else if l.index.is_empty() {
+        String::new()
+    } else {
+        let bytes = u64::try_from(l.bytes).unwrap_or(0);
+        files_and_size(usize::try_from(l.files).unwrap_or(0), bytes)
+    };
+    let nothing = read && listed.read().is_empty();
+    let empty = if l.index.is_empty() {
+        format!("{holder} is still reading this folder")
+    } else {
+        "This folder is empty".to_string()
     };
     rsx! {
-        details { class: "siteissues ignores",
-            summary {
-                if ignores.is_empty() { "Not indexed: nothing of its own" } else { "Not indexed: {ignores.len()}" }
-            }
-            div { class: "chips",
-                for p in ignores.iter() {
-                    {
-                        let (reg, loc, pat) = (reg.clone(), loc.clone(), p.clone());
-                        rsx! {
-                            span { key: "{p}", class: "chip",
-                                "{p} "
-                                button {
-                                    class: "x",
-                                    title: "Index it again",
-                                    onclick: move |_| {
-                                        reg.edit(|d| {
-                                            let _ = space::set_ignored(d, &loc, &pat, false);
-                                        });
-                                    },
-                                    "✕"
-                                }
-                            }
-                        }
-                    }
+        FolderHead { amount: held, on_menu,
+            span { class: "fbadges",
+                KeptOn {
+                    name: holder,
+                    // Who is on comes in with the document.
+                    on: (up || synced).then_some(up),
+                    path: l.path.clone(),
                 }
-                input {
-                    class: "taginput",
-                    placeholder: "/backups/ or *.log",
-                    value: "{draft}",
-                    oninput: move |e| draft.set(e.value()),
-                    onkeydown: {
-                        let mut add = add.clone();
-                        move |e: KeyboardEvent| {
-                            if e.key().to_string() == "Enter" {
-                                add();
-                            }
-                        }
+                InProjects { reg: reg.clone(), folder: AsPart::new(&loc, &path, "") }
+            }
+        }
+        if failed {
+            Failed { words: "This folder could not be read", on_again: move |()| rows.restart() }
+        } else if nothing && out {
+            Nothing { icon: "Folder", words: "This folder is left out of search",
+                button {
+                    class: "primary ghost",
+                    onclick: move |_| {
+                        reg.edit(|d| {
+                            let pattern = space::folder_pattern(&path);
+                            let _ = space::set_ignored(d, &loc, &pattern, false);
+                        });
                     },
+                    "Include in search"
                 }
-                button { class: "primary ghost", onclick: move |_| { let mut add = add.clone(); add() }, "Add" }
             }
-            p { class: "hint",
-                "Gitignore lines from the location's root (/backups/ is that folder only, backups/ any folder of that name). Its computer walks it again: what matches leaves the index and search. Nothing on disk is touched."
+        } else {
+            Items {
+                items: listed,
+                show_at: false,
+                empty,
+                loading: !read,
             }
         }
     }
 }
+
+/// How many files of a kind are asked for.
+const KIND_MAX: usize = 500;
 
 /// Every file of a kind, on every computer and in the Drive.
 #[component]
@@ -991,9 +949,9 @@ fn KindView(space: String, kind: String) -> Element {
     let kinds = Kinds::load(&spine_doc.loro());
     let exts = kinds.extensions_of(&kind).join(",");
     let (sp, ex) = (space.clone(), exts.clone());
-    let rows = use_resource(use_reactive!(|(sp, ex)| async move {
+    let mut rows = use_resource(use_reactive!(|(sp, ex)| async move {
         get(format!(
-            "/search?space={}&exts={}&limit=500",
+            "/search?space={}&exts={}&limit={KIND_MAX}",
             enc(&sp),
             enc(&ex)
         ))
@@ -1003,34 +961,41 @@ fn KindView(space: String, kind: String) -> Element {
     let r = reg.loro();
     let up = online(&reg);
     let family: Vec<String> = kinds.family(&kind).iter().map(|k| k.id.clone()).collect();
-    let mut items: Vec<Item> = tree::files(&f)
+    // (What is in the Drive's trash is left out.)
+    let mut items: Vec<Item> = tree::files_under(&f, "")
         .iter()
         .filter(|(_, e)| family.contains(&kinds.of_file(&e.name, e.dir).id))
         .map(|(p, e)| tree_item(e, p, &r, &up, &kinds))
         .collect();
-    items.extend(
-        rows()
-            .flatten()
-            .and_then(|v| v["results"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .map(|h| hit_item(h, &kinds)),
-    );
-    let k = kinds.get(&kind).clone();
+    let answer = rows();
+    let waiting = answer.is_none();
+    let failed = answer.as_ref().is_some_and(Option::is_none);
+    let found = answer
+        .flatten()
+        .and_then(|v| v["results"].as_array().cloned())
+        .unwrap_or_default();
+    items.extend(found.iter().map(|h| hit_item(h, &kinds)));
+    let k = kinds.get(&kind);
     let n = items.len();
+    let held = if waiting {
+        String::new()
+    } else {
+        at_least(n, found.len() >= KIND_MAX)
+    };
     rsx! {
-        div { class: "viewhead",
-            div { class: "kindtitle",
-                img { src: icon(&k.icon), alt: "" }
-                h1 { "{plural(&k.name)}" }
-                span { class: "count", "{n} files" }
-            }
+        FolderHead { amount: held,
+            span { class: "fbadges" }
         }
-        Items {
-            items,
-            show_at: true,
-            empty: format!("No {} files on any computer.", k.name.to_lowercase()),
-            loading: rows().is_none(),
+        if failed && n == 0 {
+            Failed { words: "These files could not be listed", on_again: move |()| rows.restart() }
+        } else {
+            Items {
+                items,
+                show_at: true,
+                empty: format!("No {} files", k.name.to_lowercase()),
+                icon: k.icon.clone(),
+                loading: waiting,
+            }
         }
     }
 }
@@ -1165,6 +1130,7 @@ pub fn Inspector(space: String) -> Element {
                 if let Some(href) = download.clone() {
                     a { class: "primary ghost", href: "{href}", "Download" }
                 }
+                crate::item_menu::ItemMore { space: space.clone(), item: item.clone() }
             }
             section { class: "isec",
                 h4 { "Details" }
