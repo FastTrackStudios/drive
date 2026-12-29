@@ -97,6 +97,11 @@ pub fn children(doc: &LoroDoc, parent: Option<TreeID>) -> Vec<Entry> {
     out
 }
 
+/// How many things are in a folder (`None`: the top), not read one by one.
+pub fn count(doc: &LoroDoc, parent: Option<TreeID>) -> usize {
+    tree(doc).children_num(parent_id(parent)).unwrap_or(0)
+}
+
 fn numbered(name: &str, k: u32) -> String {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({k}).{ext}"),
@@ -421,6 +426,7 @@ mod tests {
         assert_eq!(path_of(&a, kick), "Stems/kick.wav");
         assert_eq!(resolve(&a, "Stems/kick.wav").unwrap().unwrap().size, 12);
         assert_eq!(files(&a).len(), 1);
+        assert_eq!((count(&a, None), count(&a, Some(stems))), (1, 1));
 
         // Two devices make "notes.txt" at once: both survive, told apart.
         let b = LoroDoc::new();
@@ -439,6 +445,7 @@ mod tests {
         rename(&a, kick, None, "Kick In.wav").unwrap();
         assert!(resolve(&a, "Kick In.wav").unwrap().is_some());
         assert!(children(&a, Some(stems)).is_empty());
+        assert_eq!(count(&a, Some(stems)), 0, "what moved out is not counted");
         // Removing moves into the Trash; nothing is deleted.
         assert!(trash(&a, stems).unwrap());
         assert!(resolve(&a, "Stems").is_none());

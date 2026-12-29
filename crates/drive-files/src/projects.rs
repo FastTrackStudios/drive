@@ -176,6 +176,28 @@ pub fn remove_part(doc: &LoroDoc, project: &str, part: &str) -> loro::LoroResult
     Ok(())
 }
 
+/// A folder of the Drive tree was renamed or moved from `from` to `to`: the
+/// parts that are it, or are inside it, follow. How many did.
+pub fn follow_in_tree(doc: &LoroDoc, from: &str, to: &str) -> loro::LoroResult<usize> {
+    let mut followed = 0;
+    for p in projects(doc) {
+        for part in p.parts.iter().filter(|x| x.in_tree() && x.space.is_empty()) {
+            let Some(rest) = part.path.strip_prefix(from) else {
+                continue;
+            };
+            if from.is_empty() || !(rest.is_empty() || rest.starts_with('/')) {
+                continue;
+            }
+            project_map(doc, &p.id)?
+                .ensure_mergeable_map("parts")?
+                .ensure_mergeable_map(&part.id)?
+                .insert("path", format!("{to}{rest}"))?;
+            followed += 1;
+        }
+    }
+    Ok(followed)
+}
+
 /// Put an app document in a project (or take it out).
 pub fn link_doc(doc: &LoroDoc, project: &str, doc_id: &str, on: bool) -> loro::LoroResult<()> {
     let docs = project_map(doc, project)?.ensure_mergeable_map("docs")?;
@@ -635,6 +657,34 @@ impl Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projects_drive_folders_follow_a_rename() {
+        let d = LoroDoc::new();
+        let p = add_project(&d, "Paper Boats", "MusicAlbum").unwrap();
+        add_part(&d, &p, "Stems", TREE, "Band/Stems").unwrap();
+        add_part(&d, &p, "Kicks", TREE, "Band/Stems/Kicks").unwrap();
+        add_part(&d, &p, "Old", TREE, "Band/Stems 2025").unwrap();
+        add_part(&d, &p, "Disk", "loc", "Band/Stems").unwrap();
+        assert_eq!(follow_in_tree(&d, "Band/Stems", "Band/Takes").unwrap(), 2);
+        let mut paths: Vec<String> = projects(&d)[0]
+            .parts
+            .iter()
+            .map(|x| format!("{}:{}", x.location, x.path))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "drive:Band/Stems 2025",
+                "drive:Band/Takes",
+                "drive:Band/Takes/Kicks",
+                "loc:Band/Stems"
+            ],
+            "a folder of a like name, and one on a computer, stay"
+        );
+        assert_eq!(follow_in_tree(&d, "", "x").unwrap(), 0);
+    }
 
     #[test]
     fn a_project_whose_parts_are_on_different_computers() {
