@@ -585,3 +585,520 @@ async fn a_working_copy_file_changed_since_its_sync_is_not_served() {
     assert!(crate::apps::peer::blob_file(&a, None, &kick).is_err());
     assert!(crate::apps::peer::blob_file(&a, None, &notes).is_err());
 }
+
+// ── Ways to lose a file ─────────────────────────────────────────────────
+
+/// A folder of a working copy moved to another disk and linked back, and a
+/// folder this user may not read: their files are still there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_became_a_link_or_unreadable_is_not_a_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, _b, folder, keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let away = keep[3].path().join("bigger disk");
+    std::fs::rename(folder.join("Song A/Audio"), &away).unwrap();
+    std::os::unix::fs::symlink(&away, folder.join("Song A/Audio")).unwrap();
+    let locked = folder.join("Song B");
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+    // (Root reads it anyway: then there is only the link to look at.)
+    let unreadable = std::fs::read_dir(&locked).is_err();
+
+    let done = a.reconcile(&w).await.unwrap();
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!((done.trashed, done.down), (0, 0), "{done:?}");
+    assert_eq!(!done.errors.is_empty(), unreadable, "{:?}", done.errors);
+    for rel in ["Song A/Audio/kick.wav", "Song B/notes.txt"] {
+        assert!(
+            !tree_hash(&a, &format!("Studio/Songs/{rel}")).is_empty(),
+            "{rel}"
+        );
+    }
+    // Nothing was written through the link either.
+    assert_eq!(std::fs::read_dir(&away).unwrap().count(), 1);
+
+    // Back as a folder: in step, nothing to do.
+    std::fs::remove_file(folder.join("Song A/Audio")).unwrap();
+    std::fs::rename(&away, folder.join("Song A/Audio")).unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!(done, crate::working::Reconciled::default());
+}
+
+/// An external disk that is not connected leaves an empty mount point. A
+/// small working copy (fewer files than one pass may trash) keeps them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_mount_point_is_not_a_deletion() {
+    let (a, b, folder, keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let unplugged = keep[3].path().join("unplugged");
+    std::fs::rename(&folder, &unplugged).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    // Meanwhile a file is added elsewhere: not written into the mount point.
+    put(&b, "Studio/Songs/Song B", "new.txt", b"added elsewhere").await;
+    in_tree(&a, "Studio/Songs/Song B/new.txt", b"added elsewhere").await;
+
+    let e = a.reconcile(&w).await.unwrap_err();
+    assert!(e.contains("is its disk connected"), "{e}");
+    assert!(report(&a, &w).contains("pass failed"));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert!(!tree_hash(&a, "Studio/Songs/Song A/Song A.rpp").is_empty());
+
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::rename(&unplugged, &folder).unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.trashed, done.down), (0, 1), "{done:?}");
+}
+
+/// `bytes` saved as `dir/name` by another device.
+async fn put(b: &Agent, dir: &str, name: &str, bytes: &[u8]) {
+    wait_until("the other device sees the folder", || {
+        tree::resolve(&b.files, dir).is_some()
+    })
+    .await;
+    let parent = tree::resolve(&b.files, dir).unwrap().unwrap().id;
+    let src = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(src.path(), bytes).unwrap();
+    b.put(src.path(), Some(parent), name).await.unwrap();
+}
+
+/// Wait until `a`'s tree has `bytes` at `rel`.
+async fn in_tree(a: &Agent, rel: &str, bytes: &[u8]) {
+    let h = drive_files::hash::of_bytes(bytes);
+    wait_until(rel, || tree_hash(a, rel) == h).await;
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+fn state_file(a: &Agent, w: &working::WorkingCopy) -> std::path::PathBuf {
+    a.dir
+        .join("working")
+        .join(format!("{}.json", w.root.replace(['@', '/'], "_")))
+}
+
+/// When a pass says a file is synced, the tree that says so is on this
+/// disk: read back at once, as after a power cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_of_the_last_sync_is_never_ahead_of_the_saved_tree() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    for i in 0..5 {
+        let text = format!("mix {i}");
+        std::fs::write(folder.join("Song B/notes.txt"), &text).unwrap();
+        a.reconcile(&w).await.unwrap();
+        let view = super::state::View::load(&state_file(&a, &w));
+        let saved = crate::locate::read_copy(&a.dir, &a.files_id).unwrap();
+        assert!(view.seen.is_in(&saved), "pass {i}: the tree was not saved");
+        let h = drive_files::hash::of_bytes(text.as_bytes());
+        assert_eq!(view.files["Song B/notes.txt"].hash, h);
+        let e = tree::resolve(&saved, "Studio/Songs/Song B/notes.txt")
+            .flatten()
+            .unwrap();
+        assert_eq!(e.hash, h);
+    }
+}
+
+/// The disk is full: the tree cannot be saved, so the view stays as it was
+/// and says so; once there is room everything is found again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_that_cannot_save_the_tree_records_nothing_as_synced() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let before = super::state::View::load(&state_file(&a, &w));
+    let (docs, away) = (a.dir.join("state/docs"), a.dir.join("state/away"));
+    std::fs::rename(&docs, &away).unwrap();
+    std::fs::write(&docs, b"no room").unwrap();
+    std::fs::write(folder.join("Song B/notes.txt"), b"saved on a full disk").unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(
+        done.errors.iter().any(|e| e.contains("could not be saved")),
+        "{done:?}"
+    );
+    assert_eq!(super::state::View::load(&state_file(&a, &w)), before);
+
+    std::fs::remove_file(&docs).unwrap();
+    std::fs::rename(&away, &docs).unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    assert_eq!(done.conflicts, 0, "{done:?}");
+    assert_eq!(
+        read(&folder.join("Song B/notes.txt")),
+        b"saved on a full disk"
+    );
+    let view = super::state::View::load(&state_file(&a, &w));
+    assert!(
+        view.seen
+            .is_in(&crate::locate::read_copy(&a.dir, &a.files_id).unwrap())
+    );
+}
+
+/// An earlier Drive could keep the view and lose the tree's change in a
+/// crash. The version before the edit is then not put over the edit, and a
+/// file the tree never got does not stop the working copy for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_ahead_of_a_tree_that_lost_changes_keeps_every_version() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let state = state_file(&a, &w);
+    // As if two saves had been recorded as synced, and the crash took the
+    // tree's record of them: an edit, and a new file.
+    std::fs::write(folder.join("Song B/notes.txt"), b"the edit").unwrap();
+    std::fs::write(folder.join("Song B/new.txt"), b"a new file").unwrap();
+    let mut view = super::state::View::load(&state);
+    for (rel, id) in [
+        (
+            "Song B/notes.txt",
+            view.files["Song B/notes.txt"].id.clone(),
+        ),
+        ("Song B/new.txt", "99@4242".to_string()),
+    ] {
+        let d = super::disk_now(&folder.join(rel)).unwrap();
+        let h = drive_files::hash::of_bytes(&read(&folder.join(rel)));
+        view.files
+            .insert(rel.into(), super::plan::Synced::of(&id, &h, &d, Vec::new()));
+    }
+    let ahead = a.files.fork();
+    ahead.get_map("lost").insert("k", 1).unwrap();
+    ahead.commit();
+    view.seen.tree_at = ahead.oplog_vv().encode();
+    view.save(&state).unwrap();
+    a.drive.synced(&a.files_id).await;
+
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    in_tree(&a, "Studio/Songs/Song B/new.txt", b"a new file").await;
+    let texts: Vec<Vec<u8>> = names(&folder.join("Song B"))
+        .iter()
+        .map(|n| read(&folder.join("Song B").join(n)))
+        .collect();
+    for want in [&b"the edit"[..], b"bridge twice", b"a new file"] {
+        assert!(texts.iter().any(|t| t == want), "{done:?}");
+    }
+    // Level from here on.
+    assert_eq!(
+        a.reconcile(&w).await.unwrap(),
+        crate::working::Reconciled::default()
+    );
+}
+
+/// A folder renamed on disk while its files still wait to be uploaded: the
+/// same folder of the Drive under its new name, its files the same files,
+/// the old name gone, and every byte reaches the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_while_its_files_upload_loses_nothing() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let kick = tree::resolve(&a.files, "Studio/Songs/Song A/Audio/kick.wav")
+        .flatten()
+        .unwrap();
+    let node = node_down(&a);
+    for i in 0..25 {
+        let take = folder.join(format!("Song A/Audio/take {i:02}.wav"));
+        std::fs::write(take, format!("take {i}")).unwrap();
+    }
+    a.reconcile(&w).await.unwrap();
+    assert_eq!(a.pending.list().len(), 25);
+
+    std::fs::rename(folder.join("Song A"), folder.join("Song A (final)")).unwrap();
+    // The sender comes by before the next pass: nothing is let go of.
+    a.drain_pending(true).await;
+    assert_eq!(a.pending.list().len(), 25, "nothing is let go of");
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.trashed, done.held_back), (0, 0), "{done:?}");
+    assert!(done.errors.is_empty(), "{done:?}");
+    let moved = tree::resolve(&a.files, "Studio/Songs/Song A (final)/Audio/kick.wav")
+        .flatten()
+        .unwrap();
+    assert_eq!(moved.id, kick.id);
+    assert!(tree::resolve(&a.files, "Studio/Songs/Song A").is_none());
+
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
+    let rel = "Studio/Songs/Song A (final)/Audio/take 07.wav";
+    in_tree(&b, rel, b"take 7").await;
+    assert_eq!(b.fetch_bytes(&tree_hash(&b, rel)).await.unwrap(), b"take 7");
+}
+
+/// One file renamed before its upload: the upload follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_renamed_or_removed_before_its_upload_is_still_sent() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let node = node_down(&a);
+    std::fs::write(folder.join("Song B/take.wav"), b"a new take").unwrap();
+    std::fs::write(folder.join("Song B/other.wav"), b"another take").unwrap();
+    a.reconcile(&w).await.unwrap();
+    std::fs::rename(
+        folder.join("Song B/take.wav"),
+        folder.join("Song B/best take.wav"),
+    )
+    .unwrap();
+    // The other is put in the Drive's Trash before its bytes went anywhere.
+    let other = tree::resolve(&a.files, "Studio/Songs/Song B/other.wav")
+        .flatten()
+        .unwrap();
+    tree::trash(&a.files, other.id).unwrap();
+    a.drain_pending(true).await;
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    assert!(folder.join(".drive-trash/Song B/other.wav").exists());
+
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    in_tree(&b, "Studio/Songs/Song B/best take.wav", b"a new take").await;
+    for bytes in [&b"a new take"[..], b"another take"] {
+        let h = drive_files::hash::of_bytes(bytes);
+        assert!(on_node(&a, &h));
+        assert_eq!(b.fetch_bytes(&h).await.unwrap(), bytes);
+    }
+}
+
+/// The record that a file is synced while its bytes are neither at the node
+/// nor queued (an earlier Drive forgot them): the next pass queues it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_file_whose_bytes_are_nowhere_else_is_queued_again() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let node = node_down(&a);
+    std::fs::write(folder.join("Song B/take.wav"), b"forgotten").unwrap();
+    a.reconcile(&w).await.unwrap();
+    let h = drive_files::hash::of_bytes(b"forgotten");
+    a.pending.done(&h);
+    a.reconcile(&w).await.unwrap();
+    assert!(a.pending.has(&h));
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    assert!(on_node(&a, &h));
+}
+
+/// Folders renamed or removed in the Drive do not stay behind on disk, nor
+/// come back as empty folders in the Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_or_removed_in_the_drive_goes_from_the_disk_too() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let id = |rel: &str| tree::resolve(&a.files, rel).flatten().unwrap().id;
+    let songs = id("Studio/Songs");
+    tree::rename(&a.files, id("Studio/Songs/Song A"), Some(songs), "Fire").unwrap();
+    tree::trash(&a.files, id("Studio/Songs/Song B")).unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    assert_eq!((done.moved, done.trashed), (2, 1), "{done:?}");
+    assert_eq!(names(&folder), [".drive-trash", "Fire"]);
+    assert!(folder.join(".drive-trash/Song B/notes.txt").exists());
+    a.reconcile(&w).await.unwrap();
+    let left: Vec<String> = tree::children(&a.files, Some(songs))
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(left, ["Fire"]);
+
+    // And the other way: an empty folder removed here.
+    std::fs::create_dir(folder.join("Fire/Bounces")).unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert!(tree::resolve(&a.files, "Studio/Songs/Fire/Bounces").is_some());
+    std::fs::remove_dir(folder.join("Fire/Bounces")).unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert!(tree::resolve(&a.files, "Studio/Songs/Fire/Bounces").is_none());
+}
+
+/// A file only touched here (copied back, unpacked again) does not set
+/// aside the change made elsewhere; one changed under the same size and
+/// time does count as changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bytes_say_whether_a_file_changed_not_its_date() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let notes = folder.join("Song B/notes.txt");
+    let set_time = |p: &Path, t: std::time::SystemTime| {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(t).unwrap();
+    };
+    set_time(&notes, std::time::SystemTime::UNIX_EPOCH);
+    put(&b, "Studio/Songs/Song B", "notes.txt", b"from the laptop").await;
+    in_tree(&a, "Studio/Songs/Song B/notes.txt", b"from the laptop").await;
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.down, done.conflicts), (1, 0), "{done:?}");
+    assert_eq!(read(&notes), b"from the laptop");
+
+    // `cp -p` of another file with as many bytes and the same date.
+    let was = std::fs::metadata(&notes).unwrap().modified().unwrap();
+    std::fs::write(&notes, b"FROM THE STUDIO").unwrap();
+    set_time(&notes, was);
+    a.reconcile(&w).await.unwrap();
+    assert_eq!(
+        tree_hash(&a, "Studio/Songs/Song B/notes.txt"),
+        drive_files::hash::of_bytes(b"FROM THE STUDIO")
+    );
+}
+
+/// The agent stopped while a new file uploaded: the tree has its name and
+/// no bytes. The file keeps its name; no empty one is put in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_whose_upload_was_cut_short_keeps_its_name() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let song = tree::resolve(&a.files, "Studio/Songs/Song B")
+        .flatten()
+        .unwrap();
+    tree::create_file(&a.files, Some(song.id), "take.wav").unwrap();
+    a.commit_files();
+    std::fs::write(folder.join("Song B/take.wav"), b"a long take").unwrap();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.conflicts, done.down), (0, 0), "{done:?}");
+    assert_eq!(names(&folder.join("Song B")), ["notes.txt", "take.wav"]);
+    assert_eq!(read(&folder.join("Song B/take.wav")), b"a long take");
+    in_tree(&a, "Studio/Songs/Song B/take.wav", b"a long take").await;
+}
+
+/// What comes down is never put over something else a person has there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_at_the_name_is_not_replaced() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    std::os::unix::fs::symlink("notes.txt", folder.join("Song B/today.txt")).unwrap();
+    put(&b, "Studio/Songs/Song B", "today.txt", b"from the laptop").await;
+    in_tree(&a, "Studio/Songs/Song B/today.txt", b"from the laptop").await;
+    a.reconcile(&w).await.unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert!(folder.join("Song B/today.txt").is_symlink());
+    assert!(!tree_hash(&a, "Studio/Songs/Song B/today.txt").is_empty());
+}
+
+/// The mount point of a disk that is not connected, with a file some
+/// program left in it: still not every file deleted, and nothing is written
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stray_file_in_a_mount_point_is_not_a_deletion_of_the_rest() {
+    let (a, b, folder, keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    std::fs::rename(&folder, keep[3].path().join("unplugged")).unwrap();
+    std::fs::create_dir_all(folder.join("Backups")).unwrap();
+    std::fs::write(folder.join("Backups/autosave.rpp"), b"stray").unwrap();
+    put(&b, "Studio/Songs/Song B", "new.txt", b"added elsewhere").await;
+    in_tree(&a, "Studio/Songs/Song B/new.txt", b"added elsewhere").await;
+
+    let e = a.reconcile(&w).await.unwrap_err();
+    assert!(e.contains("is its disk connected"), "{e}");
+    assert_eq!(names(&folder), ["Backups"]);
+    for rel in ["Song A/Song A.rpp", "Song B/notes.txt"] {
+        let rel = format!("Studio/Songs/{rel}");
+        assert!(!tree_hash(&a, &rel).is_empty(), "{rel}");
+    }
+}
+
+/// Edited here while its folder is renamed elsewhere: the folder is renamed
+/// here too, and the edit is in it, not left alone in the old folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_follows_its_folder_renamed_elsewhere() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    std::fs::write(folder.join("Song A/Song A.rpp"), b"newest mix here").unwrap();
+    let song = tree::resolve(&a.files, "Studio/Songs/Song A")
+        .unwrap()
+        .unwrap();
+    let above = tree::parent_of(&a.files, song.id);
+    tree::rename(&a.files, song.id, above, "Fire").unwrap();
+    a.commit_files();
+
+    a.reconcile(&w).await.unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert!(!folder.join("Song A").exists(), "{:?}", names(&folder));
+    assert_eq!(read(&folder.join("Fire/Song A.rpp")), b"newest mix here");
+    assert!(folder.join("Fire/Audio/kick.wav").is_file());
+    assert_eq!(
+        tree_hash(&a, "Studio/Songs/Fire/Song A.rpp"),
+        drive_files::hash::of_bytes(b"newest mix here")
+    );
+    assert!(tree::resolve(&a.files, "Studio/Songs/Song A").is_none());
+}
+
+/// Renamed here while it is edited elsewhere: one file, with the new name
+/// and the new bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_renamed_here_and_edited_elsewhere_is_one_file_with_both() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let before = tree::resolve(&a.files, "Studio/Songs/Song B/notes.txt")
+        .unwrap()
+        .unwrap();
+    put(&b, "Studio/Songs/Song B", "notes.txt", b"edited elsewhere").await;
+    in_tree(&a, "Studio/Songs/Song B/notes.txt", b"edited elsewhere").await;
+    std::fs::rename(
+        folder.join("Song B/notes.txt"),
+        folder.join("Song B/form.txt"),
+    )
+    .unwrap();
+
+    a.reconcile(&w).await.unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert_eq!(names(&folder.join("Song B")), ["form.txt"]);
+    assert_eq!(read(&folder.join("Song B/form.txt")), b"edited elsewhere");
+    let after = tree::resolve(&a.files, "Studio/Songs/Song B/form.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.id, before.id, "the same file of the Drive");
+}
+
+/// A document that was a folder and is now saved as one file with the same
+/// name (programs that write packages do) reaches the Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_saved_as_one_file_goes_up() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    std::fs::remove_dir_all(folder.join("Song B")).unwrap();
+    std::fs::write(folder.join("Song B"), b"one file now").unwrap();
+    for _ in 0..3 {
+        a.reconcile(&w).await.unwrap();
+    }
+    assert_eq!(
+        tree_hash(&a, "Studio/Songs/Song B"),
+        drive_files::hash::of_bytes(b"one file now")
+    );
+    assert_eq!(a.reconcile(&w).await.unwrap().errors, Vec::<String>::new());
+}
+
+/// A file made elsewhere at a path this pass is about to put a new file at:
+/// nothing takes its place; the next pass keeps both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_made_elsewhere_during_the_pass_is_not_replaced() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    std::fs::write(folder.join("Song B/mix.txt"), b"made here").unwrap();
+    // The pass has looked at the tree; now the other device's file arrives.
+    put(&b, "Studio/Songs/Song B", "mix.txt", b"made elsewhere").await;
+    in_tree(&a, "Studio/Songs/Song B/mix.txt", b"made elsewhere").await;
+    let (disk, in_tree_then) = (Default::default(), Default::default());
+    let mut pass = super::Pass {
+        root: tree::parse_id(&w.root).unwrap(),
+        folder: &folder,
+        disk: &disk,
+        tree: &in_tree_then,
+        tree_dirs: Default::default(),
+        vanished: Default::default(),
+        last: Default::default(),
+        changed_folders: Default::default(),
+        done: Default::default(),
+    };
+    let e = a.up("Song B/mix.txt", None, &mut pass).await.unwrap_err();
+    assert!(e.contains("next time"), "{e}");
+    let there = tree_hash(&a, "Studio/Songs/Song B/mix.txt");
+    assert_eq!(there, drive_files::hash::of_bytes(b"made elsewhere"));
+
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!(done.conflicts, 1, "{done:?}");
+    assert_eq!(read(&folder.join("Song B/mix.txt")), b"made elsewhere");
+    assert_eq!(
+        names(&folder.join("Song B")).len(),
+        3,
+        "both, and the notes"
+    );
+}

@@ -10,10 +10,15 @@
 //! (`<agent dir>/working/<root>.json`), never synced.
 
 pub(crate) mod by_hash;
+mod folders;
 pub mod plan;
+mod state;
 pub(crate) mod status;
+mod touched;
+mod uploads;
+pub(crate) mod walk;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use drive_files::working::{self, WorkingCopy};
@@ -22,6 +27,8 @@ use loro::{LoroDoc, TreeID};
 
 use crate::agent::Agent;
 use plan::{Action, InTree, OnDisk, Synced};
+use state::View;
+use walk::{Disk, Unseen, Why};
 
 /// The folder (in the agent's) where each working copy's last-sync view is.
 const STATE_DIR: &str = "working";
@@ -199,278 +206,375 @@ impl Agent {
     async fn reconcile_locked(
         &self,
         w: &WorkingCopy,
-        root_id: TreeID,
+        root: TreeID,
         state_file: &Path,
     ) -> Result<Reconciled, String> {
-        if tree::entry(&self.files, root_id).is_none() || tree::in_trash(&self.files, root_id) {
+        if tree::entry(&self.files, root).is_none() || tree::in_trash(&self.files, root) {
             return Err(format!("the working copy's tree folder {} is gone", w.root));
         }
         let folder = self.working_folder(w)?;
         if !folder.is_dir() {
             return Err(format!("{} is not there", folder.display()));
         }
-        let mut last = load_state(state_file);
-        let unknown = last
-            .values()
-            .filter(|s| {
-                tree::parse_id(&s.id)
-                    .and_then(|t| tree::entry(&self.files, t))
-                    .is_none()
-            })
-            .count();
-        if unknown > 0 {
+        let (mut last, doubted) = self.last_sync(state_file)?;
+        let before = last.clone();
+        let walk = folder.clone();
+        let disk = tokio::task::spawn_blocking(move || walk::walk_disk(&walk))
+            .await
+            .map_err(|e| e.to_string())??;
+        let pages = self.page_texts(root, &last.files).await;
+        let mut in_tree = walk_tree(&self.files, root, &pages);
+        if is_another_disk(&disk, &in_tree, &last) {
+            return Err(format!(
+                "none of the files of {} are there: is its disk connected? nothing was changed",
+                folder.display()
+            ));
+        }
+        if self.rename_folders(root, &folder, &disk, &in_tree, &mut last)? > 0 {
+            in_tree = walk_tree(&self.files, root, &pages);
+        }
+        touched::settle(&folder, &disk.files, &in_tree.files, &mut last.files).await;
+        if doubted {
+            doubt(&mut last.files, &in_tree.files);
+        }
+        let actions = plan::plan(&disk.files, &in_tree.files, &last.files);
+        let actions = in_tree.unseen.leave_alone(disk.unseen.leave_alone(actions));
+
+        let mut pass = Pass {
+            root,
+            folder: &folder,
+            disk: &disk.files,
+            tree: &in_tree.files,
+            tree_dirs: in_tree
+                .dirs
+                .iter()
+                .map(|(d, id)| (d.clone(), *id))
+                .collect(),
+            vanished: vanished(&actions, &disk.files, &last.files),
+            last,
+            changed_folders: BTreeSet::new(),
+            done: Reconciled::default(),
+        };
+        pass.done.errors = disk.unseen.errors();
+        self.make_folders(&disk, &in_tree, &mut pass);
+        self.run(actions, state_file, &mut pass).await;
+        self.drop_empty_folders(&disk, &in_tree, &mut pass);
+        self.queue_unsent(&mut pass).await;
+        self.commit_files();
+        if pass.last != before
+            && let Err(e) = self.checkpoint(state_file, &mut pass).await
+        {
+            pass.done.errors.push(e);
+        }
+        Ok(pass.done)
+    }
+
+    /// The last-sync view, unless this process's copy of the tree is behind
+    /// it: then what the view has and the tree lacks would read as gone, and
+    /// what the tree has not caught up on as put back to an older version.
+    /// `true`: the tree lacks changes the view was made from and the node
+    /// does not have them either (a crash lost them, in a Drive that did not
+    /// wait for the tree to be saved first). They will not come back, so the
+    /// view is only trusted where it agrees with the tree ([`doubt`]).
+    fn last_sync(&self, state_file: &Path) -> Result<(View, bool), String> {
+        let mut last = View::load(state_file);
+        let known = |s: &Synced| {
+            tree::parse_id(&s.id)
+                .and_then(|t| tree::entry(&self.files, t))
+                .is_some()
+        };
+        let unknown = last.files.values().filter(|s| !known(s)).count();
+        let caught_up = last.seen.is_in(&self.files);
+        if unknown == 0 && caught_up {
+            return Ok((last, false));
+        }
+        if !self.drive.is_synced(&self.files_id) {
             return Err(format!(
                 "this copy of the Drive tree is behind the last sync ({unknown} files it does not have yet); later"
             ));
         }
-        let walk = folder.clone();
-        let disk = tokio::task::spawn_blocking(move || walk_disk(&walk))
-            .await
-            .map_err(|e| e.to_string())??;
-        let pages = self.page_texts(root_id).await;
-        let in_tree = walk_tree(&self.files, root_id, &pages);
-        let actions = plan::plan(&disk.files, &in_tree.files, &last);
+        tracing::warn!(
+            working.state = %state_file.display(),
+            working.unknown = unknown,
+            "changes a working copy last synced are nowhere any more; its files are compared again"
+        );
+        last.files.retain(|_, s| known(s));
+        last.seen = Default::default();
+        Ok((last, true))
+    }
 
-        // A file new on disk with the bytes of one gone from it: renamed or
-        // moved here, so the tree file moves rather than going to the Trash.
-        let mut vanished: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for a in &actions {
-            if let Action::TrashInTree { rel, id } = a
-                && let Some(s) = last.get(rel)
+    /// Do `actions`: for files gone from their path last, once every new
+    /// file has had the chance to claim them as moved; and nothing goes to a
+    /// trash when that is more than a few files (a folder that went missing,
+    /// a copy of the tree that is wrong).
+    async fn run(&self, actions: Vec<Action>, state_file: &Path, p: &mut Pass<'_>) {
+        let (last, first): (Vec<Action>, Vec<Action>) = actions
+            .into_iter()
+            .partition(|a| a.is_trash() || a.gone_here(p.disk, &p.last.files).is_some());
+        for (n, a) in first.iter().enumerate() {
+            self.act_or_say(a, p).await;
+            if (n + 1).is_multiple_of(50)
+                && let Err(e) = self.checkpoint(state_file, p).await
             {
-                vanished
-                    .entry(s.hash.clone())
-                    .or_default()
-                    .push((rel.clone(), id.clone()));
+                // What is done stays done and is found so next time; more
+                // would only fail the same way.
+                p.done.errors.push(e);
+                return;
             }
         }
-
-        let mut done = Reconciled::default();
-        for dir in disk.dirs.iter().filter(|d| !in_tree.dirs.contains(*d)) {
-            if let Err(e) = ensure_tree_dir(&self.files, root_id, dir) {
-                done.errors.push(format!("{dir}: {e}"));
-            }
+        let (trash, back): (Vec<Action>, Vec<Action>) = last
+            .into_iter()
+            .filter(|a| !p.is_claimed(a))
+            .partition(Action::is_trash);
+        for a in &back {
+            self.act_or_say(a, p).await;
         }
-        for dir in in_tree.dirs.iter().filter(|d| !disk.dirs.contains(*d)) {
-            if let Err(e) = std::fs::create_dir_all(folder.join(dir)) {
-                done.errors.push(format!("{dir}: {e}"));
-            }
-        }
-        let views = Views {
-            disk: &disk.files,
-            tree: &in_tree.files,
-        };
-        let is_trash =
-            |a: &Action| matches!(a, Action::TrashInTree { .. } | Action::TrashOnDisk { .. });
-        let (trash, rest): (Vec<Action>, Vec<Action>) = actions.into_iter().partition(is_trash);
-        let mut n = 0usize;
-        let checkpoint = |last: &BTreeMap<String, Synced>| {
-            // The tree first, then the state that refers to it: a crash in
-            // between leaves the state behind the tree (redone next time),
-            // never ahead of it.
-            self.commit_files();
-            self.commit_space();
-            save_state(state_file, last);
-            self.working_files.forget(state_file);
-        };
-        for a in &rest {
-            if let Err(e) = self
-                .act(
-                    a,
-                    root_id,
-                    &folder,
-                    &views,
-                    &mut last,
-                    &mut vanished,
-                    &mut done,
-                )
-                .await
-            {
-                done.errors.push(e);
-            }
-            n += 1;
-            if n.is_multiple_of(50) {
-                checkpoint(&last);
-            }
-        }
-        // What goes to a trash goes last, once every new file has had the
-        // chance to claim it as moved; and not at all if it is more than a
-        // few files (a folder that went missing, a copy of the tree behind).
-        let claimed = |a: &Action| match a {
-            Action::TrashInTree { rel, .. } => !vanished.values().flatten().any(|(r, _)| r == rel),
-            _ => false,
-        };
-        let trash: Vec<Action> = trash.into_iter().filter(|a| !claimed(a)).collect();
-        let limit = (disk.files.len().max(in_tree.files.len()) / 20).max(20);
+        let limit = (p.disk.len().max(p.tree.len()) / 20).max(20);
         if trash.len() > limit {
-            done.held_back = trash.len();
-            done.errors.push(format!(
+            p.done.held_back = trash.len();
+            p.done.errors.push(format!(
                 "{} files would go to a trash in one pass (more than {limit}): left alone; check the folder and the Drive",
                 trash.len()
             ));
-        } else {
-            for a in &trash {
-                if let Err(e) = self
-                    .act(
-                        a,
-                        root_id,
-                        &folder,
-                        &views,
-                        &mut last,
-                        &mut vanished,
-                        &mut done,
-                    )
-                    .await
-                {
-                    done.errors.push(e);
-                }
-            }
+            return;
         }
-        checkpoint(&last);
-        Ok(done)
+        for a in &trash {
+            self.act_or_say(a, p).await;
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn act(
-        &self,
-        a: &Action,
-        root: TreeID,
-        folder: &Path,
-        views: &Views<'_>,
-        last: &mut BTreeMap<String, Synced>,
-        vanished: &mut HashMap<String, Vec<(String, String)>>,
-        done: &mut Reconciled,
-    ) -> Result<(), String> {
+    async fn act_or_say(&self, a: &Action, p: &mut Pass<'_>) {
+        if let Err(e) = self.act(a, p).await {
+            p.done.errors.push(e);
+        }
+    }
+
+    /// What was done so far, for good: the tree first, on this disk and not
+    /// only about to be; then the files put in place; then the view that
+    /// says both happened. A crash or a power cut at any point leaves the
+    /// view behind what was done (it is done again), never ahead of it: a
+    /// view ahead of the tree takes the version before an edit for a newer
+    /// one from elsewhere, and puts it over the file.
+    async fn checkpoint(&self, state_file: &Path, p: &mut Pass<'_>) -> Result<(), String> {
+        self.commit_files();
+        self.commit_space();
+        let at = self.files.oplog_vv();
+        self.drive
+            .save_now()
+            .await
+            .map_err(|e| format!("the Drive could not be saved on this computer: {e}"))?;
+        let folders = std::mem::take(&mut p.changed_folders);
+        tokio::task::spawn_blocking(move || {
+            for dir in folders.iter().filter(|d| d.is_dir()) {
+                std::fs::File::open(dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        p.last.seen.tree_at = at.encode();
+        p.last.save(state_file)?;
+        self.working_files.forget(state_file);
+        Ok(())
+    }
+
+    async fn act(&self, a: &Action, p: &mut Pass<'_>) -> Result<(), String> {
         match a {
             Action::Up { rel, id } => {
                 if let Some(id) = id {
-                    let planned = views.tree.get(rel).map(|t| t.hash.as_str()).unwrap_or("");
+                    let planned = p.tree.get(rel).map(|t| t.hash.as_str()).unwrap_or("");
                     if self.tree_hash_now(id).await != planned {
                         return Err(format!(
                             "{rel}: changed in the Drive during the pass; next time"
                         ));
                     }
                 }
-                self.up(rel, id.as_deref(), root, folder, last, vanished)
-                    .await?;
-                done.up += 1;
+                self.up(rel, id.as_deref(), p).await?;
+                p.done.up += 1;
             }
             Action::Down { rel, id, hash } => {
-                self.down(rel, id, hash, folder, last, views.disk.get(rel))
-                    .await?;
-                done.down += 1;
+                self.down(rel, id, hash, p.disk.get(rel), p).await?;
+                p.done.down += 1;
             }
-            Action::Move { from, to, id } => {
-                let (src, dst) = (folder.join(from), folder.join(to));
-                if disk_now(&src).as_ref() != views.disk.get(from) || dst.exists() {
-                    return Err(format!(
-                        "{from}: changed on disk during the pass; next time"
-                    ));
-                }
-                if let Some(p) = dst.parent() {
-                    std::fs::create_dir_all(p).map_err(|e| format!("{to}: {e}"))?;
-                }
-                std::fs::rename(&src, &dst).map_err(|e| format!("moving {from} to {to}: {e}"))?;
-                if let Some(mut s) = last.remove(from) {
-                    s.id = id.clone();
-                    last.insert(to.clone(), s);
-                }
-                done.moved += 1;
-            }
+            Action::Move { from, to, id } => self.move_on_disk(from, to, id, p).await?,
             Action::TrashInTree { rel, id } => {
-                let synced_hash = last.get(rel).map(|s| s.hash.clone()).unwrap_or_default();
-                if self.tree_hash_now(id).await != synced_hash {
+                let synced = p.last.files.get(rel).map(|s| s.hash.clone());
+                if self.tree_hash_now(id).await != synced.unwrap_or_default() {
                     return Err(format!("{rel}: changed in the Drive during the pass; kept"));
+                }
+                // (Not when a folder took its name, or it is there under
+                // other capitals on a disk that does not tell them apart.)
+                let path = p.folder.join(rel);
+                if may_exist(&path) && !path.is_dir() && !p.is_respelled(rel) {
+                    return Err(format!("{rel}: back on disk during the pass; kept"));
                 }
                 let tid = tree::parse_id(id).ok_or("a bad tree id")?;
                 tree::trash(&self.files, tid).map_err(|e| format!("{rel}: {e}"))?;
-                last.remove(rel);
-                done.trashed += 1;
+                p.last.files.remove(rel);
+                p.done.trashed += 1;
             }
             Action::TrashOnDisk { rel } => {
-                if disk_now(&folder.join(rel)).as_ref() != views.disk.get(rel) {
+                if disk_now(&p.folder.join(rel)).as_ref() != p.disk.get(rel) {
                     return Err(format!("{rel}: changed on disk during the pass; kept"));
                 }
-                crate::rules_fs::to_trash(folder, rel)?;
-                last.remove(rel);
-                done.trashed += 1;
+                self.to_disk_trash(rel, p)?;
+                p.last.files.remove(rel);
+                p.done.trashed += 1;
             }
-            Action::Conflict { rel, id, hash } => {
-                let path = folder.join(rel);
-                let before = disk_now(&path);
-                if before.as_ref() != views.disk.get(rel) {
-                    return Err(format!("{rel}: changed on disk during the pass; next time"));
-                }
-                let bytes = tokio::fs::read(&path)
-                    .await
-                    .map_err(|e| format!("{rel}: {e}"))?;
-                if disk_now(&path) != before {
-                    return Err(format!("{rel}: being written; next time"));
-                }
-                if hash::of_bytes(&bytes) == *hash {
-                    if let Some(d) = before {
-                        last.insert(
-                            rel.clone(),
-                            Synced {
-                                id: id.clone(),
-                                hash: hash.clone(),
-                                size: d.size,
-                                mtime: d.mtime,
-                                page_at: last
-                                    .get(rel)
-                                    .map(|s| s.page_at.clone())
-                                    .unwrap_or_default(),
-                            },
-                        );
-                    }
-                    return Ok(());
-                }
-                // A page: merged (its edits since the last sync and the
-                // file's), and the merged text written back to disk.
-                let base = self.page_base(id, last.get(rel)).await;
-                if let Some(base) = base {
-                    let (page, doc) = base.0;
-                    let text =
-                        String::from_utf8(bytes).map_err(|_| format!("{rel}: not UTF-8 text"))?;
-                    drive_spine::pages::merge_since(&doc, &base.1, &text)
-                        .map_err(|e| format!("{rel}: {e}"))?;
-                    self.commit_page(&page);
-                    let merged = hash::of_bytes(drive_spine::pages::text(&doc).as_bytes());
-                    self.down(rel, id, &merged, folder, last, before.as_ref())
-                        .await?;
-                    done.merged += 1;
-                    return Ok(());
-                }
-                // Both kept: the disk's version under a conflict name (and up
-                // to the tree), the tree's at the name.
-                let device = space::devices(&self.space)
-                    .into_iter()
-                    .find(|d| d.id == self.device_id())
-                    .map_or_else(|| self.device_id(), |d| d.name);
-                let date = chrono_date(drive_files::now_ms());
-                let mut aside = plan::conflict_name(rel, &device, &date);
-                let mut n = 2;
-                while folder.join(&aside).exists()
-                    || tree::resolve(&self.files, &aside_path(root, &self.files, &aside)).is_some()
-                {
-                    aside = plan::conflict_name(rel, &device, &format!("{date} {n}"));
-                    n += 1;
-                }
-                std::fs::rename(&path, folder.join(&aside)).map_err(|e| format!("{rel}: {e}"))?;
-                self.up(&aside, None, root, folder, last, vanished).await?;
-                self.down(rel, id, hash, folder, last, None).await?;
-                done.conflicts += 1;
-                done.conflict_paths.push(aside);
-            }
+            Action::Conflict { rel, id, hash } => self.both_changed(rel, id, hash, p).await?,
             Action::Forget { rel } => {
-                last.remove(rel);
+                p.last.files.remove(rel);
             }
         }
         Ok(())
     }
 
+    /// Moved or renamed in the Drive: the same on disk.
+    async fn move_on_disk(
+        &self,
+        from: &str,
+        to: &str,
+        id: &str,
+        p: &mut Pass<'_>,
+    ) -> Result<(), String> {
+        let (src, dst) = (p.folder.join(from), p.folder.join(to));
+        let moving = |e: std::io::Error| format!("moving {from} to {to}: {e}");
+        if disk_now(&src).as_ref() != p.disk.get(from) {
+            return Err(format!(
+                "{from}: changed on disk during the pass; next time"
+            ));
+        }
+        if let Some(d) = dst.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{to}: {e}"))?;
+        }
+        if same_file(&src, &dst) {
+            // Only its capitals changed, on a disk that does not tell them
+            // apart.
+            std::fs::rename(&src, &dst).map_err(moving)?;
+        } else {
+            crate::rules_fs::rename_noreplace(&src, &dst).map_err(moving)?;
+        }
+        p.touched(&src);
+        p.touched(&dst);
+        if let Some(mut s) = p.last.files.remove(from) {
+            s.id = id.to_string();
+            if let Some(d) = disk_now(&dst).filter(|d| d.size == s.size && d.mtime == s.mtime) {
+                s.ctime = d.ctime;
+            }
+            self.pending.moved(&src, &dst);
+            p.last.files.insert(to.to_string(), s);
+        }
+        p.done.moved += 1;
+        Ok(())
+    }
+
+    /// Changed on disk and in the Drive: the same bytes are in step, a page
+    /// is merged, and of anything else both versions are kept.
+    async fn both_changed(
+        &self,
+        rel: &str,
+        id: &str,
+        hash: &str,
+        p: &mut Pass<'_>,
+    ) -> Result<(), String> {
+        let path = p.folder.join(rel);
+        let before = disk_now(&path);
+        if before.is_none() || before.as_ref() != p.disk.get(rel) {
+            return Err(format!("{rel}: changed on disk during the pass; next time"));
+        }
+        let ours = crate::stream::hash_file(&path)
+            .await
+            .map_err(|e| format!("{rel}: {e}"))?;
+        if disk_now(&path) != before {
+            return Err(format!("{rel}: being written; next time"));
+        }
+        if ours == hash {
+            if let Some(d) = before {
+                let page_at = p.last.files.get(rel).map(|s| s.page_at.clone());
+                let synced = Synced::of(id, hash, &d, page_at.unwrap_or_default());
+                p.last.files.insert(rel.to_string(), synced);
+            }
+            return Ok(());
+        }
+        // A page: merged (its edits since the last sync and the file's), and
+        // the merged text written back to disk.
+        if let Some(((page, doc), base)) = self.page_base(id, p.last.files.get(rel)).await {
+            let text = text_of(&path, rel, &ours).await?;
+            drive_spine::pages::merge_since(&doc, &base, &text)
+                .map_err(|e| format!("{rel}: {e}"))?;
+            self.commit_page(&page);
+            let merged = hash::of_bytes(drive_spine::pages::text(&doc).as_bytes());
+            self.down(rel, id, &merged, before.as_ref(), p).await?;
+            p.done.merged += 1;
+            return Ok(());
+        }
+        // Both kept: the disk's version under a conflict name (and up to the
+        // tree), the tree's at the name.
+        let aside = self.set_aside(rel, p)?;
+        self.up(&aside, None, p).await?;
+        self.down(rel, id, hash, None, p).await?;
+        p.done.conflicts += 1;
+        p.done.conflict_paths.push(aside);
+        Ok(())
+    }
+
+    /// The file at `rel` into the folder's `.drive-trash`. If its bytes still
+    /// wait to be sent they are sent from there: the Drive's Trash, or
+    /// another name, may need them.
+    fn to_disk_trash(&self, rel: &str, p: &mut Pass<'_>) -> Result<(), String> {
+        let trashed = p.folder.join(crate::rules_fs::to_trash(p.folder, rel)?);
+        let from = p.folder.join(rel);
+        self.pending.moved(&from, &trashed);
+        p.touched(&from);
+        p.touched(&trashed);
+        Ok(())
+    }
+
+    /// The file at `rel` renamed on disk to a free conflict name.
+    fn set_aside(&self, rel: &str, p: &mut Pass<'_>) -> Result<String, String> {
+        let me = self.device_id();
+        let device = space::devices(&self.space)
+            .into_iter()
+            .find(|d| d.id == me)
+            .map_or(me, |d| d.name);
+        let date = chrono_date(drive_files::now_ms());
+        let path = p.folder.join(rel);
+        for n in 1.. {
+            let when = match n {
+                1 => date.clone(),
+                n => format!("{date} {n}"),
+            };
+            let aside = plan::conflict_name(rel, &device, &when);
+            if tree::resolve(&self.files, &aside_path(p.root, &self.files, &aside)).is_some() {
+                continue;
+            }
+            match crate::rules_fs::rename_noreplace(&path, &p.folder.join(&aside)) {
+                Ok(()) => {
+                    self.pending.moved(&path, &p.folder.join(&aside));
+                    p.touched(&path);
+                    return Ok(aside);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{rel}: {e}")),
+            }
+        }
+        unreachable!("a free name is found")
+    }
+
     /// The text of every page under `root`, by tree id (one open each).
-    async fn page_texts(&self, root: TreeID) -> HashMap<String, String> {
+    /// `None`: this device does not have the page as it was last synced yet
+    /// (its document has not arrived), so its text here says nothing.
+    async fn page_texts(
+        &self,
+        root: TreeID,
+        last: &BTreeMap<String, Synced>,
+    ) -> HashMap<String, Option<String>> {
+        let synced: HashMap<&str, &[u8]> = last
+            .values()
+            .map(|s| (s.id.as_str(), s.page_at.as_slice()))
+            .collect();
         let mut out = HashMap::new();
         let mut todo = vec![root];
         while let Some(id) = todo.pop() {
@@ -478,8 +582,14 @@ impl Agent {
                 if e.dir {
                     todo.push(e.id);
                 } else if !e.page.is_empty() {
+                    let id = tree::id_string(e.id);
                     let doc = self.page(&e.page).await;
-                    out.insert(tree::id_string(e.id), drive_spine::pages::text(&doc));
+                    let at = synced.get(id.as_str()).copied().unwrap_or_default();
+                    let here = match at {
+                        [] => !doc.oplog_vv().is_empty(),
+                        at => drive_spine::pages::has_version(&doc, at),
+                    };
+                    out.insert(id, here.then(|| drive_spine::pages::text(&doc)));
                 }
             }
         }
@@ -532,16 +642,8 @@ impl Agent {
 
     /// `rel` on disk into the tree (`id`: the file to update). A file that
     /// changes while it is read is left for the next pass.
-    async fn up(
-        &self,
-        rel: &str,
-        id: Option<&str>,
-        root: TreeID,
-        folder: &Path,
-        last: &mut BTreeMap<String, Synced>,
-        vanished: &mut HashMap<String, Vec<(String, String)>>,
-    ) -> Result<(), String> {
-        let path = folder.join(rel);
+    async fn up(&self, rel: &str, id: Option<&str>, p: &mut Pass<'_>) -> Result<(), String> {
+        let path = p.folder.join(rel);
         let before = disk_now(&path).ok_or_else(|| format!("{rel}: gone"))?;
         // Hashed a piece at a time (drive#263: never the whole file in
         // memory); its text is read only for a page or a vault note.
@@ -549,99 +651,153 @@ impl Agent {
         if disk_now(&path).as_ref() != Some(&before) {
             return Err(format!("{rel}: being written; next time"));
         }
-        let size = before.size;
-        let vault_note = is_vault_note(&path) && {
-            let bytes = read_as(&path, rel, &h).await?;
-            std::str::from_utf8(&bytes).is_ok()
-        };
-        let record = |id: &str| Synced {
-            id: id.to_string(),
-            hash: h.clone(),
+        let file = crate::pending::InPlace {
+            path: path.clone(),
             size: before.size,
             mtime: before.mtime,
-            page_at: Vec::new(),
         };
-        let (dir, name) = split(rel);
-        let parent = ensure_tree_dir(&self.files, root, dir)?;
         let tid = match id.and_then(tree::parse_id) {
-            Some(t) => t,
-            None => match vanished.get_mut(&h).and_then(Vec::pop) {
-                // The same bytes left another path here: that tree file moves.
+            // Reading it may have taken minutes: still what was planned from.
+            Some(t) if self.is_as_planned(t, rel, p) => t,
+            Some(_) => {
+                return Err(format!(
+                    "{rel}: changed in the Drive during the pass; next time"
+                ));
+            }
+            None => match p.vanished.get_mut(&h).and_then(Vec::pop) {
+                // The same bytes left another path here: that tree file
+                // moves. Its upload may still be under way from the path it
+                // left, so what is sent now is the file where it is.
                 Some((old_rel, old)) => {
                     let t = tree::parse_id(&old).ok_or("a bad tree id")?;
+                    let (dir, name) = split(rel);
+                    let parent = self.folder_for(dir, p)?;
                     tree::rename(&self.files, t, Some(parent), name).map_err(|e| e.to_string())?;
-                    last.remove(&old_rel);
-                    last.insert(rel.to_string(), record(&old));
+                    let page_at = p.last.files.remove(&old_rel).map(|s| s.page_at);
+                    let is_page = page_at.as_ref().is_some_and(|v| !v.is_empty());
+                    let synced = Synced::of(&old, &h, &before, page_at.unwrap_or_default());
+                    p.last.files.insert(rel.to_string(), synced);
+                    // (Changed in the Drive meanwhile, the newer version
+                    // comes down to its new path next.)
+                    if !is_page && self.live_hash(t).as_deref() == Some(h.as_str()) {
+                        self.keep_in_place(&h, file)
+                            .await
+                            .map_err(|e| format!("{rel}: {e}"))?;
+                    }
                     return Ok(());
                 }
-                None => match tree::lookup(&self.files, Some(parent), name) {
-                    Some(e) if !e.dir => e.id,
-                    Some(_) => return Err(format!("{rel} is a folder in the Drive")),
-                    // A new note in an Obsidian vault becomes a page, so it
-                    // is edited live everywhere from now on.
-                    None if vault_note => {
-                        let page = drive_spine::pages::new_id(&self.files, drive_files::now_ms());
-                        tree::create_page(&self.files, Some(parent), name, &page)
-                            .map_err(|e| e.to_string())?
-                    }
-                    None => tree::create_file(&self.files, Some(parent), name)
-                        .map_err(|e| e.to_string())?,
-                },
+                None => self.tree_file(rel, &path, &h, p).await?,
             },
         };
         let page = tree::entry(&self.files, tid)
             .map(|e| e.page)
             .unwrap_or_default();
+        let id = tree::id_string(tid);
         if !page.is_empty() {
-            // A page: the file's text applied to it as a diff, so what
-            // others typed into the page meanwhile stays.
-            let text = text_of(&path, rel, &h).await?;
-            let doc = self.page(&page).await;
-            if drive_spine::pages::text(&doc) != text {
-                // Against the version the file was last synced from, when
-                // known: whatever reached the page since stays.
-                match last
-                    .get(rel)
-                    .map(|s| s.page_at.as_slice())
-                    .filter(|v| !v.is_empty())
-                {
-                    Some(base) => drive_spine::pages::merge_since(&doc, base, &text),
-                    None => drive_spine::pages::write(&doc, &text),
-                }
-                .map_err(|e| format!("{rel}: {e}"))?;
-                self.commit_page(&page);
-            }
-            let mut synced = record(&tree::id_string(tid));
-            synced.page_at = drive_spine::pages::version(&doc);
-            last.insert(rel.to_string(), synced);
+            let at = p.last.files.get(rel).map(|s| s.page_at.clone());
+            let page_at = self
+                .page_from_file(&page, rel, &path, &h, &at.unwrap_or_default())
+                .await?;
+            let synced = Synced::of(&id, &h, &before, page_at);
+            p.last.files.insert(rel.to_string(), synced);
             return Ok(());
         }
-        let current = tree::entry(&self.files, tid)
-            .map(|e| e.hash)
-            .unwrap_or_default();
-        if current != h {
-            let file = crate::pending::InPlace {
-                path: path.clone(),
-                size,
-                mtime: before.mtime,
-            };
+        let current = self.live_hash(tid);
+        if current.as_deref() != Some(h.as_str()) {
             self.keep_in_place(&h, file)
                 .await
                 .map_err(|e| format!("{rel}: {e}"))?;
-            // The upload may have taken a while: a change to the tree file
-            // that arrived meanwhile wins (the next pass compares again).
-            let now = tree::entry(&self.files, tid)
-                .map(|e| e.hash)
-                .unwrap_or_default();
-            if now != current {
+            // The upload may have taken a while: what was sent is the file
+            // only if it stayed as it was; and a change to the tree file
+            // that arrived meanwhile wins (the next pass compares again),
+            // and one put in the Trash is not written to there.
+            if disk_now(&path).as_ref() != Some(&before) {
+                return Err(format!("{rel}: being written; next time"));
+            }
+            if self.live_hash(tid) != current || current.is_none() {
                 return Err(format!(
                     "{rel}: changed in the Drive during the upload; next time"
                 ));
             }
-            tree::set_content(&self.files, tid, size, &h).map_err(|e| e.to_string())?;
+            tree::set_content(&self.files, tid, before.size, &h).map_err(|e| e.to_string())?;
         }
-        last.insert(rel.to_string(), record(&tree::id_string(tid)));
+        let synced = Synced::of(&id, &h, &before, Vec::new());
+        p.last.files.insert(rel.to_string(), synced);
         Ok(())
+    }
+
+    /// The tree file at `rel`, made when there is none.
+    async fn tree_file(
+        &self,
+        rel: &str,
+        path: &Path,
+        h: &str,
+        p: &mut Pass<'_>,
+    ) -> Result<TreeID, String> {
+        let vault_note =
+            is_vault_note(path) && std::str::from_utf8(&read_as(path, rel, h).await?).is_ok();
+        let (dir, name) = split(rel);
+        let parent = self.folder_for(dir, p)?;
+        match tree::lookup(&self.files, Some(parent), name) {
+            // One made elsewhere since the pass began: the next pass sees
+            // both and keeps both.
+            Some(e) if !e.dir && (!e.page.is_empty() || !(e.hash.is_empty() || e.hash == h)) => {
+                return Err(format!(
+                    "{rel}: made in the Drive during the pass; next time"
+                ));
+            }
+            Some(e) if !e.dir => Ok(e.id),
+            Some(_) => Err(format!("{rel} is a folder in the Drive")),
+            // A new note in an Obsidian vault becomes a page, so it is
+            // edited live everywhere from now on.
+            None if vault_note => {
+                let page = drive_spine::pages::new_id(&self.files, drive_files::now_ms());
+                tree::create_page(&self.files, Some(parent), name, &page)
+            }
+            None => tree::create_file(&self.files, Some(parent), name),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// A page's file as it is on disk (its bytes hashed as `h`), applied to
+    /// the page as a diff against the version it was last synced from
+    /// (`base`; empty: not known), so whatever others typed since stays.
+    /// The page's version then.
+    async fn page_from_file(
+        &self,
+        page: &str,
+        rel: &str,
+        path: &Path,
+        h: &str,
+        base: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let text = text_of(path, rel, h).await?;
+        let doc = self.page(page).await;
+        if drive_spine::pages::text(&doc) != text {
+            if base.is_empty() {
+                drive_spine::pages::write(&doc, &text)
+            } else {
+                drive_spine::pages::merge_since(&doc, base, &text)
+            }
+            .map_err(|e| format!("{rel}: {e}"))?;
+            self.commit_page(page);
+        }
+        Ok(drive_spine::pages::version(&doc))
+    }
+
+    /// Whether tree file `id` is still what the pass planned `rel` from (a
+    /// page: still there; its text is merged, whatever it is).
+    fn is_as_planned(&self, id: TreeID, rel: &str, p: &Pass<'_>) -> bool {
+        let is_page = tree::entry(&self.files, id).is_some_and(|e| !e.page.is_empty());
+        let planned = p.tree.get(rel).map_or("", |t| t.hash.as_str());
+        self.live_hash(id).is_some_and(|h| is_page || h == planned)
+    }
+
+    /// A tree file's hash now; `None` when it is gone or in the Trash.
+    fn live_hash(&self, id: TreeID) -> Option<String> {
+        tree::entry(&self.files, id)
+            .filter(|_| !tree::in_trash(&self.files, id))
+            .map(|e| e.hash)
     }
 
     /// The tree file's bytes onto disk at `rel`, where the walk saw
@@ -652,12 +808,16 @@ impl Agent {
         rel: &str,
         id: &str,
         h: &str,
-        folder: &Path,
-        last: &mut BTreeMap<String, Synced>,
         expected: Option<&OnDisk>,
+        p: &mut Pass<'_>,
     ) -> Result<(), String> {
-        let path = folder.join(rel);
-        let changed = || disk_now(&path).as_ref() != expected;
+        let path = p.folder.join(rel);
+        // Anything there that is not the file the walk saw (a link or a
+        // folder too) is a person's, and stays.
+        let changed = || match expected {
+            Some(_) => disk_now(&path).as_ref() != expected,
+            None => may_exist(&path),
+        };
         if changed() {
             return Err(format!("{rel}: changed on disk during the pass; next time"));
         }
@@ -665,53 +825,35 @@ impl Agent {
             .and_then(|t| tree::entry(&self.files, t))
             .map(|e| e.page)
             .unwrap_or_default();
-        let mut page_at = Vec::new();
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{rel}: {e}"))?;
+        }
         // The new bytes beside the file first: a page's text, or the blob a
         // piece at a time and checked against its hash (drive#218: never
-        // the whole file in memory). Nothing on disk is replaced until then.
+        // the whole file in memory), on the disk and not only written.
+        // Nothing on disk is replaced until then.
         let tmp = crate::stream::tmp_beside(&path);
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| format!("{rel}: {e}"))?;
-        }
-        let filled = if !page.is_empty() {
-            let doc = self.page(&page).await;
-            page_at = drive_spine::pages::version(&doc);
-            let text = drive_spine::pages::text(&doc);
-            if !h.is_empty() && hash::of_bytes(text.as_bytes()) != h {
-                return Err(format!("{rel}: the bytes came back changed"));
-            }
-            tokio::fs::write(&tmp, text)
-                .await
-                .map_err(|e| e.to_string())
-        } else if h.is_empty() {
-            tokio::fs::write(&tmp, b"").await.map_err(|e| e.to_string())
-        } else {
-            self.blob_into(h, &tmp).await
-        };
         let placed = async {
-            filled.map_err(|e| format!("{rel}: {e}"))?;
-            let len = tokio::fs::metadata(&tmp)
-                .await
-                .map_err(|e| format!("{rel}: {e}"))?
-                .len();
+            let page_at = self.fill(&tmp, &page, h).await?;
+            let len = crate::stream::on_disk(&tmp).await?;
             // The fetch may have taken a while: check again just before.
             if changed() {
-                return Err(format!("{rel}: changed on disk during the pass; next time"));
+                return Err("changed on disk during the pass; next time".to_string());
             }
             if expected.is_some() {
-                crate::rules_fs::to_trash(folder, rel)?;
+                self.to_disk_trash(rel, p)?;
             }
-            tokio::fs::rename(&tmp, &path)
-                .await
-                .map_err(|e| format!("{rel}: {e}"))?;
-            Ok(len)
+            // Never over a file that appeared there since.
+            crate::rules_fs::rename_noreplace(&tmp, &path).map_err(|e| e.to_string())?;
+            p.touched(&path);
+            Ok((len, page_at))
         }
         .await;
-        let len = match placed {
-            Ok(len) => len,
+        let (len, page_at) = match placed {
+            Ok(placed) => placed,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e);
+                return Err(format!("{rel}: {e}"));
             }
         };
         if !h.is_empty() && page.is_empty() {
@@ -720,30 +862,171 @@ impl Agent {
         match disk_now(&path) {
             // Written and not touched since: synced.
             Some(d) if d.size == len => {
-                last.insert(
-                    rel.to_string(),
-                    Synced {
-                        id: id.to_string(),
-                        hash: h.to_string(),
-                        size: d.size,
-                        mtime: d.mtime,
-                        page_at,
-                    },
-                );
+                let synced = Synced::of(id, h, &d, page_at);
+                p.last.files.insert(rel.to_string(), synced);
             }
             // Edited at once: not recorded, so the next pass compares hashes.
             _ => {
-                last.remove(rel);
+                p.last.files.remove(rel);
             }
         }
         Ok(())
     }
+
+    /// The bytes that belong at a path into `tmp`: a page's text (its
+    /// version is returned), a blob, or nothing (an empty file).
+    async fn fill(&self, tmp: &Path, page: &str, h: &str) -> Result<Vec<u8>, String> {
+        if page.is_empty() {
+            if h.is_empty() {
+                let made = tokio::fs::write(tmp, b"").await;
+                return made.map(|()| Vec::new()).map_err(|e| e.to_string());
+            }
+            return self.blob_into(h, tmp).await.map(|()| Vec::new());
+        }
+        let doc = self.page(page).await;
+        let at = drive_spine::pages::version(&doc);
+        let text = drive_spine::pages::text(&doc);
+        if !h.is_empty() && hash::of_bytes(text.as_bytes()) != h {
+            return Err("the bytes came back changed".into());
+        }
+        tokio::fs::write(tmp, text)
+            .await
+            .map(|()| at)
+            .map_err(|e| e.to_string())
+    }
 }
 
-/// The disk's and the tree's views a pass planned from.
-struct Views<'a> {
+/// One pass over a working copy: what it planned from, what it has done,
+/// and the view it will leave.
+struct Pass<'a> {
+    root: TreeID,
+    folder: &'a Path,
     disk: &'a BTreeMap<String, OnDisk>,
     tree: &'a BTreeMap<String, InTree>,
+    /// The tree's folders, by path ([`Agent::folder_for`]).
+    tree_dirs: HashMap<String, TreeID>,
+    last: View,
+    /// Files gone from their paths here, by their bytes (path, tree id):
+    /// one of them turning up elsewhere is a move.
+    vanished: HashMap<String, Vec<(String, String)>>,
+    /// Folders on disk a file was put in or taken from, not yet synced.
+    changed_folders: BTreeSet<PathBuf>,
+    done: Reconciled,
+}
+
+impl Pass<'_> {
+    /// `path` was put in place or taken away.
+    fn touched(&mut self, path: &Path) {
+        self.changed_folders
+            .extend(path.parent().map(Path::to_path_buf));
+    }
+
+    /// Whether a file on disk differs from `rel` only by its capitals.
+    fn is_respelled(&self, rel: &str) -> bool {
+        let name = rel.to_lowercase();
+        self.disk
+            .keys()
+            .any(|k| k != rel && k.to_lowercase() == name)
+    }
+
+    /// Whether a new file claimed the one `a` finds gone, as moved.
+    fn is_claimed(&self, a: &Action) -> bool {
+        // (A claimed one is not in the view under its old path any more.)
+        let gone = matches!(a, Action::TrashInTree { .. } | Action::Down { .. });
+        gone && !a
+            .paths()
+            .iter()
+            .any(|rel| self.vanished.values().flatten().any(|(r, _)| r == rel))
+    }
+}
+
+/// The files `actions` find gone from disk, by their bytes: one new on disk
+/// with the same bytes was renamed or moved here, so the tree file moves
+/// rather than going to the Trash.
+fn vanished(
+    actions: &[Action],
+    disk: &BTreeMap<String, OnDisk>,
+    last: &BTreeMap<String, Synced>,
+) -> HashMap<String, Vec<(String, String)>> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for a in actions {
+        if let Some((rel, id)) = a.gone_here(disk, last)
+            && let Some(s) = last.get(rel)
+        {
+            out.entry(s.hash.clone())
+                .or_default()
+                .push((rel.to_string(), id.to_string()));
+        }
+    }
+    out
+}
+
+/// Where the last-sync view and the tree do not agree and the tree is known
+/// to have lost changes, nobody can say which is newer: both changed, so
+/// both are kept.
+fn doubt(last: &mut BTreeMap<String, Synced>, tree: &BTreeMap<String, InTree>) {
+    for (rel, s) in last {
+        if tree.get(rel).is_some_and(|t| t.hash != s.hash) {
+            s.mark_changed();
+        }
+    }
+}
+
+/// Whether the folder on disk is not the one last synced: a disk that is
+/// not connected leaves its mount point, an empty folder (or one with a
+/// stray file some program put there), which must not read as every file
+/// deleted.
+fn is_another_disk(disk: &Disk, in_tree: &InDrive, last: &View) -> bool {
+    let synced: Vec<(&String, &Synced)> = last
+        .files
+        .iter()
+        .filter(|(rel, _)| in_tree.files.contains_key(*rel))
+        .collect();
+    if disk.bare {
+        return !synced.is_empty();
+    }
+    // A person does delete the last file or two of a folder.
+    if synced.len() <= 2 {
+        return false;
+    }
+    let dates: HashSet<(u64, i64)> = disk.files.values().map(|d| (d.size, d.mtime)).collect();
+    !synced.iter().any(|(rel, s)| {
+        disk.files.contains_key(*rel)
+            || disk.unseen.covers(rel)
+            || dates.contains(&(s.size, s.mtime))
+    })
+}
+
+/// Whether anything at all is at `path` (a link that leads nowhere too).
+/// When the system cannot say, there may be: only "no such file" is gone.
+fn may_exist(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), NotFound | NotADirectory),
+    }
+}
+
+/// Whether two names lead to one file (a disk that does not tell capitals
+/// apart).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        };
+        // Not a hard link: those are two files to a person.
+        let links = std::fs::symlink_metadata(a).map_or(0, |m| m.nlink());
+        links == 1 && id(a).is_some() && id(a) == id(b)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// A path under the working copy's root as a path of the Drive.
@@ -759,10 +1042,7 @@ fn aside_path(root: TreeID, doc: &LoroDoc, rel: &str) -> String {
 /// A file's size and modified time now (`None`: not a file there).
 pub(crate) fn disk_now(path: &Path) -> Option<OnDisk> {
     let md = std::fs::symlink_metadata(path).ok()?;
-    md.is_file().then(|| OnDisk {
-        size: md.len(),
-        mtime: mtime_ms(&md),
-    })
+    md.is_file().then(|| OnDisk::of(&md))
 }
 
 /// A Markdown note (UTF-8 text, `.md`) in an Obsidian vault: a folder at
@@ -859,92 +1139,60 @@ fn ensure_tree_dir(doc: &LoroDoc, root: TreeID, rel: &str) -> Result<TreeID, Str
     Ok(at)
 }
 
-/// A folder's files and folders, by path under it.
-#[derive(Debug)]
-pub struct Walked<T> {
-    pub files: BTreeMap<String, T>,
-    pub dirs: std::collections::BTreeSet<String>,
-}
-
-impl<T> Default for Walked<T> {
-    fn default() -> Self {
-        Walked {
-            files: BTreeMap::new(),
-            dirs: std::collections::BTreeSet::new(),
-        }
-    }
-}
-
-/// The working copy's folder on disk. Left out: `.drive-trash` (where
-/// deleted and replaced files go) and Drive's own temporary files (a write
-/// in progress, `.name.pid.n.tmp`).
-fn walk_disk(root: &Path) -> Result<Walked<OnDisk>, String> {
-    let mut out = Walked::default();
-    let mut todo = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = todo.pop() {
-        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if rel.is_empty() && name == crate::rules_fs::TRASH_DIR {
-                continue;
-            }
-            if name.starts_with('.') && name.ends_with(".tmp") {
-                continue;
-            }
-            let ft = ent
-                .file_type()
-                .map_err(|e| format!("{}: {e}", ent.path().display()))?;
-            let sub = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            if ft.is_dir() {
-                out.dirs.insert(sub.clone());
-                todo.push((ent.path(), sub));
-            } else if ft.is_file() {
-                let md = ent
-                    .metadata()
-                    .map_err(|e| format!("{}: {e}", ent.path().display()))?;
-                out.files.insert(
-                    sub,
-                    OnDisk {
-                        size: md.len(),
-                        mtime: mtime_ms(&md),
-                    },
-                );
-            }
-        }
-    }
-    Ok(out)
+/// The tree under a working copy's root, by path.
+#[derive(Debug, Default)]
+struct InDrive {
+    files: BTreeMap<String, InTree>,
+    dirs: BTreeMap<String, TreeID>,
+    /// Pages whose text has not arrived here yet.
+    unseen: Unseen,
 }
 
 /// The tree under `root`; a page (its text in its document, not a blob)
 /// is hashed and sized by its text (`pages`: tree id → text).
-fn walk_tree(doc: &LoroDoc, root: TreeID, pages: &HashMap<String, String>) -> Walked<InTree> {
-    let mut out = Walked::default();
+fn walk_tree(doc: &LoroDoc, root: TreeID, pages: &HashMap<String, Option<String>>) -> InDrive {
+    let mut out = InDrive::default();
     let mut todo = vec![(root, String::new())];
     while let Some((id, rel)) = todo.pop() {
+        let mut taken: HashSet<String> = HashSet::new();
         for e in tree::children(doc, Some(id)) {
+            // A name no disk can hold as one name in this folder is not
+            // brought to one.
+            if !is_a_name(&e.name)
+                || (rel.is_empty() && e.name == crate::rules_fs::TRASH_DIR)
+                || !taken.insert(e.name.clone())
+            {
+                continue;
+            }
             let sub = if rel.is_empty() {
                 e.name.clone()
             } else {
                 format!("{rel}/{}", e.name)
             };
             if e.dir {
-                out.dirs.insert(sub.clone());
+                out.dirs.insert(sub.clone(), e.id);
                 todo.push((e.id, sub));
-            } else {
-                let id = tree::id_string(e.id);
-                let (hash, size) = match pages.get(&id) {
-                    Some(text) => (hash::of_bytes(text.as_bytes()), text.len() as u64),
-                    None => (e.hash, e.size),
-                };
-                out.files.insert(sub, InTree { id, hash, size });
+                continue;
             }
+            let id = tree::id_string(e.id);
+            let (hash, size) = match pages.get(&id) {
+                Some(None) => {
+                    out.unseen.add(sub, Why::NotHereYet);
+                    continue;
+                }
+                Some(Some(text)) => (hash::of_bytes(text.as_bytes()), text.len() as u64),
+                None => (e.hash, e.size),
+            };
+            out.files.insert(sub, InTree { id, hash, size });
         }
     }
     out
+}
+
+/// Whether `name` is one name in a folder on disk, not a path or a way out
+/// of it.
+fn is_a_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
 }
 
 /// An exclusive lock on `path` (made if missing), held until dropped.
@@ -965,22 +1213,6 @@ async fn lock_file(path: PathBuf) -> Result<std::fs::File, String> {
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-fn load_state(path: &Path) -> BTreeMap<String, Synced> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-fn save_state(path: &Path, state: &BTreeMap<String, Synced>) {
-    if let Some(p) = path.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
-    if let Ok(text) = serde_json::to_vec(state) {
-        let _ = crate::agent::write_atomic(path, &text);
-    }
 }
 
 #[cfg(test)]

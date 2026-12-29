@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use super::disk_now;
 use super::plan::Synced;
-use super::{disk_now, load_state};
+use super::state::load_files;
 use crate::pending::InPlace;
 
 /// The index, per working copy (by its record file).
@@ -51,7 +52,7 @@ impl ByHash {
                 let stamp = stamp_of(&c.state);
                 let fresh = map.get(&c.state).is_some_and(|l| l.stamp == stamp);
                 if !fresh {
-                    let files = index(&c.folder, &load_state(&c.state));
+                    let files = index(&c.folder, &load_files(&c.state));
                     map.insert(c.state.clone(), Loaded { stamp, files });
                 }
                 if let Some(found) = map.get(&c.state).and_then(|l| l.files.get(hash)) {

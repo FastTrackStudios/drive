@@ -5,7 +5,7 @@
 //! `page`, its id. Moves and renames from several devices merge; two files
 //! given the same name at once both survive, and listings tell them apart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use loro::{LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 
@@ -86,15 +86,33 @@ pub fn children(doc: &LoroDoc, parent: Option<TreeID>) -> Vec<Entry> {
             b.id.to_string(),
         ))
     });
-    let mut seen: HashMap<String, u32> = HashMap::new();
-    for e in &mut out {
-        let c = seen.entry(e.name.clone()).or_insert(0);
-        *c += 1;
-        if *c > 1 {
-            e.name = numbered(&e.name, *c);
-        }
-    }
+    tell_apart(&mut out);
     out
+}
+
+/// Number the later of the entries sharing a name, past any that already has
+/// that number in its own name: every listed name is one entry's alone.
+fn tell_apart(entries: &mut [Entry]) {
+    let mut count: HashMap<String, u32> = HashMap::new();
+    for e in entries.iter() {
+        *count.entry(e.name.clone()).or_insert(0) += 1;
+    }
+    if count.len() == entries.len() {
+        return;
+    }
+    let mut taken: HashSet<String> = count.into_keys().collect();
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for e in entries.iter_mut() {
+        let k = seen.entry(e.name.clone()).or_insert(0);
+        *k += 1;
+        if *k == 1 {
+            continue;
+        }
+        while !taken.insert(numbered(&e.name, *k)) {
+            *k += 1;
+        }
+        e.name = numbered(&e.name, *k);
+    }
 }
 
 fn numbered(name: &str, k: u32) -> String {
@@ -434,6 +452,13 @@ mod tests {
             .unwrap();
         let names: Vec<String> = children(&a, None).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["Stems", "notes.txt", "notes (2).txt"]);
+
+        // One already called that keeps its name, and nobody else gets it.
+        let two = create_file(&a, None, "notes (2).txt").unwrap();
+        let names: HashSet<String> = children(&a, None).into_iter().map(|e| e.name).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert_eq!(lookup(&a, None, "notes (2).txt").unwrap().id, two);
+        assert!(names.contains("notes (3).txt"), "{names:?}");
 
         // Rename and move.
         rename(&a, kick, None, "Kick In.wav").unwrap();

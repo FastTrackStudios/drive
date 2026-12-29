@@ -452,7 +452,14 @@ impl Agent {
     }
 
     pub fn is_cached(&self, hash: &str) -> bool {
-        self.cache_path(hash).is_ok_and(|p| p.exists())
+        self.cached(hash).is_ok_and(|(_, here)| here)
+    }
+
+    /// A blob's file in the cache, and whether its bytes are there.
+    fn cached(&self, hash: &str) -> Result<(PathBuf, bool), String> {
+        let path = self.cache_path(hash)?;
+        let here = crate::stream::is_whole(&path, hash);
+        Ok((path, here))
     }
 
     /// Pinned here: read from the space's registry (so the mount, the
@@ -597,8 +604,8 @@ impl Agent {
     /// blob in memory). Callers go through [`Agent::fetch_once`], so one
     /// blob is never downloaded twice at once.
     async fn fetch(&self, hash: &str) -> Result<PathBuf, String> {
-        let path = self.cache_path(hash)?;
-        if path.exists() {
+        let (path, here) = self.cached(hash)?;
+        if here {
             return Ok(path);
         }
         let busy = self.busy_while(hash, State::Downloading);
@@ -622,8 +629,8 @@ impl Agent {
     /// the next to ask picks it up rather than starting over.
     pub async fn fetch_once(self: &std::sync::Arc<Self>, hash: &str) -> Result<PathBuf, String> {
         use futures::FutureExt;
-        let path = self.cache_path(hash)?;
-        if path.exists() {
+        let (path, here) = self.cached(hash)?;
+        if here {
             return Ok(path);
         }
         let download = {
@@ -804,8 +811,8 @@ impl Agent {
                 .await
                 .map_err(|e| e.to_string())?
                 .len();
-            let cached = self.cache_path(&h)?;
-            if cached.exists() {
+            let (cached, here) = self.cached(&h)?;
+            if here {
                 let _ = tokio::fs::remove_file(&tmp).await;
             } else {
                 tokio::fs::rename(&tmp, &cached)
@@ -847,22 +854,32 @@ impl Agent {
     /// working copy's next pass, which is asked for at once
     /// ([`Agent::reconcile_soon`]).
     pub async fn send_pending(&self, h: &str) -> Result<(), String> {
-        let cached = self.cache_path(h)?;
+        let (cached, here) = self.cached(h)?;
         let in_place = self.pending.get(h).and_then(|i| i.in_place);
         let file = match in_place {
-            Some(f) if !cached.exists() => {
-                let now = crate::working::disk_now(&f.path);
-                if now.is_none_or(|d| d.size != f.size || d.mtime != f.mtime) {
+            Some(f) if !here => {
+                if f.is_there() {
+                    f.path
+                } else if let Some(path) = self.working_file_of(h) {
+                    // Moved, or gone while another file has the same bytes.
+                    path
+                } else if f.path.parent().is_some_and(|d| !d.is_dir()) {
+                    // Its folder was renamed (the next pass says where to) or
+                    // its disk is not connected: not the end of the file.
+                    let e = "its folder is not there now";
+                    self.pending.failed(h, e, false);
+                    self.reconcile_soon.notify_one();
+                    return Err(e.into());
+                } else {
                     tracing::info!(
                         blob.hash = %h,
                         file.path = %f.path.display(),
-                        "a working copy's file changed before its upload; the newer bytes go up instead"
+                        "a working copy's file changed before its upload; its next pass sends what is there now"
                     );
-                    self.pending.done(h);
+                    self.pending.let_go(h, &f);
                     self.reconcile_soon.notify_one();
                     return Ok(());
                 }
-                f.path
             }
             _ => cached,
         };
@@ -980,7 +997,11 @@ impl Agent {
             return Ok(());
         }
         self.pending.add_in_place(h, file.size, file)?;
-        let _ = self.send_pending(h).await;
+        // Not waited for when the node cannot be reached: every file of a
+        // big folder would wait out its own silence.
+        if self.drive.is_online() {
+            let _ = self.send_pending(h).await;
+        }
         Ok(())
     }
 

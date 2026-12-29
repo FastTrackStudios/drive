@@ -48,6 +48,12 @@ pub fn version(doc: &LoroDoc) -> Vec<u8> {
     doc.state_frontiers().encode()
 }
 
+/// Whether this copy of the page has `version` ([`version`]) and all that
+/// led to it: a copy that has not arrived, or is behind, does not.
+pub fn has_version(doc: &LoroDoc, version: &[u8]) -> bool {
+    Frontiers::decode(version).is_ok_and(|at| doc.frontiers_to_vv(&at).is_some())
+}
+
 /// The text `text`, written somewhere that started from the page as it was
 /// at `version` (a file saved on disk since the last sync), merged into the
 /// page as it is now: both the page's edits since then and `text`'s stay

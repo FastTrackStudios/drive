@@ -51,6 +51,14 @@ pub struct InPlace {
     pub mtime: i64,
 }
 
+impl InPlace {
+    /// Whether the file is still there as it was.
+    pub fn is_there(&self) -> bool {
+        crate::working::disk_now(&self.path)
+            .is_some_and(|d| d.size == self.size && d.mtime == self.mtime)
+    }
+}
+
 impl Item {
     /// What the mount's `user.drive.upload` shows.
     pub fn describe(&self) -> String {
@@ -131,9 +139,58 @@ impl Pending {
     }
 
     /// Queue `hash`, whose bytes are a working copy's file in place
-    /// ([`Pending::add`] otherwise). Already queued: left as it is.
+    /// ([`Pending::add`] otherwise). Already queued from a file that is not
+    /// there as it was any more (its folder was renamed): sent from this one.
     pub fn add_in_place(&self, hash: &str, size: u64, file: InPlace) -> Result<(), String> {
-        self.queue(hash, size, Some(file))
+        match self.get(hash) {
+            Some(queued) if queued.in_place.as_ref().is_some_and(|f| !f.is_there()) => {
+                self.write(&Item {
+                    in_place: Some(file),
+                    next: 0,
+                    ..queued
+                })?;
+                self.kick.notify_one();
+                Ok(())
+            }
+            _ => self.queue(hash, size, Some(file)),
+        }
+    }
+
+    /// A working copy's file, or a folder of them, is now at `to`: what waits to be sent from under `from` is sent from there.
+    pub fn moved(&self, from: &Path, to: &Path) {
+        for item in self.list() {
+            let Some(file) = &item.in_place else { continue };
+            let Ok(rest) = file.path.strip_prefix(from) else {
+                continue;
+            };
+            let path = match rest.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(rest),
+            };
+            let moved = InPlace {
+                path,
+                ..file.clone()
+            };
+            if moved.is_there()
+                && let Err(e) = self.write(&Item {
+                    in_place: Some(moved),
+                    ..item.clone()
+                })
+            {
+                tracing::warn!(blob.hash = %item.hash, error = %e, "a pending upload's new place could not be recorded");
+            }
+        }
+    }
+
+    /// Off the queue because `file` is not there as it was any more, unless
+    /// it is sent from another place by now.
+    pub fn let_go(&self, hash: &str, file: &InPlace) {
+        if self
+            .get(hash)
+            .is_some_and(|i| i.in_place.as_ref() == Some(file))
+        {
+            self.done(hash);
+        }
     }
 
     fn queue(&self, hash: &str, size: u64, in_place: Option<InPlace>) -> Result<(), String> {
@@ -300,6 +357,36 @@ mod tests {
         assert!(next.is_some_and(|n| n <= Duration::from_secs(3)));
         let (due, _) = q.due(now + 3_000);
         assert_eq!(due.len(), 1, "due again after it");
+    }
+
+    /// A folder renamed while its files wait to be sent: they are sent from
+    /// where they are now, and letting go of the old place does not undo it.
+    #[test]
+    fn a_queued_file_is_sent_from_where_its_folder_went() {
+        let t = tempfile::tempdir().unwrap();
+        let q = Pending::new(t.path());
+        let (old, new) = (t.path().join("Take 1"), t.path().join("Take 2"));
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a.wav"), b"a").unwrap();
+        let d = crate::working::disk_now(&old.join("a.wav")).unwrap();
+        let at = |dir: &Path| InPlace {
+            path: dir.join("a.wav"),
+            size: d.size,
+            mtime: d.mtime,
+        };
+        q.add_in_place(&h(6), 1, at(&old)).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        q.moved(&old, &new);
+        assert_eq!(q.get(&h(6)).unwrap().in_place, Some(at(&new)));
+        q.let_go(&h(6), &at(&old));
+        assert!(q.has(&h(6)), "it is sent from the new place");
+        q.let_go(&h(6), &at(&new));
+        assert!(!q.has(&h(6)));
+
+        // Not told of the rename: queued again from the new place, it goes.
+        q.add_in_place(&h(7), 1, at(&old)).unwrap();
+        q.add_in_place(&h(7), 1, at(&new)).unwrap();
+        assert_eq!(q.get(&h(7)).unwrap().in_place, Some(at(&new)));
     }
 
     #[test]
