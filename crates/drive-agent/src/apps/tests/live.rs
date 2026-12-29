@@ -353,17 +353,7 @@ async fn a_file_of_the_tree_comes_from_the_node_and_stays() {
     let src = w.v.disk.path().join("take.wav");
     std::fs::write(&src, &take).unwrap();
     let songs = tree::mkdir(&w.v.a.files, None, "Songs").unwrap();
-    let id = tree::create_file(&w.v.a.files, Some(songs), "take.wav").unwrap();
-    let (hash, size) = w.v.a.write_back(id, &src).await.unwrap();
-    tree::set_content(&w.v.a.files, id, size, &hash).unwrap();
-    w.v.a.commit_files();
-    let (va, h) = (w.v.a.clone(), hash.clone());
-    wait_until("the node has it", move || {
-        space::holders(&va.space, &h)
-            .iter()
-            .any(|(w, _)| w == "node")
-    })
-    .await;
+    let hash = w.v.a.put(&src, Some(songs), "take.wav").await.unwrap().hash;
     // Voyager keeps it too, but is off: the node gives it.
     w.v.a.provider.get().unwrap().endpoint().close().await;
     let ba = w.b.a.clone();
