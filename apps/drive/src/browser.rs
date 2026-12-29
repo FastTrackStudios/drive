@@ -1437,7 +1437,8 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
     const at = e.touches[0];
     const cell = at.target.closest?.('[role="option"]');
     if (e.touches.length > 1 || !cell) return;
-    from = at;
+    // Copied: an iPhone moves the very touch it gave along with the finger.
+    from = { clientX: at.clientX, clientY: at.clientY };
     wait = setTimeout(() => {
       held = true;
       const { clientX, clientY } = from;
@@ -1453,7 +1454,9 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
   heard.push([window, 'touchstart', down], [window, 'touchmove', move], [window, 'touchend', up], [window, 'touchcancel', let_go]);
 }
 window.__driveQuickLook = heard;
-for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: name !== 'touchend' });
+// Only a finger on its way is just watched: the others stop what the page
+// would do on its own (an arrow key scrolls it, a tap presses).
+for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: ['touchstart', 'touchmove'].includes(name) });
 await new Promise(() => {});
 "#;
 
