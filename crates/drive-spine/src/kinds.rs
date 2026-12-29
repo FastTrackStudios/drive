@@ -13,6 +13,8 @@
 //! (`drive_dioxus`), which registers them; anything else calls
 //! [`register`] once it has the spine as the node holds it.
 
+use std::sync::Arc;
+
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 
 /// A kind of file or document.
@@ -298,10 +300,11 @@ pub fn registered(doc: &LoroDoc) -> Vec<Kind> {
     out
 }
 
-/// Every kind, Drive's and the apps', ready to look things up.
+/// Every kind, Drive's and the apps', ready to look things up. Each is
+/// shared: a listing of thousands of files holds one copy of its kinds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kinds {
-    all: Vec<Kind>,
+    all: Vec<Arc<Kind>>,
 }
 
 impl Kinds {
@@ -318,21 +321,23 @@ impl Kinds {
                 all.push(b);
             }
         }
-        Kinds { all }
+        Kinds {
+            all: all.into_iter().map(Arc::new).collect(),
+        }
     }
 
-    pub fn all(&self) -> &[Kind] {
+    pub fn all(&self) -> &[Arc<Kind>] {
         &self.all
     }
 
-    pub fn get(&self, id: &str) -> &Kind {
+    pub fn get(&self, id: &str) -> &Arc<Kind> {
         self.all
             .iter()
             .find(|k| k.id == id)
             .unwrap_or_else(|| self.other())
     }
 
-    fn other(&self) -> &Kind {
+    fn other(&self) -> &Arc<Kind> {
         self.all
             .iter()
             .find(|k| k.id == "other")
@@ -340,7 +345,7 @@ impl Kinds {
     }
 
     /// A file's kind, by its name's extension (`dir`: a folder).
-    pub fn of_file(&self, name: &str, dir: bool) -> &Kind {
+    pub fn of_file(&self, name: &str, dir: bool) -> &Arc<Kind> {
         if dir {
             // A bundle with a known extension (`Song.logicx`) is its kind.
             if let Some(k) = self.by_extension(name).filter(|k| k.id != "other") {
@@ -351,14 +356,14 @@ impl Kinds {
         self.by_extension(name).unwrap_or_else(|| self.other())
     }
 
-    fn by_extension(&self, name: &str) -> Option<&Kind> {
+    fn by_extension(&self, name: &str) -> Option<&Arc<Kind>> {
         let (_, ext) = name.rsplit_once('.')?;
         let ext = ext.to_ascii_lowercase();
         self.all.iter().find(|k| k.extensions.contains(&ext))
     }
 
     /// An app document's kind, by its id's prefix (the longest that fits).
-    pub fn of_doc(&self, id: &str) -> &Kind {
+    pub fn of_doc(&self, id: &str) -> &Arc<Kind> {
         self.all
             .iter()
             .filter(|k| !k.doc_prefix.is_empty() && id.starts_with(&k.doc_prefix))
@@ -367,7 +372,7 @@ impl Kinds {
     }
 
     /// A kind and every kind under it.
-    pub fn family(&self, id: &str) -> Vec<&Kind> {
+    pub fn family(&self, id: &str) -> Vec<&Arc<Kind>> {
         self.all
             .iter()
             .filter(|k| k.id == id || k.parent == id)
