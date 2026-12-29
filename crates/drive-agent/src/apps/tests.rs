@@ -81,6 +81,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         pins: Vec::new(),
         token: None,
         token_expires: None,
+        token_since: None,
         signed_in_as: None,
         allow_evict: false,
         relay: None,

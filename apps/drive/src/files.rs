@@ -3,9 +3,10 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
+use drive_files::space::SignIn;
 use drive_files::{space, space_doc};
 
-use crate::browser::{needs_update, online, speaking};
+use crate::browser::{needs_update, online, sign_in, sign_in_words, speaking};
 
 /// Devices and storages, with the debug switch for raw documents.
 #[component]
@@ -61,11 +62,15 @@ fn Devices(space: String) -> Element {
     let up = online(&reg);
     let speaks = speaking(&reg);
     let devices = space::devices(&r);
+    let status = (ctx.status)();
     rsx! {
         div { class: "devices",
             for d in devices.iter() {
                 {
                     let live = up.contains(&d.id);
+                    let signed = sign_in(&reg, status, &up, &d.id);
+                    let out = matches!(signed, Some(SignIn::Ended(_)));
+                    let signed = signed.map(sign_in_words);
                     let update = needs_update(&speaks, &d.id, None);
                     let held = r
                         .get_map("holdings")
@@ -90,6 +95,9 @@ fn Devices(space: String) -> Element {
                                 b { "{d.name}" }
                                 span { class: "s1", "{d.kind} · {d.os} · approved by {by}" }
                                 span { class: if server { "s1 role server" } else { "s1 role" }, "{keeps}" }
+                                if let Some(words) = &signed {
+                                    span { class: "note", "{words}" }
+                                }
                                 if let Some(why) = &update {
                                     span { class: "s1", "Update Drive on {d.name}: {why}." }
                                 }
@@ -98,8 +106,8 @@ fn Devices(space: String) -> Element {
                             if let Some(why) = &update {
                                 span { class: "badge warn", title: "{why}", "update Drive" }
                             }
-                            span { class: if live { "badge on" } else { "badge" },
-                                if live { "online" } else { "offline" }
+                            span { class: if live { "badge on" } else if out { "badge warn" } else { "badge" },
+                                if live { "online" } else if out { "signed out" } else { "offline" }
                             }
                         }
                     }
