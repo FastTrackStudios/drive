@@ -8,6 +8,7 @@ mod browser;
 mod catalog;
 mod files;
 mod host;
+mod items;
 mod mobile;
 mod nav;
 mod notes;
