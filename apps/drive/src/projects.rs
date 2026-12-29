@@ -341,7 +341,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
     if projects.len() > IN_MENU {
         let (space, folder) = (space.to_string(), folder.clone());
         let pick = move |()| open_part_sheet(shell, space.clone(), folder.clone());
-        return vec![MenuItem::call("Projects…", Callback::new(pick)).icon(icons::LAYERS)];
+        let pick = as_window(move || Callback::new(pick));
+        return vec![MenuItem::call("Projects…", pick).icon(icons::LAYERS)];
     }
     let mut rows = Vec::new();
     if !projects.is_empty() {
@@ -351,7 +352,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
         let on = folder.part_of(&p).is_some();
         let (reg, folder, name) = (reg.clone(), folder.clone(), p.name.clone());
         let toggle = move |()| toggle_part(shell, &reg, &p, &folder);
-        rows.push(MenuItem::call(name, Callback::new(toggle)).checked(on));
+        let toggle = as_window(move || Callback::new(toggle));
+        rows.push(MenuItem::call(name, toggle).checked(on));
     }
     rows
 }

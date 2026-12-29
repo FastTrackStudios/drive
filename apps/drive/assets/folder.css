@@ -23,6 +23,11 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 .fnext .primary { height: 36px; border-radius: 10px; }
 .fnext .primary:disabled { opacity: .5; }
 
+/* A menu's rows, for a finger on a tablet (a phone has its sheet). */
+@media (pointer: coarse) {
+  .as-popup .as-item { min-height: 44px; }
+}
+
 /* What search leaves out, in a sheet. */
 .leftout { display: flex; flex-direction: column; gap: 2px; padding: 0 4px 12px; }
 .leftname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -154,30 +154,54 @@ pub fn working_copies_of(reg: &LoroDoc, files: &LoroDoc, folder: TreeID) -> Vec<
         at = tree::parent_of(files, id);
     }
     let devices = space::devices(reg);
-    copies
+    let mut names: Vec<String> = copies
         .iter()
         .filter(|w| up.contains(&w.root))
         .filter_map(|w| devices.iter().find(|d| d.id == w.device))
         .map(|d| d.name.clone())
-        .collect()
+        .collect();
+    // One computer can keep both a folder and one inside it.
+    names.sort();
+    names.dedup();
+    names
 }
 
 // ── the menu ────────────────────────────────────────────────────────────
 
-/// Open `rows` at a point, higher when they would run off the window's foot.
-pub fn open_menu(shell: Shell, (x, y): (f64, f64), rows: Vec<MenuItem>) {
+/// Open `rows` at a point, or as near to it as all of them are in the
+/// window.
+pub fn open_menu(shell: Shell, at: (f64, f64), rows: Vec<MenuItem>) {
     if rows.is_empty() {
         return;
     }
-    let (width, height) = shell.viewport();
-    let row = if width < 1100.0 { 44.0 } else { 34.0 };
-    let tall = rows.len() as f64 * row + 16.0;
-    let y = if height > 0.0 {
-        y.min((height - tall).max(8.0))
-    } else {
-        y
-    };
+    let (x, y) = menu_at(at, shell.viewport(), &rows);
     shell.menu(x, y, rows);
+}
+
+/// Where a menu asked for at a point goes: further left or higher when it
+/// would run off the window (a size of 0: not measured yet).
+fn menu_at((x, y): (f64, f64), (width, height): (f64, f64), rows: &[MenuItem]) -> (f64, f64) {
+    let fit = |at: f64, long: f64, room: f64| {
+        if room > 0.0 {
+            at.min((room - long - 8.0).max(8.0))
+        } else {
+            at
+        }
+    };
+    // A finger's rows are higher (folder.css); lines and headings are not.
+    let row = if width < 1100.0 { 44.0 } else { 32.0 };
+    let tall: f64 = rows
+        .iter()
+        .map(|r| match (&r.action, r.label.is_empty()) {
+            (Some(_), _) => row,
+            (None, true) => 9.0,
+            (None, false) => 24.0,
+        })
+        .sum();
+    // The shell draws a menu 180 to 320 wide, by its longest row.
+    let letters = rows.iter().map(|r| r.label.chars().count()).max();
+    let wide = (letters.unwrap_or(0) as f64 * 7.5 + 70.0).clamp(180.0, 320.0);
+    (fit(x, wide, width), fit(y, tall + 10.0, height))
 }
 
 /// Run `f` as the window itself, not as the component calling it: the
@@ -420,18 +444,36 @@ mod tests {
             added: 1,
         };
         space::add_device(&reg, &device).unwrap();
-        working::bind(
-            &reg,
-            &working::WorkingCopy {
-                root: tree::id_string(band),
+        // The folder and one inside it, each on its own: one name.
+        for (folder, location) in [(band, "l1"), (takes, "l2")] {
+            let copy = working::WorkingCopy {
+                root: tree::id_string(folder),
                 device: "d1".into(),
-                location: "l1".into(),
+                location: location.into(),
                 sub: String::new(),
                 added: 1,
-            },
-        )
-        .unwrap();
+            };
+            working::bind(&reg, &copy).unwrap();
+        }
+        assert_eq!(working_copies_of(&reg, &files, band), ["Studio PC"]);
         assert_eq!(working_copies_of(&reg, &files, takes), ["Studio PC"]);
         assert!(working_copies_of(&reg, &files, other).is_empty());
+    }
+
+    #[test]
+    fn a_menu_stays_inside_the_window() {
+        let rows = [
+            MenuItem::note("Open"),
+            MenuItem::separator(),
+            MenuItem::note("A project with a rather long name of its own"),
+        ];
+        let window = (1400.0, 900.0);
+        assert_eq!(menu_at((200.0, 100.0), window, &rows), (200.0, 100.0));
+        let (x, y) = menu_at((1390.0, 890.0), window, &rows);
+        assert_eq!(x, 1400.0 - 320.0 - 8.0);
+        assert!(y < 850.0 && y > 700.0, "{y}");
+        // A window lower than the menu: from its top. No size yet: as asked.
+        assert_eq!(menu_at((20.0, 90.0), (1400.0, 40.0), &rows).1, 8.0);
+        assert_eq!(menu_at((20.0, 90.0), (0.0, 0.0), &rows), (20.0, 90.0));
     }
 }

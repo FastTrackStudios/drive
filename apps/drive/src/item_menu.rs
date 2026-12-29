@@ -55,9 +55,11 @@ const NO_SEARCH: Icon = Icon(&[
     "m21 21-4.3-4.3",
 ]);
 
-/// A row that does something.
+/// A row that does something. It is the window's: the page it is about can
+/// be left while the menu is still up.
 fn row(label: impl Into<String>, icon: Icon, mut does: impl FnMut() + 'static) -> MenuItem {
-    MenuItem::call(label, Callback::new(move |()| does())).icon(icon)
+    let call: Callback<()> = as_window(move || Callback::new(move |()| does()));
+    MenuItem::call(label, call).icon(icon)
 }
 
 /// What the menus act with: the window, the tab, and the documents.
@@ -71,8 +73,7 @@ pub struct Hands {
     reg: Doc,
 }
 
-/// Call it where the menus' items are listed: its rows live as long as the
-/// component asking.
+/// Call it where the menus' items are listed.
 pub fn use_hands(space: &str) -> Hands {
     let own = use_drive().org.clone();
     Hands {
