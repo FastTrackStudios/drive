@@ -195,7 +195,7 @@ fn answers(up: &[String], device: &str, said: bool) -> bool {
 }
 
 /// The device behind a holder's id: itself, or the one that runs the storage.
-fn runner(r: &loro::LoroDoc, holder: &str) -> String {
+pub fn runner(r: &loro::LoroDoc, holder: &str) -> String {
     space::storages(r)
         .into_iter()
         .find(|st| st.id == holder)

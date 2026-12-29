@@ -1222,7 +1222,9 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 if let Src::Doc { peers, .. } = &item.src {
-                    Row { k: "Open now", v: format!("{peers}") }
+                    if *peers > 0 {
+                        Row { k: "Open now", v: format!("{peers}") }
+                    }
                 }
                 match item.src.clone() {
                     Src::Index { sampled, .. } if !item.dir && !sampled.is_empty() => rsx! {
@@ -1834,6 +1836,7 @@ fn ShareLink(hash: String, name: String) -> Element {
     // The link copied, not just "something was": the same panel showing
     // another file's link says "Copy link" again (drive#64).
     let mut copied = use_signal(|| None::<String>);
+    let shell = app_shell::ui::use_shell();
     let done = copied().as_deref() == Some(url.as_str());
     rsx! {
         button {
@@ -1841,6 +1844,8 @@ fn ShareLink(hash: String, name: String) -> Element {
             onclick: move |_| {
                 if crate::host::copy_text(&url) {
                     copied.set(Some(url.clone()));
+                } else {
+                    shell.toast("The link could not be copied");
                 }
             },
             if done { "Copied" } else { "Copy link" }
@@ -1960,7 +1965,11 @@ fn TreeCopies(reg: Doc, hash: String, up: Vec<String>) -> Element {
     };
     let holders: Vec<(bool, String)> = space::holders(&r, &hash)
         .iter()
-        .map(|(who, _)| (who == "node" || up.contains(who), name_of(who)))
+        .map(|(who, _)| {
+            // A disk or a bucket is there while the computer it is on is.
+            let on = who == "node" || up.contains(&look::runner(&r, who));
+            (on, name_of(who))
+        })
         .collect();
     let on: Vec<String> = holders.iter().map(|(_, name)| name.clone()).collect();
     if on.is_empty() {
