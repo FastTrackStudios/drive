@@ -212,7 +212,7 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     );
     rsx! {
         div { class: "{class}", "data-active-tab": if active { "1" } else { "0" },
-            div { class: "content",
+            crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
             if !phone {
@@ -558,6 +558,7 @@ fn DriveTopBar() -> Element {
             y + 16.0,
             vec![
                 row("Name", (Sort::Name, false)),
+                row("Kind", (Sort::Kind, false)),
                 row("Size", (Sort::Size, true)),
                 row("Modified", (Sort::Modified, true)),
             ],
