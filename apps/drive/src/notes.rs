@@ -10,13 +10,21 @@ use drive_dioxus::text::set_text;
 use drive_dioxus::ui::{Avatars, DocStatus};
 use drive_dioxus::{Presence, use_doc, use_docs, use_drive};
 
-const NOTE_PREFIX: &str = "drive:note:";
+pub const NOTE_PREFIX: &str = "drive:note:";
 
 #[component]
 pub fn Notes() -> Element {
     let docs = use_docs(NOTE_PREFIX);
     let ctx = use_drive();
     let mut open = use_signal(|| None::<String>);
+    // The one the round button just made.
+    use_effect(move || {
+        let new = crate::mobile::NEW_NOTE.read().clone();
+        if new.is_some() {
+            open.set(new);
+            *crate::mobile::NEW_NOTE.write() = None;
+        }
+    });
     let list = docs();
     if open().is_none()
         && let Some(first) = list.first()

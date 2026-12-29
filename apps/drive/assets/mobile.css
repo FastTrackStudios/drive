@@ -44,11 +44,19 @@
 .nameinput { height: 44px; border-radius: 10px; border: 1px solid var(--as-border); background: var(--as-bg); color: var(--as-text); padding: 0 12px; font: inherit; font-size: 16px; outline: none; }
 .nameinput:focus { border-color: var(--as-accent); }
 .nameform .primary.wide { height: 44px; justify-content: center; }
+.nameform .primary:disabled { opacity: .45; }
+.namewhen { display: flex; gap: 8px; }
+.namewhen .nameinput { flex: 1 1 0px; min-width: 0; color-scheme: dark; }
 .sheetlist { display: flex; flex-direction: column; padding-bottom: 8px; }
 .sheetrow { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 10px; border-radius: 12px; font-size: 16px; color: var(--as-text); background: none; border: 0; text-align: left; }
 .sheetrow:active { background: var(--as-selected); }
 .sheetrow .sicon { width: 22px; height: 22px; }
 .sheetlist .hint { color: var(--as-muted); padding: 8px 10px; }
+
+/* A menu's row lights under a finger, not where the last press happened to
+   leave the pointer. */
+@media (hover: none) { .app-shell .as-item:hover { background-color: transparent; } }
+.app-shell .as-item:active { background-color: var(--as-selected); }
 
 @media (max-width: 599px) {
   /* app-shell's phone layout (below 600 points): its sheet holds the inspector. */
