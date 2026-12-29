@@ -15,6 +15,13 @@ files = ["dep:drive-files"]
 # Files as paths on this disk, through the Drive that runs on this computer
 # (`drive_dioxus::local`). Native only: nothing in a browser.
 local = ["files", "dep:drive-local"]
+# How the example is drawn: in a browser, or in a window.
+web = ["dioxus/web"]
+native = ["dioxus/native"]
+
+[[example]]
+name = "notes"
+required-features = ["files"]
 
 [dependencies]
 tracing = "0.1"

@@ -9,17 +9,25 @@
 //!     _ => rsx! { FileWait { file: song, name: "take 3.wav" } },
 //! }
 //! ```
+//!
+//! Saving is [`save`], and [`use_saved`] with
+//! [`crate::files::SaveStatus`] says where the open file is saved. What is
+//! not here, reading a song while it arrives and warming a project, an
+//! engine asks of [`drive()`] itself (docs/app-files.md).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use drive_local::{Client, Error, LocalFile, Step};
+use drive_local::{Client, Error, Step};
+pub use drive_local::{LocalFile, SaveAs, Saved};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
-use crate::files::FetchProgress;
+use crate::files::{FetchProgress, SaveState, SaveTo};
 
 /// What an app says when no Drive answers on this computer, and what the
 /// button beside it does.
@@ -138,7 +146,7 @@ pub fn use_file(target: impl Into<String>) -> UseFile {
             }
             now.set(FileNow::ASKED);
             let (tx, mut news) = unbounded_channel();
-            let _held = Asking::start(target, tx);
+            let _held = Asking::run("drive-file", move |over| ask(&target, &tx, over));
             while let Some(n) = news.recv().await {
                 if *now.peek() != n {
                     now.set(n);
@@ -151,21 +159,22 @@ pub fn use_file(target: impl Into<String>) -> UseFile {
     UseFile { now, run }
 }
 
-/// One file being asked for; dropped, the asking stops and the file is let
-/// go.
+/// Something asked of the Drive on a thread; dropped, the asking stops.
 struct Asking {
     over: Arc<AtomicBool>,
 }
 
 impl Asking {
-    fn start(target: String, tx: UnboundedSender<FileNow>) -> Asking {
+    /// Run `work` on a thread of its own until it is done or this is
+    /// dropped, which it is told by its flag.
+    fn run(name: &str, work: impl FnOnce(&AtomicBool) + Send + 'static) -> Asking {
         let over = Arc::new(AtomicBool::new(false));
         let seen = over.clone();
         let started = std::thread::Builder::new()
-            .name("drive-file".into())
-            .spawn(move || ask(&target, &tx, &seen));
+            .name(name.into())
+            .spawn(move || work(&seen));
         if let Err(e) = started {
-            tracing::warn!(error = %e, "no thread to open a file on");
+            tracing::warn!(error = %e, thread.name = %name, "no thread to ask the Drive on");
         }
         Asking { over }
     }
@@ -220,6 +229,125 @@ fn ask(target: &str, tx: &UnboundedSender<FileNow>, over: &AtomicBool) {
     drop(held);
 }
 
+/// Save a file the app has written to its own folder. Its bytes are kept on
+/// this computer and its place in the Drive is changed when this is done,
+/// with or without a connection; [`use_saved`] tells how sending it goes.
+/// An error is a sentence for a person.
+///
+/// The next save's [`SaveAs::base`] is what this one gave as its hash, so
+/// two people saving at once never lose either version.
+pub async fn save(file: SaveAs) -> Result<Saved, String> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let saved = drive().and_then(|d| d.save(file));
+        let _ = tx.send(saved.map_err(|e| why_not_saved(&e)));
+    });
+    rx.await.unwrap_or_else(|_| Err(STOPPED.into()))
+}
+
+impl SaveTo {
+    /// What [`save`] is given: the file at `from`, to where a person said
+    /// in [`crate::files::SaveDialog`].
+    pub fn file(&self, from: impl Into<PathBuf>) -> SaveAs {
+        SaveAs {
+            target: self.target.clone(),
+            from: from.into(),
+            base: self.replaces.as_ref().map(|old| old.hash.clone()),
+            take: false,
+        }
+    }
+}
+
+const STOPPED: &str = "The Drive on this computer stopped.";
+const REFUSED: &str = "The Drive on this computer refused this app.";
+
+fn why_not_saved(e: &Error) -> String {
+    match e {
+        Error::NotRunning(_) => "Drive is not running on this computer.".into(),
+        Error::Failed(why) => why.clone(),
+        Error::Refused(_) => REFUSED.into(),
+        Error::Closed | Error::Io(_) => STOPPED.into(),
+    }
+}
+
+/// Where a file is saved, for [`crate::files::SaveStatus`]: live, and none
+/// until it is known. An empty `target` is a file that has no place in the
+/// Drive yet.
+pub fn use_saved(target: impl Into<String>) -> ReadSignal<Option<SaveState>> {
+    let target: String = target.into();
+    let mut now = use_signal(|| None);
+    let _ = use_resource(use_reactive(&target, move |target: String| async move {
+        now.set(None);
+        if target.is_empty() {
+            return;
+        }
+        let (tx, mut news) = unbounded_channel();
+        let _followed = Asking::run("drive-saved", move |over| follow(&target, &tx, over));
+        while let Some(n) = news.recv().await {
+            now.set(n);
+        }
+        std::future::pending::<()>().await
+    }));
+    now.into()
+}
+
+/// Say where `target` is saved until nobody asks any more, across a Drive
+/// that stops and starts.
+fn follow(target: &str, tx: &UnboundedSender<Option<SaveState>>, over: &AtomicBool) {
+    let gone = || over.load(Ordering::SeqCst);
+    while !gone() {
+        if let Ok(watch) = drive().and_then(|d| d.watch_state(target)) {
+            let _ = tx.send(shown(watch.now().state));
+            while !gone() {
+                match watch.next(TICK) {
+                    Ok(Some(s)) => {
+                        let _ = tx.send(shown(s.state));
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        // It is gone, or the Drive is: nothing to say until it is back.
+        let _ = tx.send(None);
+        if !sleep(AGAIN, &gone) {
+            return;
+        }
+    }
+}
+
+/// What the Drive says of a file, as the status line shows it.
+fn shown(state: drive_local::SaveState) -> Option<SaveState> {
+    use drive_local::SaveState as S;
+    Some(match state {
+        S::Here => SaveState::Here,
+        S::Sending => SaveState::Sending,
+        S::OnDrive { computers } => SaveState::OnDrive { computers },
+        S::NotSent { why } => SaveState::NotSent { why },
+        S::Waiting { device } => SaveState::Waiting { device },
+        S::Unknown => return None,
+    })
+}
+
+/// This computer's id in the Drive, for the dialogs' `this_device`: they
+/// then say which files are here already. None until it is known, and where
+/// no Drive runs.
+pub fn use_this_device() -> Option<String> {
+    let mut id = use_signal(|| None);
+    use_hook(|| {
+        spawn(async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || tx.send(drive().map(|d| d.agent().device.clone())));
+            if let Ok(Ok(device)) = rx.await
+                && !device.is_empty()
+            {
+                id.set(Some(device));
+            }
+        });
+    });
+    id()
+}
+
 /// Wait `t` in short steps; false once nobody waits any more.
 fn sleep(t: Duration, gone: &impl Fn() -> bool) -> bool {
     let until = std::time::Instant::now() + t;
@@ -237,10 +365,8 @@ fn said(e: &Error) -> FileNow {
     match e {
         Error::NotRunning(_) => FileNow::NoDrive,
         Error::Failed(why) => FileNow::Failed(why.clone()),
-        Error::Refused(_) => FileNow::Failed("The Drive on this computer refused this app.".into()),
-        Error::Closed | Error::Io(_) => {
-            FileNow::Failed("The Drive on this computer stopped.".into())
-        }
+        Error::Refused(_) => FileNow::Failed(REFUSED.into()),
+        Error::Closed | Error::Io(_) => FileNow::Failed(STOPPED.into()),
     }
 }
 
@@ -432,6 +558,31 @@ mod tests {
         assert_eq!(count("drive:one"), Some(1));
         drop(b);
         assert_eq!(count("drive:one"), None);
+    }
+
+    #[test]
+    fn a_save_goes_where_the_person_said_and_over_what_they_saw() {
+        let old = crate::files::Picked {
+            target: "file:1@2".into(),
+            id: "1@2".into(),
+            path: "Songs/mix.wav".into(),
+            name: "mix.wav".into(),
+            size: 3,
+            hash: "ab".into(),
+            here: true,
+        };
+        let mut to = SaveTo {
+            target: "drive:Songs/mix.wav".into(),
+            folder: "Songs".into(),
+            name: "mix.wav".into(),
+            replaces: Some(old),
+        };
+        let file = to.file("/tmp/mix.wav");
+        assert_eq!(file.target, "drive:Songs/mix.wav");
+        assert_eq!(file.base.as_deref(), Some("ab"));
+        assert!(!file.take, "the app's own file stays");
+        to.replaces = None;
+        assert_eq!(to.file("/tmp/mix.wav").base, None);
     }
 
     #[test]
