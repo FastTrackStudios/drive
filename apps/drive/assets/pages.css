@@ -1,0 +1,131 @@
+/* Overview, Protection, Devices, All orgs and Sites (crate::page): one left
+   edge, one size of title, tiles of one height. */
+.pg { max-width: 1136px; padding: 18px 18px 72px; }
+.pg.over { padding-bottom: 0; }
+.pghead { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; min-height: 36px; margin-bottom: 14px; }
+.pg.over .pghead { margin-bottom: 0; }
+.pghead h1 { margin: 0; font-size: 22px; line-height: 1.25; font-weight: 700; letter-spacing: -0.02em; min-width: 0; overflow-wrap: anywhere; }
+.pgnote { color: var(--ink-3); font-size: 14px; font-variant-numeric: tabular-nums; }
+.pghead .primary { margin-left: auto; }
+.pg h2 { font-size: 13px; font-weight: 650; color: var(--ink-3); margin: 26px 0 10px; }
+.pg .primary { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; flex: none; }
+.pg .primary:disabled { opacity: .5; cursor: default; }
+
+/* Tiles: a row of them is one height, and every one can be pressed. */
+.pgtiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(244px, 1fr)); gap: 8px; }
+.pgtiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pgtile { display: flex; align-items: center; gap: 12px; min-width: 0; height: 72px; padding: 0 14px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; text-align: left; }
+.pgtile:hover, .pgplace:hover, .pgnew:hover { background: var(--surface-2); }
+.pgtile img { width: 36px; height: 36px; object-fit: contain; flex: none; }
+.pgsays { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.pgsays b { font-size: 16px; line-height: 1.3; font-weight: 650; }
+.pgtiles.three .pgsays b { font-size: 20px; letter-spacing: -0.02em; }
+.pgsays b, .pgunder { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pgunder { color: var(--ink-3); font-size: 13px; }
+.pgswatch { display: inline-block; width: 8px; height: 8px; border-radius: 3px; margin-right: 6px; }
+.pgwait { display: block; width: 72px; height: 16px; margin: 4px 0; border-radius: 6px; background: var(--surface-2); }
+.pgsays b.good { color: #86efac; }
+.pgsays b.warn { color: #f5d68a; }
+
+.pgbar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; gap: 2px; margin-bottom: 10px; background: var(--surface); }
+.pgbar div { min-width: 3px; }
+.pgmeter { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
+.pgmeter div { height: 100%; border-radius: 3px; background: var(--ink-3); }
+.pgmeter.good div { background: var(--ok); }
+.pgmeter.warn div { background: var(--live); }
+
+/* Rows: one box, a line between two. */
+.pgrows { background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; overflow: hidden; }
+.pgrows > * + * { border-top: 1px solid #1d1d22; }
+.pgrow { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 56px; padding: 8px 14px; }
+.pgrow > img { width: 28px; height: 28px; object-fit: contain; flex: none; }
+.pgrow .pgsays b { font-size: 15px; }
+.pgrow .pgunder, .pgdevice .pgunder { white-space: normal; }
+.pgnew:focus-visible, .pgplace:focus-visible { outline-offset: -3px; }
+
+/* What is new. */
+.pgnew { display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0; min-height: 52px; padding: 6px 14px; text-align: left; }
+.pgnew img { width: 26px; height: 26px; object-fit: contain; flex: none; }
+.pgnew .pgsays b { font-size: 14px; }
+.pgwhen { flex: none; color: var(--ink-3); font-size: 13px; }
+
+/* Protection: how it stands, then each place that is short. */
+.pgstands { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 16px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
+.pgstands img { width: 44px; height: 44px; flex: none; }
+.pgstands .pgsays { flex: 1 1 220px; }
+.pgstands .pgsays b { font-size: 20px; letter-spacing: -0.02em; white-space: normal; }
+.pgline { display: flex; align-items: center; min-width: 0; }
+.pgplace { flex: 1; display: grid; grid-template-columns: 28px minmax(0, 1fr) minmax(60px, 160px) 150px; align-items: center; gap: 12px; min-width: 0; min-height: 56px; padding: 8px 14px; text-align: left; }
+.pgplace img { width: 28px; height: 28px; object-fit: contain; }
+.pgplace .pgsays b { font-size: 15px; }
+.pgshort { text-align: right; font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.pgline > .primary { margin-right: 14px; }
+
+/* A computer: what it is, whether it is on, its room, its folders. */
+.pgdevice { display: grid; grid-template-columns: 40px minmax(0, 1fr) minmax(0, 260px); align-items: center; gap: 4px 14px; padding: 14px; }
+.pgdevice > img { width: 40px; height: 40px; object-fit: contain; }
+.pgdevice .pgsays b { white-space: normal; overflow-wrap: anywhere; }
+.pgon { display: inline-flex; align-items: center; gap: 7px; }
+.pgon i { width: 8px; height: 8px; border-radius: 4px; background: #4a4a52; flex: none; }
+.pgon.on { color: #86efac; }
+.pgon.on i { background: var(--ok); }
+.pgroom { display: flex; flex-direction: column; gap: 6px; color: var(--ink-3); font-size: 13px; font-variant-numeric: tabular-nums; }
+.pgfolders { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.pgchip { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; height: 30px; padding: 0 11px 0 8px; border-radius: 9px; background: var(--surface-2); color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.pgchip:hover { background: var(--rule); color: var(--ink); }
+.pgchip img { width: 18px; height: 18px; flex: none; }
+.pgchip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pgwarn { color: #f5d68a; }
+
+/* Adding one. */
+.pgadd { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1px; margin-bottom: 14px; background: #1d1d22; border: 1px solid var(--rule); border-radius: 14px; overflow: hidden; }
+.pgway { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; padding: 16px; background: var(--surface); }
+.pgway b { font-size: 16px; }
+.pgway input { width: 100%; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--rule); background: var(--sheet); outline: none; }
+.pgway input:focus { border-color: var(--accent); }
+.pgcode { font-size: 24px; font-weight: 700; letter-spacing: .14em; font-variant-numeric: tabular-nums; }
+.pglink { max-width: 100%; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; user-select: all; }
+
+/* All orgs and Sites (their cards: drive.css). */
+.orgpname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orgproj.more { color: var(--ink-3); padding-left: 34px; }
+.orgproj .snote { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orghead b, .sitetitle b { min-width: 0; overflow-wrap: anywhere; }
+
+.pgswitch { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 14px; cursor: pointer; }
+.pgswitch input { width: 18px; height: 18px; margin: 0; }
+
+/* A narrower page: two tiles side by side, a row's bar under its name. */
+@media (max-width: 1023px) {
+  .pgdevice { grid-template-columns: 40px minmax(0, 1fr); }
+  .pgroom, .pgfolders { grid-column: 2 / -1; }
+  .pgroom { margin-top: 6px; }
+  .pgplace { grid-template-columns: 28px minmax(0, 1fr) auto; }
+  .pgplace .pgmeter { grid-column: 2 / -1; grid-row: 2; }
+  .pgtiles.three .pgtile { gap: 10px; padding: 0 10px; }
+  .pgtiles.three .pgtile img { width: 28px; height: 28px; }
+  .pgtiles.three .pgsays b { font-size: 17px; }
+}
+@media (max-width: 599px) {
+  .pg { padding: 14px 14px 110px; }
+  .pghead h1 { font-size: 20px; }
+  .pghead:not(.keep) h1 { display: none; }
+  .pghead:not(.keep) { min-height: 0; margin-bottom: 0; }
+  .pghead:not(.keep) > :not(h1) { margin-bottom: 12px; }
+  .pgtiles, .pgtiles.three { grid-template-columns: minmax(0, 1fr); }
+  .pgtiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pgtiles.two .pgtile { padding: 0 12px; height: 62px; }
+  .pgtiles.two .pgtile img { display: none; }
+  .pgtiles.two .pgsays b { font-size: 15px; }
+  .pgtiles.two .pgunder { font-size: 12px; }
+  .pgrow { flex-wrap: wrap; }
+  .pgrow .pgsays { flex: 1 1 180px; }
+  .pgfolders { grid-column: 1 / -1; }
+  .pgline { flex-wrap: wrap; }
+  .pgline .pgplace { flex: 1 1 100%; }
+  .pgline > .primary { margin: 0 14px 12px 54px; }
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .pg .primary, .pgchip, .pgway input, .orgproj, .siteacts .chip, .siteissues summary { min-height: 44px; }
+  .sitehead .open { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }
+}
