@@ -681,6 +681,14 @@ impl Drive {
         }
     }
 
+    /// Whether the node has answered a listing being followed
+    /// ([`Drive::subscribe_list`]): only then is an empty one really empty.
+    pub fn is_listed(&self, prefix: &str) -> bool {
+        lock(&self.0.lists)
+            .get(prefix)
+            .is_some_and(|l| l.docs.is_some())
+    }
+
     /// Whether the node has welcomed this connection (what is sent before
     /// is sent again on the welcome, or not needed).
     fn is_welcomed(&self) -> bool {

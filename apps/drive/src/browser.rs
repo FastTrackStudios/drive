@@ -453,9 +453,16 @@ pub fn Content(space: String) -> Element {
         Place::Calendar => rsx! {
             crate::Calendar {}
         },
-        Place::Notes => rsx! {
-            crate::notes::Notes {}
-        },
+        // One view for the list and an open note: picking another keeps it.
+        at @ (Place::Notes | Place::Note(_)) => {
+            let open = match at {
+                Place::Note(id) => Some(id),
+                _ => None,
+            };
+            rsx! {
+                crate::notes::Notes { open }
+            }
+        }
         Place::Everything => rsx! {
             crate::Everything {}
         },

@@ -9,7 +9,7 @@ use drive_files::{projects as proj, space, space_doc, tree, working};
 use loro::{LoroDoc, TreeID};
 
 use crate::browser::{Item, Place, use_nav};
-use crate::common::{counted, human, number, undoable};
+use crate::common::{counted, human, undoable};
 
 pub const STYLE: Asset = asset!("/assets/folder.css");
 

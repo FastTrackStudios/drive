@@ -1,80 +1,282 @@
 //! Notes: a collaborative text editor. Everyone types into the same
 //! Loro text; each person's caret shows to the others, live.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+use app_shell::ui::{FormFactor, IconView, icons, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::loro::{
-    LoroDoc, LoroText,
+    LoroDoc, LoroText, LoroValue, ValueOrContainer,
     cursor::{Cursor, PosType, Side},
 };
 use drive_dioxus::text::set_text;
 use drive_dioxus::ui::{Avatars, DocStatus};
 use drive_dioxus::{Presence, use_doc, use_docs, use_drive};
 
+use crate::common::{counted, number, undoable};
+use crate::day::{NothingIn, TRASH, entered, short};
+use crate::nav::{Place, use_nav};
+
 const NOTE_PREFIX: &str = "drive:note:";
 
-#[component]
-pub fn Notes() -> Element {
-    let docs = use_docs(NOTE_PREFIX);
-    let ctx = use_drive();
-    let mut open = use_signal(|| None::<String>);
-    let list = docs();
-    if open().is_none()
-        && let Some(first) = list.first()
-    {
-        open.set(Some(first.id.clone()));
+/// Whether the document `id` (within its org) is a note.
+pub fn is_note(id: &str) -> bool {
+    id.starts_with(NOTE_PREFIX)
+}
+
+// ── what a note is ──────────────────────────────────────────────────────
+
+/// What the list shows of a note.
+#[derive(Clone, Debug, PartialEq)]
+struct Glance {
+    title: String,
+    /// The first line under it.
+    says: String,
+    /// When it was last changed (ms; 0: not known).
+    when: i64,
+    deleted: bool,
+    /// Nothing is written in it (one opened and left again).
+    blank: bool,
+}
+
+/// How a note is called, and the first line of its text after that: its
+/// title, or its first words when it has none.
+fn headline(doc: &LoroDoc) -> (String, String) {
+    let title = doc.get_text("title").to_string();
+    let body = doc.get_text("body").to_string();
+    let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+    let cut = |l: &str| l.chars().take(120).collect::<String>();
+    let title = match title.trim() {
+        "" => lines.next().map(cut),
+        t => Some(t.to_string()),
+    };
+    let says = lines.next().map(cut).unwrap_or_default();
+    (title.unwrap_or_else(|| "Untitled".to_string()), says)
+}
+
+/// A note's name, for the top bar.
+pub fn name_of(doc: &LoroDoc) -> String {
+    headline(doc).0
+}
+
+fn is_blank(doc: &LoroDoc) -> bool {
+    doc.get_text("title").is_empty() && doc.get_text("body").is_empty()
+}
+
+/// Whether the note was deleted. Its text stays, so it can be put back:
+/// `meta.deleted` is when it went (ms), 0 once it is back.
+fn is_deleted(doc: &LoroDoc) -> bool {
+    matches!(
+        doc.get_map("meta").get("deleted"),
+        Some(ValueOrContainer::Value(LoroValue::I64(at))) if at > 0
+    )
+}
+
+fn set_deleted(doc: &LoroDoc, on: bool) {
+    let at = if on { crate::host::now_ms() as i64 } else { 0 };
+    let _ = doc.get_map("meta").insert("deleted", at);
+}
+
+/// When the note was last changed, by anybody (ms; 0: not known).
+fn last_changed(doc: &LoroDoc) -> i64 {
+    doc.oplog_frontiers()
+        .iter()
+        .filter_map(|id| doc.get_change(id))
+        .map(|c| c.timestamp * 1000)
+        .max()
+        .unwrap_or(0)
+}
+
+fn glance(doc: &LoroDoc) -> Glance {
+    let (title, says) = headline(doc);
+    Glance {
+        title,
+        says,
+        when: last_changed(doc),
+        deleted: is_deleted(doc),
+        blank: is_blank(doc),
     }
+}
+
+// ── the list ────────────────────────────────────────────────────────────
+
+/// The notes, the last changed first, and the open one beside them; on a
+/// phone the list, or the open one as a page of its own.
+#[component]
+pub fn Notes(open: Option<String>) -> Element {
+    let ctx = use_drive();
+    let nav = use_nav();
+    let phone = use_shell().form() == FormFactor::Phone;
+    let docs = use_docs(NOTE_PREFIX);
+    // Each row knows its note and tells here what is in it.
+    let glances = use_signal(HashMap::<String, Glance>::new);
+    let mut bin = use_signal(|| false);
+    let mut made = use_signal(|| None::<String>);
+    // The one beside the list while none was picked: it stays, whatever
+    // others change meanwhile.
+    let beside = use_signal(|| None::<String>);
+
+    let read = glances.read();
+    let mut ids: Vec<String> = docs.read().iter().map(|d| d.id.clone()).collect();
+    if let Some(id) = &open
+        && !ids.contains(id)
+    {
+        ids.push(id.clone());
+    }
+    ids.sort_by_cached_key(|id| {
+        let when = if made.read().as_ref() == Some(id) {
+            i64::MAX
+        } else {
+            read.get(id).map_or(0, |g| g.when)
+        };
+        (Reverse(when), id.clone())
+    });
+    let deleted = ids
+        .iter()
+        .filter(|id| read.get(*id).is_some_and(|g| g.deleted && !g.blank))
+        .count();
+    let in_bin = bin() && deleted > 0;
+    let listed = |id: &String| {
+        read.get(id)
+            .is_some_and(|g| g.deleted == in_bin && (!g.blank || open.as_ref() == Some(id)))
+    };
+    let shown: Vec<String> = ids.iter().filter(|id| listed(id)).cloned().collect();
+    let answered = ctx.drive.is_listed(&ctx.qualify(NOTE_PREFIX))
+        && ids.iter().all(|id| read.contains_key(id));
+    let current = open.clone().or_else(|| {
+        if phone {
+            return None;
+        }
+        beside()
+            .filter(|id| shown.contains(id))
+            .or_else(|| shown.first().filter(|_| answered).cloned())
+    });
+    use_effect(use_reactive!(|current| {
+        let mut beside = beside;
+        if *beside.peek() != current {
+            beside.set(current);
+        }
+    }));
+    let page = phone && open.is_some();
     rsx! {
-        section { class: "pane notes",
-            div { class: "panehead",
-                h1 { "Notes" }
-                button {
-                    class: "primary",
-                    onclick: move |_| {
-                        let id = format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64);
-                        let doc = ctx.drive.open(&id);
-                        let _ = doc.get_text("title").insert(0, "Untitled");
-                        ctx.drive.commit(&id);
-                        open.set(Some(id));
-                    },
-                    "New note"
+        section { class: "pane daypage notes",
+            if !page {
+                div { class: "panehead",
+                    h1 { if in_bin { "Deleted notes" } else { "Notes" } }
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            let id = format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64);
+                            made.set(Some(id.clone()));
+                            bin.set(false);
+                            nav.go(Place::Note(id));
+                        },
+                        "New note"
+                    }
+                }
+                if shown.is_empty() && current.is_none() {
+                    NothingIn { icon: "Text_txt", words: "No notes", answered }
                 }
             }
             div { class: "notegrid",
-                ul { class: "notelist",
-                    if list.is_empty() {
-                        li { class: "empty", "No notes yet." }
-                    }
-                    for d in list.iter() {
-                        li {
-                            key: "{d.id}",
-                            class: if open().as_deref() == Some(d.id.as_str()) { "on" } else { "" },
-                            onclick: {
-                                let id = d.id.clone();
-                                move |_| open.set(Some(id.clone()))
-                            },
-                            NoteTitle { id: d.id.clone() }
-                            if d.peers > 0 {
-                                span { class: "live" }
+                if !page {
+                    div { class: "noteside",
+                        ul { class: if shown.is_empty() { "notelist bare" } else { "notelist" },
+                            for id in ids.iter() {
+                                NoteRow {
+                                    key: "{id}",
+                                    id: id.clone(),
+                                    glance: read.get(id).filter(|_| listed(id)).cloned(),
+                                    on: current.as_ref() == Some(id),
+                                    glances,
+                                }
+                            }
+                        }
+                        if deleted > 0 {
+                            button {
+                                class: "notebin",
+                                onclick: move |_| {
+                                    bin.set(!in_bin);
+                                    nav.go(Place::Notes);
+                                },
+                                if in_bin {
+                                    IconView { icon: icons::ARROW_LEFT, size: 15.0 }
+                                    "Notes"
+                                } else {
+                                    IconView { icon: TRASH, size: 15.0 }
+                                    "Deleted"
+                                    span { "{number(deleted)}" }
+                                }
                             }
                         }
                     }
                 }
-                if let Some(id) = open() {
-                    Editor { key: "{id}", id }
+                if let Some(id) = current.clone() {
+                    Editor {
+                        key: "{id}",
+                        id: id.clone(),
+                        made: made.read().as_ref() == Some(&id),
+                        phone,
+                    }
                 }
             }
         }
     }
 }
 
+/// A note in the list. It keeps the note open and says in `glances` what
+/// is in it, also while it is not on show itself (`glance` is `None`).
 #[component]
-fn NoteTitle(id: String) -> Element {
-    let doc = use_doc(id);
-    let t = doc.loro().get_text("title").to_string();
+fn NoteRow(
+    id: String,
+    glance: Option<Glance>,
+    on: bool,
+    glances: Signal<HashMap<String, Glance>>,
+) -> Element {
+    let nav = use_nav();
+    let doc = use_doc(id.clone());
+    use_effect({
+        let (doc, id) = (doc.clone(), id.clone());
+        move || {
+            let mut glances = glances;
+            let now = self::glance(&doc.loro());
+            let arrived = doc.synced() || !now.blank;
+            if arrived && glances.peek().get(&id) != Some(&now) {
+                glances.write().insert(id.clone(), now);
+            }
+        }
+    });
+    let Some(g) = glance else {
+        return rsx! {};
+    };
+    // Everyone with the list open has each note open; who writes in one
+    // has a caret in it.
+    let busy = doc.others().iter().any(|p| caret_of(p).is_some());
     rsx! {
-        span { if t.is_empty() { "Untitled" } else { "{t}" } }
+        li {
+            button {
+                class: if on { "noterow on" } else { "noterow" },
+                "aria-current": if on { "true" } else { "false" },
+                onclick: move |_| nav.go(Place::Note(id.clone())),
+                span { class: "notename",
+                    span { "{g.title}" }
+                    if busy {
+                        span { class: "live", title: "Someone is writing in it" }
+                    }
+                }
+                span { class: "notesays",
+                    if g.when > 0 {
+                        b { "{crate::browser::date(g.when)}" }
+                    }
+                    "{g.says}"
+                }
+            }
+        }
     }
 }
+
+// ── the open note ───────────────────────────────────────────────────────
 
 fn textarea_cursor(text: &LoroText, offset: usize) -> Option<Cursor> {
     let position = text.convert_pos(offset, PosType::Utf16, PosType::Event)?;
@@ -103,8 +305,29 @@ fn caret_of(p: &Presence) -> Option<usize> {
         .map(|c| c as usize)
 }
 
+/// On a phone the open note is a page of its own: back to the list.
 #[component]
-fn Editor(id: String) -> Element {
+fn BackToNotes() -> Element {
+    let nav = use_nav();
+    rsx! {
+        button { class: "noteback", onclick: move |_| nav.go(Place::Notes),
+            IconView { icon: icons::ARROW_LEFT, size: 18.0 }
+            "Notes"
+        }
+    }
+}
+
+/// A note, open: its state and what can be done with it, its title, its
+/// text, everyone's caret in it.
+#[component]
+fn Editor(
+    id: String,
+    /// Just made here: the caret goes to its title.
+    made: bool,
+    phone: bool,
+) -> Element {
+    let nav = use_nav();
+    let shell = use_shell();
     let doc = use_doc(id.clone());
     let loro = doc.loro();
     let title = loro.get_text("title").to_string();
@@ -183,25 +406,94 @@ fn Editor(id: String) -> Element {
     pieces.push((chars[at.min(chars.len())..].iter().collect(), None));
 
     let words = body.split_whitespace().count();
-    rsx! {
-        div { class: "editor",
-            div { class: "edhead",
-                input {
-                    class: "ntitle",
-                    value: "{title}",
-                    placeholder: "Untitled",
-                    oninput: {
-                        let doc = doc.clone();
-                        move |e: FormEvent| {
-                            let v = e.value();
-                            doc.edit(|d: &LoroDoc| set_text(&d.get_text("title"), &v));
-                        }
-                    },
+    let blank = title.is_empty() && body.is_empty();
+    if blank && !made && !doc.synced() {
+        return rsx! {
+            div { class: "noteopen",
+                if phone {
+                    div { class: "notebar", BackToNotes {} }
                 }
-                Avatars { doc: doc.clone() }
+                NothingIn { icon: "Text_txt", words: "", answered: false }
             }
-            div { class: "page",
-                div { class: "mirror", aria_hidden: "true",
+        };
+    }
+    let gone = is_deleted(&loro);
+    let delete = {
+        let (doc, name) = (doc.clone(), name_of(&loro));
+        move |_: MouseEvent| {
+            nav.go(Place::Notes);
+            if blank {
+                return;
+            }
+            doc.edit(|d| set_deleted(d, true));
+            let doc = doc.clone();
+            undoable(shell, format!("Deleted: {}", short(&name)), move |()| {
+                doc.edit(|d| set_deleted(d, false));
+            });
+        }
+    };
+    let put_back = {
+        let doc = doc.clone();
+        move |_: MouseEvent| doc.edit(|d| set_deleted(d, false))
+    };
+    let to_text = {
+        let id_js = serde_json::to_string(&area_id).unwrap_or_else(|_| "\"\"".into());
+        format!("document.getElementById({id_js})?.focus()")
+    };
+    rsx! {
+        div { class: "noteopen",
+            div { class: "notebar",
+                if phone {
+                    BackToNotes {}
+                }
+                if !blank {
+                    span { class: "notestate",
+                        DocStatus { doc: doc.clone() }
+                        if words > 0 {
+                            span { class: "notecount", "{counted(words, \"word\")}" }
+                        }
+                    }
+                }
+                div { class: "noteacts",
+                    if others.iter().any(|p| caret_of(p).is_some()) {
+                        Avatars { doc: doc.clone() }
+                    }
+                    if gone {
+                        button { class: "primary ghost", onclick: put_back, "Put back" }
+                    } else {
+                        button { class: "daymore", title: "Delete", onclick: delete,
+                            IconView { icon: TRASH, size: 17.0 }
+                        }
+                    }
+                }
+            }
+            input {
+                class: "notetitle",
+                "aria-label": "Title",
+                placeholder: "Title",
+                "enterkeyhint": "next",
+                readonly: gone,
+                value: "{title}",
+                onmounted: move |e: MountedEvent| async move {
+                    if made {
+                        let _ = e.data().set_focus(true).await;
+                    }
+                },
+                oninput: {
+                    let doc = doc.clone();
+                    move |e: FormEvent| {
+                        let v = e.value();
+                        doc.edit(|d: &LoroDoc| set_text(&d.get_text("title"), &v));
+                    }
+                },
+                onkeydown: move |e: KeyboardEvent| {
+                    if entered(&e) {
+                        crate::host::eval(&to_text);
+                    }
+                },
+            }
+            div { class: "notepage",
+                div { class: "notetext mirror", aria_hidden: "true",
                     for (i , (text , who)) in pieces.into_iter().enumerate() {
                         if let Some(p) = who {
                             span { key: "{i}", class: "caret", style: "--h:{p.hue}",
@@ -215,9 +507,11 @@ fn Editor(id: String) -> Element {
                 }
                 textarea {
                     id: "{area_id}",
-                    class: "area",
+                    class: "notetext",
+                    "aria-label": "Text",
+                    readonly: gone,
                     value: "{body}",
-                    placeholder: "Write together…",
+                    placeholder: "Write something",
                     spellcheck: "false",
                     oninput: {
                         let doc = doc.clone();
@@ -240,11 +534,12 @@ fn Editor(id: String) -> Element {
                         let track = track.clone();
                         move |_| track()
                     },
+                    // Not writing here any more: the others see no caret.
+                    onblur: {
+                        let doc = doc.clone();
+                        move |_| doc.set_presence(&serde_json::json!({}))
+                    },
                 }
-            }
-            div { class: "edfoot",
-                span { "{words} words · edits merge as you type · works offline" }
-                DocStatus { doc: doc.clone() }
             }
         }
     }
@@ -253,6 +548,32 @@ fn Editor(id: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_is_called_by_its_title_or_its_first_words() {
+        let doc = LoroDoc::new();
+        assert_eq!(headline(&doc), ("Untitled".into(), String::new()));
+        assert!(is_blank(&doc));
+        doc.get_text("body")
+            .insert(0, "\n  Set list  \n\nTwo new songs\n")
+            .unwrap();
+        assert!(!is_blank(&doc));
+        assert_eq!(headline(&doc), ("Set list".into(), "Two new songs".into()));
+        doc.get_text("title").insert(0, "Spring").unwrap();
+        assert_eq!(headline(&doc), ("Spring".into(), "Set list".into()));
+    }
+
+    #[test]
+    fn a_deleted_note_comes_back_as_it_was() {
+        let doc = LoroDoc::new();
+        doc.get_text("body").insert(0, "Keep me").unwrap();
+        assert!(!is_deleted(&doc), "one from before there was a mark");
+        set_deleted(&doc, true);
+        assert!(is_deleted(&doc));
+        set_deleted(&doc, false);
+        assert!(!is_deleted(&doc));
+        assert_eq!(doc.get_text("body").to_string(), "Keep me");
+    }
 
     #[test]
     fn peer_caret_after_emoji_marks_the_next_character() {
