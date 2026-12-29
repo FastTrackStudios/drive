@@ -379,6 +379,10 @@ impl Look {
     /// Choose every file from the first chosen one to row `to`.
     pub fn choose_to(mut self, to: usize) {
         let rows = (self.rows)();
+        // The list may have got shorter since that row was drawn.
+        if to >= rows.len() {
+            return;
+        }
         let first = self.chosen.peek().first().copied();
         let from = first
             .and_then(|id| rows.iter().position(|r| r.id == id))
