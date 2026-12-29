@@ -523,7 +523,8 @@ pub fn copies_label(i: &Item) -> Option<(String, &'static str)> {
     }
     Some(match i.copies {
         0 => ("uploading".into(), "warn"),
-        1 => ("1 copy".into(), "warn"),
+        // Nothing asks for more (`kept` says when something does).
+        1 => return None,
         n => (format!("{n} copies"), "ok"),
     })
 }

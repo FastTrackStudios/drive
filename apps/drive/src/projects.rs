@@ -18,7 +18,7 @@ use loro::LoroDoc;
 use serde::Deserialize;
 
 use crate::browser::{
-    Item, Items, KindIcon, Src, app_label, icon, project_icon, sidecar_url, use_nav, viewable,
+    Item, Items, KindIcon, Src, app_label, icon, project_icon, sidecar_url, use_nav,
 };
 use crate::common::{Nothing, Waiting, ask, human, undoable};
 use crate::folder::as_window;
@@ -464,6 +464,7 @@ fn PartRow(
 #[component]
 fn NewestFiles(items: Vec<Item>, space: String) -> Element {
     let mut nav = use_nav();
+    let shell = use_shell();
     let picked = (nav.selected)().map(|i| i.key());
     let all = Rc::new(items);
     rsx! {
@@ -481,14 +482,9 @@ fn NewestFiles(items: Vec<Item>, space: String) -> Element {
                             "aria-selected": on,
                             onclick: move |_| {
                                 nav.visible.set(list.clone());
-                                nav.selected.set(Some(press.clone()));
+                                crate::look::press(nav, shell, press.clone());
                             },
-                            ondoubleclick: move |_| {
-                                if viewable(&look) {
-                                    nav.selected.set(Some(look.clone()));
-                                    nav.preview.set(true);
-                                }
-                            },
+                            ondoubleclick: move |_| crate::look::open(nav, look.clone()),
                             KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(i, &space, drive_sidecars::Kind::Thumb256) }
                             span { class: "lname",
                                 span { class: "nm", title: "{i.name}", "{i.name}" }

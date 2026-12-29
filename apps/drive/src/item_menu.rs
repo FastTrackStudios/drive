@@ -17,7 +17,7 @@ use crate::browser::{
 };
 use crate::common::undoable;
 use crate::folder::{
-    as_window, clean_name, grouped, left_out, open_left_out, open_menu, set_searched,
+    as_window, clean_name, grouped, left_out, open_left_out, open_menu_of, set_searched,
 };
 use crate::nav::At;
 use crate::projects::{AsPart, part_rows};
@@ -120,13 +120,13 @@ impl Hands {
 
     /// The menu on an item of a list.
     pub fn item_menu(&self, item: &Item, at: (f64, f64)) {
-        open_menu(self.shell, at, self.item_rows(item));
+        open_menu_of(self.shell, &item.name, at, self.item_rows(item));
     }
 
     /// The menu of the Drive folder on screen.
     pub fn drive_folder_menu(&self, folder: &Item, at: (f64, f64)) {
         let rows = grouped([self.sorting(folder), self.changing(folder)]);
-        open_menu(self.shell, at, rows);
+        open_menu_of(self.shell, &folder.name, at, rows);
     }
 
     /// The menu of the folder of a location on screen.
@@ -145,11 +145,11 @@ impl Hands {
         }
         rows.push(self.copy_path(on_disk(&self.reg.peek(), loc, path)));
         let rows = grouped([rows, self.project_rows(&AsPart::new(loc, path, name))]);
-        open_menu(self.shell, at, rows);
+        open_menu_of(self.shell, name, at, rows);
     }
 
     fn opening(&self, item: &Item) -> Vec<MenuItem> {
-        let (shell, mut nav) = (self.shell, self.nav);
+        let (shell, nav) = (self.shell, self.nav);
         if let Some(place) = folder_place(item) {
             let (there, name) = (place.clone(), item.name.clone());
             return vec![

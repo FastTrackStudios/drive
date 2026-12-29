@@ -96,8 +96,6 @@
 
 .noteopen { min-width: 0; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
 .notebar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 6px 4px 20px; border-radius: 14px 14px 0 0; background: var(--surface); }
-.noteback { flex: none; display: flex; align-items: center; gap: 6px; min-height: 44px; padding-right: 8px; font-weight: 600; color: var(--ink-2); }
-.noteback > * { pointer-events: none; }
 .notestate { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; min-width: 0; }
 .notecount { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
 .noteacts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 8px; }

@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use app_shell::ui::{FormFactor, IconView, icons, use_shell};
+use app_shell::ui::{FormFactor, IconView, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::loro::{
     LoroDoc, LoroText, LoroValue, ValueOrContainer,
@@ -206,7 +206,7 @@ pub fn Notes(open: Option<String>) -> Element {
                                     nav.go(Place::Notes);
                                 },
                                 if in_bin {
-                                    IconView { icon: icons::ARROW_LEFT, size: 15.0 }
+                                    IconView { icon: crate::phone::BACK, size: 15.0 }
                                     "Notes"
                                 } else {
                                     IconView { icon: TRASH, size: 15.0 }
@@ -310,18 +310,6 @@ fn caret_of(p: &Presence) -> Option<usize> {
         .map(|c| c as usize)
 }
 
-/// On a phone the open note is a page of its own: back to the list.
-#[component]
-fn BackToNotes() -> Element {
-    let nav = use_nav();
-    rsx! {
-        button { class: "noteback", onclick: move |_| nav.go(Place::Notes),
-            IconView { icon: icons::ARROW_LEFT, size: 18.0 }
-            "Notes"
-        }
-    }
-}
-
 /// A note, open: its state and what can be done with it, its title, its
 /// text, everyone's caret in it.
 #[component]
@@ -415,9 +403,6 @@ fn Editor(
     if blank && !made && !doc.synced() {
         return rsx! {
             div { class: "noteopen",
-                if phone {
-                    div { class: "notebar", BackToNotes {} }
-                }
                 NothingIn { icon: "Text_txt", words: "", answered: false }
             }
         };
@@ -448,9 +433,6 @@ fn Editor(
     rsx! {
         div { class: "noteopen",
             div { class: "notebar",
-                if phone {
-                    BackToNotes {}
-                }
                 if !blank {
                     span { class: "notestate",
                         DocStatus { doc: doc.clone() }

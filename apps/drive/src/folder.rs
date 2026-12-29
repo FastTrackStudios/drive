@@ -2,7 +2,9 @@
 //! folder on screen, what is worth knowing about it (badges), the one or two
 //! things people do there, and everything rarer behind "…".
 
-use app_shell::ui::{IconView, MenuItem, SheetSpec, Shell, icons, under};
+use app_shell::ui::{
+    Detent, FormFactor, IconView, MenuItem, SheetContent, SheetSpec, Shell, icons, under,
+};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::{projects as proj, space, space_doc, tree, working};
@@ -169,6 +171,21 @@ pub fn open_menu(shell: Shell, (x, y): (f64, f64), rows: Vec<MenuItem>) {
         y
     };
     shell.menu(x, y, rows);
+}
+
+/// [`open_menu`] for the thing called `name`: a phone's covers the list, so
+/// it says what it is about.
+pub fn open_menu_of(shell: Shell, name: &str, at: (f64, f64), rows: Vec<MenuItem>) {
+    if shell.form() != FormFactor::Phone || rows.is_empty() {
+        return open_menu(shell, at, rows);
+    }
+    shell.open_sheet(SheetSpec {
+        title: Some(name.to_string()),
+        detent: Detent::Fit,
+        detents: vec![Detent::Fit],
+        content: SheetContent::Menu(rows),
+        on_close: None,
+    });
 }
 
 /// Run `f` as the window itself, not as the component calling it: the
