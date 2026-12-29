@@ -5,7 +5,7 @@
 //! `page`, its id. Moves and renames from several devices merge; two files
 //! given the same name at once both survive, and listings tell them apart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use loro::{LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 
@@ -262,6 +262,70 @@ pub fn trash(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<bool> {
     Ok(true)
 }
 
+/// Where an entry was before it went into the Trash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trashed {
+    pub id: TreeID,
+    parent: Option<TreeID>,
+    name: String,
+}
+
+/// [`trash`] for many at once: the names in the Trash are read once,
+/// however many go in. The Trash itself, and what is in it already (or
+/// went with its folder), are left as they are. Returns what [`untrash`]
+/// puts back.
+pub fn trash_all(doc: &LoroDoc, ids: &[TreeID]) -> loro::LoroResult<Vec<Trashed>> {
+    let bin = match lookup(doc, None, TRASH) {
+        Some(e) if e.dir => e.id,
+        _ => mkdir(doc, None, TRASH)?,
+    };
+    let mut taken: HashSet<String> = children(doc, Some(bin))
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    // The number the next one of a name gets.
+    let mut next: HashMap<String, u32> = HashMap::new();
+    let mut gone = Vec::new();
+    for &id in ids {
+        let Some(e) = entry(doc, id).filter(|_| !in_trash(doc, id)) else {
+            continue;
+        };
+        let mut put = e.name.clone();
+        while taken.contains(&put) {
+            let n = next.entry(e.name.clone()).or_insert(2);
+            put = format!("{} ({n})", e.name);
+            *n += 1;
+        }
+        gone.push(Trashed {
+            id,
+            parent: parent_of(doc, id),
+            name: e.name,
+        });
+        rename(doc, id, Some(bin), &put)?;
+        tree(doc).get_meta(id)?.insert("trashed", crate::now_ms())?;
+        taken.insert(put);
+    }
+    Ok(gone)
+}
+
+/// Put back what [`trash_all`] took: every entry where it was, under the
+/// name it had.
+pub fn untrash(doc: &LoroDoc, gone: &[Trashed]) -> loro::LoroResult<()> {
+    // The last one first: a file that went before its folder finds the
+    // folder back.
+    for t in gone.iter().rev() {
+        if entry(doc, t.id).is_none() {
+            continue;
+        }
+        rename(doc, t.id, t.parent, &t.name)?;
+        let m = tree(doc).get_meta(t.id)?;
+        if m.get("trashed").is_some() {
+            m.delete("trashed")?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether an entry is the Trash or inside it.
 pub fn in_trash(doc: &LoroDoc, id: TreeID) -> bool {
     let mut at = Some(id);
@@ -414,6 +478,47 @@ mod tests {
             "the Trash is left out"
         );
         assert!(paths("Studio/Nope").is_empty());
+    }
+
+    #[test]
+    fn many_go_to_the_trash_at_once_and_come_back() {
+        let d = LoroDoc::new();
+        let songs = mkdir(&d, None, "Songs").unwrap();
+        let kick = create_file(&d, Some(songs), "kick.wav").unwrap();
+        let other = mkdir(&d, None, "Other").unwrap();
+        let kick2 = create_file(&d, Some(other), "kick.wav").unwrap();
+        let old = create_file(&d, None, "kick.wav").unwrap();
+        trash(&d, old).unwrap();
+        let bin = resolve(&d, "Trash").unwrap().unwrap().id;
+
+        // A file, then its own folder, a name taken twice over, and what
+        // the Trash does not take: itself and what is in it.
+        let gone = trash_all(&d, &[kick2, kick, other, bin, old]).unwrap();
+        d.commit();
+        let ids: Vec<TreeID> = gone.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [kick2, kick, other]);
+        assert_eq!(path_of(&d, kick2), "Trash/kick.wav (2)");
+        assert_eq!(path_of(&d, kick), "Trash/kick.wav (3)");
+        assert_eq!(path_of(&d, other), "Trash/Other");
+        assert!(trash_all(&d, &[kick, other]).unwrap().is_empty());
+
+        untrash(&d, &gone).unwrap();
+        d.commit();
+        assert_eq!(path_of(&d, kick), "Songs/kick.wav");
+        assert_eq!(path_of(&d, kick2), "Other/kick.wav");
+        assert_eq!(path_of(&d, old), "Trash/kick.wav");
+        // Back for good: it can go again.
+        assert_eq!(trash_all(&d, &[kick]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_takes_what_is_in_it_to_the_trash() {
+        let d = LoroDoc::new();
+        let songs = mkdir(&d, None, "Songs").unwrap();
+        let kick = create_file(&d, Some(songs), "kick.wav").unwrap();
+        let gone = trash_all(&d, &[songs, kick]).unwrap();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(path_of(&d, kick), "Trash/Songs/kick.wav");
     }
 
     #[test]

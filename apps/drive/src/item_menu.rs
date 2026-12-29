@@ -321,10 +321,9 @@ impl Hands {
             let name = tree::entry(&files, id).map(|e| e.name);
             (tree::parent_of(&files, id), name.unwrap_or_default())
         };
-        let moved = self
-            .files
-            .edit(|d| tree::trash(d, id).is_ok_and(|moved| moved));
-        if !moved {
+        let gone = self.files.edit(|d| tree::trash_all(d, &[id]));
+        let gone = gone.unwrap_or_default();
+        if gone.is_empty() {
             self.shell.toast(format!("{was} could not be moved"));
             return;
         }
@@ -346,7 +345,7 @@ impl Hands {
         let files = self.files.clone();
         undoable(self.shell, format!("{was} is in the trash"), move |()| {
             files.edit(|d| {
-                let _ = tree::rename(d, id, from, &was);
+                let _ = tree::untrash(d, &gone);
             });
         });
     }

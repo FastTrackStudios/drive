@@ -302,17 +302,14 @@ fn toggle_part(shell: Shell, reg: &Doc, project: &proj::Project, folder: &AsPart
     let (reg, pid) = (reg.clone(), project.id.clone());
     match folder.part_of(project).cloned() {
         Some(part) => {
-            reg.edit(|d| {
-                let _ = proj::remove_part(d, &pid, &part.id);
-            });
+            // Back under the same id: its share links name it by that.
+            let Some(taken) = reg.edit(|d| proj::take_part(d, &pid, &part.id)) else {
+                shell.toast(format!("It could not be taken out of {}", project.name));
+                return;
+            };
             undoable(shell, format!("Taken out of {}", project.name), move |()| {
                 reg.edit(|d| {
-                    let (label, at, path) = (&part.label, &part.location, &part.path);
-                    if let Ok(id) = proj::add_part(d, &pid, label, at, path)
-                        && part.available
-                    {
-                        let _ = proj::set_part_available(d, &pid, &id, true);
-                    }
+                    let _ = proj::put_back(d, &taken);
                 });
             });
         }
