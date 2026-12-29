@@ -576,6 +576,7 @@ fn PlaceCrumbs(space: String) -> Element {
     let shown = above.split_off(above.len().saturating_sub(room));
     let last = shown.len().saturating_sub(1);
     let behind = !above.is_empty();
+    let here = shown.last().map(|s| s.0.clone()).unwrap_or_default();
     let path = move |e: MouseEvent| {
         let p = e.client_coordinates();
         // The nearest first, as in a path menu.
@@ -590,7 +591,7 @@ fn PlaceCrumbs(space: String) -> Element {
         div { class: "crumbs",
             if phone && behind {
                 button { class: "crumbtext here path", "aria-haspopup": "menu", onclick: path,
-                    span { "{shown[last].0}" }
+                    span { "{here}" }
                     IconView { icon: icons::CHEVRON_DOWN, size: 14.0 }
                 }
             } else {
