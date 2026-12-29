@@ -260,6 +260,7 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
         path,
         "/search"
             | "/list"
+            | "/recent"
             | "/tree"
             | "/tree/file"
             | "/copies"
@@ -366,7 +367,7 @@ async fn guard(
 /// A request of someone outside the org that is a read of files they may
 /// see through a project ([`Rooms::may_read_file`]): a folder of a part
 /// (`/list`), one of its files (`/fetch`), or a sidecar of one. Nothing
-/// else of the org (its search, stats, other locations).
+/// else of the org (its search, stats, newest files, other locations).
 async fn shared_file_read(
     rooms: &Rooms,
     who: &auth::Principal,
@@ -642,6 +643,7 @@ pub(crate) async fn build(
                     .layer(packed()),
                 )
                 .route("/list", get(catalog::list).layer(packed()))
+                .route("/recent", get(catalog::recent).layer(packed()))
                 // The Drive tree with its adopted folders (docs/adopt.md).
                 .route("/tree", get(adopted::list).layer(packed()))
                 .route("/tree/file", get(adopted::file))

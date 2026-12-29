@@ -6,7 +6,7 @@
 
 use app_shell::gestures::{Detent, Swipe};
 use app_shell::ui::{
-    Destination, MenuItem, PrimaryAction, Sheet, SheetSpec, Shell, Swipeable, icons, use_shell,
+    Destination, MenuItem, PrimaryAction, Sheet, Shell, Swipeable, icons, use_shell,
 };
 use dioxus::html::FileData;
 use dioxus::prelude::*;
@@ -14,7 +14,7 @@ use drive_dioxus::{Doc, use_doc, use_drive};
 use drive_files::{files_doc, space, space_doc, tree};
 use loro::TreeID;
 
-use crate::browser::{Inspector, project_icon};
+use crate::browser::Inspector;
 use crate::nav::{InTab, Nav, Navs, Place};
 
 /// A tab's navigation is the same as another's when it is the same tab's
@@ -26,7 +26,7 @@ impl PartialEq for Nav {
 }
 
 /// A phone's look: the inspector in its sheet, Quick Look full screen,
-/// the uploads' accessory, the naming and projects sheets.
+/// the uploads' accessory, the naming sheet.
 pub const STYLE: Asset = asset!("/assets/mobile.css");
 
 // ── uploads ─────────────────────────────────────────────────────────────
@@ -231,15 +231,14 @@ pub fn destination_of(p: &Place) -> Option<String> {
         | Place::App(_) => "drive",
         Place::Overview => "search",
         Place::Tags | Place::Tag(_) => "tags",
-        Place::Project(_) => "projects",
+        Place::Projects | Place::Project(_) => "projects",
         _ => return None,
     };
     Some(d.to_string())
 }
 
-/// Go to a destination; Projects opens the list of projects (Drive has no
-/// place that lists them: the sidebar does).
-pub fn go_destination(shell: Shell, nav: Nav, id: &str, projects: SheetSpec) {
+/// Go to a destination.
+pub fn go_destination(shell: Shell, nav: Nav, id: &str) {
     shell.close_overlays();
     match id {
         "drive" => nav.go_home(Place::Drive(None)),
@@ -248,9 +247,7 @@ pub fn go_destination(shell: Shell, nav: Nav, id: &str, projects: SheetSpec) {
             focus_search();
         }
         "tags" => nav.go_home(Place::Tags),
-        "projects" => {
-            shell.open_sheet(projects);
-        }
+        "projects" => nav.go_home(Place::Projects),
         _ => {}
     }
 }
@@ -393,43 +390,6 @@ fn NameForm(naming: Signal<Option<Naming>>, files: Doc, reg: Doc) -> Element {
     }
 }
 
-/// The projects, as a sheet's rows (the Projects destination).
-pub fn projects_sheet(space: String) -> SheetSpec {
-    SheetSpec::new(move |()| rsx! { ProjectList { space: space.clone() } })
-        .title("Projects")
-        .detents(Detent::Medium, &[Detent::Medium, Detent::Large])
-}
-
-#[component]
-fn ProjectList(space: String) -> Element {
-    let navs = use_context::<Navs>();
-    let shell = use_shell();
-    let reg = use_doc(space_doc(&space));
-    let projects = drive_files::projects::projects(&reg.loro());
-    rsx! {
-        div { class: "sheetlist",
-            if projects.is_empty() {
-                p { class: "hint", "No projects yet: the round button makes one." }
-            }
-            for p in projects {
-                button {
-                    key: "{p.id}",
-                    class: "sheetrow",
-                    onclick: {
-                        let id = p.id.clone();
-                        move |_| {
-                            shell.close_top_sheet();
-                            navs.active_now().go_home(Place::Project(id.clone()));
-                        }
-                    },
-                    img { class: "sicon", src: crate::browser::icon(project_icon(&p.kind)), alt: "" }
-                    span { "{p.name}" }
-                }
-            }
-        }
-    }
-}
-
 // ── the inspector, Quick Look ───────────────────────────────────────────
 
 /// The inspector as a bottom sheet while a file's details are asked for (a
@@ -550,6 +510,10 @@ mod tests {
         );
         assert_eq!(
             destination_of(&Place::Project("p".into())).as_deref(),
+            Some("projects")
+        );
+        assert_eq!(
+            destination_of(&Place::Projects).as_deref(),
             Some("projects")
         );
         assert_eq!(

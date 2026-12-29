@@ -1046,6 +1046,66 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest files of a location at or under a path (`""`: all of it):
+    /// those changed at `since` (ms) or later, newest first, at most `limit`.
+    ///
+    /// Read by folder (`entries_dir`): the files in the folder, then those in
+    /// the folders below it, whose paths are one range of that index (`/` is
+    /// the character before `0`). A folder in a location of millions of files
+    /// costs what is in the folder.
+    #[tracing::instrument(name = "drive.store.recent", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
+    pub async fn recent(
+        &self,
+        space: &str,
+        location: &str,
+        path: &str,
+        since: i64,
+        limit: usize,
+    ) -> turso::Result<Vec<Found>> {
+        let path = path.trim_matches('/');
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let text_of = |t: &str| Value::Text(t.to_string());
+        let asks: Vec<(&str, Vec<Value>)> = if path.is_empty() {
+            vec![("", Vec::new())]
+        } else {
+            vec![
+                ("AND parent = ?5", vec![text_of(path)]),
+                (
+                    "AND parent >= ?5 AND parent < ?6",
+                    vec![text_of(&format!("{path}/")), text_of(&format!("{path}0"))],
+                ),
+                // The path is a file itself.
+                (
+                    "AND parent = ?5 AND path = ?6",
+                    vec![text_of(parent), text_of(path)],
+                ),
+            ]
+        };
+        let conn = self.reader().await;
+        let mut out = Vec::new();
+        for (within, more) in asks {
+            let mut params = vec![
+                text_of(space),
+                text_of(location),
+                Value::Integer(since),
+                Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+            ];
+            params.extend(more);
+            let sql = format!(
+                "SELECT location, path, name, dir, size, mtime, sampled FROM entries \
+                 WHERE space = ?1 AND location = ?2 AND dir = 0 AND mtime >= ?3 {within} \
+                 ORDER BY mtime DESC, path LIMIT ?4"
+            );
+            let mut rows = conn.query(&sql, params).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(Self::found(&row)?);
+            }
+        }
+        out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.path.cmp(&b.path)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     /// Every indexed file in a space, for copies and protection.
     #[tracing::instrument(name = "drive.store.files", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty, store.rows = Empty))]
     pub async fn files(&self, space: &str) -> turso::Result<Vec<drive_files::protect::FileRow>> {
@@ -1674,6 +1734,75 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert_eq!(folder, ["Charts/a.pdf", "Charts/sub/b.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn recent_is_the_newest_under_a_folder_and_nothing_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("node.db")).await.unwrap();
+        let at = |path: &str, mtime: i64| IndexEntry {
+            mtime,
+            ..file(path, "")
+        };
+        let folder = IndexEntry {
+            dir: true,
+            ..at("Song/Mixes", 999)
+        };
+        store
+            .put_index(
+                "studio",
+                &index(
+                    "l1",
+                    vec![
+                        folder,
+                        at("Song/notes.md", 20),
+                        at("Song/Mixes/v1.wav", 10),
+                        at("Song/Mixes/Old/v0.wav", 40),
+                        at("Song/Mixes/v2.wav", 30),
+                        // Beside it, by names that sort next to it.
+                        at("Song 2/a.wav", 100),
+                        at("Song-old/a.wav", 100),
+                        at("Song0/a.wav", 100),
+                        at("Songs/a.wav", 100),
+                        at("Song.wav", 100),
+                    ],
+                ),
+            )
+            .await
+            .unwrap();
+        // Another location, and another org's location of the same id.
+        store
+            .put_index("studio", &index("l2", vec![at("Song/other.wav", 200)]))
+            .await
+            .unwrap();
+        store
+            .put_index("elsewhere", &index("l1", vec![at("Song/theirs.wav", 300)]))
+            .await
+            .unwrap();
+        let ask = async |path: &str, since: i64, limit: usize| -> Vec<String> {
+            store
+                .recent("studio", "l1", path, since, limit)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|f| f.path)
+                .collect()
+        };
+        let all = [
+            "Song/Mixes/Old/v0.wav",
+            "Song/Mixes/v2.wav",
+            "Song/notes.md",
+            "Song/Mixes/v1.wav",
+        ];
+        assert_eq!(ask("Song", 0, 50).await, all);
+        assert_eq!(ask("/Song/", 0, 50).await, all);
+        assert_eq!(ask("Song", 0, 2).await, all[..2]);
+        assert_eq!(ask("Song", 30, 50).await, all[..2]);
+        // A part can be one file, or the whole location.
+        assert_eq!(ask("Song.wav", 0, 50).await, ["Song.wav"]);
+        assert_eq!(ask("Song/Mixes/v1.wav", 0, 50).await, ["Song/Mixes/v1.wav"]);
+        assert_eq!(ask("", 0, 50).await.len(), 9);
+        assert!(ask("Gone", 0, 50).await.is_empty());
     }
 
     #[tokio::test]

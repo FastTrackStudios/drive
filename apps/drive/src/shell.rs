@@ -165,7 +165,6 @@ pub fn Browser() -> Element {
     } else {
         Some("search".to_string())
     };
-    let projects_space = space.clone();
     let accessory = mobile::uploads_showing(uploads).then(|| rsx! { mobile::UploadAccessory {} });
     let kinds = use_hook(|| {
         TabKinds::new().with(
@@ -215,7 +214,7 @@ pub fn Browser() -> Element {
                 destination,
                 on_destination: move |d: String| {
                     if let Some(sh) = *shell_slot.peek() {
-                        mobile::go_destination(sh, navs.active_now(), &d, mobile::projects_sheet(projects_space.clone()));
+                        mobile::go_destination(sh, navs.active_now(), &d);
                     }
                 },
                 action: mobile::new_action(shell_slot, naming),
@@ -315,6 +314,7 @@ pub fn title_of(p: &Place) -> &'static str {
         Place::Kind(_) => "Kind",
         Place::App(_) => "App",
         Place::AtRisk(_) => "At risk",
+        Place::Projects => "Projects",
         Place::Project(_) => "Project",
         Place::AllOrgs => "All orgs",
         Place::Protection => "Protection",
@@ -520,7 +520,7 @@ pub fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
                 .into_iter()
                 .find(|p| &p.id == id)
                 .map_or_else(|| "Project".to_string(), |p| p.name);
-            vec![(name, None)]
+            vec![("Projects".into(), Some(Place::Projects)), (name, None)]
         }
         Place::Tag(id) => {
             let lib = spine::tags::Library::load(&tag_doc.loro());
@@ -1121,6 +1121,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                 }
             }
             SidebarSection { title: "Projects",
+                PlaceRow { at: here(Place::Projects), label: "All projects", icon: "Package" }
                 for p in projects.iter() {
                     PlaceRow { key: "{p.id}", at: here(Place::Project(p.id.clone())), label: p.name.clone(), icon: project_icon(&p.kind) }
                 }

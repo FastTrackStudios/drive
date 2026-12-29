@@ -1454,8 +1454,8 @@ pub fn classify(method: &Method, path: &str) -> Class {
         p if p.starts_with("/blobs/") && (read || method == Method::PUT) => Class::Allowed,
         p if p.starts_with("/m/") && read => Class::Allowed,
         p if p.starts_with("/otlp/") => Class::Drop,
-        "/orgs" | "/tree" | "/tree/file" | "/media/sign" | "/search" | "/list" | "/copies"
-        | "/protection" | "/at-risk" | "/stats" | "/shared" => Class::Deny,
+        "/orgs" | "/tree" | "/tree/file" | "/media/sign" | "/search" | "/list" | "/recent"
+        | "/copies" | "/protection" | "/at-risk" | "/stats" | "/shared" => Class::Deny,
         p if p.starts_with("/orgs/")
             || p.starts_with("/index/")
             || p.starts_with("/fetch/")

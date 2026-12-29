@@ -1,0 +1,99 @@
+/* Projects (crate::project_list, crate::projects): the page of all of them,
+   and a project's own page. */
+
+/* Whether what is in it can be had now. */
+.reach { display: inline-flex; align-items: center; gap: 9px; font-size: 13px; color: var(--ink-2); min-width: 0; overflow-wrap: anywhere; }
+
+/* ── all projects ── */
+.projects-head { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; margin-bottom: 16px; }
+.projects-head h1 { font-size: 26px; margin: 0; letter-spacing: -0.02em; }
+.projects-head .count { margin-right: auto; }
+.projects-head .newproj { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; }
+.projfind { flex: 1 1 100%; min-width: 0; height: 40px; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); padding: 0 14px; outline: none; }
+.projfind:focus, .projname input:focus { border-color: var(--accent); }
+
+.projname { flex: 1 1 100%; display: flex; gap: 8px; min-width: 0; }
+.projname input { flex: 1; min-width: 0; height: 42px; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); padding: 0 14px; outline: none; }
+.projname .primary { flex: none; padding: 0 14px; }
+.projname .primary:disabled { opacity: .5; cursor: default; }
+.nothing .projname { width: min(440px, 100%); flex: none; }
+
+.projcards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 10px; }
+.projcard { display: flex; align-items: flex-start; gap: 14px; padding: 14px; min-width: 0; text-align: left; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
+.projcard:hover { background: var(--surface-2); border-color: var(--rule); }
+.projcard > img { width: 44px; height: 44px; flex: none; }
+.projcard .pmain { gap: 3px; }
+.projcard b { font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.projcard .s1 { color: var(--ink-3); font-size: 13px; }
+.projcard .projin { color: var(--ink-2); font-size: 13.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.projcard .reach { margin-top: 3px; }
+.projnew { display: flex; flex-direction: column; gap: 3px; margin-top: 7px; padding-top: 8px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-2); }
+.projnew > span { display: flex; gap: 10px; min-width: 0; }
+.projnew .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projnew .when { flex: none; color: var(--ink-3); }
+.projmore { display: block; margin: 14px auto 0; }
+
+/* ── a project ── */
+.projhead { display: flex; align-items: flex-start; gap: 16px; margin: 4px 0 6px; }
+.projhead > img { width: 56px; height: 56px; flex: none; }
+.projhead .pmain { gap: 8px; }
+.pname { margin: 0; font-size: 26px; font-weight: 750; line-height: 1.2; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.pname button { display: inline-flex; align-items: center; gap: 10px; min-width: 0; text-align: left; font: inherit; letter-spacing: inherit; }
+.pname button svg { color: var(--ink-3); opacity: 0; transition: opacity .12s; }
+.pname button:hover svg, .pname button:focus-visible svg { opacity: 1; }
+input.pname { width: 100%; padding: 0 0 2px; background: none; border: 0; border-bottom: 1px solid var(--accent); outline: none; }
+.projfacts { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.projfacts .s1 { color: var(--ink-3); font-size: 13px; }
+
+.parts { display: flex; flex-direction: column; gap: 6px; }
+.part { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0 10px; padding-right: 8px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 12px; }
+.partmain { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 56px; padding: 8px 6px 8px 12px; border-radius: 12px; text-align: left; }
+.partmain:hover:not(:disabled) { background: var(--surface-2); }
+.partmain:disabled { cursor: default; }
+.partmain:disabled img, .partmain:disabled b { opacity: .5; }
+.partmain img { width: 36px; height: 36px; flex: none; }
+.partmain b { overflow-wrap: anywhere; }
+.partmain .s1 { color: var(--ink-3); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.partmain .reach { flex: none; color: var(--ink-3); }
+.part .pin { font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+.part .x, .sharelink .x { width: 32px; height: 32px; border-radius: 8px; color: var(--ink-3); }
+.part .x { grid-column: -2 / -1; }
+.part .x:hover, .sharelink .x:hover { background: var(--surface-2); color: var(--ink); }
+
+/* Nothing in it yet: a part of the page, not a page of its own. */
+.project .nothing { min-height: 0; padding: 14px; }
+.project .nothing img { width: 52px; height: 52px; }
+
+.list.newest { padding: 0; }
+.newest .row { grid-template-columns: minmax(0, 1fr) auto; }
+
+.projsec { margin-top: 22px; }
+.projsec .dcm-head { margin: 0 2px; }
+
+.sharelink { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 8px 8px 8px 12px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 12px; margin-bottom: 6px; }
+.sharelink a { text-decoration: none; overflow-wrap: anywhere; }
+.sharelink a:hover b { text-decoration: underline; }
+.sharelink .s1 { color: var(--ink-3); font-size: 13px; }
+.sharelink .primary { flex: none; height: 32px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
+.sharebar { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin-top: 8px; }
+.sharebar .primary { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; white-space: nowrap; }
+
+.projdelete { display: block; margin-top: 34px; height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; white-space: nowrap; color: #fca5a5; }
+
+@media (max-width: 599px) {
+  .projhead { gap: 12px; }
+  .projhead > img { width: 44px; height: 44px; }
+  .pname { font-size: 22px; }
+  /* Its name and place have the row; keeping a copy, the line under it. */
+  .part { grid-template-columns: minmax(0, 1fr) auto; }
+  .part .pin { grid-row: 2; grid-column: 1 / -1; margin-left: 60px; }
+}
+@media (hover: none) { .pname button svg { opacity: 1; } }
+@media (max-width: 599px), (pointer: coarse) {
+  .projects-head .newproj { height: 44px; }
+  .projfind, .projname input { height: 44px; }
+  .pname button { min-height: 44px; }
+  .part .x, .sharelink .x { width: 44px; height: 44px; }
+  .part .pin, .sharebar .pin, .project .orgpicks .pin { min-height: 44px; }
+  .sharelink .primary, .sharebar .primary, .projdelete { height: 44px; }
+}
