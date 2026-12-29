@@ -35,6 +35,7 @@ use serde::Serialize;
 pub mod auth;
 pub mod comments;
 pub mod env;
+pub mod history;
 mod keyed;
 pub mod mount;
 mod nesting;
