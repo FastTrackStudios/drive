@@ -64,13 +64,14 @@ pub fn Failed(#[props(into)] words: String, on_again: EventHandler<()>) -> Eleme
     }
 }
 
-/// `words` in a passing message with an Undo on it.
+/// `words` in a passing message with an Undo on it. The message outlives
+/// the page it is said on (the sheet closed, another page opened), so its
+/// Undo belongs to none: one made by a component goes with it, and a press
+/// on it then is a crash.
 pub fn undoable(shell: Shell, words: impl Into<String>, undo: impl FnMut(()) + 'static) {
-    shell.show_toast(
-        ToastSpec::new(words)
-            .action("Undo", undo)
-            .duration(std::time::Duration::from_secs(8)),
-    );
+    let mut toast = ToastSpec::new(words).duration(std::time::Duration::from_secs(8));
+    toast.action = Some(("Undo".to_string(), Callback::leak(undo)));
+    shell.show_toast(toast);
 }
 
 /// `12,527`.
