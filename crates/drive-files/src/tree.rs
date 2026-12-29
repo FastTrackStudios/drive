@@ -263,6 +263,22 @@ pub struct Trashed {
     pub id: TreeID,
     parent: Option<TreeID>,
     name: String,
+    /// A page's is not what its name says, and a folder has none.
+    mime: String,
+}
+
+/// The ones of `ids` that can go into the Trash: not the Trash itself, and
+/// nothing that is in it.
+pub fn trashable(doc: &LoroDoc, ids: &[TreeID]) -> Vec<TreeID> {
+    // A folder's entries are in the Trash together or not at all.
+    let mut gone: HashMap<TreeID, bool> = HashMap::new();
+    ids.iter()
+        .copied()
+        .filter(|&id| match parent_of(doc, id) {
+            Some(p) => !*gone.entry(p).or_insert_with(|| in_trash(doc, p)),
+            None => !in_trash(doc, id),
+        })
+        .collect()
 }
 
 /// [`trash`] for many at once: the names in the Trash are read once,
@@ -295,6 +311,7 @@ pub fn trash_all(doc: &LoroDoc, ids: &[TreeID]) -> loro::LoroResult<Vec<Trashed>
             id,
             parent: parent_of(doc, id),
             name: e.name,
+            mime: e.mime,
         });
         rename(doc, id, Some(bin), &put)?;
         tree(doc).get_meta(id)?.insert("trashed", crate::now_ms())?;
@@ -303,20 +320,32 @@ pub fn trash_all(doc: &LoroDoc, ids: &[TreeID]) -> loro::LoroResult<Vec<Trashed>
     Ok(gone)
 }
 
-/// Put back what [`trash_all`] took: every entry where it was, under the
-/// name it had.
+/// Put back what [`trash_all`] took: every entry where it was, as it was.
+/// What has left the Trash since stays where it is now, and one that cannot
+/// go back keeps none of the others from it.
 pub fn untrash(doc: &LoroDoc, gone: &[Trashed]) -> loro::LoroResult<()> {
+    let mut done = Ok(());
     // The last one first: a file that went before its folder finds the
     // folder back.
     for t in gone.iter().rev() {
-        if entry(doc, t.id).is_none() {
-            continue;
-        }
-        rename(doc, t.id, t.parent, &t.name)?;
-        let m = tree(doc).get_meta(t.id)?;
-        if m.get("trashed").is_some() {
-            m.delete("trashed")?;
-        }
+        done = done.and(put_back(doc, t));
+    }
+    done
+}
+
+fn put_back(doc: &LoroDoc, t: &Trashed) -> loro::LoroResult<()> {
+    if entry(doc, t.id).is_none() || !in_trash(doc, t.id) {
+        return Ok(());
+    }
+    rename(doc, t.id, t.parent, &t.name)?;
+    let m = tree(doc).get_meta(t.id)?;
+    if t.mime.is_empty() {
+        m.delete("mime")?;
+    } else {
+        m.insert("mime", t.mime.as_str())?;
+    }
+    if m.get("trashed").is_some() {
+        m.delete("trashed")?;
     }
     Ok(())
 }
@@ -496,6 +525,7 @@ mod tests {
         assert_eq!(path_of(&d, kick), "Trash/kick.wav (3)");
         assert_eq!(path_of(&d, other), "Trash/Other");
         assert!(trash_all(&d, &[kick, other]).unwrap().is_empty());
+        assert_eq!(trashable(&d, &[songs, bin, kick, old]), [songs]);
 
         untrash(&d, &gone).unwrap();
         d.commit();
@@ -514,6 +544,41 @@ mod tests {
         let gone = trash_all(&d, &[songs, kick]).unwrap();
         assert_eq!(gone.len(), 1);
         assert_eq!(path_of(&d, kick), "Trash/Songs/kick.wav");
+        assert!(trashable(&d, &[kick]).is_empty());
+    }
+
+    #[test]
+    fn what_comes_back_from_the_trash_is_as_it_was() {
+        let d = LoroDoc::new();
+        let songs = mkdir(&d, None, "Songs").unwrap();
+        let words = create_page(&d, Some(songs), "Words v1.2", "page1").unwrap();
+        let kick = create_file(&d, Some(songs), "kick.wav").unwrap();
+        d.commit();
+        let all = |d: &LoroDoc| [songs, words, kick].map(|id| (path_of(d, id), entry(d, id)));
+        let before = all(&d);
+        assert_eq!(entry(&d, words).unwrap().mime, "text/markdown");
+
+        let gone = trash_all(&d, &[words, kick, songs]).unwrap();
+        d.commit();
+        untrash(&d, &gone).unwrap();
+        d.commit();
+        assert_eq!(all(&d), before);
+        let meta = tree(&d).get_meta(songs).unwrap();
+        assert!(meta.get("mime").is_none() && meta.get("trashed").is_none());
+    }
+
+    #[test]
+    fn an_undo_leaves_what_has_left_the_trash_since() {
+        let d = LoroDoc::new();
+        let songs = mkdir(&d, None, "Songs").unwrap();
+        let kick = create_file(&d, Some(songs), "kick.wav").unwrap();
+        let snare = create_file(&d, Some(songs), "snare.wav").unwrap();
+        let gone = trash_all(&d, &[kick, snare]).unwrap();
+        // Somebody else fetched one out of the Trash, to another place.
+        rename(&d, kick, None, "kick in.wav").unwrap();
+        untrash(&d, &gone).unwrap();
+        assert_eq!(path_of(&d, kick), "kick in.wav");
+        assert_eq!(path_of(&d, snare), "Songs/snare.wav");
     }
 
     #[test]
