@@ -68,7 +68,7 @@ impl Apps {
             .max_by_key(|(l, _)| l.path.len())
     }
 
-    fn from_tree(&self, f: &mut LocalFile, e: &tree::Entry) {
+    fn name_as_in_tree(&self, f: &mut LocalFile, e: &tree::Entry) {
         let id = tree::id_string(e.id);
         f.name = e.name.clone();
         f.drive_path = Some(tree::path_of(&self.a.files, e.id));
@@ -94,7 +94,7 @@ impl Apps {
             None
         };
         if let Some(e) = entry.filter(|e| !e.dir) {
-            return self.from_tree(f, &e);
+            return self.name_as_in_tree(f, &e);
         }
         // A file of a location, here or on another computer.
         let place = match src {
@@ -114,7 +114,7 @@ impl Apps {
         if let Some((location, path)) = &place {
             f.name = base_name(path).to_string();
             if let Some(e) = self.tree_entry_at(location, path) {
-                return self.from_tree(f, &e);
+                return self.name_as_in_tree(f, &e);
             }
             f.drive_path = adopt::logical_of(&self.a.adoptions(), location, path);
             if let Some(e) = self.a.index_entry(location, path).await

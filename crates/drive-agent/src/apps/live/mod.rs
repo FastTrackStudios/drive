@@ -253,7 +253,7 @@ impl Live {
         let jumped = at.abs_diff(was) > JUMP_MS;
         // Playing on, the order stands for a while. Then it is made anew,
         // so that what has been played by comes last.
-        if jumped || at < when.ordered_at || at > when.ordered_at + JUMP_MS {
+        if jumped || at < when.ordered_at || at > when.ordered_at.saturating_add(JUMP_MS) {
             return self.reorder(&mut when, jumped);
         }
         Ok(())
