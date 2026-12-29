@@ -272,7 +272,7 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 .iname { margin: 0; font-size: 17px; text-align: center; word-break: break-word; }
 .ikind { text-align: center; color: var(--ink-3); font-size: 13px; margin-top: 2px; }
 .iacts { display: flex; gap: 8px; justify-content: center; margin: 14px 0 4px; flex-wrap: wrap; }
-.iacts .primary { height: 36px; display: inline-flex; align-items: center; text-decoration: none; border-radius: 10px; font-size: 14px; }
+.iacts .primary { height: 36px; display: inline-flex; align-items: center; gap: 7px; text-decoration: none; border-radius: 10px; font-size: 14px; }
 .primary.ghost { background: var(--surface-2); color: var(--ink); }
 .isec { border-top: 1px solid var(--rule); padding: 12px 0 4px; margin-top: 12px; }
 .isec h4 { margin: 0 0 8px; font-size: 11.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
@@ -285,6 +285,11 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 .cmain span { color: var(--ink-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pin { display: flex; align-items: center; gap: 9px; padding: 6px 0; font-size: 14px; cursor: pointer; }
 .pin input { width: 17px; height: 17px; accent-color: var(--accent); }
+.imore summary { padding: 4px 0; color: var(--ink-3); font-size: 13px; cursor: pointer; }
+.imore summary:hover { color: var(--ink); }
+/* `Mia's Laptop is off`, and since when. */
+.isoff { display: flex; flex-direction: column; align-items: center; text-align: center; font-size: 14px; overflow-wrap: anywhere; }
+.isoff span { color: var(--ink-3); font-size: 13px; }
 .inspector .hint { margin: 8px 0 0; }
 .inspector > .empty { margin-top: 40px; text-align: center; }
 
@@ -412,7 +417,6 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
 .orgchip:hover { background: var(--rule); color: var(--ink); }
 .orgpicks { display: flex; gap: 4px 16px; flex-wrap: wrap; margin-bottom: 6px; }
 .note { color: #f5d68a; font-size: 14px; }
-.iplayer { width: 100%; margin-bottom: 8px; border-radius: 10px; max-height: 220px; }
 
 /* Sites */
 .sites { display: flex; flex-direction: column; gap: 10px; }
@@ -447,24 +451,37 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
 .siteerr { grid-column: 1 / -1; margin: 0; color: #f87171; font-size: 13px; }
 
 /* Previews (drive-view). */
-.ipreview { flex: none; margin: 4px 0 12px; max-height: 46vh; overflow: hidden; }
-.fullview { position: absolute; inset: 0; z-index: 40; background: var(--desk); display: flex; flex-direction: column; outline: none; }
-.fvhead { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--rule); background: var(--sheet); }
-.fvicon { width: 28px; height: 28px; object-fit: contain; }
-.fvname { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-.fvname .ikind { text-align: left; }
+.ipreview { flex: none; margin: 4px 0 12px; }
+.fullview { position: absolute; inset: 0; z-index: 40; background: var(--desk); display: flex; flex-direction: column; }
+.fullview:focus, .fullview:focus-visible { outline: none; }
+/* The page underneath is not to be pressed, or tabbed to. */
+.tab:has(> .fullview) > :is(.content, .inspector) { visibility: hidden; }
+.fvhead { display: flex; align-items: center; gap: 10px; min-height: 57px; padding: 8px 14px; border-bottom: 1px solid var(--rule); background: var(--sheet); }
+.fvicon { width: 28px; height: 28px; object-fit: contain; flex: none; }
+.fvname { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.fvname > div { display: flex; flex-direction: column; min-width: 0; }
+.fvname .ikind { text-align: left; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fvname b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fvstatus { color: var(--ink-2); font-size: 13px; }
-.fvhead .primary { height: 34px; padding: 0 14px; display: inline-flex; align-items: center; text-decoration: none; }
-.fvhead .x { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); font-size: 15px; }
-.fvbody { flex: 1; min-height: 0; overflow: auto; padding: 14px; display: flex; justify-content: center; }
+.fvhead .primary { flex: none; height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; text-decoration: none; }
+.fvbtn { flex: none; width: 36px; height: 36px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; color: var(--ink-2); }
+.fvbtn:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+.fvbtn:disabled { opacity: .35; cursor: default; }
+.fvsteps { flex: none; display: flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fvbody { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px; display: flex; justify-content: center; }
 .fvbody > .dv { max-width: 1100px; }
-.fvfoot { padding: 6px 14px; font-size: 12px; color: var(--ink-2); border-top: 1px solid var(--rule); background: var(--sheet); font-variant-numeric: tabular-nums; }
+.fvbody > :is(.dv-is-image, .dv-is-video) { max-width: none; }
+/* In place of a picture: what it is, or whose computer is off. */
+.fvcard { margin: auto; padding: 12px; min-width: 0; max-width: 480px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }
+.fvcard h2 { margin: 6px 0 0; max-width: 100%; font-size: 18px; line-height: 1.3; overflow-wrap: anywhere; }
+.fvcard .isoff, .fvcard .primary { margin-top: 14px; }
+.fvcard .primary { max-width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
+.kbox.fvpic { width: min(60vw, 320px); height: min(38vh, 320px); }
+.fvpic .kicon { width: 128px; height: 128px; object-fit: contain; }
+.fvpic .thumb { border-radius: 10px; }
 @media (max-width: 599px) {
   .fvbody { padding: 8px; }
-  .fvhead { padding: 8px 10px; gap: 8px; }
-  .fvhead .primary.ghost { display: none; }
-  .ipreview { max-height: 30vh; }
+  .fvhead { min-height: 53px; padding: 4px 8px; gap: 4px; }
 }
 
 /* Fingers. */
@@ -474,6 +491,13 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
   .row .lname { padding-left: 42px; }
   .lhead { height: 40px; }
   .lhead .lname { padding-left: 42px; }
+  /* A long press asks for the menu, not for the system's own. */
+  :is(.cell, .row)[role=option] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .fvbtn, .ihead .x { width: 44px; height: 44px; }
+  .inspector .pin, .imore summary { min-height: 44px; }
+  .imore summary { padding: 11px 0; }
 }
 
 /* Still asked: said only when it takes long enough to notice. */

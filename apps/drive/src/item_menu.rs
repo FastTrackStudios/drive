@@ -3,7 +3,7 @@
 //! Only what works today is offered. What takes something away has an Undo.
 
 use app_shell::gestures::Detent;
-use app_shell::ui::{Icon, IconView, MenuItem, SheetSpec, Shell, icons, under, use_shell};
+use app_shell::ui::{FormFactor, Icon, IconView, MenuItem, SheetSpec, Shell, icons, under, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_drive};
 use drive_files::{adopt, files_doc, projects as proj, space, space_doc, tree};
@@ -11,7 +11,7 @@ use drive_spine::tags::Target;
 use loro::{LoroDoc, TreeID};
 
 use crate::browser::{
-    Item, Nav, Place, Src, app_label, enc, file_url, folder_place, safe_href, use_nav, viewable,
+    Item, Nav, Place, Src, app_label, enc, file_url, folder_place, safe_href, use_nav,
 };
 use crate::common::undoable;
 use crate::folder::{
@@ -93,8 +93,17 @@ impl Hands {
 
     /// What can be done with an item of a list.
     pub fn item_rows(&self, item: &Item) -> Vec<MenuItem> {
+        let mut first = self.opening(item);
+        // Beside the list in a window; a phone asks for them.
+        if self.shell.form() == FormFactor::Phone {
+            let (mut nav, item) = (self.nav, item.clone());
+            first.push(row("Details", crate::look::INFO, move || {
+                nav.selected.set(Some(item.clone()));
+                nav.info.set(true);
+            }));
+        }
         grouped([
-            self.opening(item),
+            first,
             self.taking(item),
             self.sorting(item),
             self.changing(item),
@@ -144,11 +153,10 @@ impl Hands {
                 }),
             ];
         }
-        if viewable(item) && file_url(item, &self.space).is_some() {
+        if crate::look::lookable(item) {
             let item = item.clone();
             return vec![row("Open", icons::MAXIMIZE, move || {
-                nav.selected.set(Some(item.clone()));
-                nav.preview.set(true);
+                crate::look::open(nav, item.clone());
             })];
         }
         let page = match &item.src {

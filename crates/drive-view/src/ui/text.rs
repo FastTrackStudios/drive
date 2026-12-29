@@ -17,6 +17,7 @@ pub fn TextView(
     compact: bool,
     on_anchor: Option<EventHandler<Anchor>>,
     on_save: Option<EventHandler<Vec<u8>>>,
+    on_editing: Option<EventHandler<bool>>,
 ) -> Element {
     let id = use_hook(super::fresh_id);
     let mut text = use_signal(|| None::<Result<String, String>>);
@@ -36,7 +37,7 @@ pub fn TextView(
         }
     });
     let body = match text() {
-        None => return rsx! { p { class: "dv-wait", "Loading…" } },
+        None => return rsx! { p { class: "dv-wait dv-late", "Loading…" } },
         Some(Err(e)) => return rsx! { p { class: "dv-err", "{e}" } },
         Some(Ok(t)) => t,
     };
@@ -50,6 +51,12 @@ pub fn TextView(
         }
     };
 
+    let mut edit = move |on: bool| {
+        editing.set(on);
+        if let Some(h) = on_editing {
+            h.call(on);
+        }
+    };
     if editing() {
         let save = move |_| {
             let t = draft();
@@ -57,13 +64,13 @@ pub fn TextView(
                 h.call(t.clone().into_bytes());
             }
             text.set(Some(Ok(t)));
-            editing.set(false);
+            edit(false);
         };
         return rsx! {
             div { class: "dv-bar",
                 span { class: "dv-hint", "Editing" }
                 span { class: "dv-gap" }
-                button { class: "dv-btn", onclick: move |_| editing.set(false), "Cancel" }
+                button { class: "dv-btn", onclick: move |_| edit(false), "Cancel" }
                 button { class: "dv-btn on", onclick: save, "Save" }
             }
             textarea {
@@ -77,6 +84,13 @@ pub fn TextView(
                     move |_| select()
                 },
                 onkeyup: move |_| select(),
+                // Escape closes what this is shown in; not with words
+                // half written.
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key().to_string() == "Escape" {
+                        e.stop_propagation();
+                    }
+                },
             }
         };
     }
@@ -114,7 +128,7 @@ pub fn TextView(
                             let body = body.clone();
                             move |_| {
                                 draft.set(body.clone());
-                                editing.set(true);
+                                edit(true);
                             }
                         },
                         "Edit"
