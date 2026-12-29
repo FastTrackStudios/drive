@@ -93,6 +93,10 @@ fn App() -> Element {
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
         document::Stylesheet { href: folder::STYLE }
+        // The icons nearly every page draws, there before their rows are.
+        for name in ["Folder", "Document", "Image", "Audio", "Video"] {
+            document::Link { key: "{name}", rel: "preload", r#as: "image", href: browser::icon(name) }
+        }
         DriveProvider { shell::Browser {} }
     }
 }

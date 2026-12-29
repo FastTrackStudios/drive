@@ -56,6 +56,9 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 /* An icon goes only once its picture is there: never a blank in between. */
 .kbox.has .kicon { visibility: visible; opacity: 0; transition: opacity .15s ease .12s; }
 
+/* A sound's waveform is dark blue: lighter, on black. */
+.kbox.sound .thumb { filter: brightness(1.7) saturate(.85); }
+
 /* Icons drawn nearly black get light enough to be seen on it. */
 :is(img[src$="/PC.webp"], img[src$="/Document.webp"], img[src$="/Drive.webp"], img[src$="/Undefined.webp"],
   img[src$="/FolderGrey.webp"], img[src$="/Image.webp"], img[src$="/Server.webp"], img[src$="/Archive.webp"],

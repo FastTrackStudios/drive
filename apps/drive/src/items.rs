@@ -502,7 +502,8 @@ fn ItemCell(
         None => human(i.size),
     };
     // A sound's picture is its waveform: no more than a dash in a list.
-    let thumb = (grid || i.kind.id != "audio" && i.kind.parent != "audio")
+    let sound = i.kind.id == "audio" || i.kind.parent == "audio";
+    let thumb = (grid || !sound)
         .then(|| sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256))
         .flatten();
     rsx! {
@@ -538,7 +539,7 @@ fn ItemCell(
                 }
                 on_menu.call((menu.clone(), (p.x, p.y)));
             },
-            KindIcon { icon: icon(&i.kind.icon), thumb }
+            KindIcon { icon: icon(&i.kind.icon), thumb, class: if sound { "sound" } else { "" } }
             if grid {
                 Name { class: "cname", name: i.name.clone() }
                 span { class: "csub", "{size}" }
