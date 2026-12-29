@@ -1191,6 +1191,7 @@ pub fn Inspector(space: String) -> Element {
             }
             if let Src::Doc { id, .. } = &item.src {
                 crate::projects::DocProjects { reg: reg.clone(), doc_id: id.clone() }
+                crate::history::DocHistory { id: id.clone() }
             }
             match item.src.clone() {
                 Src::Index { sampled, .. } if !item.dir => rsx! {

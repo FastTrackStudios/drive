@@ -246,6 +246,7 @@ fn Editor(id: String) -> Element {
                 span { "{words} words · edits merge as you type · works offline" }
                 DocStatus { doc: doc.clone() }
             }
+            crate::history::DocHistory { id: id.clone() }
         }
     }
 }

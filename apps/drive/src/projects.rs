@@ -130,6 +130,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
                     }
                 }
             }
+            crate::history::SinceHere { space: space.clone(), project: pid.clone() }
             h2 { class: "sec", "Tags" }
             crate::tags::TargetTags {
                 key: "{pid}",

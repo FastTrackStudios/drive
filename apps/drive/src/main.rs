@@ -8,6 +8,7 @@ mod browser;
 mod catalog;
 mod common;
 mod files;
+mod history;
 mod host;
 mod items;
 mod mobile;
@@ -90,6 +91,7 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
+        document::Stylesheet { href: history::STYLE }
         DriveProvider { shell::Browser {} }
     }
 }
