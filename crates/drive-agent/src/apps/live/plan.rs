@@ -110,7 +110,11 @@ impl Plan {
             sizes,
             timed,
             parts_only,
-            end: parts.iter().map(|p| p.at_ms.saturating_add(p.len_ms)).max().unwrap_or(0),
+            end: parts
+                .iter()
+                .map(|p| p.at_ms.saturating_add(p.len_ms))
+                .max()
+                .unwrap_or(0),
             parts: out,
         })
     }
