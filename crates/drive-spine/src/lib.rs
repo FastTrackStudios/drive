@@ -173,6 +173,23 @@ pub fn remove_task(doc: &LoroDoc, id: &str) {
     }
 }
 
+/// Put a task taken out ([`remove_task`]) back as it was, at `at` in the
+/// list (its end, when that has become shorter).
+pub fn put_back_task(doc: &LoroDoc, at: usize, t: &Task) {
+    if task_index(doc, &t.id).is_some() {
+        return;
+    }
+    let list = inbox(doc);
+    if let Ok(m) = list.insert_container(at.min(list.len()), LoroMap::new()) {
+        let _ = m.insert("id", t.id.as_str());
+        let _ = m.insert("title", t.title.as_str());
+        let _ = m.insert("done", t.done);
+        let _ = m.insert("app", t.app.as_str());
+        let _ = m.insert("link", t.link.as_str());
+        let _ = m.insert("by", t.by.as_str());
+    }
+}
+
 /// Move a task one place up (`-1`) or down (`1`).
 pub fn move_task(doc: &LoroDoc, id: &str, by: i32) {
     let list = inbox(doc);
@@ -393,6 +410,29 @@ mod tests {
         );
         assert_eq!(events(&d).len(), 1);
         assert_eq!(events(&d)[0].title, "CYA set");
+    }
+
+    #[test]
+    fn a_task_taken_out_goes_back_where_it_was() {
+        let d = LoroDoc::new();
+        for title in ["third", "second", "first"] {
+            add_task(&d, title, "drive", "", "Mia");
+        }
+        let before = tasks(&d);
+        set_done(&d, &before[1].id, true);
+        let before = tasks(&d);
+        remove_task(&d, &before[1].id);
+        assert_eq!(tasks(&d).len(), 2);
+        put_back_task(&d, 1, &before[1]);
+        assert_eq!(tasks(&d), before);
+        // Already there: not there twice.
+        put_back_task(&d, 0, &before[1]);
+        assert_eq!(tasks(&d), before);
+        // The list became shorter meanwhile: at its end.
+        remove_task(&d, &before[2].id);
+        remove_task(&d, &before[0].id);
+        put_back_task(&d, 2, &before[2]);
+        assert_eq!(tasks(&d), before[1..]);
     }
 
     #[test]

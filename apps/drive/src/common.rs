@@ -64,13 +64,16 @@ pub fn Failed(#[props(into)] words: String, on_again: EventHandler<()>) -> Eleme
     }
 }
 
-/// `words` in a passing message with an Undo on it.
+/// `words` in a passing message with an Undo on it. The message outlives
+/// the page it came from, so its Undo belongs to the whole app: made by the
+/// page, it would be gone with it, and pressing it then would end the app.
 pub fn undoable(shell: Shell, words: impl Into<String>, undo: impl FnMut(()) + 'static) {
-    shell.show_toast(
+    let spec = dioxus::core::Runtime::current().in_scope(ScopeId::ROOT, || {
         ToastSpec::new(words)
             .action("Undo", undo)
-            .duration(std::time::Duration::from_secs(8)),
-    );
+            .duration(std::time::Duration::from_secs(8))
+    });
+    shell.show_toast(spec);
 }
 
 /// `12,527`.
