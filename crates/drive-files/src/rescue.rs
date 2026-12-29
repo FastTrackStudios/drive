@@ -186,7 +186,7 @@ pub fn put_back(doc: &LoroDoc, ids: &[TreeID]) -> LoroResult<Vec<String>> {
             doc,
             *id,
             folder,
-            &tree::numbered(&name, |n| taken.contains(n)),
+            &tree::unused_name(&name, |n| taken.contains(n)),
         )?;
         out.push(tree::path_of(doc, *id));
     }
@@ -229,7 +229,7 @@ fn place(
     if let Some(d) = there.iter().find(|e| e.dir && e.name == name) {
         return Ok(Some(d.id));
     }
-    let free = tree::numbered(&name, |n| there.iter().any(|e| e.name == n));
+    let free = tree::unused_name(&name, |n| there.iter().any(|e| e.name == n));
     tree::mkdir(doc, parent, &free).map(Some)
 }
 

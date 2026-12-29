@@ -53,7 +53,7 @@ pub fn upload(
     if let Some(same) = there.iter().find(|e| e.name == name && e.hash == new.hash) {
         return Ok(same.id);
     }
-    let free = tree::numbered(name, |n| there.iter().any(|e| e.name == n));
+    let free = tree::unused_name(name, |n| there.iter().any(|e| e.name == n));
     let id = tree::create_file(doc, folder, &free)?;
     tree::set_content(doc, id, new.size, new.hash)?;
     Ok(id)

@@ -256,7 +256,7 @@ pub(crate) fn meta(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<LoroMap> {
 }
 
 /// `name.ext`, else `name (2).ext`, …: the first that is not `taken`.
-pub fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
+pub fn unused_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (name, String::new()),

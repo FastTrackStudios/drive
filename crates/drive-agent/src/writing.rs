@@ -594,7 +594,7 @@ impl Writing {
         let (hash, size) = self.keep(id_for_state, path).await?;
         let there = tree::children(files, folder);
         let date = conflicts::date(drive_files::now_ms());
-        let name = tree::numbered(&recovered(&name, &date), |n| {
+        let name = tree::unused_name(&recovered(&name, &date), |n| {
             there.iter().any(|e| e.name == n && e.hash != hash)
         });
         // (There already when Drive stopped again just after.)
