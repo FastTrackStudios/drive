@@ -3,7 +3,7 @@
 //! which parts are kept available on the node.
 
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_dioxus::{Doc, DocInfo, doc_name, use_doc, use_docs};
 use drive_files::projects as proj;
 use drive_files::{space, space_doc};
 use drive_spine as spine;
@@ -46,15 +46,16 @@ pub fn ProjectView(space: String, id: String) -> Element {
         .iter()
         .map(|d| {
             let kind = kinds.of_doc(d).clone();
-            let info = docs().into_iter().find(|x| &x.id == d);
+            // Listed with the org before it when that is another one's.
+            let listed = |x: &DocInfo| x.id == *d || x.id == format!("{space}/{d}");
+            let info = docs().into_iter().find(listed).unwrap_or_else(|| DocInfo {
+                id: d.clone(),
+                ..DocInfo::default()
+            });
             Item {
-                name: if kind.doc_prefix.is_empty() {
-                    d.clone()
-                } else {
-                    d.trim_start_matches(&kind.doc_prefix).replace('-', " ")
-                },
+                name: doc_name(Some(&kind), &info),
                 dir: false,
-                size: info.as_ref().map_or(0, |i| i.bytes),
+                size: info.bytes,
                 mtime: 0,
                 at: app_label(&kind.app),
                 online: true,
@@ -63,7 +64,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
                 available: None,
                 src: Src::Doc {
                     id: d.clone(),
-                    peers: info.map_or(0, |i| i.peers),
+                    peers: info.peers,
                 },
                 kind,
             }

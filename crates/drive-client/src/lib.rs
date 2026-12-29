@@ -108,7 +108,8 @@ pub enum Event {
     },
     /// The documents under a prefix: the node's answer to [`Drive::list`],
     /// and a live listing ([`Drive::subscribe_list`]) whole, each time it
-    /// changes.
+    /// changes, with what the documents are called ([`DocInfo::title`]) as
+    /// the node says it.
     Docs {
         prefix: String,
         docs: Vec<DocInfo>,
@@ -243,6 +244,26 @@ struct Listing {
     holders: u32,
     /// `None` until the node has answered.
     docs: Option<Vec<DocInfo>>,
+    /// What the node has said documents are called, those with a title. A
+    /// node from before titles says nothing, and they stay without.
+    titles: HashMap<DocId, String>,
+}
+
+impl Listing {
+    /// `docs` as the node listed them, with what they are called.
+    fn titled(&self, mut docs: Vec<DocInfo>) -> Vec<DocInfo> {
+        for d in &mut docs {
+            d.title = self.titles.get(&d.id).cloned().unwrap_or_default();
+        }
+        docs
+    }
+
+    /// What some documents are called now, listed yet or not.
+    fn called(&mut self, titles: Vec<(DocId, String)>) {
+        self.titles.extend(titles);
+        self.titles.retain(|_, title| !title.is_empty());
+        self.docs = self.docs.take().map(|docs| self.titled(docs));
+    }
 }
 
 /// A lock that a panic elsewhere did not poison for good.
@@ -645,9 +666,7 @@ impl Drive {
         };
         // Offline, the next welcome subscribes.
         if first && self.is_welcomed() {
-            self.send(&ToNode::ListSubscribe {
-                prefix: prefix.to_string(),
-            });
+            self.follow(prefix);
         } else if let Some(docs) = known {
             // Asked already: the listing as it is (one still coming is
             // told to everyone who asked).
@@ -679,6 +698,17 @@ impl Drive {
         }
     }
 
+    /// Tell the node to follow a prefix, and to say what its documents are
+    /// called: asked apart, so a node that does not know that question
+    /// still lists.
+    fn follow(&self, prefix: &str) {
+        let prefix = prefix.to_string();
+        self.send(&ToNode::ListSubscribe {
+            prefix: prefix.clone(),
+        });
+        self.send(&ToNode::Titles { prefix });
+    }
+
     /// Whether the node has welcomed this connection (what is sent before
     /// is sent again on the welcome, or not needed).
     fn is_welcomed(&self) -> bool {
@@ -696,10 +726,13 @@ impl Drive {
             let mut lists = lock(&self.0.lists);
             match (lists.get_mut(&prefix), removed) {
                 (Some(l), None) => {
+                    let docs = l.titled(docs);
                     l.docs = Some(docs.clone());
                     docs
                 }
                 (Some(l), Some(removed)) => {
+                    l.titles.retain(|id, _| !removed.contains(id));
+                    let docs = l.titled(docs);
                     let list = l.docs.get_or_insert_with(Vec::new);
                     drive_proto::apply_listed(list, docs, &removed);
                     list.clone()
@@ -710,6 +743,19 @@ impl Drive {
             }
         };
         self.emit(Event::Docs { prefix, docs });
+    }
+
+    /// What some of a followed listing's documents are called: the listing
+    /// told again, when it has come.
+    fn called(&self, prefix: String, titles: Vec<(DocId, String)>) {
+        let docs = lock(&self.0.lists).get_mut(&prefix).and_then(|l| {
+            let before = l.docs.clone();
+            l.called(titles);
+            l.docs.clone().filter(|_| l.docs != before)
+        });
+        if let Some(docs) = docs {
+            self.emit(Event::Docs { prefix, docs });
+        }
     }
 
     // ── internals ───────────────────────────────────────────────────────
@@ -979,7 +1025,7 @@ impl Drive {
                 // A new connection follows nothing yet: what changed while
                 // offline comes in each listing as it is now.
                 for prefix in self.followed() {
-                    self.send(&ToNode::ListSubscribe { prefix });
+                    self.follow(&prefix);
                 }
             }
             ToClient::Synced {
@@ -1046,6 +1092,7 @@ impl Drive {
                 docs,
                 removed,
             } => self.listed(prefix, docs, Some(removed)),
+            ToClient::Titles { prefix, titles } => self.called(prefix, titles),
             // What the node refused (a document outside your orgs, an
             // update it could not import): nothing to undo here, but said.
             ToClient::Error { message } => {
@@ -1562,5 +1609,92 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    /// A listing says what its documents are called, and again when one is
+    /// renamed while it is followed (drive#277).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followed_listing_says_what_its_documents_are_called() {
+        copies();
+        let (url, _data) = node().await;
+        let prefix = "home/test:titled:";
+        let id = "home/test:titled:a";
+        let (watcher, mut events) = Drive::connect(Some(url.clone()));
+        let (maker, _maker_events) = Drive::connect(Some(url));
+        watcher.subscribe_list(prefix);
+        online(&watcher).await;
+        online(&maker).await;
+        let doc = maker.open(id);
+        // The node reads it as it saves, every two seconds.
+        let a_while = std::time::Duration::from_secs(8);
+        for title in ["Dinner on Friday", "Dinner on Saturday"] {
+            drive_spine::schema::set_title(&doc, title);
+            maker.commit(id);
+            let named = |d: &[DocInfo]| d.iter().any(|x| x.id == id && x.title == title);
+            assert!(
+                listing(&mut events, prefix, a_while, named).await.is_some(),
+                "never called {title}"
+            );
+        }
+    }
+
+    /// Titles come apart from the listing, in any order; a node that says
+    /// none leaves them empty and holds nothing up.
+    #[test]
+    fn titles_are_put_on_the_listing_whenever_they_come() {
+        copies();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (drive, _events) = Drive::connect(Some(format!("ws://127.0.0.1:{port}/sync")));
+        const PREFIX: &str = "home/meals:";
+        drive.subscribe_list(PREFIX);
+        let entries = |ids: &[&str]| -> Vec<DocInfo> {
+            ids.iter()
+                .map(|id| DocInfo {
+                    id: format!("{PREFIX}{id}"),
+                    ..DocInfo::default()
+                })
+                .collect()
+        };
+        let listed = |ids: &[&str], removed: &[&str]| ToClient::Listed {
+            prefix: PREFIX.into(),
+            docs: entries(ids),
+            removed: removed.iter().map(|id| format!("{PREFIX}{id}")).collect(),
+        };
+        let called = |id: &str, title: &str| ToClient::Titles {
+            prefix: PREFIX.into(),
+            titles: vec![(format!("{PREFIX}{id}"), title.into())],
+        };
+        let shown = || -> Vec<String> {
+            let lists = lock(&drive.0.lists);
+            let docs = lists[PREFIX].docs.as_ref().unwrap();
+            docs.iter().map(|d| d.title.clone()).collect()
+        };
+        let whole = ToClient::Docs {
+            prefix: PREFIX.into(),
+            docs: entries(&["a", "b"]),
+        };
+        drive.receive(whole.clone());
+        assert_eq!(shown(), ["", ""], "listed before anything is said");
+        drive.receive(called("b", "Dinner"));
+        assert_eq!(shown(), ["", "Dinner"]);
+        // Kept when its entry changes, and when all is listed again (a
+        // reconnect).
+        drive.receive(listed(&["b"], &[]));
+        drive.receive(whole);
+        assert_eq!(shown(), ["", "Dinner"]);
+        drive.receive(called("b", ""));
+        assert_eq!(shown(), ["", ""], "it has no name any more");
+
+        // Said before its document is listed; and gone with it.
+        drive.receive(called("c", "Lunch"));
+        drive.receive(listed(&["c"], &[]));
+        assert_eq!(shown(), ["", "", "Lunch"]);
+        drive.receive(listed(&[], &["c"]));
+        drive.receive(listed(&["c"], &[]));
+        assert_eq!(shown(), ["", "", ""]);
     }
 }

@@ -8,7 +8,7 @@
 //! its copies are, and what can be done with it.
 
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_dioxus::{Doc, doc_name, use_doc, use_docs};
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
@@ -484,6 +484,7 @@ pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> E
                     let on = sel.as_deref() == Some(key.as_str());
                     let it = i.clone();
                     let it2 = i.clone();
+                    let org = space.clone();
                     let ic = icon(&i.kind.icon);
                     let copies = copies_label(&i);
                     rsx! {
@@ -499,8 +500,9 @@ pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> E
                                 }
                             },
                             ondoubleclick: {
-                                let it = i.clone();
+                                let (it, org) = (i.clone(), space.clone());
                                 move |_| {
+                                    crate::open::open(&app_links(&it, &org));
                                     if !it.dir && viewable(&it) {
                                         nav.selected.set(Some(it.clone()));
                                         nav.preview.set(true);
@@ -511,6 +513,7 @@ pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> E
                                 e.prevent_default();
                                 let p = e.client_coordinates();
                                 let it = it2.clone();
+                                let links = app_links(&it, &org);
                                 nav.selected.set(Some(it.clone()));
                                 let mut rows = Vec::new();
                                 if it.dir {
@@ -520,6 +523,9 @@ pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> E
                                     rows.push(app_shell::ui::MenuItem::call("Open in new tab", Callback::new(move |()| in_tab(&b))).icon(app_shell::ui::icons::PLUS));
                                 } else if viewable(&it) {
                                     rows.push(app_shell::ui::MenuItem::call("Quick Look", Callback::new(move |()| nav.preview.set(true))).icon(app_shell::ui::icons::MAXIMIZE));
+                                } else if !links.is_empty() {
+                                    let label = format!("Open in {}", app_label(&it.kind.app));
+                                    rows.push(app_shell::ui::MenuItem::call(label, Callback::new(move |()| crate::open::open(&links))).icon(app_shell::ui::icons::EXTERNAL));
                                 }
                                 if !rows.is_empty() {
                                     shell.menu(p.x, p.y, rows);
@@ -558,6 +564,14 @@ pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> E
                 }
             }
         }
+    }
+}
+
+/// The links that open an app's document in its app (none for a file).
+fn app_links(i: &Item, space: &str) -> Vec<String> {
+    match &i.src {
+        Src::Doc { id, .. } => crate::open::links(&i.kind, space, id),
+        _ => Vec::new(),
     }
 }
 
@@ -1092,14 +1106,8 @@ fn AppDocs(app: String) -> Element {
         .iter()
         .map(|d| {
             let kind = kinds.of_doc(&d.id).clone();
-            let name = if kind.doc_prefix.is_empty() {
-                d.id.split_once(':')
-                    .map_or(d.id.clone(), |(_, r)| r.replace(':', " · "))
-            } else {
-                d.id.trim_start_matches(&kind.doc_prefix).replace('-', " ")
-            };
             Item {
-                name,
+                name: doc_name(Some(&kind), d),
                 dir: false,
                 size: d.bytes,
                 mtime: 0,
@@ -1161,13 +1169,14 @@ pub fn Inspector(space: String) -> Element {
     let r = reg.loro();
     let up = online(&reg);
     let download = file_url(&item, &space);
-    let (where_, open_link) = match &item.src {
-        Src::Doc { id, .. } => (
-            app_label(&item.kind.app),
-            item.kind.link(id).and_then(safe_href),
-        ),
-        _ => (item.at.clone(), None),
+    let where_ = match &item.src {
+        Src::Doc { .. } => app_label(&item.kind.app),
+        _ => item.at.clone(),
     };
+    let links = app_links(&item, &space);
+    // In a browser a page is a link, so it can open in a new tab.
+    let page = links.first().filter(|_| !crate::open::NATIVE).cloned();
+    let page = page.and_then(safe_href);
     let can_view = download.is_some() && viewable(&item);
     // Read it at once when that is cheap: from the node, or a small file
     // from a computer (asked of its agent).
@@ -1203,8 +1212,12 @@ pub fn Inspector(space: String) -> Element {
             h2 { class: "iname", "{item.name}" }
             span { class: "ikind", "{item.kind.name}" }
             div { class: "iacts",
-                if let Some(href) = open_link {
+                if let Some(href) = page {
                     a { class: "primary", href: "{href}", "Open in {app_label(&item.kind.app)}" }
+                } else if !links.is_empty() {
+                    button { class: "primary", onclick: move |_| crate::open::open(&links),
+                        "Open in {app_label(&item.kind.app)}"
+                    }
                 }
                 if can_view {
                     button { class: "primary", onclick: move |_| nav.preview.set(true), "Preview" }

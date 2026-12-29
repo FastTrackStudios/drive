@@ -8,7 +8,7 @@ use drive_proto::{ToClient, ToNode};
 use loro::{ExportMode, LoroDoc};
 use tokio::sync::mpsc;
 
-use crate::{Access, Hello, MemStore, Rooms, link, serve};
+use crate::{Access, BoxFuture, Hello, MemStore, Rooms, Store, Titled, link, serve};
 
 use crate::frames::Rx;
 
@@ -68,8 +68,17 @@ impl Window {
 
     /// Set `key` in the document's map and send the edit.
     fn edit(&self, id: &str, key: &str, value: &str) {
+        self.change(id, |doc| doc.get_map("m").insert(key, value).unwrap());
+    }
+
+    /// Name the document and send the edit.
+    fn name(&self, id: &str, title: &str) {
+        self.change(id, |doc| drive_spine::schema::set_title(doc, title));
+    }
+
+    fn change(&self, id: &str, f: impl FnOnce(&LoroDoc)) {
         let before = self.doc.oplog_vv();
-        self.doc.get_map("m").insert(key, value).unwrap();
+        f(&self.doc);
         self.doc.commit();
         let bytes = self.doc.export(ExportMode::updates(&before)).unwrap();
         self.send(ToNode::Update {
@@ -555,4 +564,130 @@ async fn a_live_listing_hears_what_changes_under_its_prefix() {
             .is_err()
     );
     drop(mine);
+}
+
+/// A store that keeps which documents were loaded, in order.
+#[derive(Default)]
+struct Watched {
+    docs: MemStore,
+    loads: std::sync::Mutex<Vec<String>>,
+}
+
+impl Watched {
+    fn loaded(&self, id: &str) -> usize {
+        let loads = self.loads.lock().unwrap();
+        loads.iter().filter(|l| *l == id).count()
+    }
+}
+
+impl Store for Watched {
+    fn load<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
+        self.loads.lock().unwrap().push(id.to_string());
+        self.docs.load(id)
+    }
+    fn save<'a>(&'a self, id: &'a str, snapshot: Vec<u8>) -> BoxFuture<'a, Result<(), String>> {
+        self.docs.save(id, snapshot)
+    }
+    fn list(&self) -> BoxFuture<'_, Result<Vec<(String, u64)>, String>> {
+        self.docs.list()
+    }
+}
+
+/// A connection that lists `home/meals:` and wants the titles.
+struct Lister {
+    to: mpsc::UnboundedSender<ToNode>,
+    from: mpsc::UnboundedReceiver<ToClient>,
+}
+
+impl Lister {
+    fn open(rooms: &Arc<Rooms>, access: Access) -> Lister {
+        let (to, rx) = mpsc::unbounded_channel();
+        let (out, from) = mpsc::unbounded_channel();
+        tokio::spawn(serve(rooms.clone(), Rx(rx), out, None, access));
+        let prefix = String::from("home/meals:");
+        for m in [
+            ToNode::Hello {
+                version: drive_proto::VERSION,
+                name: "l".into(),
+                token: None,
+            },
+            ToNode::ListSubscribe {
+                prefix: prefix.clone(),
+            },
+            ToNode::Titles { prefix },
+        ] {
+            to.send(m).unwrap();
+        }
+        Lister { to, from }
+    }
+
+    /// The titles it is told until it is quiet, in order.
+    async fn told(&mut self) -> Titled {
+        let mut told = Vec::new();
+        let quiet = Duration::from_millis(200);
+        while let Ok(Some(m)) = tokio::time::timeout(quiet, self.from.recv()).await {
+            if let ToClient::Titles { prefix, titles } = m {
+                assert_eq!(prefix, "home/meals:");
+                told.extend(titles);
+            }
+        }
+        told
+    }
+}
+
+fn titled(id: &str, title: &str) -> Titled {
+    vec![(id.into(), title.into())]
+}
+
+/// What listed documents are called (drive#277): one nobody has open is
+/// read for it once, however many ask; a new name is said to whoever
+/// asked; and one a connection may not have is never read for it, nor its
+/// name said.
+#[tokio::test]
+async fn titles_are_read_once_and_said_as_they_change() {
+    const PLAN: &str = "home/meals:plan";
+    const SECRET: &str = "home/meals:secret";
+    let store = Arc::new(Watched::default());
+    for (id, title) in [(PLAN, "This week"), (SECRET, "A surprise")] {
+        let doc = LoroDoc::new();
+        drive_spine::schema::set_title(&doc, title);
+        doc.commit();
+        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+        store.docs.save(id, snapshot).await.unwrap();
+    }
+    let r = Arc::new(Rooms::new(store.clone()));
+    let most: Access = Arc::new(|id, _| !id.contains("secret"));
+
+    let mut first = Lister::open(&r, most.clone());
+    assert_eq!(first.told().await, titled(PLAN, "This week"));
+    let mut second = Lister::open(&r, most);
+    assert_eq!(second.told().await, titled(PLAN, "This week"));
+    assert_eq!(store.loaded(PLAN), 1, "read once for both");
+    assert_eq!(store.loaded(SECRET), 0, "nobody who may see it asked");
+    assert_eq!(r.loaded().await, 0, "no room was opened to read it");
+
+    // Renamed while the lists are open.
+    for (id, title) in [(PLAN, "Next week"), (SECRET, "Still a surprise")] {
+        let window = Window::open(&r, id).await;
+        window.name(id, title);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.flush_now().await;
+    assert_eq!(first.told().await, titled(PLAN, "Next week"));
+    assert_eq!(second.told().await, titled(PLAN, "Next week"));
+
+    // One that stopped listing hears no more names.
+    second
+        .to
+        .send(ToNode::ListUnsubscribe {
+            prefix: "home/meals:".into(),
+        })
+        .unwrap();
+    assert!(second.told().await.is_empty());
+    let window = Window::open(&r, PLAN).await;
+    window.name(PLAN, "");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    r.flush_now().await;
+    assert_eq!(first.told().await, titled(PLAN, ""), "it has no name now");
+    assert!(second.told().await.is_empty());
 }

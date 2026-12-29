@@ -17,6 +17,11 @@
 //! under the prefix appears, goes, or changes what [`DocInfo`] says of it
 //! (drive#159). [`ToNode::List`] answers once and is kept for clients of
 //! version 2, which asked again every few seconds.
+//!
+//! What the listed documents are called comes beside the listing, never in
+//! it (drive#277): [`ToNode::Titles`] asks, and [`ToClient::Titles`] says
+//! what is known at once, the rest as it is read, and each change after.
+//! An older node skips the ask, and the client goes without.
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +38,9 @@ use serde::{Deserialize, Serialize};
 /// never inserted or changed (postcard numbers variants by position); a
 /// message a peer may not know is sent only to one whose capabilities
 /// name it; a peer skips a message it cannot decode.
+///
+/// [`ToNode::Titles`] and [`ToClient::Titles`] (drive#277) came without a
+/// new version: skipping the ask is harmless, and only who asked is told.
 ///
 /// [capabilities]: CAPABILITIES
 pub const VERSION: u32 = 4;
@@ -298,6 +306,11 @@ pub enum ToNode {
         version: u32,
         capabilities: Vec<String>,
     },
+    /// What the documents of a live listing are called: said now, and
+    /// whenever one changes ([`ToClient::Titles`]), until the listing ends.
+    /// `prefix` is one this connection sent [`ToNode::ListSubscribe`] for;
+    /// any other is not answered. A node from before this skips it.
+    Titles { prefix: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -355,6 +368,14 @@ pub enum ToClient {
         prefix: String,
         docs: Vec<DocInfo>,
         removed: Vec<DocId>,
+    },
+    /// To whoever sent [`ToNode::Titles`]: what some of the documents under
+    /// `prefix` call themselves (their `meta.title`), only those the asker
+    /// may see. Each title replaces the last said for its document; empty:
+    /// it has none.
+    Titles {
+        prefix: String,
+        titles: Vec<(DocId, String)>,
     },
 }
 
@@ -556,13 +577,19 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DocInfo {
     pub id: DocId,
     /// How many peers have it open now.
     pub peers: u32,
     /// Its size, in bytes of its snapshot.
     pub bytes: u64,
+    /// What it calls itself; empty: it does not say, or nobody has said
+    /// yet. Not part of a listing on the wire (which peers of every version
+    /// read, field by field): the client fills it in from
+    /// [`ToClient::Titles`].
+    #[serde(skip)]
+    pub title: String,
 }
 
 /// A listing with a [`ToClient::Listed`] applied: `removed` ids go, each
@@ -765,8 +792,74 @@ mod tests {
         DocInfo {
             id: id.into(),
             peers,
-            bytes: 0,
+            ..DocInfo::default()
         }
+    }
+
+    /// A document's title never reaches a listing's bytes: a peer from
+    /// before titles reads every entry as it did.
+    #[test]
+    fn a_listing_is_the_same_bytes_with_or_without_titles() {
+        /// `DocInfo` as it was before it had a title.
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct OldDocInfo {
+            id: DocId,
+            peers: u32,
+            bytes: u64,
+        }
+        let titled = |id: &str| DocInfo {
+            title: "Dinner on Friday".into(),
+            ..info(id, 1)
+        };
+        let docs = vec![titled("home/a:b"), titled("home/a:c")];
+        let old: Vec<OldDocInfo> = docs
+            .iter()
+            .map(|d| OldDocInfo {
+                id: d.id.clone(),
+                peers: d.peers,
+                bytes: d.bytes,
+            })
+            .collect();
+        assert_eq!(encode(&docs), encode(&old));
+        assert_eq!(decode::<Vec<OldDocInfo>>(&encode(&docs)).unwrap(), old);
+
+        // The whole message, byte for byte: its number (4), the prefix, one
+        // entry (its id, 1 peer, 0 bytes) and nothing after it.
+        let listing = ToClient::Docs {
+            prefix: "home/".into(),
+            docs: vec![titled("home/a:b")],
+        };
+        assert_eq!(encode(&listing), b"\x04\x05home/\x01\x08home/a:b\x01\x00");
+        let ToClient::Docs { docs, .. } = decode(&encode(&listing)).unwrap() else {
+            panic!("a listing");
+        };
+        assert_eq!(docs, [info("home/a:b", 1)], "the title stays behind");
+    }
+
+    /// Titles sit at the ends of the enums: everything before them is
+    /// numbered as it was.
+    #[test]
+    fn titles_are_numbered_after_everything_else() {
+        let ask = ToNode::Titles {
+            prefix: "home/".into(),
+        };
+        assert_eq!(encode(&ask)[0], 12);
+        assert_eq!(decode::<ToNode>(&encode(&ask)).unwrap(), ask);
+        let said = ToClient::Titles {
+            prefix: "home/".into(),
+            titles: vec![("home/a:b".into(), "Dinner on Friday".into())],
+        };
+        assert_eq!(encode(&said)[0], 10);
+        assert_eq!(decode::<ToClient>(&encode(&said)).unwrap(), said);
+        // What was last before them still is where it was.
+        let unsubscribe = ToNode::ListUnsubscribe { prefix: "a".into() };
+        assert_eq!(encode(&unsubscribe)[0], 10);
+        let listed = ToClient::Listed {
+            prefix: "a".into(),
+            docs: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert_eq!(encode(&listed)[0], 9);
     }
 
     /// Version 3's messages sit at the ends of their enums: what a

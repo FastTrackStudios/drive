@@ -149,6 +149,74 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new(opener).arg(url).spawn();
 }
 
+/// Open a link in the app installed here that it belongs to
+/// (`super::app_link`). `false`, and nothing opened, for any other link or
+/// when no app here takes it, so a caller can open the page instead.
+pub fn open_app(url: &str) -> bool {
+    let Some(url) = super::app_link(url) else {
+        return false;
+    };
+    if cfg!(target_os = "macos") {
+        // `open` says at once when no app takes the link.
+        return std::process::Command::new("open")
+            .arg(url)
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    let scheme = url.split(':').next().unwrap_or_default();
+    taken_here(scheme)
+        && std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_ok()
+}
+
+/// Whether an app here opens links of `scheme`, by the lists a Linux
+/// desktop keeps of what opens what. Read rather than asked for: `xdg-open`
+/// hands a link nobody takes to a browser or shows an error, and
+/// `xdg-mime` can take seconds to answer.
+fn taken_here(scheme: &str) -> bool {
+    let named = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
+    let home = |var: &str, usual: &str| {
+        named(var)
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(named("HOME")?).join(usual)))
+    };
+    let dirs = |var: &str, usual: &str| -> Vec<PathBuf> {
+        let list = named(var).unwrap_or_else(|| usual.into());
+        std::env::split_paths(&list).collect()
+    };
+    let config = home("XDG_CONFIG_HOME", ".config")
+        .into_iter()
+        .chain(dirs("XDG_CONFIG_DIRS", "/etc/xdg"))
+        .map(|d| d.join("mimeapps.list"));
+    let data = home("XDG_DATA_HOME", ".local/share")
+        .into_iter()
+        .chain(dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
+        .flat_map(|d| ["mimeapps.list", "mimeinfo.cache"].map(|f| d.join("applications").join(f)));
+    config
+        .chain(data)
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .any(|list| names_an_app(&list, scheme))
+}
+
+/// Whether one of those lists names an app for links of `scheme`
+/// (`x-scheme-handler/meals=meals.desktop;`), other than to say it no
+/// longer opens them.
+fn names_an_app(list: &str, scheme: &str) -> bool {
+    let key = format!("x-scheme-handler/{scheme}");
+    let mut removed = false;
+    list.lines().map(str::trim).any(|line| {
+        if line.starts_with('[') {
+            removed = line == "[Removed Associations]";
+        }
+        !removed
+            && line
+                .split_once('=')
+                .is_some_and(|(k, apps)| k.trim() == key && !apps.trim().is_empty())
+    })
+}
+
 /// Text to the system clipboard. `false` when it did not get there: no
 /// clipboard to reach (no display, as on CI; a phone) or it refused. That
 /// is logged, never a panic, so a caller shows "Copied" only on `true`.
@@ -310,6 +378,28 @@ pub async fn http(
     let (status, bytes) =
         http_bytes(method, url, headers, body.map(|b| b.as_bytes().to_vec())).await?;
     Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::names_an_app;
+
+    #[test]
+    fn a_desktops_lists_say_which_links_an_app_takes() {
+        let list = "[Default Applications]\n\
+                    x-scheme-handler/meals=meals.desktop\n\
+                    x-scheme-handler/empty=\n\
+                    text/plain=notes.desktop;\n\
+                    \n\
+                    [Removed Associations]\n\
+                    x-scheme-handler/studio=studio.desktop;\n";
+        assert!(names_an_app(list, "meals"));
+        assert!(!names_an_app(list, "meal"));
+        assert!(!names_an_app(list, "empty"));
+        assert!(!names_an_app(list, "studio"), "taken away again");
+        let cache = "[MIME Cache]\nx-scheme-handler/studio=studio.desktop;\n";
+        assert!(names_an_app(cache, "studio"));
+    }
 }
 
 #[cfg(test)]
