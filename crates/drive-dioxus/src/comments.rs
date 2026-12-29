@@ -212,7 +212,7 @@ pub fn CommentsPanel(
         document::Style { {CSS} }
         div { class: "dcm",
             div { class: "dcm-head",
-                b { "Comments · {open}" }
+                b { if open > 0 { "Comments · {open}" } else { "Comments" } }
                 if resolved > 0 {
                     button {
                         class: "dcm-old",

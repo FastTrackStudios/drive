@@ -177,6 +177,27 @@ impl Holders {
         parts.iter().map(|p| self.spot(p, org)).collect()
     }
 
+    /// Every folder a computer or a storage here shows, in words.
+    pub fn places(&self) -> Vec<(String, Place)> {
+        let mut out: Vec<_> = self
+            .locations
+            .iter()
+            .map(|l| {
+                let top = Part {
+                    location: l.id.clone(),
+                    ..Part::default()
+                };
+                let place = Place::Location {
+                    loc: l.id.clone(),
+                    path: String::new(),
+                };
+                (self.spot(&top, "").words(), place)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Where a project's newest files are looked for. With `up`, the files
     /// of the Drive also say whether they can be had now.
     pub fn folders(&self, parts: &[Part], org: &str, up: bool) -> Folders {
