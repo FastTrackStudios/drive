@@ -6,6 +6,9 @@
 .dv.compact { gap: 6px; }
 .dv-none, .dv-wait, .dv-err { color: var(--dv-ink-3); font-size: 13px; margin: 8px 0; }
 .dv-err { color: #f87171; }
+/* Said only when the wait is felt. */
+.dv-late { animation: dv-late .3s .5s ease-out both; }
+@keyframes dv-late { from { opacity: 0; } }
 .dv-hint { color: var(--dv-ink-3); font-size: 12px; }
 .dv-title { margin: 0; }
 .dv-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-height: 30px; }
@@ -43,13 +46,22 @@
 .dv-pick { position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
 .dv-sel { position: absolute; pointer-events: none; border: 1.5px solid var(--dv-accent); background: color-mix(in srgb, var(--dv-accent) 18%, transparent); border-radius: 2px; }
 .dv-fill { position: absolute; inset: 0; }
+.dv-scrub { cursor: pointer; }
 
 /* images */
-.dv-stage { display: flex; justify-content: center; align-items: flex-start; overflow: auto; min-height: 0; background: repeating-conic-gradient(#1a1a1e 0 25%, #121215 0 50%) 0 0 / 16px 16px; border-radius: 10px; }
+/* The stage has its size from the start: the thumbnail fills it as the
+   picture will, and nothing jumps when that comes. */
+.dv-stage { position: relative; display: flex; justify-content: center; align-items: center; overflow: hidden; flex: 1 1 auto; min-height: 45vh; border-radius: 10px; }
+.compact .dv-stage { flex: none; height: 220px; min-height: 0; }
 .dv-stage .dv-region { display: inline-block; line-height: 0; }
-.dv-img { display: block; max-width: 100%; max-height: 78vh; object-fit: contain; }
-.compact .dv-img { max-height: 240px; }
-.dv-img.actual { max-width: none; max-height: none; }
+.dv-img { display: block; max-width: 100%; max-height: 78vh; object-fit: contain; opacity: 0; }
+/* Only what is see-through in the picture shows the squares. */
+.dv-img.in { opacity: 1; background: repeating-conic-gradient(#1a1a1e 0 25%, #121215 0 50%) 0 0 / 16px 16px; }
+.dv-stage > .dv-img, .dv-poster { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; }
+.dv-poster { width: 100%; height: 100%; object-fit: contain; }
+.dv-poster.small { object-fit: scale-down; }
+.dv-stage.actual { display: block; overflow: auto; }
+.dv-stage.actual .dv-img { position: static; margin: 0 auto; max-width: none; max-height: none; }
 
 /* audio */
 .dv-wave { height: 80px; background: var(--dv-surface); border-radius: 10px; color: var(--dv-accent); overflow: hidden; }
@@ -59,11 +71,14 @@
 .dv-band { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--dv-ink) 14%, transparent); pointer-events: none; }
 .dv-wave .dv-sel { border-width: 0 1.5px; border-radius: 0; }
 .dv-audio { width: 100%; height: 40px; }
-.dv-time { font-variant-numeric: tabular-nums; font-size: 13px; }
+.dv-time { font-variant-numeric: tabular-nums; }
+/* A sound opened: in the middle, its waveform as tall as there is room for. */
+.dv-is-audio:not(.compact) { justify-content: center; }
+.dv-is-audio:not(.compact) .dv-wave, .dv-is-audio:not(.compact) .dv-wave .dv-region, .dv-is-audio:not(.compact) .dv-wave svg { height: 34vh; }
 
 /* video */
-.dv-video { width: 100%; max-height: 78vh; background: #000; border-radius: 10px; }
-.compact .dv-video { max-height: 220px; }
+.dv-video { display: block; width: 100%; flex: 1 1 0; min-height: 45vh; object-fit: contain; background: #000; border-radius: 10px; }
+.compact .dv-video { flex: none; min-height: 0; height: auto; aspect-ratio: 16 / 9; }
 
 /* pdf */
 .dv-scroll { overflow: auto; min-height: 0; flex: 1; background: var(--dv-surface); border-radius: 10px; padding: 8px; display: flex; flex-direction: column; align-items: safe center; }
@@ -77,3 +92,11 @@
 .dv-notes summary { cursor: pointer; color: var(--dv-ink-2); font-size: 13px; }
 .dv-noteitem { display: block; text-align: left; width: 100%; padding: 6px 0; border-top: 1px solid var(--dv-rule); font-size: 13px; }
 .dv-frame { width: 100%; height: 78vh; border: 0; background: #fff; }
+
+/* A finger needs 44 points, and a field letters big enough not to zoom to. */
+@media (max-width: 599px), (pointer: coarse) {
+  .dv-btn { height: 44px; min-width: 44px; padding: 0 12px; }
+  .dv-find { height: 44px; font-size: 16px; }
+  .dv-edit { font-size: 16px; }
+  .dv-audio { height: 48px; }
+}
