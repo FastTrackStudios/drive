@@ -1,0 +1,76 @@
+/* Picking many (crate::select, crate::together): the ticks, the rectangle,
+   the bar, the details of many. */
+
+/* A rectangle can begin anywhere beside the items, down to the foot of the
+   page, and draws no text selection with it. */
+.list, .grid { position: relative; user-select: none; -webkit-user-select: none; }
+.content > :is(.grid, .list):last-child { min-height: var(--rest, 0px); align-content: start; }
+.cell { position: relative; }
+.cell, .row { -webkit-touch-callout: none; touch-action: manipulation; }
+.cell.lead, .row.lead { box-shadow: inset 0 0 0 1px var(--accent); }
+
+.tick { position: absolute; z-index: 1; width: 22px; height: 22px; border-radius: 11px; border: 1.5px solid var(--ink-3); background: rgba(11,11,14,.6); display: flex; align-items: center; justify-content: center; }
+.tick.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.cell > .tick { top: 8px; left: 8px; }
+.row > .tick { left: 10px; top: 50%; transform: translateY(-50%); }
+.list.choosing > .row, .list.choosing > .lhead { padding-left: 42px; }
+.list.choosing > .row .kbox { left: 42px; }
+
+.bandover { position: fixed; inset: 0; z-index: 30; cursor: default; }
+.band { position: absolute; z-index: 31; pointer-events: none; border: 1px solid var(--accent); background: rgba(45,212,191,.12); border-radius: 3px; }
+
+/* The bar, at the foot of the list. */
+.pickbar {
+  grid-area: 1 / 1; position: absolute; left: 12px; right: 12px; bottom: 14px; z-index: 6;
+  width: fit-content; max-width: calc(100% - 24px); margin: 0 auto; display: flex; align-items: center; gap: 2px; padding: 5px;
+  border-radius: 14px; background: var(--surface-2); border: 1px solid var(--rule); box-shadow: 0 10px 30px rgba(0,0,0,.5);
+  user-select: none; -webkit-user-select: none; animation: pickbar .16s ease-out;
+}
+@keyframes pickbar { from { opacity: 0; transform: translateY(8px); } }
+@media (prefers-reduced-motion: reduce) { .pickbar { animation: none; } }
+.pickcount { display: flex; flex-direction: column; justify-content: center; padding: 0 10px 0 4px; white-space: nowrap; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.pickcount b { font-size: 13.5px; font-weight: 650; }
+.pickcount i { font-style: normal; font-size: 12px; color: var(--ink-3); }
+.pickact { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 36px; height: 36px; padding: 0 10px; border-radius: 10px; color: var(--ink-2); font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.pickact:hover { background: var(--rule); color: var(--ink); }
+/* The last row can be scrolled out from under it. */
+.tab:has(> .pickbar) .content > :is(.grid, .list) { padding-bottom: 84px; }
+/* A message with an Undo comes up at the window's foot: over the bar. */
+@media (min-width: 600px) {
+  .pickbar { transition: bottom .16s ease-out; }
+  body:has(.as-toast-row) .pickbar { bottom: 78px; }
+}
+
+/* The same as a menu, on one of many. */
+.pickmenu { display: flex; flex-direction: column; }
+.pickmenu .pickact { justify-content: flex-start; height: 32px; padding: 0 8px; border-radius: 6px; color: var(--ink); font-weight: 500; }
+
+/* The details of many. */
+.pile { display: flex; justify-content: center; padding: 10px 0 14px; }
+.pile .kbox { position: relative; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; }
+.pile .kbox + .kbox { margin-left: -34px; }
+.pile .kicon { width: 76px; height: 76px; object-fit: contain; }
+.tagchip.some { background: transparent; border-style: dashed; }
+.tagchip .tagname i { font-style: normal; font-weight: 500; font-size: 12px; color: var(--ink-3); margin-left: 6px; }
+.tagchip span.tagname { height: auto; }
+.tagchip span.tagname:hover { text-decoration: none; }
+.tagsheet { padding: 4px 4px 16px; }
+.sheetrow .rowname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheetrow:disabled { color: var(--as-muted); cursor: default; }
+
+/* Fingers. */
+@media (max-width: 599px), (pointer: coarse) {
+  .pickact { min-width: 44px; height: 44px; }
+  .pickmenu .pickact { height: 44px; }
+  .tick { width: 24px; height: 24px; border-radius: 12px; }
+  .tagsheet .tagchip { height: 44px; border-radius: 22px; }
+  .tagsheet .tagx { width: 44px; height: 44px; }
+  .tagsheet .taginput, .tagsheet .tagopt { height: 44px; }
+}
+@media (max-width: 599px) {
+  .pickbar { left: 8px; right: 8px; bottom: 10px; max-width: calc(100% - 16px); }
+  .pickbar .pickact { padding: 0; }
+  .pickbar .pickact.worded { padding: 0 8px; }
+  .pickbar .pickact > span { display: none; }
+  .pickcount { min-width: 0; padding: 0 6px 0 2px; }
+}

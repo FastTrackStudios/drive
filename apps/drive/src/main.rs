@@ -30,9 +30,11 @@ mod projects;
 mod results;
 mod rule_words;
 mod rules;
+mod select;
 mod shell;
 mod sites;
 mod tags;
+mod together;
 mod uploads;
 
 #[cfg(feature = "desktop")]
@@ -116,6 +118,7 @@ fn App() -> Element {
         }
         document::Stylesheet { href: page::STYLE }
         document::Stylesheet { href: day::STYLE }
+        document::Stylesheet { href: select::STYLE }
         DriveProvider { shell::Browser {} }
     }
 }

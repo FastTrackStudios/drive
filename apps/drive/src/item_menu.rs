@@ -94,11 +94,17 @@ impl Hands {
     /// What can be done with an item of a list.
     pub fn item_rows(&self, item: &Item) -> Vec<MenuItem> {
         let mut first = self.opening(item);
+        if !self.nav.picked.peek().choosing() {
+            let (nav, item) = (self.nav, item.clone());
+            first.push(row("Select", icons::CHECK, move || {
+                crate::select::choose(nav, Some(&item));
+            }));
+        }
         // Beside the list in a window; a phone asks for them.
         if self.shell.form() == FormFactor::Phone {
             let (mut nav, item) = (self.nav, item.clone());
             first.push(row("Details", crate::look::INFO, move || {
-                nav.selected.set(Some(item.clone()));
+                crate::select::pick_one(nav, &item);
                 nav.info.set(true);
             }));
         }
