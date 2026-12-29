@@ -703,6 +703,23 @@ impl Doc {
     pub fn rev(&self) -> u64 {
         (self.rev)()
     }
+
+    /// Keep the document open for work that goes on after the component
+    /// that started it (an upload): for as long as this is kept.
+    pub fn keep_open(&self) -> KeptOpen {
+        self.drive.hold(&self.id);
+        KeptOpen {
+            _held: Held {
+                drive: self.drive.clone(),
+                id: self.id.clone(),
+            },
+        }
+    }
+}
+
+/// A document kept open without a component ([`Doc::keep_open`]).
+pub struct KeptOpen {
+    _held: Held,
 }
 
 /// Open a document for this component, and keep it open while the
