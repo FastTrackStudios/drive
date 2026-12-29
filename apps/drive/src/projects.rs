@@ -131,6 +131,7 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
                     }
                 }
             }
+            crate::history::SinceHere { space: space.clone(), project: p.id.clone() }
             h2 { class: "sec", "Folders" }
             if p.parts.is_empty() {
                 NoFolders { places: holders.places(), mine }

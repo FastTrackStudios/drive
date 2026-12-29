@@ -14,6 +14,7 @@ mod day;
 mod documents;
 mod files;
 mod folder;
+mod history;
 mod host;
 mod inbox;
 mod item_menu;
@@ -119,6 +120,7 @@ fn App() -> Element {
         document::Stylesheet { href: page::STYLE }
         document::Stylesheet { href: day::STYLE }
         document::Stylesheet { href: select::STYLE }
+        document::Stylesheet { href: history::STYLE }
         DriveProvider { shell::Browser {} }
     }
 }
