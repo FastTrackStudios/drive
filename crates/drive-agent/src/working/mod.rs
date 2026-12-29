@@ -11,6 +11,7 @@
 
 pub(crate) mod by_hash;
 pub mod plan;
+pub(crate) mod status;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,8 @@ pub struct Reconciled {
     pub moved: usize,
     pub trashed: usize,
     pub conflicts: usize,
+    conflict_paths: Vec<String>,
+    held_back: usize,
     /// Pages changed on disk and in the Drive since the last sync, merged.
     pub merged: usize,
     pub errors: Vec<String>,
@@ -185,6 +188,20 @@ impl Agent {
         let _one = RECONCILING.lock().await;
         let root_id =
             tree::parse_id(&w.root).ok_or_else(|| format!("not a tree id: {}", w.root))?;
+        // Keep the report in the same critical section as the state it describes.
+        let state_file = self.state_file(w);
+        let _held = lock_file(state_file.with_extension("lock")).await?;
+        let pass = self.reconcile_locked(w, root_id, &state_file).await;
+        status::record(self, w, &pass);
+        pass
+    }
+
+    async fn reconcile_locked(
+        &self,
+        w: &WorkingCopy,
+        root_id: TreeID,
+        state_file: &Path,
+    ) -> Result<Reconciled, String> {
         if tree::entry(&self.files, root_id).is_none() || tree::in_trash(&self.files, root_id) {
             return Err(format!("the working copy's tree folder {} is gone", w.root));
         }
@@ -192,9 +209,7 @@ impl Agent {
         if !folder.is_dir() {
             return Err(format!("{} is not there", folder.display()));
         }
-        let state_file = self.state_file(w);
-        let _held = lock_file(state_file.with_extension("lock")).await?;
-        let mut last = load_state(&state_file);
+        let mut last = load_state(state_file);
         let unknown = last
             .values()
             .filter(|s| {
@@ -255,8 +270,8 @@ impl Agent {
             // never ahead of it.
             self.commit_files();
             self.commit_space();
-            save_state(&state_file, last);
-            self.working_files.forget(&state_file);
+            save_state(state_file, last);
+            self.working_files.forget(state_file);
         };
         for a in &rest {
             if let Err(e) = self
@@ -288,6 +303,7 @@ impl Agent {
         let trash: Vec<Action> = trash.into_iter().filter(|a| !claimed(a)).collect();
         let limit = (disk.files.len().max(in_tree.files.len()) / 20).max(20);
         if trash.len() > limit {
+            done.held_back = trash.len();
             done.errors.push(format!(
                 "{} files would go to a trash in one pass (more than {limit}): left alone; check the folder and the Drive",
                 trash.len()
@@ -444,6 +460,7 @@ impl Agent {
                 self.up(&aside, None, root, folder, last, vanished).await?;
                 self.down(rel, id, hash, folder, last, None).await?;
                 done.conflicts += 1;
+                done.conflict_paths.push(aside);
             }
             Action::Forget { rel } => {
                 last.remove(rel);

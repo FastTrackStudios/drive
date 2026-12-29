@@ -86,7 +86,7 @@ impl Agent {
         }
         let asked = async {
             let orgs: serde_json::Value = self
-                .http
+                .http()
                 .get(format!("{node}/orgs"))
                 .send()
                 .await

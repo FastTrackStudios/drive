@@ -205,8 +205,8 @@ async fn fetch_model(a: &Agent, clip: bool) -> Result<std::path::PathBuf, String
         if to.exists() {
             continue;
         }
-        let resp = a
-            .http
+        // The model host must not receive the node session.
+        let resp = reqwest::Client::new()
             .get(format!("{url}/{f}"))
             .send()
             .await

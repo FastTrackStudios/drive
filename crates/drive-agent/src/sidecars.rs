@@ -327,7 +327,7 @@ impl Agent {
         }
         let r = self
             .with_token(
-                self.http
+                self.http()
                     .put(format!("{node}/sidecar/{key}/{}", m.kind.as_str()))
                     .query(&q)
                     .body(m.bytes),
@@ -421,7 +421,7 @@ impl Agent {
         });
         let r = self
             .with_token(
-                self.http
+                self.http()
                     .post(format!("{node}/sidecars/missing"))
                     .json(&body),
             )
@@ -564,7 +564,7 @@ impl Agent {
         let (node, _) = self.node_and_token();
         let _ = self
             .with_token(
-                self.http
+                self.http()
                     .post(format!("{node}/sidecars/miss"))
                     .json(&serde_json::json!({ "key": key, "why": why })),
             )

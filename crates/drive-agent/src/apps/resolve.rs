@@ -433,7 +433,7 @@ impl Apps {
         );
         let mut w = Partial::open(part)?;
         let from = w.len;
-        let mut req = self.a.http.get(&url);
+        let mut req = self.a.http().get(&url);
         if from > 0 {
             req = req.header("Range", format!("bytes={from}-"));
         }

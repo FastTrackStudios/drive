@@ -93,7 +93,7 @@ struct Inner {
     agent: Mutex<Option<(String, String)>>,
     /// The issuer's token for the handshake (a device signed in as its
     /// person); none on the node's own computer.
-    token: Option<String>,
+    token: watch::Sender<Option<String>>,
     /// Set when the last [`Drive`] handed out is dropped: the connection
     /// and saver tasks end.
     stop: watch::Sender<bool>,
@@ -198,7 +198,7 @@ impl Drive {
             events,
             save: Notify::new(),
             agent: Mutex::new(None),
-            token,
+            token: watch::channel(token).0,
             stop: watch::channel(false).0,
         });
         let tasks = Drive(inner.clone(), None);
@@ -206,6 +206,11 @@ impl Drive {
         tokio::spawn(tasks.saver());
         let life = Arc::new(Life(Arc::downgrade(&inner)));
         Drive(inner, Some(life))
+    }
+
+    /// Reconnect with a replacement session, even during a sign-in backoff.
+    pub fn replace_session(&self, token: Option<String>) {
+        self.0.token.send_replace(token);
     }
 
     /// Until the last caller's handle is dropped.
@@ -479,6 +484,7 @@ impl Drive {
     /// connection leaves one event saying why it ended (drive#172).
     async fn run(self, url: String) {
         let mut backoff = connection::Backoff::default();
+        let mut token = self.0.token.subscribe();
         loop {
             // wss:// to a node behind TLS (the tailnet, a domain): rustls
             // has two crypto backends compiled in here, so name one.
@@ -496,7 +502,7 @@ impl Drive {
                 Ok((ws, _)) => {
                     let opened = tokio::time::Instant::now();
                     let ended = tokio::select! {
-                        e = self.session(ws, &mut summary) => e,
+                        e = self.session(ws, &mut summary, &mut token) => e,
                         _ = self.stopped() => {
                             *self.0.tx.lock().expect("tx") = None;
                             return;
@@ -510,10 +516,15 @@ impl Drive {
                 ),
             };
             self.went_offline();
-            let wait = backoff.next(lasted, connection::jitter());
+            let wait = if summary.refused.as_deref() == Some("sign in") {
+                Duration::from_secs(600)
+            } else {
+                backoff.next(lasted, connection::jitter())
+            };
             connection::log_ended(&url, &ended, &summary, lasted, wait);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
+                _ = token.changed() => {}
                 _ = self.stopped() => return,
             }
         }
@@ -538,6 +549,7 @@ impl Drive {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         summary: &mut connection::Summary,
+        token: &mut watch::Receiver<Option<String>>,
     ) -> connection::Ended {
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<ToNode>();
@@ -546,7 +558,7 @@ impl Drive {
         let hello = ToNode::Hello {
             version: drive_proto::HELLO,
             name: self.0.name.clone(),
-            token: self.0.token.clone(),
+            token: token.borrow_and_update().clone(),
         };
         if let Err(e) = sink
             .send(Message::Binary(drive_proto::encode(&hello).into()))
@@ -567,7 +579,15 @@ impl Drive {
         });
         *self.0.tx.lock().expect("tx") = Some(tx);
         let ended = loop {
-            let frame = match stream.next().await {
+            let next = tokio::select! {
+                frame = stream.next() => frame,
+                _ = token.changed() => {
+                    // Wake the outer retry loop as well, without a backoff.
+                    token.mark_changed();
+                    break connection::Ended::Hangup;
+                }
+            };
+            let frame = match next {
                 None => break connection::Ended::Hangup,
                 Some(Err(e)) => break connection::Ended::ReadFailed(e.to_string()),
                 Some(Ok(Message::Close(close))) => {
@@ -750,6 +770,39 @@ fn speaks() -> ToNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replacing_the_session_wakes_a_refused_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/sync", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::connect_with(&url, "test", dir.path(), Some("first".into())).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for expected in ["first", "next"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let frame = socket.next().await.unwrap().unwrap().into_data();
+                let ToNode::Hello { token, .. } = drive_proto::decode(&frame).unwrap() else {
+                    panic!("expected hello")
+                };
+                assert!(token.as_deref() == Some(expected));
+                if expected == "first" {
+                    let refusal = ToClient::Error {
+                        message: "sign in".into(),
+                    };
+                    socket
+                        .send(Message::Binary(drive_proto::encode(&refusal).into()))
+                        .await
+                        .unwrap();
+                    socket.close(None).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    drive.replace_session(Some("next".into()));
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn ids_that_differ_keep_copies_apart() {

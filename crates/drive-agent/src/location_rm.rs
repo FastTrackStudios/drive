@@ -132,7 +132,7 @@ impl Agent {
             (c.node_http(), c.space.clone())
         };
         let resp = self
-            .http
+            .http()
             .delete(format!("{node}/index/{space_name}/{location}"))
             .send()
             .await

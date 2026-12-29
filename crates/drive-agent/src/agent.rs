@@ -114,7 +114,52 @@ impl Config {
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let _lock = crate::session::config_lock(dir)?;
+        // A pin, budget or storage change can come from a process that
+        // loaded the config before another process rotated the session.
+        let mut next = self.clone();
+        if dir
+            .join("config.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            let saved = Config::load(dir)?;
+            if self.same_device(&saved) && self.token != saved.token {
+                next.take_session(&saved);
+            }
+        }
+        next.write_config(dir)
+    }
+
+    pub(crate) fn same_device(&self, other: &Self) -> bool {
+        self.device_id == other.device_id && self.node == other.node
+    }
+
+    pub(crate) fn take_session(&mut self, saved: &Self) {
+        self.token.clone_from(&saved.token);
+        self.token_expires.clone_from(&saved.token_expires);
+        self.signed_in_as.clone_from(&saved.signed_in_as);
+        self.issuer.clone_from(&saved.issuer);
+    }
+
+    pub fn save_session(&self, dir: &Path) -> Result<(), String> {
+        let _lock = crate::session::config_lock(dir)?;
+        if !dir
+            .join("config.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return self.write_config(dir);
+        }
+        let mut saved = Config::load(dir)?;
+        if !self.same_device(&saved) {
+            return Err("device changed during sign-in".into());
+        }
+        saved.take_session(self);
+        saved.write_config(dir)
+    }
+
+    pub(crate) fn write_config(&self, dir: &Path) -> Result<(), String> {
         let path = dir.join("config.json");
         // Credentials inside: readable by this user only, from the start.
         drive_local::write_private(
@@ -204,7 +249,7 @@ pub struct Agent {
     pub files_id: String,
     pub space_id: String,
     pub(crate) stores: Vec<(String, BlobStore)>,
-    pub http: reqwest::Client,
+    pub(crate) http: Mutex<reqwest::Client>,
     busy: Mutex<HashSet<(String, State)>>,
     /// This device's iroh endpoint serving its files (docs/transfer.md),
     /// once the daemon has started it.
@@ -273,6 +318,11 @@ pub(crate) type InFlight =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<PathBuf, String>>>;
 
 impl Agent {
+    /// Clone the pool, not its lock, for the lifetime of a request.
+    pub fn http(&self) -> reqwest::Client {
+        self.http.lock().expect("http").clone()
+    }
+
     /// Connect, open the space's documents, and wait for the node's copy
     /// (or go on with this device's own after a few seconds: offline).
     pub async fn start(dir: &Path, cfg: Config) -> Agent {
@@ -334,7 +384,7 @@ impl Agent {
             files_id,
             space_id,
             stores,
-            http,
+            http: Mutex::new(http),
             busy: Mutex::new(HashSet::new()),
             provider: std::sync::OnceLock::new(),
             door: std::sync::OnceLock::new(),
@@ -664,7 +714,7 @@ impl Agent {
     async fn fetch_from_node(&self, hash: &str, tmp: &Path) -> Result<(), String> {
         let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
         let resp = self
-            .http
+            .http()
             .get(&url)
             .send()
             .await
@@ -691,7 +741,7 @@ impl Agent {
         }
         let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
         let resp = self
-            .http
+            .http()
             .get(&url)
             .send()
             .await
@@ -836,10 +886,10 @@ impl Agent {
         // on (and tried again later): a minute, and a second per 256 KiB.
         let wait = std::time::Duration::from_secs(60 + meta.len() / (256 << 10));
         let sent = async {
-            if crate::stream::node_has(&self.http, &url).await {
+            if crate::stream::node_has(&self.http(), &url).await {
                 return Ok(None);
             }
-            crate::stream::put_file(&self.http, &url, &file)
+            crate::stream::put_file(&self.http(), &url, &file)
                 .await
                 .map(Some)
         };

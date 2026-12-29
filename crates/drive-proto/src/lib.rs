@@ -170,6 +170,52 @@ pub fn unqualify<'a>(org: &str, id: &'a str) -> &'a str {
         .unwrap_or(id)
 }
 
+/// The documents people working on one file meet in: `<org>/studio:room:<path
+/// in the org's tree>`. Nothing is kept in one; what they say of themselves
+/// there (presence) is how a song is edited together. A share link's holder
+/// may come into those of the link's files.
+pub const MEETS: &str = "studio:room:";
+
+/// What a share link's holder says in [`ToNode::Hello`] for a token.
+pub fn link_token(org: &str, token: &str) -> String {
+    format!("link:{org}:{token}")
+}
+
+/// The org and the link's own token in a [`link_token`].
+pub fn link_of(token: &str) -> Option<(&str, &str)> {
+    let (org, token) = token.trim().strip_prefix("link:")?.split_once(':')?;
+    (!org.is_empty() && !org.contains('/') && !token.is_empty()).then_some((org, token))
+}
+
+/// What a share link lets its holder do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestLevel {
+    View,
+    Comment,
+    Edit,
+}
+
+/// What a share link's holder says in a room, as the node hands it on: with
+/// what the link lets them do, which only the node can say. What they said
+/// themselves is `said`, never taken without looking at `link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSays {
+    pub link: GuestLevel,
+    pub said: String,
+}
+
+impl GuestSays {
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).expect("text and a level")
+    }
+
+    /// `None`: it isn't a guest who said this.
+    pub fn decode(json: &str) -> Option<GuestSays> {
+        serde_json::from_str(json).ok()
+    }
+}
+
 /// The org a full id belongs to (`home` for `home/studio:library`).
 pub fn org_of(id: &str) -> Option<&str> {
     // An org slug has no ':'; an app's id always does before any '/'

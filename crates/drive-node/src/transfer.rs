@@ -209,9 +209,10 @@ pub fn respond(
     reply: Reply,
 ) -> Response {
     let size = p.size;
-    let range = headers.get("range").and_then(|v| v.to_str().ok());
+    let tag = format!("\"{}\"", src.hash.to_hex());
+    let range = crate::requested_range(headers, &tag);
     let (start, end, partial) = match range {
-        _ if size == 0 => (0, 0, false),
+        None if size == 0 => (0, 0, false),
         Some(h) => match crate::byte_range(h, size) {
             Some((a, b)) => (a, b, true),
             None => {
@@ -220,7 +221,7 @@ pub fn respond(
                 if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
                     r.headers_mut().insert("content-range", v);
                 }
-                return r;
+                return crate::with_validator(r, &tag);
             }
         },
         None => (0, size - 1, false),
@@ -255,7 +256,6 @@ pub fn respond(
     }
     let h = r.headers_mut();
     crate::file_headers(h, &reply.name, reply.inline);
-    h.insert("accept-ranges", HeaderValue::from_static("bytes"));
     h.insert(
         "cache-control",
         HeaderValue::from_static("private, max-age=60"),
@@ -263,7 +263,7 @@ pub fn respond(
     if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
         h.insert("content-length", v);
     }
-    r
+    crate::with_validator(r, &tag)
 }
 
 /// The stream, with one event when it ends: how many bytes, how fast,

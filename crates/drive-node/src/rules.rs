@@ -90,6 +90,9 @@ pub async fn run_loop(rooms: Arc<Rooms>, data: PathBuf) {
         forget_gone_rules(&mut st, &ids);
         st.guard.prune(drive_files::now_ms());
         save_state(&path, &st);
+        rooms
+            .rules_tick_ms
+            .store(drive_files::now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 

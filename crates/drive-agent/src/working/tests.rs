@@ -17,6 +17,10 @@ fn tree_hash(a: &Agent, rel: &str) -> String {
     }
 }
 
+fn report(a: &Agent, w: &working::WorkingCopy) -> String {
+    super::status::line(&a.dir, w, &a.working_folder(w).unwrap(), &a.pending.list())
+}
+
 fn read(p: &Path) -> Vec<u8> {
     std::fs::read(p).unwrap()
 }
@@ -206,6 +210,7 @@ async fn a_change_on_both_sides_keeps_both() {
 
     let done = a.reconcile(&w).await.unwrap();
     assert_eq!(done.conflicts, 1, "{done:?}");
+    assert!(report(&a, &w).contains("1 conflict"));
     assert_eq!(read(&folder.join("Song B/notes.txt")), b"laptop version");
     let aside: Vec<_> = std::fs::read_dir(folder.join("Song B"))
         .unwrap()
@@ -251,6 +256,7 @@ async fn a_pass_that_would_trash_many_files_is_refused() {
     }
     let done = a.reconcile(&w).await.unwrap();
     assert_eq!(done.trashed, 0, "{done:?}");
+    assert!(report(&a, &w).contains("30 held back"));
     assert!(
         done.errors
             .iter()
@@ -277,6 +283,7 @@ async fn a_copy_of_the_tree_behind_the_last_sync_does_nothing() {
     std::fs::write(&state, v.to_string()).unwrap();
     let e = a.reconcile(&w).await.unwrap_err();
     assert!(e.contains("behind the last sync"), "{e}");
+    assert!(report(&a, &w).contains("pass failed"));
     assert_eq!(snapshot(&folder), before);
 }
 
@@ -473,6 +480,11 @@ async fn a_save_made_while_the_node_is_down_reaches_it_once_it_is_back() {
     assert_eq!(tree_hash(&a, "Studio/Songs/Song A/Audio/take 2.wav"), h);
     assert!(!on_node(&a, &h), "the node was down");
     assert!(a.pending.has(&h), "queued for the node");
+    let line = report(&a, &w);
+    assert!(
+        line.contains("1 pending upload") && line.contains(&crate::human(take.len() as u64)),
+        "{line}"
+    );
     assert!(!a.is_cached(&h), "sent from the file in place, not a copy");
     // Meanwhile a peer that asks for it is served the file in place.
     assert_eq!(
@@ -485,6 +497,8 @@ async fn a_save_made_while_the_node_is_down_reaches_it_once_it_is_back() {
     a.drain_pending(true).await;
     assert!(on_node(&a, &h), "the node holds the take");
     assert!(!a.pending.has(&h));
+    // A retry can empty the queue without another reconcile.
+    assert!(report(&a, &w).contains("no pending uploads recorded"));
     assert_eq!(b.fetch_bytes(&h).await.unwrap(), take);
 }
 

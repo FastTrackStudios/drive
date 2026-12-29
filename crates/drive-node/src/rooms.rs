@@ -5,9 +5,11 @@
 //! merges what it is sent, keeps it, and passes it on; it never decides
 //! who wins.
 
+mod guests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -24,7 +26,12 @@ pub use drive_sync::IDLE;
 type Outbox = mpsc::UnboundedSender<ToClient>;
 type PendingFetch = (Peer, oneshot::Sender<Result<String, String>>);
 /// A connected agent: its peer, outbox, and what it said it speaks.
-type AgentConn = (Peer, Outbox, drive_proto::Speaking);
+struct AgentConn {
+    peer: Peer,
+    out: Outbox,
+    speaks: drive_proto::Speaking,
+    heard_ms: Arc<AtomicI64>,
+}
 type PendingBrowse = (Peer, oneshot::Sender<Result<drive_proto::Browsed, String>>);
 
 /// The node's database as `drive-sync`'s store of snapshots, except the
@@ -85,6 +92,7 @@ pub struct Rooms {
     /// Browse requests waiting for an agent's answer: (expected agent peer, sender).
     browsing: Mutex<HashMap<u64, PendingBrowse>>,
     next_req: AtomicU64,
+    pub(crate) rules_tick_ms: AtomicI64,
     /// Who may read and write what (the issuer's orgs).
     pub auth: crate::auth::Auth,
     /// The node's iroh endpoint for files from devices (docs/transfer.md),
@@ -95,6 +103,8 @@ pub struct Rooms {
     /// Where bytes the node does not hold can be had from the devices that
     /// keep them, once something runs beside the node that can.
     pub blob_source: BlobSourceCell,
+    /// The share links whose holders are connected.
+    guests: guests::Guests,
 }
 
 /// What can bring the node a blob it does not hold, by its hash: the
@@ -148,9 +158,11 @@ impl Rooms {
             sandbox,
             store,
             agents: Mutex::new(HashMap::new()),
+            guests: guests::Guests::default(),
             pending: Mutex::new(HashMap::new()),
             browsing: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
+            rules_tick_ms: AtomicI64::new(0),
             transfer: std::sync::OnceLock::new(),
             blob_source: BlobSourceCell::default(),
         }
@@ -343,7 +355,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.to_string()))
-            .map(|(_, _, s)| s.clone())
+            .map(|a| a.speaks.clone())
     }
 
     /// Every connected agent in `space` and what it speaks.
@@ -354,10 +366,35 @@ impl Rooms {
             .await
             .iter()
             .filter(|((s, _), _)| s == space)
-            .map(|((_, d), (_, _, sp))| (d.clone(), sp.clone()))
+            .map(|((_, d), a)| (d.clone(), a.speaks.clone()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    pub(crate) async fn agent_status(&self, space: &str) -> Vec<serde_json::Value> {
+        let agents = self.agents.lock().await;
+        let mut out: Vec<_> = agents
+            .iter()
+            .filter(|((s, _), _)| s == space)
+            .map(|((_, device), a)| {
+                (
+                    device.clone(),
+                    a.speaks.clone(),
+                    a.heard_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        drop(agents);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter()
+            .map(|(device, speaks, heard)| {
+                serde_json::json!({
+                    "device":device, "protocol":speaks.version, "capabilities":speaks.capabilities,
+                    "last_heard_ms":heard
+                })
+            })
+            .collect()
     }
 
     /// Whether `device`'s agent is connected in `space`.
@@ -382,7 +419,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.to_string()))
-            .map(|(p, o, s)| (*p, o.clone(), s.clone()))
+            .map(|a| (a.peer, a.out.clone(), a.speaks.clone()))
             .ok_or_else(|| FetchError::Offline(device.to_string()))?;
         // Never a message it cannot decode (it would wait out `wait`).
         if !speaking.may_ask(&ask) {
@@ -472,7 +509,7 @@ impl Rooms {
             .lock()
             .await
             .get(&(space.to_string(), device.clone()))
-            .map(|(p, o, _)| (*p, o.clone()))
+            .map(|a| (a.peer, a.out.clone()))
             .ok_or_else(|| FetchError::Offline(device.clone()))?;
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -603,7 +640,12 @@ impl Rooms {
                 tracing::info!(agent.space = %space, agent.device = %device, peer, "an agent connected");
                 self.agents.lock().await.insert(
                     (space.clone(), device),
-                    (peer, out.clone(), drive_proto::Speaking::default()),
+                    AgentConn {
+                        peer,
+                        out: out.clone(),
+                        speaks: drive_proto::Speaking::default(),
+                        heard_ms: Arc::new(AtomicI64::new(drive_files::now_ms())),
+                    },
                 );
                 // Its device lets this node fetch its files once the
                 // registry names the node's endpoint.
@@ -638,10 +680,10 @@ impl Rooms {
                 capabilities,
             } => {
                 // Said after `Agent`, on the same connection.
-                for ((space, device), (p, _, s)) in self.agents.lock().await.iter_mut() {
-                    if *p == peer {
+                for ((space, device), a) in self.agents.lock().await.iter_mut() {
+                    if a.peer == peer {
                         tracing::info!(agent.space = %space, agent.device = %device, agent.protocol = version, agent.capabilities = %capabilities.join(","), "an agent said what it speaks");
-                        *s = drive_proto::Speaking {
+                        a.speaks = drive_proto::Speaking {
                             version,
                             capabilities: Some(capabilities.clone()),
                         };
@@ -835,10 +877,12 @@ pub async fn serve_with(
     let queued = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let kill = Arc::new(tokio::sync::Notify::new());
     let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guest = guests::IsGuest::default();
     let (wire, mut wired) = mpsc::unbounded_channel::<Vec<u8>>();
     let drainer = tokio::spawn({
         let (queued, kill, killed, slot) =
             (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        let guest = guest.clone();
         async move {
             let mut over = false;
             while let Some(msg) = outbox.recv().await {
@@ -850,7 +894,8 @@ pub async fn serve_with(
                 let waiting = queued.fetch_add(n, std::sync::atomic::Ordering::AcqRel) + n;
                 let too_many = slot
                     .as_ref()
-                    .is_some_and(|s| s.metered() && waiting > s.out_budget());
+                    .is_some_and(|s| s.metered() && waiting > s.out_budget())
+                    || (guest.is() && waiting > guests::WAITING);
                 if too_many {
                     tracing::warn!(
                         conn.waiting_bytes = waiting,
@@ -868,12 +913,16 @@ pub async fn serve_with(
     let writer = tokio::spawn({
         let (queued, kill, killed, slot) =
             (queued.clone(), kill.clone(), killed.clone(), slot.clone());
+        let guest = guest.clone();
         async move {
             while let Some(bytes) = wired.recv().await {
                 let n = bytes.len() as u64;
                 let send = sink.send(Message::Binary(bytes.into()));
                 let written = match slot.as_ref().filter(|s| s.metered()) {
                     Some(s) => tokio::time::timeout(s.write_timeout(), send)
+                        .await
+                        .is_ok_and(|r| r.is_ok()),
+                    None if guest.is() => tokio::time::timeout(guests::WRITE, send)
                         .await
                         .is_ok_and(|r| r.is_ok()),
                     None => send.await.is_ok(),
@@ -926,7 +975,16 @@ pub async fn serve_with(
             let kill = kill.clone();
             async move { kill.notified().await }
         });
-    let mut end = session_with(rooms, std::pin::pin!(incoming), out, local, RECHECK, slot).await;
+    let mut end = session_for(
+        rooms,
+        std::pin::pin!(incoming),
+        out,
+        local,
+        RECHECK,
+        slot,
+        guest,
+    )
+    .await;
     if let (Ended::Hangup, Ok(why)) = (&end.ended, closed_rx.try_recv()) {
         end.ended = Ended::Socket(why);
     }
@@ -1057,13 +1115,29 @@ async fn sandbox_changed(
 
 /// [`session`] for a connection that may be a sandbox guest's: with the
 /// `slot` the gate gave it.
+#[cfg(test)]
 pub(crate) async fn session_with(
+    rooms: Arc<Rooms>,
+    incoming: impl futures::Stream<Item = ToNode> + Unpin,
+    out: Outbox,
+    local: bool,
+    recheck: Duration,
+    slot: Option<Arc<crate::sandbox::Slot>>,
+) -> ConnectionEnd {
+    let guest = guests::IsGuest::default();
+    session_for(rooms, incoming, out, local, recheck, slot, guest).await
+}
+
+/// A connection's messages, `guest` told if it turns out to be a share
+/// link's holder's.
+async fn session_for(
     rooms: Arc<Rooms>,
     mut incoming: impl futures::Stream<Item = ToNode> + Unpin,
     out: Outbox,
     local: bool,
     recheck: Duration,
     mut slot: Option<Arc<crate::sandbox::Slot>>,
+    guest: guests::IsGuest,
 ) -> ConnectionEnd {
     let mut subscribed = 0usize;
     let mut before_hello = 0usize;
@@ -1080,6 +1154,7 @@ pub(crate) async fn session_with(
     let mut token: Option<String> = None;
     let mut ends: Option<tokio::time::Instant> = None;
     let mut agent: Option<(String, String)> = None;
+    let mut heard: Option<Arc<AtomicI64>> = None;
     let mut messages_in = 0u64;
     let mut joined = HashSet::new();
     let mut listings = drive_sync::Listings::default();
@@ -1146,6 +1221,11 @@ pub(crate) async fn session_with(
             }
         };
         messages_in += 1;
+        // The timestamp belongs to this connection, even during a reconnect
+        // with the same device id. No map lock on incoming traffic.
+        if let Some(at) = &heard {
+            at.store(drive_files::now_ms(), Ordering::Relaxed);
+        }
         // Before it has said who it is, a browser may send a few words.
         if who.is_none() && !matches!(msg, ToNode::Hello { .. }) {
             before_hello += 1;
@@ -1185,6 +1265,19 @@ pub(crate) async fn session_with(
                     message: "already signed in: reconnect".into(),
                 });
                 break Ended::SecondHello;
+            }
+            // A share link's holder, who may also be nobody signed in.
+            if let Some(link) = guests::GuestLink::of(t.as_deref()) {
+                guest.say();
+                if let Some(slot) = slot.take() {
+                    // Held to what a link lets them, not to the sandbox's budget.
+                    slot.exempt();
+                }
+                name = "share link".into();
+                let (ended, said) =
+                    guests::session(&rooms, &mut incoming, &out, peer, link, recheck).await;
+                messages_in += said;
+                break ended;
             }
             name = n.clone();
             let known = rooms.auth.principal(t.as_deref(), local).await;
@@ -1268,20 +1361,17 @@ pub(crate) async fn session_with(
             break end;
         }
         if let Some(key) = says_agent
-            && rooms
-                .agents
-                .lock()
-                .await
-                .get(&key)
-                .is_some_and(|(p, _, _)| *p == peer)
+            && let Some(a) = rooms.agents.lock().await.get(&key)
+            && a.peer == peer
         {
+            heard = Some(a.heard_ms.clone());
             agent = Some(key);
         }
     };
     for id in joined {
         rooms.leave(peer, &name, &id).await;
     }
-    rooms.agents.lock().await.retain(|_, (p, _, _)| *p != peer);
+    rooms.agents.lock().await.retain(|_, a| a.peer != peer);
     rooms.sync.forget_peer(peer);
     ConnectionEnd {
         ended,

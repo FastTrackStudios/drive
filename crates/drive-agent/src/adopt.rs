@@ -378,7 +378,7 @@ impl Agent {
             (c.node_http(), c.space.clone())
         };
         let r = self
-            .http
+            .http()
             .get(format!("{node}/fetch/{space}/{}", loc.id))
             .query(&[("path", e.path.as_str())])
             .send()

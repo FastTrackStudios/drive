@@ -48,7 +48,7 @@ pub fn allows(dir: &Path, what: &'static str) -> bool {
 
 /// (total, available) bytes of the file system holding `dir`.
 #[cfg(unix)]
-fn space(dir: &Path) -> Option<(u64, u64)> {
+pub fn space(dir: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: a valid C string and a zeroed out-parameter.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -62,8 +62,9 @@ fn space(dir: &Path) -> Option<(u64, u64)> {
     ))
 }
 
+/// Disk usage is unknown on platforms without statvfs.
 #[cfg(not(unix))]
-fn space(_dir: &Path) -> Option<(u64, u64)> {
+pub fn space(_dir: &Path) -> Option<(u64, u64)> {
     None
 }
 

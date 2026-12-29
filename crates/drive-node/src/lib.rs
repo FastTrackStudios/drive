@@ -17,6 +17,7 @@ pub mod server;
 pub mod share;
 pub mod sidecars;
 pub mod sites;
+mod status;
 pub mod store;
 pub mod transfer;
 pub mod zipstream;
@@ -181,7 +182,8 @@ async fn orgs(
         orgs.first().cloned().unwrap_or_default()
     };
     axum::Json(
-        serde_json::json!({ "signed_in": true, "who": who.who, "auth": sign_in, "default": default, "orgs": orgs }),
+        // `meets`: a share link's holder may come into the link's songs (`/sync`).
+        serde_json::json!({ "signed_in": true, "who": who.who, "auth": sign_in, "default": default, "orgs": orgs, "meets": true }),
     )
 }
 
@@ -329,8 +331,9 @@ async fn guard(
     // still require membership in at least one org on this node.
     if !who.all
         && who.orgs.is_empty()
-        && req.method() != axum::http::Method::GET
-        && req.method() != axum::http::Method::HEAD
+        && (req.uri().path() == "/status"
+            || (req.method() != axum::http::Method::GET
+                && req.method() != axum::http::Method::HEAD))
     {
         return (StatusCode::FORBIDDEN, "not a member of any org").into_response();
     }
@@ -593,6 +596,7 @@ pub(crate) async fn build(
         .route("/sync", get(sync))
         .route("/health", get(|| async { "ok" }))
         .with_state(rooms.clone())
+        .merge(status::routes(rooms.clone(), data.to_owned()))
         // The sandbox session's clock, for the apps' banner and the timer.
         .merge(
             Router::new()
@@ -865,8 +869,9 @@ pub(crate) async fn get_blob_ranged(
     headers: axum::http::HeaderMap,
     blobs: State<BlobStore>,
 ) -> Result<axum::response::Response, StatusCode> {
-    let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) else {
-        return Ok(with_accept_ranges(get_blob(path, query, blobs).await?));
+    let tag = format!("\"{}\"", path.0);
+    let Some(range) = requested_range(&headers, &tag) else {
+        return Ok(with_validator(get_blob(path, query, blobs).await?, &tag));
     };
     let UrlPath(hash) = path;
     let State(blobs) = blobs;
@@ -881,7 +886,7 @@ pub(crate) async fn get_blob_ranged(
         if let Ok(v) = axum::http::HeaderValue::from_str(&format!("bytes */{len}")) {
             r.headers_mut().insert("content-range", v);
         }
-        return Ok(r);
+        return Ok(with_validator(r, &tag));
     };
     let stream = futures::stream::unfold(start, move |pos| {
         let blobs = blobs.clone();
@@ -915,7 +920,7 @@ pub(crate) async fn get_blob_ranged(
         Some(name) => file_headers(h, name, wants_inline(&query.0)),
         None => nameless(h),
     }
-    Ok(with_accept_ranges(r))
+    Ok(with_validator(r, &tag))
 }
 
 /// Whether a request asks to see a file in place (`?inline=1`).
@@ -1001,7 +1006,22 @@ fn nameless(h: &mut axum::http::HeaderMap) {
     );
 }
 
-fn with_accept_ranges(mut r: axum::response::Response) -> axum::response::Response {
+// If-Range requires a strong match. We don't advertise a last-modified
+// time, so a date, weak validator or malformed field means start over.
+fn requested_range<'a>(headers: &'a axum::http::HeaderMap, tag: &str) -> Option<&'a str> {
+    if headers
+        .get("if-range")
+        .is_some_and(|v| v.as_bytes() != tag.as_bytes())
+    {
+        return None;
+    }
+    headers.get("range")?.to_str().ok()
+}
+
+fn with_validator(mut r: axum::response::Response, tag: &str) -> axum::response::Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(tag) {
+        r.headers_mut().insert("etag", v);
+    }
     r.headers_mut().insert(
         "accept-ranges",
         axum::http::HeaderValue::from_static("bytes"),

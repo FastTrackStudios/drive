@@ -132,13 +132,13 @@ impl Agent {
     /// Upload a file to the node unless it is there.
     async fn node_put(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
         let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
-        if let Ok(r) = self.http.head(&url).send().await
+        if let Ok(r) = self.http().head(&url).send().await
             && r.status().is_success()
         {
             return Ok(());
         }
         let r = self
-            .http
+            .http()
             .put(&url)
             .body(bytes.to_vec())
             .send()

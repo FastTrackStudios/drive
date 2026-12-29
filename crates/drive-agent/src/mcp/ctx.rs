@@ -20,13 +20,12 @@ use crate::agent::{Agent, Config};
 use crate::rules::Engine;
 
 pub struct Ctx {
-    pub a: Agent,
+    pub a: std::sync::Arc<Agent>,
     pub e: Engine,
     /// `agent: <client> on <device>`: every edit's author.
     pub author: String,
     pub space: String,
     pub node: String,
-    token: Option<String>,
     http: reqwest::Client,
     pub opts: Options,
     writes: AtomicUsize,
@@ -124,12 +123,13 @@ impl Ctx {
 
     /// A context over an agent already started.
     pub async fn over(a: Agent, opts: Options, author: String) -> Ctx {
+        let a = std::sync::Arc::new(a);
+        crate::session::watch(&a);
         let e = Engine::open(&a).await;
         let cfg = a.cfg.lock().expect("cfg").clone();
         Ctx {
             space: cfg.space.clone(),
             node: cfg.node_http(),
-            token: cfg.token.clone(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -196,7 +196,7 @@ impl Ctx {
 
     pub async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         let mut req = self.http.get(format!("{}{path}", self.node)).query(query);
-        if let Some(t) = &self.token {
+        if let Some(t) = &self.a.cfg.lock().expect("cfg").token {
             req = req.bearer_auth(t);
         }
         Ctx::answer(req.send().await.map_err(|e| format!("the node: {e}"))?).await
@@ -204,7 +204,7 @@ impl Ctx {
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let mut req = self.http.post(format!("{}{path}", self.node)).json(body);
-        if let Some(t) = &self.token {
+        if let Some(t) = &self.a.cfg.lock().expect("cfg").token {
             req = req.bearer_auth(t);
         }
         Ctx::answer(req.send().await.map_err(|e| format!("the node: {e}"))?).await
@@ -213,7 +213,7 @@ impl Ctx {
     /// Whether the node has something at `path` (a blob, a sidecar).
     pub async fn exists(&self, path: &str, query: &[(&str, &str)]) -> bool {
         let mut req = self.http.get(format!("{}{path}", self.node)).query(query);
-        if let Some(t) = &self.token {
+        if let Some(t) = &self.a.cfg.lock().expect("cfg").token {
             req = req.bearer_auth(t);
         }
         req.send().await.is_ok_and(|r| r.status().is_success())
@@ -222,7 +222,7 @@ impl Ctx {
     /// Whether the node holds a blob (`HEAD`: no bytes move).
     pub async fn head(&self, path: &str) -> bool {
         let mut req = self.http.head(format!("{}{path}", self.node));
-        if let Some(t) = &self.token {
+        if let Some(t) = &self.a.cfg.lock().expect("cfg").token {
             req = req.bearer_auth(t);
         }
         req.send().await.is_ok_and(|r| r.status().is_success())

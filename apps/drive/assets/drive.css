@@ -169,7 +169,11 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 .kindtitle h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 6px; padding: 10px 14px 40px; }
-.cell { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 12px 6px 10px; border-radius: 12px; cursor: default; text-align: center; min-width: 0; user-select: none; }
+/* Every cell and row is one height: the list draws only those on screen
+   (src/items.rs), which measures one and columns() has the grid's widths. */
+.unseen { grid-column: 1 / -1; }
+.cell { height: 165px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 12px 6px 10px; border-radius: 12px; cursor: default; text-align: center; min-width: 0; user-select: none; }
+.wheres > .cell { height: 184px; }
 .cell:hover { background: var(--surface); }
 .cell.on { background: rgba(45,212,191,.12); box-shadow: inset 0 0 0 1px rgba(45,212,191,.45); }
 .cell .kicon { width: 72px; height: 72px; object-fit: contain; }
@@ -188,10 +192,14 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 
 .list { padding: 6px 10px 40px; }
 .lhead, .row { display: grid; grid-template-columns: minmax(0, 1fr) 130px 84px 110px 110px; align-items: center; gap: 10px; padding: 0 10px; }
-.lhead { height: 30px; font-size: 12px; color: var(--ink-3); font-weight: 600; border-bottom: 1px solid var(--rule); }
+.lhead { position: sticky; top: 0; z-index: 2; height: 32px; font-size: 12px; color: var(--ink-3); font-weight: 600; border-bottom: 1px solid var(--rule); background: var(--desk); }
+.lhead button { height: 100%; text-align: left; font-weight: 600; color: var(--ink-3); white-space: nowrap; }
+.lhead button:hover, .lhead button.on { color: var(--ink); }
+.lhead button.lsize { text-align: right; }
 .lhead .lname { padding-left: 34px; }
-.row { position: relative; min-height: 40px; border-radius: 8px; font-size: 13.5px; }
-.row:nth-child(even) { background: rgba(255,255,255,.018); }
+.lsort { margin-left: 5px; }
+.row { position: relative; height: 40px; border-radius: 8px; font-size: 13.5px; }
+.wheres > .row { height: 48px; }
 .row:hover { background: var(--surface); }
 .row.on { background: rgba(45,212,191,.12); }
 .row .kbox { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; }
@@ -281,6 +289,8 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
   .cell .kicon { width: 58px; height: 58px; }
   .cell .kbox { width: 88px; height: 66px; }
   .lhead { display: none; }
+  .cell { height: 151px; }
+  .wheres > .cell { height: 170px; }
   .row { grid-template-columns: minmax(0, 1fr) auto; }
   .row .lkind, .row .ldate, .row .lcopies { display: none; }
   .hero { grid-template-columns: repeat(2, 1fr); }
@@ -391,6 +401,19 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
   .fvhead .primary.ghost { display: none; }
   .ipreview { max-height: 30vh; }
 }
+
+/* Fingers. */
+@media (pointer: coarse) {
+  .row, .wheres > .row { height: 56px; }
+  .row .kbox, .row .kicon { width: 30px; height: 30px; }
+  .row .lname { padding-left: 42px; }
+  .lhead { height: 40px; }
+  .lhead .lname { padding-left: 42px; }
+}
+
+/* Still asked: said only when it takes long enough to notice. */
+.empty.waiting { animation: waiting .2s .4s ease-out both; }
+@keyframes waiting { from { opacity: 0; } }
 
 /* A part of a page still being asked (the rest is drawn meanwhile). */
 .loading {

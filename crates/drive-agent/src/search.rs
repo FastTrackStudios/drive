@@ -181,11 +181,11 @@ pub async fn peer(http: &reqwest::Client, cfg: &Config, ask: &Ask) -> Result<Val
 pub async fn answer(a: &Agent, ask: &Ask) -> Result<Value, String> {
     let cfg = a.cfg.lock().expect("cfg").clone();
     if !cfg.search.full() {
-        return peer(&a.http, &cfg, ask).await;
+        return peer(&a.http(), &cfg, ask).await;
     }
     match here(a, ask).await? {
         Some(v) => Ok(v),
-        None => match peer(&a.http, &cfg, ask).await {
+        None => match peer(&a.http(), &cfg, ask).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 tracing::debug!(error = %e, "no catalog here yet and no peer answered");

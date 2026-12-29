@@ -814,6 +814,8 @@ pub async fn grant(
         "download": r.share.download,
         "comments": r.share.comments,
         "expires": r.share.expires,
+        // As `/orgs` says it: this node lets the holder meet the others here.
+        "meets": r.share.kinds.is_empty(),
         "files": files,
     }))
     .into_response();
@@ -885,6 +887,36 @@ pub async fn file(
     }
 }
 
+// Only a full content hash identifies the bytes. An online device's
+// sampled index entry alone cannot safely validate a resumed archive.
+fn archive_tag(entries: &[zipstream::Entry], hashes: &[String]) -> String {
+    let mut tag = blake3::Hasher::new();
+    tag.update(b"drive-stored-zip64-v1");
+    for (entry, hash) in entries.iter().zip(hashes) {
+        tag.update(&(entry.name.len() as u64).to_le_bytes());
+        tag.update(entry.name.as_bytes());
+        tag.update(&entry.size.to_le_bytes());
+        tag.update(&(hash.len() as u64).to_le_bytes());
+        tag.update(hash.as_bytes());
+    }
+    format!("\"{}\"", tag.finalize().to_hex())
+}
+
+async fn resume(store: &crate::store::Store, hashes: &[String], count: usize) -> Option<Vec<u32>> {
+    let mut crcs = Vec::with_capacity(count);
+    for hash in &hashes[..count] {
+        match store.zip_crc(hash).await {
+            Ok(Some(crc)) => crcs.push(crc),
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "zip CRC lookup failed; starting over");
+                return None;
+            }
+        }
+    }
+    Some(crcs)
+}
+
 /// `/s/{space}/{token}/zip`: everything reachable, as one zip (stored, not
 /// compressed: audio does not shrink), streamed as each file arrives.
 ///
@@ -898,8 +930,9 @@ pub async fn file(
 pub async fn zip(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let r = match resolve(&c, &space_id, &token).await {
+    let mut r = match resolve(&c, &space_id, &token).await {
         Ok(r) => r,
         Err(s) => return s.into_response(),
     };
@@ -911,6 +944,10 @@ pub async fn zip(
         r.project.name.replace(['/', '\\', '"', '\r', '\n'], "_")
     );
     let mut entries = Vec::new();
+    // Discovery order isn't part of the archive. Stabilize both the ZIP
+    // entries and MISSING.txt across independent requests.
+    r.files
+        .sort_by(|(a, f), (b, g)| (&a.label, &f.path, &a.id).cmp(&(&b.label, &g.path, &b.id)));
     // Index in `r.files` of each entry; `None`: MISSING.txt.
     let mut sources = Vec::new();
     let mut missing = Vec::new();
@@ -946,6 +983,59 @@ pub async fn zip(
         sources.push(None);
     }
     let len = zipstream::len(&entries);
+    // A kept record can outlive the local blob. In that case bring() may
+    // fall back to a device whose bytes we cannot identify in advance.
+    let mut known = Vec::with_capacity(entries.len());
+    for source in &sources {
+        let hash = match source {
+            Some(i) => {
+                let (part, f) = &r.files[*i];
+                if part.in_tree() {
+                    r.tree_file(part, f).map(|t| t.hash.clone())
+                } else if let Some(a) = r.kept(part, f)
+                    && c.blobs.has(&a.hash).await.unwrap_or(false)
+                {
+                    Some(a.hash.clone())
+                } else {
+                    None
+                }
+            }
+            None => note.as_ref().map(|b| drive_files::hash::of_bytes(b)),
+        };
+        let Some(hash) = hash else { break };
+        known.push(hash);
+    }
+    let hashes = (known.len() == entries.len()).then_some(known);
+    let tag = hashes.as_ref().map(|hashes| archive_tag(&entries, hashes));
+    let mut window = zipstream::Window::full(len);
+    let mut partial = None;
+    if let (Some(tag), Some(hashes)) = (&tag, &hashes)
+        && let Some(range) = crate::requested_range(&headers, tag)
+    {
+        let Some((start, end)) = crate::byte_range(range, len) else {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{len}")).unwrap(),
+            );
+            return crate::with_validator(resp, tag);
+        };
+        let skipped = zipstream::completed_before(&entries, start);
+        let files = skipped.min(entries.len() - usize::from(note.is_some()));
+        if let Some(mut crcs) = resume(&c.rooms.store, hashes, files).await {
+            if skipped > files
+                && let Some(bytes) = &note
+            {
+                crcs.push(crc32fast::hash(bytes));
+            }
+            window = zipstream::Window {
+                start,
+                end: end + 1,
+                crcs,
+            };
+            partial = Some((start, end));
+        }
+    }
     tracing::info!(
         share.space = %space_id,
         zip.files = entries.len(),
@@ -956,17 +1046,32 @@ pub async fn zip(
 
     let r = std::sync::Arc::new(r);
     let sizes: Vec<u64> = entries.iter().map(|e| e.size).collect();
-    let body = zipstream::stream(entries, move |i| {
+    let body = zipstream::recording(entries, window, move |i| {
         let (c, r, note, size) = (c.clone(), r.clone(), note.clone(), sizes[i]);
         let source = sources[i];
+        let expected = hashes.as_ref().map(|list| list[i].clone());
         async move {
-            match source {
-                None => Ok(futures::stream::iter(note.map(Ok)).boxed()),
+            let (hash, pieces) = match source {
+                None => (None, futures::stream::iter(note.map(Ok)).boxed()),
                 Some(at) => {
                     let (part, f) = &r.files[at];
-                    open(&c, &r, part, f, size).await
+                    let (hash, pieces) = open(&c, &r, part, f, size).await?;
+                    if expected.is_some_and(|h| h != hash) {
+                        return Err(std::io::Error::other("zip source changed since planning"));
+                    }
+                    if size == 0 && hash != drive_files::hash::of_bytes(&[]) {
+                        return Err(std::io::Error::other("empty file has the wrong hash"));
+                    }
+                    (Some(hash), pieces)
                 }
-            }
+            };
+            Ok((pieces, move |crc| async move {
+                if let Some(hash) = hash
+                    && let Err(e) = c.rooms.store.remember_crc(hash, crc).await
+                {
+                    tracing::warn!(error = %e, "could not keep a zip entry's CRC for resume");
+                }
+            }))
         }
     });
 
@@ -977,10 +1082,23 @@ pub async fn zip(
         HeaderValue::from_static("application/zip"),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some((start, end)) = partial {
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start + 1));
+        h.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).unwrap(),
+        );
+    }
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
-    resp
+    if partial.is_some() {
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    match tag {
+        Some(tag) => crate::with_validator(resp, &tag),
+        None => resp,
+    }
 }
 
 type Pieces = futures::stream::BoxStream<'static, std::io::Result<Bytes>>;
@@ -993,7 +1111,7 @@ async fn open(
     part: &Part,
     f: &Found,
     size: u64,
-) -> std::io::Result<Pieces> {
+) -> std::io::Result<(String, Pieces)> {
     let changed = |now: u64| {
         std::io::Error::other(format!(
             "{} is {now} bytes now, not the {size} the zip was sized for",
@@ -1011,30 +1129,31 @@ async fn open(
             if now != size {
                 return Err(changed(now));
             }
-            if size == 0 {
-                return Ok(futures::stream::empty().boxed());
-            }
-            Ok(crate::checked_pieces(c.blobs.clone(), hash, size).boxed())
+            let pieces = crate::checked_pieces(c.blobs.clone(), hash.clone(), size).boxed();
+            Ok((hash, pieces))
         }
         Got::Device(got, src) => {
             if got.size != size {
                 return Err(changed(got.size));
             }
             if size == 0 {
-                return Ok(futures::stream::empty().boxed());
+                return Ok((got.hash, futures::stream::empty().boxed()));
             }
             let t = c
                 .rooms
                 .transfer
                 .get()
                 .ok_or_else(|| std::io::Error::other("transfers are not running"))?;
-            Ok(crate::transfer::tee(
-                t.clone(),
-                src.clone(),
-                c.blobs.clone(),
-                t.fetcher.stream(src, 0, size - 1),
-            )
-            .boxed())
+            Ok((
+                got.hash,
+                crate::transfer::tee(
+                    t.clone(),
+                    src.clone(),
+                    c.blobs.clone(),
+                    t.fetcher.stream(src, 0, size - 1),
+                )
+                .boxed(),
+            ))
         }
     }
 }
