@@ -1,0 +1,78 @@
+/* The day: the Inbox, the Calendar, Notes, and the raw documents
+   (crate::day). Narrow or wide, a row is the same: something small on the
+   left, the words with all the room, what else can be done on the right. */
+
+.daypage .panehead { min-height: 42px; }
+.daypage .capture input { min-width: 0; }
+
+.dayrows { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
+.dayrow { display: flex; align-items: flex-start; min-width: 0; padding: 0 4px; border-top: 1px solid #1d1d22; }
+.dayrow:first-child { border-top: 0; }
+.daymain { flex: 1 1 0; min-width: 0; }
+.daymeta { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin-top: -8px; padding-bottom: 10px; font-size: 12.5px; color: var(--ink-3); overflow-wrap: anywhere; }
+.daymeta .editing { font-weight: 650; color: oklch(.8 .12 var(--h)); }
+.dayopen { color: var(--accent); text-decoration: none; font-weight: 600; }
+.daymore, .daynudge button { flex: none; display: flex; align-items: center; justify-content: center; border-radius: 9px; color: var(--ink-3); }
+.daymore { width: 40px; height: 40px; margin: 3px 0; }
+.daymore > *, .daynudge button > * { pointer-events: none; }
+.dayfoot { display: flex; justify-content: center; padding: 16px 0; }
+
+/* A task. */
+.daytick { flex: none; display: flex; align-items: center; justify-content: center; width: 44px; height: 46px; cursor: pointer; }
+.daytick input { width: 19px; height: 19px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+/* The title as it reads, cut at two lines, and over it the field it is
+   typed in: there all along, seen once it has the caret. */
+.tasktitle { position: relative; padding: 12px 0; font-size: 15px; line-height: 22px; }
+.tasktitle span { display: block; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tasktitle textarea { position: absolute; inset: 0; display: block; width: 100%; height: 100%; margin: 0; padding: 12px 0; border: 0; border-radius: 0; background: none; outline: none; resize: none; overflow: hidden; font: inherit; font-size: inherit; line-height: inherit; white-space: pre-wrap; overflow-wrap: anywhere; opacity: 0; cursor: text; }
+.tasktitle:focus-within { box-shadow: inset 0 -1px 0 var(--accent); }
+.tasktitle:focus-within span { display: block; visibility: hidden; }
+.tasktitle:focus-within textarea { opacity: 1; }
+.done .tasktitle span { color: var(--ink-3); text-decoration: line-through; }
+.daynudge { flex: none; display: flex; margin: 7px 0; }
+.daynudge button { width: 32px; height: 32px; }
+.daynudge button:disabled { opacity: .3; cursor: default; }
+
+/* An event, under its day. */
+.daygroup h2 { display: flex; align-items: baseline; gap: 8px; margin: 22px 2px 8px; font-size: 15px; font-weight: 650; }
+.daygroup h2 span { font-size: 13px; font-weight: 400; color: var(--ink-3); }
+.evtime { flex: none; width: 84px; padding: 13px 0 12px 12px; font-size: 14px; line-height: 21px; font-weight: 650; color: var(--live); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.evtitle { padding: 12px 0; font-size: 15px; line-height: 22px; font-weight: 600; overflow-wrap: anywhere; }
+.evagain { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); }
+
+/* A new event: one line where there is room; on a phone the title, then
+   day and time, then how it repeats and Add, each as wide as the page. */
+.evform { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.evwhat { flex: 100 1 220px; }
+.evpair { flex: 1 1 280px; min-width: 0; display: flex; gap: 8px; }
+.evend { flex-basis: 224px; }
+.evfield { height: 42px; min-width: 0; margin: 0; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); color: var(--ink); padding: 0 12px; outline: none; }
+.evfield:focus { border-color: var(--accent); }
+.evpair input.evfield { flex: 1 1 0; appearance: none; -webkit-appearance: none; text-align: left; }
+.evpair input.evfield[type=date] { flex-grow: 1.25; }
+.evfield::-webkit-date-and-time-value { text-align: left; margin: 0; }
+.evrepeat { flex: 1 1 0; display: flex; align-items: center; gap: 8px; text-align: left; white-space: nowrap; }
+.evrepeat > * { pointer-events: none; flex: none; color: var(--ink-3); }
+.evrepeat span { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.evend .primary { flex: none; }
+
+/* With a mouse the small buttons keep quiet until their row is used. */
+@media (hover: hover) and (pointer: fine) {
+  .dayrow:hover { background: rgba(255, 255, 255, .02); }
+  .daynudge { opacity: 0; }
+  .dayrow:hover .daynudge, .dayrow:focus-within .daynudge { opacity: 1; }
+  .daymore:hover, .daynudge button:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+  .dayopen:hover { text-decoration: underline; }
+}
+
+/* For fingers. */
+@media (max-width: 599px), (pointer: coarse) {
+  .daypage .seg button { height: 44px; padding: 0 14px; }
+  .daypage .panehead .primary, .daypage .capture input, .evfield { height: 44px; }
+  .daymore { width: 44px; height: 44px; margin: 1px 0; }
+  .daytick input { width: 22px; height: 22px; }
+  .daynudge { display: none; }
+  .tasktitle, .evtitle { font-size: 16px; }
+  .evfield { font-size: 16px; }
+  .dayopen { display: inline-flex; align-items: center; min-height: 44px; margin: -8px 0; }
+}
