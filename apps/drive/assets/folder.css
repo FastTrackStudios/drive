@@ -1,5 +1,5 @@
-/* A folder's page (src/folder.rs): the one row over its files, and the
-   sheets its menus open. */
+/* A folder's page (src/folder.rs): the one row over its files, their names,
+   and icons that can be seen on black. */
 
 /* The row is one height whatever it holds, so nothing under it moves when
    the last of it comes in. Badges that do not fit are left out whole. */
@@ -43,6 +43,32 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
   /* The round button makes folders and uploads here. */
   .fhead .fnew, .fhead .newfolder, .fhead .uploadbtn { display: none; }
 }
+
+/* A long name: its start may be cut short, its end always shows (what
+   tells two takes apart). Two lines in the grid, one in the list. */
+.cname.cut { display: flex; flex-direction: column; align-items: center; width: 100%; }
+.cut .nstart { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cut .nend { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm.cut { display: flex; }
+.nm.cut .nstart, .nm.cut .nend { white-space: pre; }
+.nm.cut .nend { flex: none; }
+
+/* An icon goes only once its picture is there: never a blank in between. */
+.kbox.has .kicon { visibility: visible; opacity: 0; transition: opacity .15s ease .12s; }
+
+/* Icons drawn nearly black get light enough to be seen on it. */
+:is(img[src$="/PC.webp"], img[src$="/Document.webp"], img[src$="/Drive.webp"], img[src$="/Undefined.webp"],
+  img[src$="/FolderGrey.webp"], img[src$="/Image.webp"], img[src$="/Server.webp"], img[src$="/Archive.webp"],
+  img[src$="/Devices.webp"], img[src$="/HDD.webp"], img[src$="/Document_pdf.webp"], img[src$="/Drive-AmazonS3.webp"],
+  img[src$="/Audio.webp"], img[src$="/Drive-DAV.webp"], img[src$="/Document_xls.webp"], img[src$="/Scrapbook.webp"],
+  img[src$="/Executable.webp"], img[src$="/Node.webp"], img[src$="/TextAlt.webp"], img[src$="/Text_txt.webp"],
+  img[src$="/Album.webp"], img[src$="/Search.webp"]) { filter: brightness(1.9) saturate(.9); }
+
+/* A finger leaves no hover behind, and its long press is the menu's. */
+@media (hover: none) {
+  .cell:not(.on):hover, .row:not(.on):hover { background: none; }
+}
+.cell, .row { -webkit-touch-callout: none; }
 
 /* The menu beside a thing shown alone, and the sheets it opens. */
 .iacts .imore { padding: 0 10px; justify-content: center; }

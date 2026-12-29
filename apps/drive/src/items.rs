@@ -414,6 +414,49 @@ fn ListHead() -> Element {
     }
 }
 
+/// Names longer than this are cut in the middle when there is no room.
+const LONG_NAME: usize = 22;
+/// What is kept of a long name's end, at most.
+const NAME_END: usize = 12;
+
+/// A long name in two: a start that may be cut short, and an end that always
+/// shows, since it is the end that tells two takes apart (a number, the
+/// extension). The end begins at a word when one begins there.
+fn name_parts(name: &str) -> (&str, &str) {
+    if name.chars().count() <= LONG_NAME {
+        return (name, "");
+    }
+    let from = name
+        .char_indices()
+        .rev()
+        .nth(NAME_END - 1)
+        .map_or(0, |(at, _)| at);
+    let tail = &name[from..];
+    let word = tail
+        .char_indices()
+        .find(|(_, c)| matches!(c, ' ' | '_' | '-'))
+        .map(|(at, c)| at + if c == ' ' { 0 } else { c.len_utf8() })
+        .filter(|at| tail[*at..].chars().count() >= 5);
+    name.split_at(from + word.unwrap_or(0))
+}
+
+/// An item's name, its end always in sight.
+#[component]
+fn Name(class: String, name: String) -> Element {
+    let (start, end) = name_parts(&name);
+    if end.is_empty() {
+        return rsx! {
+            span { class: "{class}", title: "{name}", "{name}" }
+        };
+    }
+    rsx! {
+        span { class: "{class} cut", title: "{name}",
+            span { class: "nstart", "{start}" }
+            span { class: "nend", "{end}" }
+        }
+    }
+}
+
 /// One item: a cell of the grid or a row of the list. A press opens a
 /// folder and picks a file; a second one looks into the file.
 #[component]
@@ -458,6 +501,10 @@ fn ItemCell(
         None if i.dir => String::new(),
         None => human(i.size),
     };
+    // A sound's picture is its waveform: no more than a dash in a list.
+    let thumb = (grid || i.kind.id != "audio" && i.kind.parent != "audio")
+        .then(|| sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256))
+        .flatten();
     rsx! {
         div {
             class: "{class}",
@@ -491,16 +538,16 @@ fn ItemCell(
                 }
                 on_menu.call((menu.clone(), (p.x, p.y)));
             },
-            KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256) }
+            KindIcon { icon: icon(&i.kind.icon), thumb }
             if grid {
-                span { class: "cname", title: "{i.name}", "{i.name}" }
+                Name { class: "cname", name: i.name.clone() }
                 span { class: "csub", "{size}" }
                 if let Some(at) = at {
                     span { class: "cat", "{at}" }
                 }
             } else {
                 span { class: "lname",
-                    span { class: "nm", title: "{i.name}", "{i.name}" }
+                    Name { class: "nm", name: i.name.clone() }
                     if let Some(at) = at {
                         span { class: "cat", "{at}" }
                     }
@@ -564,6 +611,28 @@ mod tests {
     fn a_few_pixels_of_scroll_draw_nothing_anew() {
         let a = in_view(10_000, 40.0, 60.0, 9_010.0, 800.0);
         assert_eq!(a, in_view(10_000, 40.0, 60.0, 9_030.0, 800.0));
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_end_that_tells_it_apart() {
+        assert_eq!(name_parts("Paper Boats.wav"), ("Paper Boats.wav", ""));
+        assert_eq!(
+            name_parts("Paper Boats lead vocal take 12.wav"),
+            ("Paper Boats lead vocal", " take 12.wav")
+        );
+        assert_eq!(
+            name_parts("paper_boats_lead_vocal_double_07.wav"),
+            ("paper_boats_lead_vocal_double_", "07.wav")
+        );
+        // No word begins there: the last of it, whole letters only.
+        let (start, end) = name_parts("ååååååååååååååååååååååååååå.wav");
+        assert_eq!((start.chars().count(), end.chars().count()), (19, 12));
+        assert_eq!(name_parts("Session backup from Tuesday-1.wav").1, "1.wav");
+        // Not less than that: an extension alone tells nothing.
+        assert_eq!(
+            name_parts("Session backup from (Tuesday).wav").1,
+            "Tuesday).wav"
+        );
     }
 
     #[test]
