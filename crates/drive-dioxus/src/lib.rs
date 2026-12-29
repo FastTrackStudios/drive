@@ -54,6 +54,7 @@ pub use names::doc_name;
 pub mod p2p;
 #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
 pub use p2p::{peer_to_peer, peers};
+pub mod tags;
 pub mod text;
 pub mod ui;
 
@@ -893,6 +894,9 @@ mod nested_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod status_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tags_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod titles_tests;

@@ -39,7 +39,7 @@ can be invited by link, live, with nothing installed.
 | `crates/drive-node` | Optional always-on sync peer, SQLite/Turso index & search server, sidecar cache, share links, and static site host |
 | `crates/drive-agent` | The `drive` CLI & background daemon: FUSE mount, disk indexer, live disk browsing, 3-2-1 protection, rules runner, sidecar producer, site builder, kache peer, and MCP server |
 | `crates/drive-client` | Local-first Loro CRDT sync client (WASM/browser + native) |
-| `crates/drive-dioxus` | Reactive Dioxus hooks (`use_doc`, `use_docs`), registering an app's kinds, OAuth sign-in, presence, and `CommentsPanel` |
+| `crates/drive-dioxus` | Reactive Dioxus hooks (`use_doc`, `use_docs`), registering an app's kinds, OAuth sign-in, presence, and the panels an app embeds for its open document (`CommentsPanel`, `TagsPanel`) |
 | `crates/drive-native` | Headless native Tokio client used by daemons and CLI tools |
 | `crates/drive-local` | Local app-files client talking to the running `drive` agent for disk-speed file access and pins |
 | `crates/drive-spine` | Shared document spine: tasks, events, recurrence, notes, tags/fields/queries, comments, kinds, titles, and history |
