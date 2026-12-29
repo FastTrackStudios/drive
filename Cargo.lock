@@ -3422,6 +3422,8 @@ dependencies = [
  "arboard",
  "dioxus",
  "drive-client",
+ "drive-files",
+ "drive-local",
  "drive-proto",
  "drive-spine",
  "futures-util",

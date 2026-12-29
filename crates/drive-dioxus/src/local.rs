@@ -238,7 +238,9 @@ fn said(e: &Error) -> FileNow {
         Error::NotRunning(_) => FileNow::NoDrive,
         Error::Failed(why) => FileNow::Failed(why.clone()),
         Error::Refused(_) => FileNow::Failed("The Drive on this computer refused this app.".into()),
-        Error::Closed | Error::Io(_) => FileNow::Failed("The Drive on this computer stopped.".into()),
+        Error::Closed | Error::Io(_) => {
+            FileNow::Failed("The Drive on this computer stopped.".into())
+        }
     }
 }
 
@@ -274,7 +276,9 @@ static LEASES: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 impl Lease {
     fn take(drive: &Arc<Client>, target: &str) -> Lease {
         let mut all = LEASES.lock().expect("leases");
-        *all.get_or_insert_default().entry(target.into()).or_default() += 1;
+        *all.get_or_insert_default()
+            .entry(target.into())
+            .or_default() += 1;
         Lease {
             drive: Arc::downgrade(drive),
             target: target.to_string(),
@@ -396,7 +400,9 @@ mod tests {
     #[test]
     fn a_drive_that_is_not_running_is_said_in_plain_words() {
         let dir = tempfile::tempdir().unwrap();
-        let e = Client::connect_in(dir.path(), "test").map(|_| ()).unwrap_err();
+        let e = Client::connect_in(dir.path(), "test")
+            .map(|_| ())
+            .unwrap_err();
         assert_eq!(said(&e), FileNow::NoDrive);
         for word in ["agent", "serve", "socket", "app.sock"] {
             assert!(!NOT_RUNNING.contains(word), "{word}");
@@ -446,6 +452,9 @@ mod tests {
                 from: Some("Studio PC".into()),
             }
         );
-        assert_eq!(FileNow::of(Step::Failed("no".into())), FileNow::Failed("no".into()));
+        assert_eq!(
+            FileNow::of(Step::Failed("no".into())),
+            FileNow::Failed("no".into())
+        );
     }
 }

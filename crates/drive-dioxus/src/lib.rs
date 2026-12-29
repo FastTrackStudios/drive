@@ -42,10 +42,12 @@ use serde::Serialize;
 pub mod auth;
 pub mod comments;
 pub mod env;
-#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
-pub mod local;
+#[cfg(feature = "files")]
+pub mod files;
 mod keyed;
 mod kinds;
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+pub mod local;
 pub mod mount;
 mod names;
 mod nesting;

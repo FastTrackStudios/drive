@@ -9,6 +9,9 @@ license.workspace = true
 # Sync this app's documents peer to peer, with no node
 # (`drive_dioxus::peer_to_peer`). Native only.
 p2p = ["drive-client/p2p"]
+# The Drive's files: the "Open from Drive" and "Save to Drive" dialogs
+# (`drive_dioxus::files`).
+files = ["dep:drive-files"]
 # Files as paths on this disk, through the Drive that runs on this computer
 # (`drive_dioxus::local`). Native only: nothing in a browser.
 local = ["files", "dep:drive-local"]
@@ -16,6 +19,7 @@ local = ["files", "dep:drive-local"]
 [dependencies]
 tracing = "0.1"
 drive-client.workspace = true
+drive-files = { path = "../drive-files", default-features = false, optional = true }
 drive-proto.workspace = true
 drive-spine.workspace = true
 dioxus.workspace = true
