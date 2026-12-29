@@ -165,8 +165,10 @@ track.read_now(&mut buf, at)?;                     // None: not here yet
 song.play_from(Duration::from_secs(92))?;          // the play head was moved
 ```
 
-What the rows of `parts` are, how the order is made and what was measured is
-in [app-files.md](../app-files.md). A stream holds two open files for each
+`Streaming` and `Part` are `drive-local`'s: an app that streams names that
+crate too, from the same repository. What the rows of `parts` are, how the
+order is made and what was measured is in
+[app-files.md](../app-files.md). A stream holds two open files for each
 track; an app with hundreds of tracks raises its limit.
 
 ### In a browser or on a phone
@@ -204,7 +206,7 @@ under the document's id within its org; `of_doc` sees to that.
 ## Comments
 
 ```rust
-CommentsPanel { target: comments::Target::Doc("notes:note:1".into()) }
+CommentsPanel { target: comments::Target::Doc("notes:note:1".into()) }      // drive_spine::comments
 CommentsPanel { target: comments::Target::File(id), version: hash, player: "the-audio" }
 ```
 
@@ -225,8 +227,8 @@ of its own gives `now_ms` and `on_seek` instead.
 ```bash
 export DRIVE_DEV_ROOT=/tmp/drive-notes DRIVE_DEV_PORT=18340   # nothing of the Drive you use
 scripts/dev.sh up
-DRIVE_NODE=ws://127.0.0.1:18340/sync DRIVE_AGENT_DIR=$DRIVE_DEV_ROOT/agent \
-    cargo run -p drive-dioxus --example notes --features native,local
+eval "$(scripts/dev.sh env)"                                  # its node, its agent, its copies
+cargo run -p drive-dioxus --example notes --features native,local
 scripts/dev.sh down
 ```
 

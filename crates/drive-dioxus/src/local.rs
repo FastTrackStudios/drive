@@ -204,6 +204,9 @@ fn ask(target: &str, tx: &UnboundedSender<FileNow>, over: &AtomicBool) {
             return;
         }
     };
+    // Before it is asked for: somebody else letting go of it meanwhile must
+    // not take it away from here.
+    let held = Lease::take(&drive, target);
     let opening = match drive.open_progress(target) {
         Ok(o) => o,
         Err(e) => {
@@ -211,7 +214,6 @@ fn ask(target: &str, tx: &UnboundedSender<FileNow>, over: &AtomicBool) {
             return;
         }
     };
-    let held = Lease::take(&drive, target);
     while !gone() {
         let Some(step) = opening.next(TICK) else {
             if opening.is_over() {
@@ -219,7 +221,11 @@ fn ask(target: &str, tx: &UnboundedSender<FileNow>, over: &AtomicBool) {
             }
             continue;
         };
-        let _ = tx.send(FileNow::of(step));
+        let _ = tx.send(match step {
+            // Its own words for this are not for a person.
+            Step::Failed(_) if !drive.is_open() => said(&Error::Closed),
+            step => FileNow::of(step),
+        });
     }
     // Dropped while it is still coming, the opening stops the fetch.
     drop(opening);
@@ -275,7 +281,7 @@ fn why_not_saved(e: &Error) -> String {
 /// Drive yet.
 pub fn use_saved(target: impl Into<String>) -> ReadSignal<Option<SaveState>> {
     let target: String = target.into();
-    let mut now = use_signal(|| None);
+    let mut now = use_signal(|| None::<SaveState>);
     let _ = use_resource(use_reactive(&target, move |target: String| async move {
         now.set(None);
         if target.is_empty() {
@@ -284,7 +290,9 @@ pub fn use_saved(target: impl Into<String>) -> ReadSignal<Option<SaveState>> {
         let (tx, mut news) = unbounded_channel();
         let _followed = Asking::run("drive-saved", move |over| follow(&target, &tx, over));
         while let Some(n) = news.recv().await {
-            now.set(n);
+            if *now.peek() != n {
+                now.set(n);
+            }
         }
         std::future::pending::<()>().await
     }));
@@ -414,16 +422,16 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let last = {
-            let mut all = LEASES.lock().expect("leases");
-            let all = all.get_or_insert_default();
-            match all.get_mut(&self.target) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
-                _ => all.remove(&self.target).is_some(),
+        // Locked until the Drive has let go: who asks for the file meanwhile
+        // asks after that, and keeps it.
+        let mut all = LEASES.lock().expect("leases");
+        let all = all.get_or_insert_default();
+        let last = match all.get_mut(&self.target) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
             }
+            _ => all.remove(&self.target).is_some(),
         };
         if last && let Some(d) = self.drive.upgrade() {
             let _ = d.release(&self.target);

@@ -4,9 +4,9 @@
 //! ```text
 //! # in a browser, served by a node (scripts/dev.sh)
 //! dx build -p drive-dioxus --example notes --platform web --features web,files
-//! # in a window, with the files of the Drive on this computer
-//! DRIVE_NODE=ws://127.0.0.1:18096/sync \
-//!     cargo run -p drive-dioxus --example notes --features native,local
+//! # in a window, with the files of the Drive scripts/dev.sh runs here
+//! eval "$(scripts/dev.sh env)"
+//! cargo run -p drive-dioxus --example notes --features native,local
 //! ```
 
 use dioxus::prelude::*;
@@ -174,9 +174,12 @@ fn Note(id: String, on_back: EventHandler<()>) -> Element {
                 OpenDialog {
                     many: true,
                     this_device: this.clone(),
-                    on_pick: move |picked: Vec<Picked>| {
-                        up.set(Up::Nothing);
-                        doc.edit(|d| picked.iter().for_each(|f| add_file(d, f)));
+                    on_pick: {
+                        let doc = doc.clone();
+                        move |picked: Vec<Picked>| {
+                            up.set(Up::Nothing);
+                            doc.edit(|d| picked.iter().for_each(|f| add_file(d, f)));
+                        }
                     },
                     on_close: move |()| up.set(Up::Nothing),
                 }
