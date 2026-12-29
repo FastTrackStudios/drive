@@ -169,7 +169,7 @@ async fn what_arrived_just_before_a_stop_is_looked_at_after_it() {
         .await
         .unwrap();
     pass(&rooms, &mut seen).await;
-    save(&path, &seen);
+    super::save(&path, &seen);
     let again: Seen = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(again.0, seen.0);
     let now = rooms.sync.versions(&files_doc("")).await;
