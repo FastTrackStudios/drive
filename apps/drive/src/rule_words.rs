@@ -374,14 +374,13 @@ impl Names {
         format!("{} {what}{rest}", if done { past } else { now })
     }
 
-    /// What the rule would do to `n` files: `Would tag 16 files`.
-    pub fn would(&self, r: &Rule, n: usize) -> String {
-        let files = counted(n, "file");
+    /// What the rule would do to `files` (`16 files`): `Would tag 16 files`.
+    fn would(&self, r: &Rule, files: &str) -> String {
         let deeds: Vec<String> = r
             .actions
             .iter()
             .enumerate()
-            .map(|(i, a)| self.deed(a, if i == 0 { files.as_str() } else { "them" }, false))
+            .map(|(i, a)| self.deed(a, if i == 0 { files } else { "them" }, false))
             .collect();
         if deeds.is_empty() {
             format!("{files} match")
@@ -450,8 +449,14 @@ impl Names {
             return format!("{} match{place}", counted(t.all(), "file"));
         }
         let mut said = Vec::new();
-        if t.change > 0 {
-            said.push(format!("{}{place}", self.would(r, t.change)));
+        // When all that is told of is to be done, the rest may be too.
+        let rest = t.untold > 0 && t.already + t.held == 0;
+        if rest {
+            let files = format!("up to {}", counted(t.all(), "file"));
+            said.push(format!("{}{place}", self.would(r, &files)));
+        } else if t.change > 0 {
+            let files = counted(t.change, "file");
+            said.push(format!("{}{place}", self.would(r, &files)));
         }
         if t.already > 0 {
             said.push(if t.change + t.held == 0 {
@@ -466,6 +471,9 @@ impl Names {
             } else {
                 format!("{} held back", number(t.held))
             });
+        }
+        if t.untold > 0 && !rest {
+            said.push(format!("{} more match", number(t.untold)));
         }
         if said.is_empty() {
             "No files match".into()
@@ -486,17 +494,53 @@ pub fn capital(words: &str) -> String {
 
 /// What a computer said about a file, in the app's words.
 pub fn plain(said: &str) -> String {
-    if said == drive_rules::eval::MOVES_OFF {
-        return "this computer does not let rules move its files".into();
-    }
+    let gone = |what: &str| said.starts_with(&format!("there is no {what} "));
     match said {
-        "it has no content hash yet" => "it has not been read yet".into(),
-        "keep it highly available" => "keep it reachable".into(),
+        drive_rules::eval::MOVES_OFF => "this computer does not let rules move its files",
+        "it has no content hash yet" => "it has not been read yet",
+        "its bytes have not arrived yet" => "it has not arrived yet",
+        "keep it highly available" => "keep it reachable",
+        "make thumb and peaks" => "make a thumbnail and a waveform",
+        "make thumb" => "make a thumbnail",
+        "make peaks" => "make a waveform",
         "sidecars of Drive files are made by the node's own pass" => {
-            "the Drive makes these by itself".into()
+            "the Drive makes these by itself"
         }
-        _ => said.replace(" on this device", " on this computer"),
+        "projects hold folders of computers' locations, not Drive files yet" => {
+            "files of the Drive cannot be added to a project yet"
+        }
+        "copies into a storage's location are not built yet" => {
+            "rules cannot copy files into a storage yet"
+        }
+        "moves into a storage's location are not built yet" => {
+            "rules cannot move files into a storage yet"
+        }
+        "moves out of a storage's location are not built yet" => {
+            "rules cannot move files out of a storage yet"
+        }
+        "a move to another computer is not built yet: copy instead"
+        | "a move to another computer is not built yet" => {
+            "rules cannot move files to another computer yet, only copy them"
+        }
+        "a move between a computer and the Drive is not built yet: copy instead"
+        | "a move between a computer and the Drive is not built yet" => {
+            "rules cannot move files between a computer and the Drive yet, only copy them"
+        }
+        "a bundle is copied only to another folder of the same computer for now"
+        | "copying a bundle to another computer is not built yet"
+        | "copying a bundle into the Drive is not built yet" => {
+            "it can only be copied on its own computer for now"
+        }
+        "copying a Drive folder is not built yet" => "folders of the Drive cannot be copied yet",
+        "bundles are not kept available yet" => "it cannot be kept reachable yet",
+        _ if gone("tag") => "the tag was deleted",
+        _ if gone("project") => "the project was deleted",
+        _ if gone("location") => "the folder it goes to was removed",
+        _ if said.starts_with("the node refused the copy") => "Drive refused the copy",
+        _ if said.starts_with("the node is out of reach") => "Drive could not be reached",
+        _ => return said.replace(" on this device", " on this computer"),
     }
+    .into()
 }
 
 fn made(thumbnail: bool, waveform: bool) -> &'static str {
@@ -514,7 +558,7 @@ fn trigger(r: &Rule) -> String {
         0 => None,
         60 => Some("every hour".to_string()),
         1440 => Some("every day".to_string()),
-        n if n % 60 == 0 => Some(format!("every {} hours", n / 60)),
+        n if n.is_multiple_of(60) => Some(format!("every {} hours", n / 60)),
         1 => Some("every minute".to_string()),
         n => Some(format!("every {n} minutes")),
     };
@@ -526,7 +570,7 @@ fn trigger(r: &Rule) -> String {
     }
 }
 
-/// How a dry run's files come out.
+/// How a dry run's files come out. It tells the first of them row by row.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tally {
     /// Something would happen to them.
@@ -535,14 +579,15 @@ pub struct Tally {
     pub already: usize,
     /// Something keeps the rule off them.
     pub held: usize,
+    /// They match too, but are not told of.
+    pub untold: usize,
 }
 
 impl Tally {
-    /// Of `matched` files, the first of which are told row by row; the
-    /// others count as to be done.
+    /// Of `matched` files, the first of which are `rows`.
     pub fn of(matched: usize, rows: &[Row]) -> Tally {
         let mut t = Tally {
-            change: matched.saturating_sub(rows.len()),
+            untold: matched.saturating_sub(rows.len()),
             ..Tally::default()
         };
         for r in rows {
@@ -562,11 +607,12 @@ impl Tally {
             change: self.change + o.change,
             already: self.already + o.already,
             held: self.held + o.held,
+            untold: self.untold + o.untold,
         }
     }
 
     fn all(self) -> usize {
-        self.change + self.already + self.held
+        self.change + self.already + self.held + self.untold
     }
 }
 
@@ -709,18 +755,19 @@ mod tests {
         let n = names();
         let r = rough_mixes(vec![tag(&["t2"])]);
         let rows = [row(false, None), row(true, None), row(false, Some("no"))];
-        let t = Tally::of(5, &rows);
+        let t = Tally::of(3, &rows);
         assert_eq!(
             t,
             Tally {
-                change: 3,
+                change: 1,
                 already: 1,
-                held: 1
+                held: 1,
+                untold: 0
             }
         );
         assert_eq!(
             n.adds_up(&r, t, ""),
-            "Would tag 3 files · 1 already done · 1 held back"
+            "Would tag 1 file · 1 already done · 1 held back"
         );
         let done = Tally::of(1, &[row(true, None)]);
         assert_eq!(
@@ -728,6 +775,33 @@ mod tests {
             "1 file already done on Studio PC"
         );
         assert_eq!(n.adds_up(&r, Tally::default(), ""), "No files match");
+    }
+
+    #[test]
+    fn files_a_dry_run_does_not_tell_of_are_not_said_to_change() {
+        let n = names();
+        let r = rough_mixes(vec![tag(&["t2"])]);
+        let done = Tally::of(5_000, &[row(true, None), row(true, None)]);
+        assert_eq!(
+            n.adds_up(&r, done, ""),
+            "2 files already done · 4,998 more match"
+        );
+        let to_do = Tally::of(5_000, &[row(false, None)]);
+        assert_eq!(n.adds_up(&r, to_do, ""), "Would tag up to 5,000 files");
+    }
+
+    #[test]
+    fn what_a_computer_said_is_in_plain_words() {
+        assert_eq!(
+            plain("make thumb and peaks"),
+            "make a thumbnail and a waveform"
+        );
+        assert_eq!(plain("there is no tag 01J"), "the tag was deleted");
+        assert_eq!(
+            plain("the node is out of reach (timed out)"),
+            "Drive could not be reached"
+        );
+        assert_eq!(plain("tag Final"), "tag Final");
     }
 
     #[test]
@@ -751,12 +825,12 @@ mod tests {
             rule: r.id.clone(),
             device: "d1".into(),
             at: 1,
-            matched: 12,
-            rows: Vec::new(),
+            matched: 2,
+            rows: vec![row(false, None), row(false, None)],
         };
         assert_eq!(
             n.outcome(&r, &[p], &[]).as_deref(),
-            Some("Would tag 12 files on Studio PC")
+            Some("Would tag 2 files on Studio PC")
         );
     }
 }
