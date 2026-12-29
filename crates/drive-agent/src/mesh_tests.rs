@@ -78,7 +78,8 @@ impl Drive {
             .edit(NOTES, "test", |d| {
                 d.get_map("m").insert(key, value).unwrap();
             })
-            .await;
+            .await
+            .unwrap();
     }
 
     async fn get(&self, key: &str) -> Option<String> {
