@@ -711,14 +711,14 @@ mod tests {
         let files = LoroDoc::new();
         let reg = registry();
         let songs = tree::mkdir(&files, None, "Songs").unwrap();
-        let fire = tree::mkdir(&files, Some(songs), "Fire").unwrap();
-        let inside = file(&files, Some(fire), "kick.wav", MB, "a");
+        let harbour = tree::mkdir(&files, Some(songs), "Harbour").unwrap();
+        let inside = file(&files, Some(harbour), "kick.wav", MB, "a");
         let beside = file(&files, Some(songs), "snare.wav", MB, "b");
         let copy = |device: &str| WorkingCopy {
-            root: tree::id_string(fire),
+            root: tree::id_string(harbour),
             device: device.into(),
             location: "loc".into(),
-            sub: "Fire".into(),
+            sub: "Harbour".into(),
             added: 1,
         };
         working::bind(&reg, &copy("ws")).unwrap();
@@ -872,22 +872,25 @@ mod tests {
     fn a_start_folder_is_followed_as_far_as_it_goes() {
         let files = LoroDoc::new();
         let songs = tree::mkdir(&files, None, "Songs").unwrap();
-        let fire = tree::mkdir(&files, Some(songs), "Fire").unwrap();
+        let harbour = tree::mkdir(&files, Some(songs), "Harbour").unwrap();
         file(&files, Some(songs), "kick.wav", 1, "a");
         assert_eq!(reach(&files, ""), (None, true));
-        assert_eq!(reach(&files, "/Songs/Fire/"), (Some(fire), true));
-        assert_eq!(reach(&files, "Songs/Water"), (Some(songs), false));
+        assert_eq!(reach(&files, "/Songs/Harbour/"), (Some(harbour), true));
+        assert_eq!(reach(&files, "Songs/Lake"), (Some(songs), false));
         assert_eq!(reach(&files, "Songs/kick.wav"), (Some(songs), false));
 
-        let way = trail(&files, Some(fire)).unwrap();
+        let way = trail(&files, Some(harbour)).unwrap();
         assert_eq!(
             way,
-            [(songs, "Songs".to_string()), (fire, "Fire".to_string())]
+            [
+                (songs, "Songs".to_string()),
+                (harbour, "Harbour".to_string())
+            ]
         );
-        assert_eq!(path(&way), "Songs/Fire");
+        assert_eq!(path(&way), "Songs/Harbour");
         assert_eq!(trail(&files, None), Some(vec![]));
         tree::trash(&files, songs).unwrap();
-        assert_eq!(trail(&files, Some(fire)), None);
+        assert_eq!(trail(&files, Some(harbour)), None);
         assert_eq!(reach(&files, "Trash/Songs"), (None, false));
     }
 
