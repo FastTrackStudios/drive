@@ -9,6 +9,9 @@ license.workspace = true
 # Sync this app's documents peer to peer, with no node
 # (`drive_dioxus::peer_to_peer`). Native only.
 p2p = ["drive-client/p2p"]
+# Files as paths on this disk, through the Drive that runs on this computer
+# (`drive_dioxus::local`). Native only: nothing in a browser.
+local = ["files", "dep:drive-local"]
 
 [dependencies]
 tracing = "0.1"
@@ -30,6 +33,7 @@ web-sys = { version = "0.3", features = ["Window", "Location", "Storage", "Respo
 
 # Natively (a desktop or phone build): HTTP to the node, randomness.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+drive-local = { path = "../drive-local", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # A call's span sent along as its W3C traceparent, so the node's spans join
 # the app's trace.
@@ -37,8 +41,9 @@ opentelemetry = "0.30"
 opentelemetry_sdk = "0.30"
 tracing-opentelemetry = "0.31"
 getrandom = "0.3"
-# The loopback port a sign-in in the system's browser comes back to.
-tokio = { version = "1", features = ["net", "io-util", "time"] }
+# The loopback port a sign-in in the system's browser comes back to, and
+# news from the thread a file is opened on.
+tokio = { version = "1", features = ["net", "io-util", "time", "sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "time", "macros", "rt-multi-thread"] }

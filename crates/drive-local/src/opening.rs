@@ -64,6 +64,11 @@ impl Opening {
         &self.target
     }
 
+    /// Whether the last step has been given (or it was given up).
+    pub fn is_over(&self) -> bool {
+        self.over.get()
+    }
+
     /// The next step, waiting for it at most `wait`: `None` when nothing
     /// new came in that time, or after the last step.
     pub fn next(&self, wait: Duration) -> Option<Step> {

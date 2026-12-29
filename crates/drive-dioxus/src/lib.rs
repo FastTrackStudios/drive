@@ -35,6 +35,8 @@ use serde::Serialize;
 pub mod auth;
 pub mod comments;
 pub mod env;
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+pub mod local;
 mod keyed;
 pub mod mount;
 mod nesting;

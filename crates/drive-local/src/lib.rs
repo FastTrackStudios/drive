@@ -356,6 +356,12 @@ impl Client {
         &self.agent
     }
 
+    /// Whether the agent is still at the other end. Once it is not, this
+    /// client is of no more use: connect again.
+    pub fn is_open(&self) -> bool {
+        !self.inner.closed.load(Ordering::SeqCst)
+    }
+
     /// Whether the agent answers `what` ([`proto::can`]). An agent older
     /// than the app does not, and would never answer it.
     pub fn can(&self, what: &str) -> bool {
