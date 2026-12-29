@@ -16,6 +16,7 @@ mod notes;
 mod orgs;
 mod projects;
 mod results;
+mod rule_words;
 mod rules;
 mod shell;
 mod sites;
