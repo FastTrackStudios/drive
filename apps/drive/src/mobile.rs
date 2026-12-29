@@ -6,8 +6,8 @@
 
 use app_shell::gestures::{Detent, Swipe};
 use app_shell::ui::{
-    Destination, Icon, MenuItem, PrimaryAction, Sheet, Shell, Swipeable, ToastSpec,
-    icons, use_shell,
+    Destination, Icon, MenuItem, PrimaryAction, Sheet, Shell, Swipeable, ToastSpec, icons,
+    use_shell,
 };
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};

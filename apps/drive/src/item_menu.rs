@@ -3,7 +3,9 @@
 //! Only what works today is offered. What takes something away has an Undo.
 
 use app_shell::gestures::Detent;
-use app_shell::ui::{FormFactor, Icon, IconView, MenuItem, SheetSpec, Shell, icons, under, use_shell};
+use app_shell::ui::{
+    FormFactor, Icon, IconView, MenuItem, SheetSpec, Shell, icons, under, use_shell,
+};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_drive};
 use drive_files::{adopt, files_doc, projects as proj, space, space_doc, tree};

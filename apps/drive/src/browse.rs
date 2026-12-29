@@ -19,10 +19,10 @@ use serde_json::Value;
 use crate::browser::{
     Item, Items, Nav, Place, Src, enc, human, needs_update, s, speaking, use_nav,
 };
-use crate::nav::{storage_get, storage_set};
 use crate::common::{Failed, counted, number};
 use crate::folder::{FolderHead, amount, as_window, open_menu};
 use crate::item_menu::joined;
+use crate::nav::{storage_get, storage_set};
 
 const STYLE: Asset = asset!("/assets/browse.css");
 
