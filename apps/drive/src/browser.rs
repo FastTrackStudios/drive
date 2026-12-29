@@ -1016,6 +1016,8 @@ fn KindView(space: String, kind: String) -> Element {
             .iter()
             .map(|h| hit_item(h, &kinds)),
     );
+    // A file kept on several computers is one file.
+    let items = crate::results::once(items, crate::results::Same::Named);
     let k = kinds.get(&kind).clone();
     let n = items.len();
     rsx! {

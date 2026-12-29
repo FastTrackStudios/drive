@@ -403,7 +403,7 @@ fn ItemCell(
         if on { " on" } else { "" },
         if away { " away" } else { "" }
     );
-    let at = (show_at || tells_where(&i)).then(|| i.at.clone());
+    let at = (show_at || tells_where(&i)).then(|| crate::results::place_line(&i));
     // A folder in a new tab (the context menu, or ⌘/Ctrl-click).
     let in_tab = move |i: &Item| {
         if let Some(place) = folder_place(i) {
@@ -460,18 +460,18 @@ fn ItemCell(
             },
             KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256) }
             if grid {
-                span { class: "cname", title: "{i.name}", "{i.name}" }
+                span { class: "cname", title: "{i.name}", crate::results::Marked { text: i.name.clone() } }
                 span { class: "csub",
                     if i.dir { "{i.kind.name}" } else { "{human(i.size)}" }
                 }
                 if let Some(at) = at {
-                    span { class: "cat", "{at}" }
+                    span { class: "cat", title: "{i.at}", "{at}" }
                 }
             } else {
                 span { class: "lname",
-                    span { class: "nm", title: "{i.name}", "{i.name}" }
+                    span { class: "nm", title: "{i.name}", crate::results::Marked { text: i.name.clone() } }
                     if let Some(at) = at {
-                        span { class: "cat", "{at}" }
+                        span { class: "cat", title: "{i.at}", "{at}" }
                     }
                 }
                 span { class: "lkind", "{i.kind.name}" }

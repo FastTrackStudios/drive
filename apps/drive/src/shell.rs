@@ -568,7 +568,7 @@ fn DriveTopBar() -> Element {
         rsx! {
             SearchField {
                 value: (nav.query)(),
-                placeholder: "Search, or tags: drums NOT archived",
+                placeholder: "Search",
                 on_input: move |v: String| {
                     nav.query.set(v);
                     nav.selected.set(None);
