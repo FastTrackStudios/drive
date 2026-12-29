@@ -408,8 +408,11 @@ pub fn Content(space: String) -> Element {
         Place::AtRisk(policy) => rsx! {
             crate::catalog::AtRisk { space, policy }
         },
+        Place::Projects => rsx! {
+            crate::project_list::ProjectsPage { space }
+        },
         Place::Project(id) => rsx! {
-            crate::projects::ProjectView { space, id }
+            crate::projects::ProjectView { key: "{id}", space, id }
         },
         Place::AllOrgs => rsx! {
             crate::orgs::AllOrgs { here: space }

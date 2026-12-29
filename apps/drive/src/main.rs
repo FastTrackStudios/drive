@@ -12,8 +12,10 @@ mod host;
 mod items;
 mod mobile;
 mod nav;
+mod newest;
 mod notes;
 mod orgs;
+mod project_list;
 mod projects;
 mod rules;
 mod shell;
@@ -89,6 +91,7 @@ fn App() -> Element {
         document::Stylesheet { href: common::STYLE }
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
+        document::Stylesheet { href: project_list::STYLE }
         document::Stylesheet { href: mobile::STYLE }
         DriveProvider { shell::Browser {} }
     }
