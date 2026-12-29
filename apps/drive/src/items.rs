@@ -16,7 +16,7 @@ use dioxus::html::geometry::PixelsVector2D;
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
-use drive_files::{files_doc, tree};
+use drive_files::{adopt, files_doc, space_doc, tree};
 
 use crate::browser::{
     Item, KindIcon, Nav, Sort, Src, View, copies_label, date, folder_place, human, icon,
@@ -370,8 +370,9 @@ fn Rows(
         })
     };
     // How much is in the Drive's folders is known without asking anyone.
-    let drive = use_doc(files_doc(&org));
-    let files = nav.within.read().is_none().then(|| drive.loro());
+    let (drive, reg) = (use_doc(files_doc(&org)), use_doc(space_doc(&org)));
+    let kept = use_memo(move || adopt::adoptions(&reg.loro()));
+    let files = nav.within.read().is_none().then(|| (drive.loro(), kept()));
     // One row's height with the gap after it, and how far down the page the
     // first row is: measured once drawn, close to it before that.
     let mut pitch = use_signal(|| match (grid, phone) {
@@ -535,12 +536,20 @@ fn Rows(
     }
 }
 
-/// How many things are in a folder of the Drive (`None`: not one of ours).
-fn holds(files: Option<&loro::LoroDoc>, i: &Item) -> Option<usize> {
+/// How many things are in a folder of the Drive (`None`: not one of ours),
+/// the folders on computers that show in it among them.
+fn holds(files: Option<&(loro::LoroDoc, Vec<adopt::Adoption>)>, i: &Item) -> Option<usize> {
+    let (files, kept) = files?;
     match &i.src {
         Src::Tree { id, .. } if i.dir => {
             let id = tree::parse_id(id)?;
-            Some(tree::count(files?, Some(id)))
+            let own = tree::count(files, Some(id));
+            if kept.is_empty() {
+                return Some(own);
+            }
+            let more = adopt::names_in(kept, &tree::path_of(files, id));
+            let new = |name: &str| tree::lookup(files, Some(id), name).is_none();
+            Some(own + more.iter().filter(|(name, _)| new(name)).count())
         }
         _ => None,
     }
@@ -901,6 +910,49 @@ mod tests {
             name_parts("Session backup from (Tuesday).wav").1,
             "Tuesday).wav"
         );
+    }
+
+    #[test]
+    fn a_folder_counts_the_folders_on_computers_that_show_in_it() {
+        let d = loro::LoroDoc::new();
+        let band = tree::mkdir(&d, None, "Band").unwrap();
+        tree::mkdir(&d, Some(band), "Takes").unwrap();
+        let empty = tree::mkdir(&d, None, "Empty").unwrap();
+        let kept = |at: &str| adopt::Adoption {
+            at: at.into(),
+            location: "l1".into(),
+            sub: String::new(),
+            by: "d1".into(),
+            added: 1,
+        };
+        let kinds = drive_spine::kinds::Kinds::load(&loro::LoroDoc::new());
+        let folder = |id: loro::TreeID| Item {
+            name: "Band".into(),
+            dir: true,
+            size: 0,
+            mtime: 0,
+            kind: kinds.of_file("Band", true).clone(),
+            src: Src::Tree {
+                id: tree::id_string(id),
+                hash: String::new(),
+            },
+            at: String::new(),
+            online: true,
+            copies: 0,
+            kept: None,
+            available: None,
+        };
+        let own = (d.clone(), Vec::new());
+        assert_eq!(holds(Some(&own), &folder(band)), Some(1));
+        assert_eq!(holds(Some(&own), &folder(empty)), Some(0));
+        // One in a folder that is there, one beside it, one elsewhere.
+        let with = (
+            d,
+            ["Band/Takes/Old", "Band/Mixes", "Other"].map(kept).to_vec(),
+        );
+        assert_eq!(holds(Some(&with), &folder(band)), Some(2));
+        assert_eq!(holds(Some(&with), &folder(empty)), Some(0));
+        assert_eq!(holds(None, &folder(band)), None);
     }
 
     #[test]

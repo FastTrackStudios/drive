@@ -317,12 +317,12 @@ impl Hands {
     }
 
     fn open_rename(&self, id: TreeID, name: String, dir: bool) {
-        let space = self.space.clone();
+        let (nav, space) = (self.nav, self.space.clone());
         as_window(|| {
             self.shell.open_sheet(
                 SheetSpec::new(move |()| {
                     rsx! {
-                        RenameForm { space: space.clone(), id, name: name.clone(), dir }
+                        RenameForm { nav, space: space.clone(), id, name: name.clone(), dir }
                     }
                 })
                 .title("Rename")
@@ -478,9 +478,12 @@ fn TagSheet(space: String, target: Target) -> Element {
 
 // ── another name ────────────────────────────────────────────────────────
 
-/// Whether something else in its folder has that name.
+/// Whether something else in its folder has that name. At the top of the
+/// Drive the trash's name is kept for the trash, there yet or not.
 fn taken(files: &LoroDoc, id: TreeID, name: &str) -> bool {
-    tree::lookup(files, tree::parent_of(files, id), name).is_some_and(|e| e.id != id)
+    let within = tree::parent_of(files, id);
+    let trash = within.is_none() && name == tree::TRASH;
+    trash || tree::lookup(files, within, name).is_some_and(|e| e.id != id)
 }
 
 /// Give a file or folder of the Drive another name. The projects a folder is
@@ -509,7 +512,7 @@ fn stem_len(name: &str, dir: bool) -> usize {
 }
 
 #[component]
-fn RenameForm(space: String, id: TreeID, name: String, dir: bool) -> Element {
+fn RenameForm(nav: Nav, space: String, id: TreeID, name: String, dir: bool) -> Element {
     let shell = use_shell();
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
@@ -525,6 +528,12 @@ fn RenameForm(space: String, id: TreeID, name: String, dir: bool) -> Element {
         if !taken(&files.peek(), id, &n) {
             shell.close_top_sheet();
             rename(&files, &reg, id, &n);
+            // Its details, if they are on screen, say the new name.
+            let mut selected = nav.selected;
+            let shown = selected.peek().clone();
+            if let Some(shown) = shown.filter(|i| tree_id(i) == Some(id)) {
+                selected.set(Some(Item { name: n, ..shown }));
+            }
         }
     });
     let stem = stem_len(&name, dir);
@@ -591,5 +600,8 @@ mod tests {
         assert!(!taken(&d, a, "Takes"));
         let inside = tree::mkdir(&d, Some(a), "Takes").unwrap();
         assert!(!taken(&d, inside, "Mixes"));
+        // A folder called that at the top would be the trash.
+        assert!(taken(&d, a, "Trash"));
+        assert!(!taken(&d, inside, "Trash"));
     }
 }
