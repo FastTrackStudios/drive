@@ -134,11 +134,6 @@ impl LiveFile {
         self.missing.load(Ordering::Acquire) == 0
     }
 
-    /// Whether any of it is here.
-    pub fn begun(&self) -> bool {
-        self.missing.load(Ordering::Acquire) < self.here.len() as u64
-    }
-
     /// Bytes not here yet.
     pub fn left(&self) -> u64 {
         (0..self.here.len() as u32)
@@ -434,7 +429,7 @@ mod tests {
         let f = open(d.path(), size);
         assert_eq!(std::fs::metadata(&f.path).unwrap().len(), size);
         assert!(f.path.extension().is_some_and(|e| e == "wav"));
-        assert!(!f.begun() && !f.whole());
+        assert!(!f.whole());
         assert_eq!(f.left(), size);
 
         assert_eq!(f.put(2, &[7; 100]).unwrap(), 100);

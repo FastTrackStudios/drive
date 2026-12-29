@@ -110,7 +110,7 @@ impl Plan {
             sizes,
             timed,
             parts_only,
-            end: parts.iter().map(|p| p.at_ms + p.len_ms).max().unwrap_or(0),
+            end: parts.iter().map(|p| p.at_ms.saturating_add(p.len_ms)).max().unwrap_or(0),
             parts: out,
         })
     }
@@ -138,7 +138,7 @@ impl Plan {
             fronts[w.file as usize] = Want { last: 0, ..**w };
         }
         fronts.retain(|w| self.sizes[w.file as usize] > 0);
-        out.extend(fronts.into_iter().filter(|w| fresh(w)));
+        out.extend(fronts.into_iter().filter(&mut fresh));
         out.extend(coming.into_iter().filter(|w| fresh(*w)).copied());
         out.extend(gone.into_iter().filter(|w| fresh(*w)).copied());
         if !self.parts_only {
@@ -226,7 +226,7 @@ fn part_wants(p: &Part, size: u64, out: &mut Vec<Want>) {
             file: p.file,
             chunk,
             last,
-            due: p.at_ms + ms_at(from),
+            due: p.at_ms.saturating_add(ms_at(from)),
             ms: (ms_at(to) - ms_at(from)).max(1),
         });
     }
