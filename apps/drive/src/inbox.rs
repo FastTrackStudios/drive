@@ -299,7 +299,8 @@ fn TaskRow(
     on_act: EventHandler<Act>,
 ) -> Element {
     let shell = use_shell();
-    // The title as it is typed; saved when the caret leaves it.
+    // The title as it is typed, from the first change on (until then it is
+    // the task's, whoever changes that); saved when the caret leaves it.
     let mut draft = use_signal(|| None::<String>);
     let mut field = use_signal(|| None::<Rc<MountedData>>);
     let title = draft().unwrap_or_else(|| task.title.clone());
@@ -316,15 +317,15 @@ fn TaskRow(
         }
     };
     let mut save_too = save.clone();
-    let started = task.title.clone();
-    let ring = here
-        .first()
-        .map(|p| format!("box-shadow: inset 3px 0 0 oklch(.62 .16 {});", p.hue))
-        .unwrap_or_default();
+    // Said also when nobody is: a style only left out stays as it was.
+    let ring = here.first().map_or_else(
+        || "none".to_string(),
+        |p| format!("inset 3px 0 0 oklch(.62 .16 {})", p.hue),
+    );
     let link = safe_href(task.link.clone());
     let elsewhere = task.app != "drive" && !task.app.is_empty();
     rsx! {
-        li { class: if task.done { "dayrow done" } else { "dayrow" }, style: "{ring}",
+        li { class: if task.done { "dayrow done" } else { "dayrow" }, style: "box-shadow: {ring};",
             label { class: "daytick",
                 input {
                     r#type: "checkbox",
@@ -343,10 +344,7 @@ fn TaskRow(
                         title: "{title}",
                         value: "{title}",
                         onmounted: move |e: MountedEvent| field.set(Some(e.data())),
-                        onfocus: move |_| {
-                            draft.set(Some(started.clone()));
-                            on_act.call(Act::Typing(true));
-                        },
+                        onfocus: move |_| on_act.call(Act::Typing(true)),
                         oninput: move |e: FormEvent| draft.set(Some(e.value().replace(['\r', '\n'], " "))),
                         onblur: move |_| {
                             save();
@@ -361,6 +359,9 @@ fn TaskRow(
                             } else {
                                 return;
                             }
+                            // Drawn natively, a field left this way does
+                            // not say so.
+                            on_act.call(Act::Typing(false));
                             let field = field.peek().clone();
                             spawn(async move {
                                 if let Some(field) = field {
