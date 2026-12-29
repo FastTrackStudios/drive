@@ -184,14 +184,16 @@ pub fn Steps(nav: Nav, at: usize, of: usize) -> Element {
 
 // ── on or off ───────────────────────────────────────────────────────────
 
-/// Whether `device` answers: by who is connected now, or, while nobody is
-/// known to be, as the list `said`.
-fn answers(up: &[String], device: &str, said: bool) -> bool {
-    if up.is_empty() {
-        said
-    } else {
-        up.iter().any(|d| d == device)
-    }
+/// The devices connected now; `None` while that is not known.
+fn connected(reg: &Doc) -> Option<Vec<String>> {
+    let up = online(reg);
+    (reg.synced() || !up.is_empty()).then_some(up)
+}
+
+/// Whether `device` answers: by who is connected (`up`), or, while that is
+/// not known, as the list `said`.
+fn answers(up: Option<&[String]>, device: &str, said: bool) -> bool {
+    up.map_or(said, |up| up.iter().any(|d| d == device))
 }
 
 /// The device behind a holder's id: itself, or the one that runs the storage.
@@ -206,20 +208,21 @@ pub fn runner(r: &loro::LoroDoc, holder: &str) -> String {
 /// since the list was read.
 pub fn as_of_now(item: Item, reg: &Doc) -> Item {
     let r = reg.loro();
-    let up = online(reg);
+    let up = connected(reg);
+    let up = up.as_deref();
     let online = match &item.src {
         Src::Index { location, .. } => space::locations(&r)
             .into_iter()
             .find(|l| l.id == *location)
-            .map_or(item.online, |l| answers(&up, &l.device, item.online)),
-        Src::Browse { device, .. } => answers(&up, device, item.online),
+            .map_or(item.online, |l| answers(up, &l.device, item.online)),
+        Src::Browse { device, .. } => answers(up, device, item.online),
         Src::Tree { hash, .. } => {
             let holders = space::holders(&r, hash);
             // Nobody known to have it: asked for all the same.
             holders.is_empty()
                 || holders
                     .iter()
-                    .any(|(who, _)| who == "node" || answers(&up, &runner(&r, who), item.online))
+                    .any(|(who, _)| who == "node" || answers(up, &runner(&r, who), item.online))
         }
         Src::Doc { .. } | Src::Logical { .. } => item.online,
     };
@@ -354,12 +357,12 @@ pub fn Away(space: String, item: Item, reg: Doc) -> Element {
         }
         copies_of(&org, &sampled, size).await
     }));
-    let up = online(&reg);
+    let up = connected(&reg);
     let other = copies()
         .flatten()
         .unwrap_or_default()
         .into_iter()
-        .find(|c| answers(&up, &s(c, "device"), c["online"] == true));
+        .find(|c| answers(up.as_deref(), &s(c, "device"), c["online"] == true));
     let other = other.map(|c| {
         let kinds = Kinds::load(&spine_doc.loro());
         (s(&c, "device_name"), hit_item(&c, &kinds))
@@ -430,9 +433,10 @@ mod tests {
     #[test]
     fn a_computer_is_on_when_it_is_connected() {
         let up = ["studio".to_string()];
-        assert!(answers(&up, "studio", false), "it came back");
-        assert!(!answers(&up, "laptop", true), "it went off since");
-        // Nobody heard of yet: what the list said stands.
-        assert!(answers(&[], "laptop", true) && !answers(&[], "laptop", false));
+        assert!(answers(Some(&up), "studio", false), "it came back");
+        assert!(!answers(Some(&up), "laptop", true), "it went off since");
+        assert!(!answers(Some(&[]), "laptop", true), "the only one went off");
+        // Not known yet: what the list said stands.
+        assert!(answers(None, "laptop", true) && !answers(None, "laptop", false));
     }
 }
