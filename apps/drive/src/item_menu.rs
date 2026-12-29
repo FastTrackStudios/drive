@@ -57,9 +57,11 @@ const NO_SEARCH: Icon = Icon(&[
     "m21 21-4.3-4.3",
 ]);
 
-/// A row that does something.
+/// A row that does something. It is the window's: the page it is about can
+/// be left while the menu is still up.
 fn row(label: impl Into<String>, icon: Icon, mut does: impl FnMut() + 'static) -> MenuItem {
-    MenuItem::call(label, Callback::new(move |()| does())).icon(icon)
+    let call: Callback<()> = as_window(move || Callback::new(move |()| does()));
+    MenuItem::call(label, call).icon(icon)
 }
 
 /// What the menus act with: the window, the tab, and the documents.
@@ -73,8 +75,7 @@ pub struct Hands {
     reg: Doc,
 }
 
-/// Call it where the menus' items are listed: its rows live as long as the
-/// component asking.
+/// Call it where the menus' items are listed.
 pub fn use_hands(space: &str) -> Hands {
     let own = use_drive().org.clone();
     Hands {
@@ -337,10 +338,9 @@ impl Hands {
             let name = tree::entry(&files, id).map(|e| e.name);
             (tree::parent_of(&files, id), name.unwrap_or_default())
         };
-        let moved = self
-            .files
-            .edit(|d| tree::trash(d, id).is_ok_and(|moved| moved));
-        if !moved {
+        let gone = self.files.edit(|d| tree::trash_all(d, &[id]));
+        let gone = gone.unwrap_or_default();
+        if gone.is_empty() {
             self.shell.toast(format!("{was} could not be moved"));
             return;
         }
@@ -362,7 +362,7 @@ impl Hands {
         let files = self.files.clone();
         undoable(self.shell, format!("{was} is in the trash"), move |()| {
             files.edit(|d| {
-                let _ = tree::rename(d, id, from, &was);
+                let _ = tree::untrash(d, &gone);
             });
         });
     }

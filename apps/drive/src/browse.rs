@@ -319,9 +319,15 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
             },
         };
         move |at: (f64, f64)| {
-            let toggle = move |()| hidden.toggle();
+            // The folder can be left while its menu is up.
+            let toggle = move |()| {
+                if let Ok(mut on) = hidden.try_write() {
+                    *on = !*on;
+                }
+            };
+            let toggle = as_window(move || Callback::new(toggle));
             let mut rows = vec![
-                MenuItem::call("Show hidden files", Callback::new(toggle)).checked(hidden()),
+                MenuItem::call("Show hidden files", toggle).checked(hidden()),
                 hands.copy_path(full.clone()),
             ];
             if online && !searchable {
@@ -446,7 +452,8 @@ fn searchable_at(reg: &loro::LoroDoc, device: &str, full: &str) -> bool {
 /// its own in the sidebar, found by name while the computer is off.
 fn search_row(shell: Shell, nav: Nav, folder: OnDisk) -> MenuItem {
     let make = move |()| make_searchable(shell, nav, folder.clone());
-    MenuItem::call("Make searchable", Callback::new(make)).icon(icons::SEARCH)
+    let make = as_window(move || Callback::new(make));
+    MenuItem::call("Make searchable", make).icon(icons::SEARCH)
 }
 
 fn make_searchable(shell: Shell, nav: Nav, folder: OnDisk) {

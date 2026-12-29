@@ -533,17 +533,14 @@ fn toggle_part(shell: Shell, reg: &Doc, project: &proj::Project, folder: &AsPart
     let (reg, pid) = (reg.clone(), project.id.clone());
     match folder.part_of(project).cloned() {
         Some(part) => {
-            reg.edit(|d| {
-                let _ = proj::remove_part(d, &pid, &part.id);
-            });
+            // Back under the same id: its share links name it by that.
+            let Some(taken) = reg.edit(|d| proj::take_part(d, &pid, &part.id)) else {
+                shell.toast(format!("It could not be taken out of {}", project.name));
+                return;
+            };
             undoable(shell, format!("Taken out of {}", project.name), move |()| {
                 reg.edit(|d| {
-                    let (label, at, path) = (&part.label, &part.location, &part.path);
-                    if let Ok(id) = proj::add_part(d, &pid, label, at, path)
-                        && part.available
-                    {
-                        let _ = proj::set_part_available(d, &pid, &id, true);
-                    }
+                    let _ = proj::put_back(d, &taken);
                 });
             });
         }
@@ -575,7 +572,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
     if projects.len() > IN_MENU {
         let (space, folder) = (space.to_string(), folder.clone());
         let pick = move |()| open_part_sheet(shell, space.clone(), folder.clone());
-        return vec![MenuItem::call("Projects…", Callback::new(pick)).icon(icons::LAYERS)];
+        let pick = as_window(move || Callback::new(pick));
+        return vec![MenuItem::call("Projects…", pick).icon(icons::LAYERS)];
     }
     let mut rows = Vec::new();
     if !projects.is_empty() {
@@ -585,7 +583,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
         let on = folder.part_of(&p).is_some();
         let (reg, folder, name) = (reg.clone(), folder.clone(), p.name.clone());
         let toggle = move |()| toggle_part(shell, &reg, &p, &folder);
-        rows.push(MenuItem::call(name, Callback::new(toggle)).checked(on));
+        let toggle = as_window(move || Callback::new(toggle));
+        rows.push(MenuItem::call(name, toggle).checked(on));
     }
     rows
 }
