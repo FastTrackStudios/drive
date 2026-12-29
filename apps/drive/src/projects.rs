@@ -23,7 +23,9 @@ use crate::browser::{
 use crate::common::{Nothing, Waiting, ask, human, undoable};
 use crate::nav::{Nav, Place};
 use crate::newest::{Sources, use_newest, use_sources};
-use crate::project_list::{Holder, Holders, KINDS, Reachable, Spot, kind_label, part_name, reach};
+use crate::project_list::{
+    Holder, Holders, KINDS, Reachable, Spot, kind_label, part_name, reach, use_lost,
+};
 
 const PENCIL: Icon = Icon(&["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"]);
 
@@ -34,6 +36,7 @@ const NEWEST: usize = 8;
 pub fn ProjectView(space: String, id: String) -> Element {
     let nav = use_nav();
     let from = use_sources(&space);
+    let lost = use_lost();
     let found = proj::projects(&from.reg.loro())
         .into_iter()
         .find(|p| p.id == id);
@@ -52,6 +55,8 @@ pub fn ProjectView(space: String, id: String) -> Element {
                         "All projects"
                     }
                 }
+            } else if lost {
+                Nothing { icon: "Package", words: "Offline" }
             } else {
                 Waiting {}
             }
@@ -74,6 +79,8 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
     let spots = holders.spots(&p.parts, &space);
     let reachable = reach(&p.parts, &spots);
     let newest = use_newest(&from, holders.folders(&p.parts, &space, true), NEWEST);
+    // Another org's are not told to a visitor: no room is kept for them.
+    let looking = mine && newest.is_none() && !p.parts.is_empty();
     let newest = newest.unwrap_or_default();
     let kinds = Kinds::load(&from.spine.loro());
     let documents: Vec<Item> = p
@@ -147,9 +154,13 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
                     }
                 }
             }
-            if !newest.is_empty() {
+            if looking || !newest.is_empty() {
                 h2 { class: "sec", "Newest files" }
-                NewestFiles { items: newest, space: space.clone() }
+                if looking {
+                    Waiting { rows: 3 }
+                } else {
+                    NewestFiles { items: newest, space: space.clone() }
+                }
             }
             if !documents.is_empty() {
                 h2 { class: "sec", "Documents" }
@@ -259,6 +270,8 @@ fn Name(reg: Doc, id: String, name: String, mine: bool) -> Element {
                 oninput: move |e: FormEvent| draft.set(Some(e.value())),
                 onblur: move |_| save.call(()),
                 onkeydown: move |e: KeyboardEvent| match e.key().to_string().as_str() {
+                    // Part of writing a word, in an input method.
+                    _ if e.is_composing() => {}
                     "Enter" => save.call(()),
                     "Escape" => draft.set(None),
                     _ => {}
