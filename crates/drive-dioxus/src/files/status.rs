@@ -7,7 +7,7 @@ use super::model;
 
 /// Where the open file is saved.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Saved {
+pub enum SaveState {
     /// On this computer, and not sent anywhere yet.
     Here,
     /// On its way to the Drive.
@@ -20,27 +20,27 @@ pub enum Saved {
     Waiting { device: String },
 }
 
-impl Saved {
+impl SaveState {
     /// Its words, and the colour of its dot.
     fn says(&self) -> (&'static str, String) {
         const GOOD: &str = "#22c55e";
         const ON_ITS_WAY: &str = "#f0c24b";
         const BAD: &str = "#ef4444";
         match self {
-            Saved::Here => (GOOD, "Saved on this computer".into()),
-            Saved::Sending => (ON_ITS_WAY, "Sending to Drive…".into()),
-            Saved::OnDrive { computers: 0 } => (GOOD, "On Drive".into()),
-            Saved::OnDrive { computers: 1 } => (GOOD, "On Drive · 1 computer".into()),
-            Saved::OnDrive { computers } => (GOOD, format!("On Drive · {computers} computers")),
-            Saved::NotSent { why } => (BAD, format!("Not sent yet: {why}")),
-            Saved::Waiting { device } => (ON_ITS_WAY, format!("Waiting for {device}")),
+            SaveState::Here => (GOOD, "Saved on this computer".into()),
+            SaveState::Sending => (ON_ITS_WAY, "Sending to Drive…".into()),
+            SaveState::OnDrive { computers: 0 } => (GOOD, "On Drive".into()),
+            SaveState::OnDrive { computers: 1 } => (GOOD, "On Drive · 1 computer".into()),
+            SaveState::OnDrive { computers } => (GOOD, format!("On Drive · {computers} computers")),
+            SaveState::NotSent { why } => (BAD, format!("Not sent yet: {why}")),
+            SaveState::Waiting { device } => (ON_ITS_WAY, format!("Waiting for {device}")),
         }
     }
 }
 
 /// Where the open file is saved, in one line.
 #[component]
-pub fn SaveStatus(state: Saved) -> Element {
+pub fn SaveStatus(state: SaveState) -> Element {
     let (colour, words) = state.says();
     rsx! {
         span {
@@ -142,19 +142,19 @@ mod tests {
 
     #[test]
     fn where_a_file_is_saved_in_words() {
-        let says = |s: Saved| s.says().1;
-        assert_eq!(says(Saved::OnDrive { computers: 0 }), "On Drive");
+        let says = |s: SaveState| s.says().1;
+        assert_eq!(says(SaveState::OnDrive { computers: 0 }), "On Drive");
         assert_eq!(
-            says(Saved::OnDrive { computers: 1 }),
+            says(SaveState::OnDrive { computers: 1 }),
             "On Drive · 1 computer"
         );
         assert_eq!(
-            says(Saved::OnDrive { computers: 3 }),
+            says(SaveState::OnDrive { computers: 3 }),
             "On Drive · 3 computers"
         );
         let why = "the disk is full".to_string();
         assert_eq!(
-            says(Saved::NotSent { why }),
+            says(SaveState::NotSent { why }),
             "Not sent yet: the disk is full"
         );
     }

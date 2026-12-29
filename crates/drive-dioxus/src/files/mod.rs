@@ -15,19 +15,22 @@
 //! [`crate::use_doc`], so they are live and work offline like any document,
 //! and need a [`crate::DriveProvider`] above them. They answer with
 //! targets, not bytes: an app opens and saves those through the Drive on
-//! this computer (`drive-local`) or its node.
+//! this computer (`drive-local`), or where none runs, in a browser or on a
+//! phone, through its node ([`use_node_files`]).
 
 mod look;
 mod model;
+mod node;
 mod open;
 mod row;
 mod save;
 mod sheet;
 mod status;
 
+pub use node::{NodeFiles, use_node_files};
 pub use open::{OpenDialog, OpenDialogProps};
 pub use save::{SaveDialog, SaveDialogProps};
-pub use status::{FetchProgress, FetchProgressProps, SaveStatus, SaveStatusProps, Saved};
+pub use status::{FetchProgress, FetchProgressProps, SaveState, SaveStatus, SaveStatusProps};
 
 /// What a person picked.
 #[derive(Clone, Debug, PartialEq)]
