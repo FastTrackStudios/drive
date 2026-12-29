@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser::Item;
 use crate::items::PageBox;
+use crate::select::Picked;
 
 /// Where the browser is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +153,8 @@ pub struct Nav {
     back: Signal<Vec<(At, f64)>>,
     fwd: Signal<Vec<(At, f64)>>,
     pub selected: Signal<Option<Item>>,
+    /// Everything picked, when it is more than that one (crate::select).
+    pub picked: Signal<Picked>,
     pub query: Signal<String>,
     pub view: Signal<View>,
     pub sort: Signal<(Sort, bool)>,
@@ -178,6 +181,7 @@ impl Nav {
             back: Signal::new_in_scope(Vec::new(), owner),
             fwd: Signal::new_in_scope(Vec::new(), owner),
             selected: Signal::new_in_scope(None, owner),
+            picked: Signal::new_in_scope(Picked::default(), owner),
             query: Signal::new_in_scope(String::new(), owner),
             view: Signal::new_in_scope(state.view, owner),
             sort: Signal::new_in_scope(state.sort, owner),
@@ -234,7 +238,7 @@ impl Nav {
                 self.within.set(to.within);
             }
         }
-        self.selected.set(None);
+        crate::select::clear(self);
         self.preview.set(false);
         if !self.query.peek().is_empty() {
             self.query.set(String::new());
@@ -286,7 +290,7 @@ impl Nav {
         self.page.arrive(top);
         self.place.set(next.place);
         self.within.set(next.within);
-        self.selected.set(None);
+        crate::select::clear(self);
         self.preview.set(false);
         self.remember();
     }

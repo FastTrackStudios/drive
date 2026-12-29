@@ -25,7 +25,7 @@ fn now() -> i64 {
 }
 
 /// Who an edit is by: the signed-in person, or this browser's name.
-fn me() -> String {
+pub fn me() -> String {
     let ctx = use_drive();
     if ctx.who.is_empty() {
         ctx.me.peek().name.clone()

@@ -127,6 +127,7 @@ pub fn Browser() -> Element {
     });
     let navs = use_context_provider(|| Navs::new(store));
     use_quick_look(navs);
+    crate::select::use_pick_keys(navs);
     // A phone's pill, round button and uploads (crate::mobile).
     let uploads = mobile::use_uploads_provider();
     let shell_slot = use_hook(|| CopyValue::new(None::<Shell>));
@@ -204,6 +205,8 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     // A project another org shared is shown in its own org's registry.
     let view = (nav.within)().unwrap_or(org);
     let picked = (nav.selected)().is_some();
+    // While many are picked, a phone keeps the details of one away.
+    let one = picked && !crate::select::picking(nav);
     let phone = use_shell().form() == app_shell::ui::FormFactor::Phone;
     let class = format!(
         "tab{}{}",
@@ -215,11 +218,12 @@ fn PlaceTab(pane: String, active: bool) -> Element {
             crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
+            crate::together::PickBar { key: "{view}", space: view.clone() }
             if !phone {
                 Inspector { key: "{view}", space: view.clone() }
             }
             if phone && active {
-                mobile::InspectorSheet { nav, space: view.clone(), open: picked && !(nav.preview)() }
+                mobile::InspectorSheet { nav, space: view.clone(), open: one && !(nav.preview)() }
             }
             if (nav.preview)() && picked {
                 // Keyed by the file too: another file's preview starts
@@ -545,6 +549,7 @@ fn DriveTopBar() -> Element {
     let grid = (nav.view)() == View::Grid;
     let inspecting = (nav.inspector)();
     let (sort, _) = (nav.sort)();
+    let lists = browsable(&place) || !(nav.query)().is_empty();
     let sort_menu = move |x: f64, y: f64| {
         let row = |label: &str, s: (Sort, bool)| {
             let mut item = MenuItem::call(label, Callback::new(move |()| nav.set_sort(s)));
@@ -553,16 +558,18 @@ fn DriveTopBar() -> Element {
             }
             item
         };
-        shell.menu(
-            (x - 150.0).max(4.0),
-            y + 16.0,
-            vec![
-                row("Name", (Sort::Name, false)),
-                row("Kind", (Sort::Kind, false)),
-                row("Size", (Sort::Size, true)),
-                row("Modified", (Sort::Modified, true)),
-            ],
-        );
+        let mut rows = vec![
+            row("Name", (Sort::Name, false)),
+            row("Kind", (Sort::Kind, false)),
+            row("Size", (Sort::Size, true)),
+            row("Modified", (Sort::Modified, true)),
+        ];
+        if lists && !crate::select::listed(nav).is_empty() && !nav.picked.peek().choosing() {
+            let choose = Callback::new(move |()| crate::select::choose(nav, None));
+            rows.push(MenuItem::separator());
+            rows.push(MenuItem::call("Select", choose));
+        }
+        shell.menu((x - 150.0).max(4.0), y + 16.0, rows);
     };
     let search = files.then(|| {
         rsx! {

@@ -16,9 +16,11 @@ mod notes;
 mod orgs;
 mod projects;
 mod rules;
+mod select;
 mod shell;
 mod sites;
 mod tags;
+mod together;
 
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -90,6 +92,7 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
+        document::Stylesheet { href: select::STYLE }
         DriveProvider { shell::Browser {} }
     }
 }

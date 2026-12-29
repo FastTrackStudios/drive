@@ -1104,6 +1104,11 @@ pub(crate) fn safe_href(url: String) -> Option<String> {
 pub fn Inspector(space: String) -> Element {
     let mut nav = use_nav();
     let reg = use_doc(space_doc(&space));
+    if crate::select::marks(nav).count() > 1 {
+        return rsx! {
+            crate::together::Together { space }
+        };
+    }
     let Some(item) = (nav.selected)() else {
         return rsx! {
             aside { class: "inspector",
