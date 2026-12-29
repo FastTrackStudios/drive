@@ -6,6 +6,7 @@
 mod browse;
 mod browser;
 mod catalog;
+mod common;
 mod files;
 mod host;
 mod items;
@@ -85,6 +86,7 @@ fn App() -> Element {
         document::Title { "Drive" }
         document::Meta { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" }
         document::Stylesheet { href: STYLE }
+        document::Stylesheet { href: common::STYLE }
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }

@@ -27,6 +27,7 @@ pub fn icon(name: &str) -> String {
     format!("{ICONS}/{name}.webp")
 }
 
+pub use crate::common::human;
 pub use crate::items::Items;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
 use crate::shell::browsable;
@@ -281,16 +282,6 @@ pub async fn get(url: String) -> Option<Value> {
 
 pub fn enc(s: &str) -> String {
     crate::host::enc(s)
-}
-
-pub fn human(n: u64) -> String {
-    match n {
-        0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
-        1_048_576..1_073_741_824 => format!("{:.1} MB", n as f64 / 1_048_576.0),
-        1_073_741_824..1_099_511_627_776 => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
-        _ => format!("{:.2} TB", n as f64 / 1_099_511_627_776.0),
-    }
 }
 
 pub fn date(ms: i64) -> String {
@@ -845,7 +836,11 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     }));
     let items = use_memo(move || {
         let kinds = Kinds::load(&spine_doc.loro());
-        let folder = rows.read().clone().flatten().or_else(|| kept.peek().clone());
+        let folder = rows
+            .read()
+            .clone()
+            .flatten()
+            .or_else(|| kept.peek().clone());
         folder.map(|f| f.iter().map(|h| h.item(&kinds)).collect::<Vec<Item>>())
     });
     let read = items.read().is_some();

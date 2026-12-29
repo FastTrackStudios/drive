@@ -209,12 +209,7 @@ pub fn sort_items(items: &mut [Item], sort: Sort, desc: bool) {
 
 /// Items as a grid or a list, sorted, folders first.
 #[component]
-pub fn Items(
-    items: ReadSignal<Vec<Item>>,
-    show_at: bool,
-    empty: String,
-    loading: bool,
-) -> Element {
+pub fn Items(items: ReadSignal<Vec<Item>>, show_at: bool, empty: String, loading: bool) -> Element {
     let mut nav = use_nav();
     let sorted = use_memo(move || {
         let (sort, desc) = (nav.sort)();
@@ -507,7 +502,9 @@ mod tests {
         names.sort_by(|a, b| natural(a, b));
         assert_eq!(
             names,
-            ["Take", "Take 1", "take 2", "Take 02b", "Take 10", "Zebra", "Åben"]
+            [
+                "Take", "Take 1", "take 2", "Take 02b", "Take 10", "Zebra", "Åben"
+            ]
         );
         // One order for every pair, whichever comes first.
         assert_eq!(natural("a", "A"), natural("A", "a").reverse());
@@ -520,7 +517,10 @@ mod tests {
         assert_eq!(top.start, 0);
         assert!(top.end < 50, "{top:?}");
         let middle = in_view(10_000, 40.0, 60.0, 200_000.0, 800.0);
-        assert!(middle.contains(&5_000) && middle.contains(&5_020), "{middle:?}");
+        assert!(
+            middle.contains(&5_000) && middle.contains(&5_020),
+            "{middle:?}"
+        );
         assert!(middle.len() < 70, "{middle:?}");
         let end = in_view(10_000, 40.0, 60.0, 400_000.0, 800.0);
         assert_eq!(end.end, 10_000);
