@@ -1345,6 +1345,22 @@ mod mount_tests {
         );
         assert_eq!(get_body(&app, "/elsewhere").await.1, "root app");
     }
+
+    #[tokio::test]
+    async fn a_long_list_is_packed_only_for_who_can_unpack_it() {
+        let list = r#"{"path":"Samples/Kick.wav"},"#.repeat(1000);
+        let sent = list.clone();
+        let app = Router::new().route("/list", get(|| async move { sent }).layer(packed()));
+        assert_eq!(get_body(&app, "/list").await, (200, list.clone()));
+        let asked = axum::http::Request::get("/list")
+            .header("accept-encoding", "gzip")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.oneshot(asked).await.unwrap();
+        assert_eq!(r.headers()["content-encoding"], "gzip");
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert!(b.len() < list.len() / 10, "{} of {}", b.len(), list.len());
+    }
 }
 
 #[cfg(test)]
