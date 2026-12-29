@@ -54,6 +54,9 @@ async fn rm_takes_the_location_out_of_the_registry_and_the_node_and_leaves_every
     let loc = a.add_location("Songs", &songs).unwrap();
     a.index_location(&loc).await.unwrap();
     assert!(listed(&a, &loc.id).await > 0);
+    // The totals count the locations the node's registry names.
+    let held = crate::joining::node_holds(&a, crate::joining::READBACK).await;
+    assert_eq!(held, Ok(()));
     assert!(stats_locations(&a).await.get(&loc.id).is_some());
     assert!(a.index_db.meta(&loc.id).await.unwrap().is_some());
 

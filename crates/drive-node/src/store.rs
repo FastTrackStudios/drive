@@ -2,7 +2,7 @@
 //! index (one row per file, so all of them can be searched at once, even
 //! for devices that are off).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1100,6 +1100,30 @@ impl Store {
         }
     }
 
+    /// The entries at these `(location, path)`s, by them. Each folder is
+    /// read once however many of its files are asked for: one by one, a
+    /// thousand files of one big folder read all of it a thousand times.
+    pub async fn entries_at(
+        &self,
+        space: &str,
+        wanted: &[(&str, &str)],
+    ) -> turso::Result<HashMap<(String, String), Found>> {
+        let mut folders: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+        for &(location, path) in wanted {
+            let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+            folders.entry((location, parent)).or_default().insert(path);
+        }
+        let mut out = HashMap::new();
+        for ((location, parent), paths) in folders {
+            for f in self.list_dir(space, location, parent).await? {
+                if paths.contains(f.path.as_str()) {
+                    out.insert((f.location.clone(), f.path.clone()), f);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// A folder's entries in a location's index (`""`: its root).
     #[tracing::instrument(name = "drive.store.list", skip_all, fields(store.conn = Empty, store.wait_ms = Empty, store.query_ms = Empty))]
     pub async fn list_dir(
@@ -1700,6 +1724,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // Many at once: those there are, each by where it is.
+        let other = index("l2", vec![sized("top.wav", 9)]);
+        store.put_index("home", &other).await.unwrap();
+        let wanted = [
+            ("l1", "A/B/deep.wav"),
+            ("l1", "top.wav"),
+            ("l1", "A/none.wav"),
+            ("l2", "top.wav"),
+        ];
+        let got = store.entries_at("home", &wanted).await.unwrap();
+        let size = |l: &str, p: &str| got[&(l.to_string(), p.to_string())].size;
+        assert_eq!(got.len(), 3);
+        assert_eq!(size("l1", "A/B/deep.wav"), 2);
+        assert_eq!(size("l1", "top.wav"), 1);
+        assert_eq!(size("l2", "top.wav"), 9);
     }
 
     #[tokio::test]
