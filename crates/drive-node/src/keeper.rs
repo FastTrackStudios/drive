@@ -91,11 +91,21 @@ async fn pass(rooms: &Rooms, seen: &mut Seen) -> bool {
         if before.as_ref() == Some(&now) {
             continue;
         }
-        any = true;
-        let lost = rooms.read(&id, |d| lost_since(d, before.as_ref())).await;
-        if lost != Lost::default() {
-            put_back(rooms, &id, &lost).await;
+        let look = |d: &LoroDoc| {
+            // (Not one that was closed since and does not read now.)
+            let whole = d.oplog_vv().includes_vv(&now);
+            whole.then(|| lost_since(d, before.as_ref()))
+        };
+        let Some(lost) = rooms.read(&id, look).await else {
+            continue;
+        };
+        if lost != Lost::default()
+            && let Err(e) = put_back(rooms, &id, &lost).await
+        {
+            tracing::warn!(doc.id = %id, error = %e, "a displaced change was not put back; tried again");
+            continue;
         }
+        any = true;
         // Up to where it was looked at, not to where it is by now: what
         // arrived in between is looked at next time.
         seen.0.insert(id, now.encode());
@@ -103,26 +113,26 @@ async fn pass(rooms: &Rooms, seen: &mut Seen) -> bool {
     any
 }
 
-async fn put_back(rooms: &Rooms, id: &str, lost: &Lost) {
+async fn put_back(rooms: &Rooms, id: &str, lost: &Lost) -> Result<(), String> {
     let space = id.strip_suffix(&drive_files::files_doc("")).unwrap_or(id);
     let registry = drive_files::space_doc(space);
     let names = rooms.read(&registry, conflicts::device_names).await;
-    let done = rooms
+    let (copies, back) = rooms
         .edit(id, "drive (node)", |d| {
             let copies = conflicts::keep_displaced(d, lost.displaced.iter().copied(), &names)?;
             let back = rescue::put_back(d, &lost.thrown_away)?;
             Ok::<_, loro::LoroError>((copies.len(), back.len()))
         })
-        .await;
-    match done {
-        Ok((copies, back)) => tracing::info!(
-            doc.id = %id,
-            keeper.copies = copies,
-            keeper.back_from_trash = back,
-            "changes that did not know of each other: both are kept"
-        ),
-        Err(e) => tracing::warn!(doc.id = %id, error = %e, "a displaced change was not put back"),
-    }
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    tracing::info!(
+        doc.id = %id,
+        keeper.copies = copies,
+        keeper.back_from_trash = back,
+        "changes that did not know of each other: both are kept"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

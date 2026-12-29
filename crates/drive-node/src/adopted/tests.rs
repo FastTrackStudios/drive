@@ -118,7 +118,8 @@ async fn world() -> World {
             )
             .unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .edit(&drive_files::files_doc("home"), "t", |d| {
             let studio = tree::mkdir(d, None, "Studio").unwrap();
@@ -126,7 +127,8 @@ async fn world() -> World {
             let f = tree::create_file(d, Some(sets), "tour.setlist").unwrap();
             tree::set_content(d, f, own.len() as u64, &own_hash).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .store
         .put_index(

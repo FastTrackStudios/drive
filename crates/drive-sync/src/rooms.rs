@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use drive_proto::{DocId, DocInfo, Peer, ToClient};
-use loro::{ExportMode, LoroDoc, VersionVector};
+use loro::{ExportMode, LoroDoc, LoroResult, VersionVector};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::Store;
@@ -54,6 +54,28 @@ impl Change {
     }
 }
 
+/// A stored document that cannot be read (the store failed, or its snapshot
+/// does not import). It gets no room: an empty one would be saved over what
+/// is stored, and tell every peer that nothing is known of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable(pub DocId);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} cannot be read here now: it is left as it is", self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// A join that waits for its document to be readable ([`Rooms::rejoin`]).
+struct Waiting {
+    out: Outbox,
+    version_vector: Vec<u8>,
+    /// When it was last tried.
+    tried: Instant,
+}
+
 /// How many changes a slow listener may fall behind before it is told it
 /// missed some (and lists again).
 const CHANGES: usize = 1024;
@@ -61,24 +83,25 @@ const CHANGES: usize = 1024;
 /// How long a room nobody has open stays loaded after its last use.
 pub const IDLE: Duration = Duration::from_secs(60);
 
+/// How long until a join of an unreadable document is tried again.
+pub const REJOIN: Duration = Duration::from_secs(30);
+
 impl Room {
-    fn from_snapshot(id: &str, snapshot: Option<Vec<u8>>) -> Room {
-        let stored = snapshot.as_ref().map(|s| s.len() as u64);
+    fn from_snapshot(snapshot: Option<Vec<u8>>) -> LoroResult<Room> {
         let doc = LoroDoc::new();
-        if let Some(snapshot) = snapshot
-            && let Err(e) = doc.import(&snapshot)
-        {
-            tracing::warn!(doc.id = %id, error = %e, "a stored snapshot did not import");
+        // An empty one has nothing in it to lose.
+        if let Some(snapshot) = snapshot.as_ref().filter(|s| !s.is_empty()) {
+            doc.import(snapshot)?;
         }
-        Room {
+        Ok(Room {
             doc,
             peers: HashMap::new(),
             presence: HashMap::new(),
             dirty: 0,
             saved: 0,
             used: Instant::now(),
-            stored,
-        }
+            stored: snapshot.map(|s| s.len() as u64),
+        })
     }
 
     /// Its entry in a listing.
@@ -88,6 +111,15 @@ impl Room {
             peers: self.peers.len() as u32,
             bytes: self.stored.unwrap_or(0),
         }
+    }
+}
+
+/// Read a room, or an empty document where there is none to read: a reader
+/// writes nothing, so it can do with nothing.
+fn read_room<T>(room: Result<&mut Room, Unreadable>, f: impl FnOnce(&LoroDoc) -> T) -> T {
+    match room {
+        Ok(room) => f(&room.doc),
+        Err(_) => f(&LoroDoc::new()),
     }
 }
 
@@ -121,6 +153,8 @@ impl Book {
 
 pub struct Rooms {
     rooms: Mutex<HashMap<DocId, Room>>,
+    /// Joins of unreadable documents. Locked before `rooms`, never after.
+    waiting: Mutex<HashMap<(Peer, DocId), Waiting>>,
     /// Serialises flushes so an older snapshot never overwrites a newer one.
     flushing: Mutex<()>,
     store: Arc<dyn Store>,
@@ -134,6 +168,7 @@ impl Rooms {
     pub fn new(store: Arc<dyn Store>) -> Rooms {
         Rooms {
             rooms: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
             flushing: Mutex::new(()),
             store,
             next_peer: AtomicU64::new(1),
@@ -216,17 +251,25 @@ impl Rooms {
         }
     }
 
+    /// A document's room as the store has it: empty when it has none.
+    async fn load(&self, id: &str) -> Result<Room, Unreadable> {
+        let snapshot = self.store.load(id).await;
+        snapshot
+            .and_then(|s| Room::from_snapshot(s).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                tracing::warn!(doc.id = %id, error = %e, "a stored document could not be read");
+                Unreadable(id.to_string())
+            })
+    }
+
     /// The room for a document, loaded from the store the first time.
-    async fn ensure<'a>(&self, rooms: &'a mut HashMap<DocId, Room>, id: &str) -> &'a mut Room {
+    async fn ensure<'a>(
+        &self,
+        rooms: &'a mut HashMap<DocId, Room>,
+        id: &str,
+    ) -> Result<&'a mut Room, Unreadable> {
         if !rooms.contains_key(id) {
-            let snapshot = match self.store.load(id).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(doc.id = %id, error = %e, "the store could not load a document");
-                    None
-                }
-            };
-            let room = Room::from_snapshot(id, snapshot);
+            let room = self.load(id).await?;
             // A stored document was listed already; a new one is listed
             // from now on (open, not yet saved).
             if room.stored.is_none() {
@@ -236,7 +279,7 @@ impl Rooms {
         }
         let room = rooms.get_mut(id).expect("just inserted");
         room.used = Instant::now();
-        room
+        Ok(room)
     }
 
     /// `peer` is in the room now; tell links if it is the first from here.
@@ -255,10 +298,58 @@ impl Rooms {
 
     /// Open a document for `peer`, which has `version_vector` of it: it is
     /// sent what it lacks and this room's version
-    /// ([`ToClient::Synced`]), then everyone's presence.
+    /// ([`ToClient::Synced`]), then everyone's presence. A document that
+    /// cannot be read is refused, and joined once it can ([`Rooms::rejoin`]).
     pub async fn join(&self, peer: Peer, out: &Outbox, id: &str, version_vector: &[u8]) {
+        let Err(refused) = self.answer_join(peer, out, id, version_vector).await else {
+            return;
+        };
+        let _ = out.send(ToClient::Error {
+            message: refused.to_string(),
+        });
+        let wait = Waiting {
+            out: out.clone(),
+            version_vector: version_vector.to_vec(),
+            tried: Instant::now(),
+        };
+        self.waiting.lock().await.insert((peer, refused.0), wait);
+    }
+
+    /// Try again the joins refused because their document could not be
+    /// read, `after` that long.
+    pub async fn rejoin(&self, after: Duration) {
+        let mut waiting = self.waiting.lock().await;
+        let due: Vec<(Peer, DocId)> = waiting
+            .iter()
+            .filter(|(_, w)| w.tried.elapsed() >= after)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due {
+            let Some(w) = waiting.get_mut(&key) else {
+                continue;
+            };
+            w.tried = Instant::now();
+            let (peer, id) = &key;
+            let over = w.out.is_closed()
+                || self
+                    .answer_join(*peer, &w.out, id, &w.version_vector)
+                    .await
+                    .is_ok();
+            if over {
+                waiting.remove(&key);
+            }
+        }
+    }
+
+    async fn answer_join(
+        &self,
+        peer: Peer,
+        out: &Outbox,
+        id: &str,
+        version_vector: &[u8],
+    ) -> Result<(), Unreadable> {
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
+        let room = self.ensure(&mut rooms, id).await?;
         let theirs = VersionVector::decode(version_vector).unwrap_or_default();
         let bytes = room
             .doc
@@ -278,18 +369,20 @@ impl Rooms {
             });
         }
         self.enter(room, peer, out, id);
+        Ok(())
     }
 
     /// A link's side of a join: it is in the room (and hears its updates)
     /// from now on; the answer is the room's version, for the link to ask
-    /// its peer for what this room lacks.
-    pub(crate) async fn attach(&self, peer: Peer, out: &Outbox, id: &str) -> Vec<u8> {
+    /// its peer for what this room lacks (`None`: it cannot be read here,
+    /// so there is nothing to join with).
+    pub(crate) async fn attach(&self, peer: Peer, out: &Outbox, id: &str) -> Option<Vec<u8>> {
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
+        let room = self.ensure(&mut rooms, id).await.ok()?;
         if room.peers.insert(peer, out.clone()).is_none() {
             self.changed(Change::Entry(room.info(id)));
         }
-        room.doc.oplog_vv().encode()
+        Some(room.doc.oplog_vv().encode())
     }
 
     /// What a room has that a peer with `version_vector` lacks (`None`:
@@ -297,7 +390,7 @@ impl Rooms {
     pub(crate) async fn since(&self, id: &str, version_vector: &[u8]) -> Option<Vec<u8>> {
         let theirs = VersionVector::decode(version_vector).unwrap_or_default();
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
+        let room = self.ensure(&mut rooms, id).await.ok()?;
         if theirs.includes_vv(&room.doc.oplog_vv()) {
             return None;
         }
@@ -311,11 +404,24 @@ impl Rooms {
     }
 
     /// Updates from `peer`: merged, and what was new here passed on to
-    /// everyone else. One that does not import is refused on `out`.
-    /// Whether anything was new.
+    /// everyone else. One that does not import, or is to a document that
+    /// cannot be read, is refused on `out`. Whether anything was new.
     pub async fn update(&self, peer: Peer, out: Option<&Outbox>, id: &str, bytes: &[u8]) -> bool {
+        let refuse = |why: &dyn std::fmt::Display| {
+            if let Some(out) = out {
+                let _ = out.send(ToClient::Error {
+                    message: format!("update refused: {why}"),
+                });
+            }
+        };
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
+        let room = match self.ensure(&mut rooms, id).await {
+            Ok(room) => room,
+            Err(e) => {
+                refuse(&e);
+                return false;
+            }
+        };
         let before = room.doc.oplog_vv();
         match room.doc.import(bytes) {
             Ok(_) => {
@@ -341,11 +447,7 @@ impl Rooms {
             }
             Err(e) => {
                 tracing::warn!(doc.id = %id, peer, error = %e, "an update did not import");
-                if let Some(out) = out {
-                    let _ = out.send(ToClient::Error {
-                        message: format!("update refused: {e}"),
-                    });
-                }
+                refuse(&e);
                 false
             }
         }
@@ -396,6 +498,7 @@ impl Rooms {
     /// `peer` closed a document: its presence goes, and links hear when
     /// it was the last one here.
     pub async fn leave(&self, peer: Peer, name: &str, id: &str) {
+        self.waiting.lock().await.remove(&(peer, id.to_string()));
         let mut rooms = self.rooms.lock().await;
         let Some(room) = rooms.get_mut(id) else {
             return;
@@ -484,10 +587,15 @@ impl Rooms {
 
     /// Change a document here (a guest's comment through a share link):
     /// the edit is committed under `author`, saved, and sent to everyone
-    /// who has the document open.
-    pub async fn edit<T>(&self, id: &str, author: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
+    /// who has the document open. `f` is not run on one that cannot be read.
+    pub async fn edit<T>(
+        &self,
+        id: &str,
+        author: &str,
+        f: impl FnOnce(&LoroDoc) -> T,
+    ) -> Result<T, Unreadable> {
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
+        let room = self.ensure(&mut rooms, id).await?;
         let before = room.doc.oplog_vv();
         drive_spine::history::prepare(&room.doc, author);
         let out = f(&room.doc);
@@ -503,14 +611,21 @@ impl Rooms {
                 });
             }
         }
-        out
+        Ok(out)
     }
 
-    /// Read a document as it is here (loading it if needed).
+    /// Read a document as it is here (loading it if needed); one that
+    /// cannot be read is read empty.
     pub async fn read<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
-        f(&room.doc)
+        read_room(self.ensure(&mut rooms, id).await, f)
+    }
+
+    /// Whether a document can be read now (it is opened): one that cannot
+    /// reads as empty, which is not to be taken for "nothing in it".
+    pub async fn is_readable(&self, id: &str) -> bool {
+        let mut rooms = self.rooms.lock().await;
+        self.ensure(&mut rooms, id).await.is_ok()
     }
 
     /// Read a document as [`Rooms::read`] does, except that one the store
@@ -519,19 +634,14 @@ impl Rooms {
     pub async fn peek<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
         let mut rooms = self.rooms.lock().await;
         if !rooms.contains_key(id) {
-            match self.store.load(id).await {
-                Ok(Some(snapshot)) => {
-                    rooms.insert(id.to_string(), Room::from_snapshot(id, Some(snapshot)));
+            match self.load(id).await {
+                Ok(room) if room.stored.is_some() => {
+                    rooms.insert(id.to_string(), room);
                 }
-                Ok(None) => return f(&LoroDoc::new()),
-                Err(e) => {
-                    tracing::warn!(doc.id = %id, error = %e, "the store could not load a document");
-                    return f(&LoroDoc::new());
-                }
+                _ => return f(&LoroDoc::new()),
             }
         }
-        let room = self.ensure(&mut rooms, id).await;
-        f(&room.doc)
+        read_room(self.ensure(&mut rooms, id).await, f)
     }
 
     /// The version of each document open here now whose id ends in
@@ -551,18 +661,10 @@ impl Rooms {
         if let Some(room) = self.rooms.lock().await.get(id) {
             return f(&room.doc);
         }
-        let doc = LoroDoc::new();
-        match self.store.load(id).await {
-            Ok(Some(snapshot)) => {
-                if let Err(e) = doc.import(&snapshot) {
-                    tracing::warn!(doc.id = %id, error = %e, "a stored snapshot did not import");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(doc.id = %id, error = %e, "the store could not load a document")
-            }
-        }
+        let doc = match self.load(id).await {
+            Ok(room) => room.doc,
+            Err(_) => LoroDoc::new(),
+        };
         f(&doc)
     }
 
@@ -582,6 +684,7 @@ impl Rooms {
             tokio::time::sleep(Duration::from_secs(2)).await;
             self.flush().await;
             self.evict_idle(IDLE).await;
+            self.rejoin(REJOIN).await;
         }
     }
 
@@ -632,8 +735,9 @@ impl Rooms {
     pub async fn knows(&self, id: &str, version_vector: &[u8]) -> bool {
         let theirs = VersionVector::decode(version_vector).unwrap_or_default();
         let mut rooms = self.rooms.lock().await;
-        let room = self.ensure(&mut rooms, id).await;
-        room.doc.oplog_vv().includes_vv(&theirs)
+        self.ensure(&mut rooms, id)
+            .await
+            .is_ok_and(|room| room.doc.oplog_vv().includes_vv(&theirs))
     }
 
     /// Save every changed document now (before a backup, before quitting).

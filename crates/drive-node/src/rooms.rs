@@ -313,14 +313,25 @@ impl Rooms {
 
     /// Change a document on the node itself (a guest's comment through a
     /// share link): the edit is committed under `author`, saved, and sent
-    /// to everyone who has the document open.
-    pub async fn edit<T>(&self, id: &str, author: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
+    /// to everyone who has the document open. Not one the node cannot read:
+    /// nothing is changed in it.
+    pub async fn edit<T>(
+        &self,
+        id: &str,
+        author: &str,
+        f: impl FnOnce(&LoroDoc) -> T,
+    ) -> Result<T, drive_sync::Unreadable> {
         self.sync.edit(id, author, f).await
     }
 
     /// Read a document as the node holds it (loading it if needed).
     pub async fn read<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
         self.sync.read(id, f).await
+    }
+
+    /// Whether a document can be read now ([`drive_sync::Rooms::is_readable`]).
+    pub async fn is_readable(&self, id: &str) -> bool {
+        self.sync.is_readable(id).await
     }
 
     /// Read a document as [`Rooms::read`] does, except that one the store
@@ -534,6 +545,7 @@ impl Rooms {
             tokio::time::sleep(Duration::from_secs(2)).await;
             self.sync.flush_now().await;
             self.sync.evict_idle(IDLE).await;
+            self.sync.rejoin(drive_sync::REJOIN).await;
         }
     }
 

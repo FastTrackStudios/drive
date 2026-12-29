@@ -26,7 +26,8 @@ async fn node() -> (Rooms, tempfile::TempDir) {
                 space::add_device(d, &device).unwrap();
             }
         })
-        .await;
+        .await
+        .unwrap();
     (rooms, dir)
 }
 
@@ -75,7 +76,8 @@ async fn both_of_two_saves_made_apart_are_kept() {
             tree::set_content(d, f, 1, "v1").unwrap();
             f
         })
-        .await;
+        .await
+        .unwrap();
     let mut seen = Seen::default();
     assert!(pass(&rooms, &mut seen).await);
     assert!(!pass(&rooms, &mut seen).await, "nothing changed since");
@@ -136,7 +138,8 @@ async fn a_file_made_in_a_folder_thrown_away_elsewhere_comes_back() {
             tree::set_content(d, f, 1, "one").unwrap();
             song
         })
-        .await;
+        .await
+        .unwrap();
     let mut seen = Seen::default();
     pass(&rooms, &mut seen).await;
     let (pc, lap) = (computer(&rooms).await, computer(&rooms).await);
@@ -163,7 +166,8 @@ async fn what_arrived_just_before_a_stop_is_looked_at_after_it() {
         .edit(&files_doc("home"), "t", |d| {
             tree::mkdir(d, None, "Songs").unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     pass(&rooms, &mut seen).await;
     save(&path, &seen);
     let again: Seen = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
