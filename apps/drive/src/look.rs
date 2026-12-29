@@ -95,8 +95,13 @@ pub fn beside(items: &[Item], key: &str) -> Beside {
     }
 }
 
+/// Brings the picked item into view in the list, once it is marked there.
+const FOLLOW_JS: &str = r#"requestAnimationFrame(() => requestAnimationFrame(() =>
+  document.querySelector('[data-active-tab="1"] :is(.cell.on, .row.on)')?.scrollIntoView({ block: 'nearest' })))"#;
+
 /// Go on to the next file of the list, or back to the one before; at an end
-/// it stays.
+/// it stays. The list goes along, so closing the file leaves the person at
+/// the one they saw last.
 pub fn step(mut nav: Nav, forward: bool) {
     let Some(key) = nav.selected.peek().as_ref().map(Item::key) else {
         return;
@@ -106,6 +111,7 @@ pub fn step(mut nav: Nav, forward: bool) {
     let to = if forward { found.after } else { found.before };
     if to.is_some() {
         nav.selected.set(to);
+        crate::host::eval(FOLLOW_JS);
     }
 }
 
