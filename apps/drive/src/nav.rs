@@ -54,6 +54,8 @@ pub enum Place {
     Inbox,
     Calendar,
     Notes,
+    /// One note, open: its document.
+    Note(String),
     Everything,
     /// Everything carrying a tag (or a tag under it).
     Tag(String),
@@ -63,6 +65,14 @@ pub enum Place {
     Rules,
     /// One rule: what it would do, what it did, its editor.
     Rule(String),
+}
+
+impl Place {
+    /// Whether the sidebar's row for `row` is where this is: that place,
+    /// or for Notes one of the notes too.
+    pub fn is_in(&self, row: &Place) -> bool {
+        self == row || matches!((self, row), (Place::Note(_), Place::Notes))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -407,6 +417,13 @@ mod tests {
     #[test]
     fn panes_opened_in_the_same_millisecond_get_distinct_ids() {
         assert_ne!(pane_id(42), pane_id(42));
+    }
+
+    #[test]
+    fn an_open_note_is_in_notes() {
+        let note = Place::Note("drive:note:1".into());
+        assert!(note.is_in(&Place::Notes) && note.is_in(&note));
+        assert!(!note.is_in(&Place::Inbox) && !Place::Notes.is_in(&note));
     }
 
     #[test]

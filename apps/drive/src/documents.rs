@@ -12,6 +12,8 @@ use loro::LoroDoc;
 use crate::browser::app_label;
 use crate::common::{counted, human, number};
 use crate::day::NothingIn;
+use crate::nav::{Place, use_nav};
+use crate::notes::is_note;
 
 /// How many documents of an app are drawn before "Show all" (a space has
 /// one for each thing somebody commented on).
@@ -237,6 +239,15 @@ fn DocCard(id: String, named: Named, peers: u32, bytes: u64) -> Element {
             if bytes > 0 { "{human(bytes)}" } else { "Empty" }
         }
     };
+    let nav = use_nav();
+    if is_note(&id) {
+        let at = id.clone();
+        return rsx! {
+            button { class: "doc", title: "{id}", onclick: move |_| nav.go(Place::Note(at.clone())),
+                {body}
+            }
+        };
+    }
     match link_for(&id) {
         Some(link) => rsx! {
             a { class: "doc", href: "{link}", title: "{id}", {body} }

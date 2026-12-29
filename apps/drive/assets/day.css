@@ -77,10 +77,66 @@
   .dayopen { display: inline-flex; align-items: center; min-height: 44px; margin: -8px 0; }
 }
 
+/* Notes: the list, and the open note beside it; on a phone one of the
+   two. The text grows with its page, so there is one thing to scroll. */
+.notes { max-width: 1100px; }
+.notegrid { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); align-items: start; gap: 14px; }
+.noteside { position: sticky; top: 0; min-width: 0; }
+.notelist { list-style: none; margin: 0; padding: 6px; max-height: calc(100dvh - 190px); overflow-y: auto; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
+.notelist.bare { display: none; }
+.noterow { display: block; width: 100%; min-height: 54px; padding: 8px 10px; border-radius: 9px; text-align: left; }
+.noterow.on { background: var(--surface-2); }
+.notename { display: flex; align-items: center; gap: 8px; font-weight: 600; line-height: 20px; }
+.notename > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notename .live { flex: none; }
+.notesays { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; color: var(--ink-3); }
+.notesays b { margin-right: 7px; font-weight: 500; color: var(--ink-2); }
+.notebin { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 0 12px; height: 36px; border-radius: 9px; font-size: 13.5px; color: var(--ink-3); }
+.notebin > * { pointer-events: none; }
+
+.noteopen { min-width: 0; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
+.notebar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 6px 4px 20px; border-radius: 14px 14px 0 0; background: var(--surface); }
+.noteback { flex: none; display: flex; align-items: center; gap: 6px; min-height: 44px; padding-right: 8px; font-weight: 600; color: var(--ink-2); }
+.noteback > * { pointer-events: none; }
+.notestate { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; min-width: 0; }
+.notecount { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+.noteacts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.noteacts .primary { height: 36px; padding: 0 14px; border-radius: 10px; }
+/* The title and the text start at the same place, on lines that stay
+   easy to read however wide the page. */
+.notetitle, .notetext { display: block; width: 100%; margin: 0; padding-inline: max(20px, calc((100% - 680px) / 2)); border: 0; border-radius: 0; background: none; outline: none; }
+.notetitle { padding-top: 6px; padding-bottom: 4px; font-size: 22px; line-height: 30px; font-weight: 700; letter-spacing: -.01em; }
+/* What is typed lies over the same words unseen: these give the page its
+   height and carry the others' carets. */
+.notepage { display: grid; grid-template-columns: minmax(0, 1fr); overflow-x: clip; }
+.notetext { grid-area: 1 / 1; padding-top: 8px; padding-bottom: 48px; font: 400 16px/1.6 var(--font); letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; }
+.notetext.mirror { min-height: max(320px, calc(100dvh - 300px)); color: transparent; pointer-events: none; }
+textarea.notetext { position: relative; height: 100%; resize: none; overflow: hidden; color: var(--ink); caret-color: var(--accent); }
+.notetitle::placeholder, .notetext::placeholder { color: var(--ink-3); opacity: 1; }
+.notetitle:read-only, .notetext:read-only { color: var(--ink-2); }
+@media (hover: hover) and (pointer: fine) {
+  .noterow:hover:not(.on) { background: rgba(255, 255, 255, .03); }
+  .notebin:hover { color: var(--ink); }
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .notebin { height: 44px; }
+  .noterow { min-height: 58px; padding-block: 10px; }
+  .noteacts .primary { height: 44px; }
+}
+@media (max-width: 599px) {
+  .notegrid { grid-template-columns: minmax(0, 1fr); }
+  .noteside { position: static; }
+  .notelist { max-height: none; overflow: visible; }
+  .noteopen { background: none; border: 0; }
+  .notebar { padding: 0; border-radius: 0; background: var(--desk); }
+  .notetitle, .notetext { padding-inline: 0; }
+}
+
 /* The raw documents. */
 .docs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 8px; }
 .doc { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 12px 14px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 12px; text-decoration: none; overflow-wrap: anywhere; }
-a.doc:hover { border-color: var(--rule); background: var(--surface-2); }
+button.doc { text-align: left; }
+a.doc:hover, button.doc:hover { border-color: var(--rule); background: var(--surface-2); }
 .doc b { font-weight: 650; line-height: 1.35; }
 .docwhat { font-size: 13px; line-height: 1.35; color: var(--ink-2); }
 .docmeta { display: flex; align-items: center; gap: 4px; margin-top: auto; padding-top: 4px; font-size: 12px; color: var(--ink-3); }

@@ -271,7 +271,7 @@ pub fn title_of(p: &Place) -> &'static str {
         Place::Sites => "Sites",
         Place::Inbox => "Inbox",
         Place::Calendar => "Calendar",
-        Place::Notes => "Notes",
+        Place::Notes | Place::Note(_) => "Notes",
         Place::Everything => "Raw documents",
         Place::Tag(_) => "Tag",
         Place::Tags => "Tags",
@@ -374,6 +374,10 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
     let tag_doc = use_doc(spine::tags::tags_doc(space));
     let rules_doc = use_doc(drive_rules::doc::rules_doc(space));
     let spine_doc = use_doc(spine::SPINE);
+    let note = use_doc(match place {
+        Place::Note(id) => id.as_str(),
+        _ => spine::SPINE,
+    });
     match place {
         Place::Drive(folder) => {
             let f = files.loro();
@@ -475,6 +479,10 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
                 .map_or_else(|| "Rule".to_string(), |r| r.name);
             vec![("Rules".into(), Some(Place::Rules)), (name, None)]
         }
+        Place::Note(_) => vec![
+            ("Notes".into(), Some(Place::Notes)),
+            (crate::notes::name_of(&note.loro()), None),
+        ],
         Place::Kind(k) => {
             let kinds = Kinds::load(&spine_doc.loro());
             vec![(plural(&kinds.get(k).name), None)]
@@ -668,7 +676,7 @@ pub fn PlaceRow(
 ) -> Element {
     let shell = use_shell();
     let nav = use_nav();
-    let on = *nav.place.read() == at.place && *nav.within.read() == at.within;
+    let on = nav.place.read().is_in(&at.place) && *nav.within.read() == at.within;
     let go = {
         let at = at.clone();
         move || match &at.within {
