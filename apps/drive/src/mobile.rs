@@ -6,16 +6,16 @@
 
 use app_shell::gestures::{Detent, Swipe};
 use app_shell::ui::{
-    Destination, MenuItem, PrimaryAction, Sheet, SheetSpec, Shell, Swipeable, icons, use_shell,
+    Destination, MenuItem, PrimaryAction, Sheet, SheetSpec, Shell, Swipeable, ToastSpec, icons,
+    use_shell,
 };
-use dioxus::html::FileData;
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_drive};
-use drive_files::{files_doc, space, space_doc, tree};
-use loro::TreeID;
+use drive_files::{files_doc, space_doc, tree};
 
 use crate::browser::{Inspector, project_icon};
-use crate::nav::{InTab, Nav, Navs, Place};
+use crate::nav::{At, InTab, Nav, Navs, Place};
+use crate::uploads::{UploadField, UploadSheet, go_to, in_app};
 
 /// A tab's navigation is the same as another's when it is the same tab's
 /// (what a component given one compares).
@@ -29,179 +29,11 @@ impl PartialEq for Nav {
 /// the uploads' accessory, the naming and projects sheets.
 pub const STYLE: Asset = asset!("/assets/mobile.css");
 
-// ── uploads ─────────────────────────────────────────────────────────────
-
-/// What is being uploaded, for the accessory over the tab pill (and the
-/// status line beside a folder's Upload button).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UploadState {
-    /// Files in this batch, and how many are through.
-    pub total: usize,
-    pub done: usize,
-    /// The file going now (empty between batches).
-    pub current: String,
-    pub failed: usize,
-    /// What the last batch came to.
-    pub said: String,
-}
-
-impl UploadState {
-    pub fn busy(&self) -> bool {
-        self.done < self.total
-    }
-
-    /// `n` more files: a new batch, or added to the one going (a second
-    /// pick while the first uploads must not reset its count, drive#64).
-    fn add(&mut self, n: usize) {
-        if !self.busy() {
-            *self = UploadState::default();
-        }
-        self.total += n;
-    }
-
-    /// One file through; the summary once the batch is.
-    fn finish_one(&mut self, ok: bool) {
-        self.done += 1;
-        if !ok {
-            self.failed += 1;
-        }
-        if !self.busy() {
-            self.current.clear();
-            self.said = match (self.total, self.failed) {
-                (n, 0) => format!("Uploaded {n} file{}", if n == 1 { "" } else { "s" }),
-                (n, f) => format!("Uploaded {} of {n}; {f} refused", n - f),
-            };
-        }
-    }
-}
-
-/// The uploads, in context for the whole app.
-#[derive(Clone, Copy)]
-pub struct Uploads(pub Signal<UploadState>);
-
-pub fn use_uploads_provider() -> Uploads {
-    use_context_provider(|| Uploads(Signal::new(UploadState::default())))
-}
-
-pub fn use_uploads() -> Uploads {
-    use_context::<Uploads>()
-}
-
-/// Upload `picked` into the folder `cur` of the space whose tree is
-/// `files` (and registry `reg`), telling `uploads` as each goes.
-pub async fn upload_files(
-    files: Doc,
-    reg: Doc,
-    cur: Option<TreeID>,
-    picked: Vec<FileData>,
-    uploads: Uploads,
-) {
-    let mut state = uploads.0;
-    state.with_mut(|s| s.add(picked.len()));
-    for file in picked {
-        let name = file.name();
-        state.with_mut(|s| s.current = name.clone());
-        let ok = match file.read_bytes().await {
-            Ok(bytes) => send(&files, &reg, cur, &name, &bytes).await,
-            Err(_) => false,
-        };
-        state.with_mut(|s| s.finish_one(ok));
-    }
-}
-
-/// One file to the node and into the tree; whether it went.
-async fn send(files: &Doc, reg: &Doc, cur: Option<TreeID>, name: &str, bytes: &[u8]) -> bool {
-    let hash = drive_files::hash::of_bytes(bytes);
-    let sent =
-        crate::host::request("PUT", &format!("/blobs/{hash}"), None, Some(bytes.to_vec())).await;
-    match sent {
-        Some((status, _)) if (200..300).contains(&status) => {
-            files.edit(|d| {
-                // A file of that name gets the new bytes; a folder of that
-                // name keeps its own, and the file goes beside it (listed
-                // as `name (2)`) rather than nowhere (drive#64).
-                let id = match tree::lookup(d, cur, name) {
-                    Some(x) if !x.dir => Some(x.id),
-                    _ => tree::create_file(d, cur, name).ok(),
-                };
-                if let Some(id) = id {
-                    let _ = tree::set_content(d, id, bytes.len() as u64, &hash);
-                }
-            });
-            reg.edit(|d| {
-                let _ = space::set_held(d, "node", &hash, Some("stored"));
-            });
-            true
-        }
-        _ => false,
-    }
-}
-
-/// The uploads' progress: over the tab pill on a phone, under the content
-/// on a desktop, while a batch goes and a moment after.
-#[component]
-pub fn UploadAccessory() -> Element {
-    let s = (use_uploads().0)();
-    let pct = if s.total == 0 {
-        0.0
-    } else {
-        s.done as f64 * 100.0 / s.total as f64
-    };
-    let line = if s.busy() {
-        format!("Uploading {} of {} · {}", s.done + 1, s.total, s.current)
-    } else {
-        s.said.clone()
-    };
-    rsx! {
-        div { class: "uploads",
-            img { class: "upicon", src: crate::browser::icon("Folder"), alt: "" }
-            div { class: "upmid",
-                span { class: "upline", "{line}" }
-                if s.busy() {
-                    div { class: "upbar", i { style: "width: {pct}%" } }
-                }
-            }
-        }
-    }
-}
-
-/// Whether the accessory shows: a batch going.
-pub fn uploads_showing(u: Uploads) -> bool {
-    u.0.read().busy()
-}
-
-/// The hidden file field the round button opens (a phone has no folder
-/// toolbar to put an Upload button in).
-#[component]
-pub fn UploadField() -> Element {
-    let navs = use_context::<Navs>();
-    let space = use_drive().org.clone();
-    let files = use_doc(files_doc(&space));
-    let reg = use_doc(space_doc(&space));
-    let uploads = use_uploads();
-    rsx! {
-        input {
-            id: "drive-upload",
-            r#type: "file",
-            multiple: true,
-            style: "display: none;",
-            onchange: move |e: FormEvent| {
-                // Into the folder on show, else the Drive's top.
-                let nav = navs.active_now();
-                let cur = match &*nav.place.peek() {
-                    Place::Drive(Some(f)) => tree::parse_id(f),
-                    _ => None,
-                };
-                if !matches!(&*nav.place.peek(), Place::Drive(_)) {
-                    nav.go_home(Place::Drive(None));
-                }
-                let (files, reg) = (files.clone(), reg.clone());
-                let picked = e.files();
-                spawn(upload_files(files, reg, cur, picked, uploads));
-            },
-        }
-    }
-}
+// The uploads are crate::uploads; the browser and the window know them here.
+#[allow(unused_imports)]
+pub use crate::uploads::{
+    UploadAccessory, UploadState, upload_files, uploads_showing, use_uploads, use_uploads_provider,
+};
 
 // ── the pill and the round button ───────────────────────────────────────
 
@@ -481,6 +313,22 @@ pub fn QuickLookSwipe(nav: Nav, children: Element) -> Element {
     }
 }
 
+/// `words` in a message, with a button to where it is when the person is
+/// somewhere else.
+fn say_where(shell: Shell, navs: Navs, words: String, at: Option<At>) {
+    let Some(at) = at.filter(|at| navs.active_now().at() != *at) else {
+        shell.toast(words);
+        return;
+    };
+    in_app(move || {
+        shell.show_toast(
+            ToastSpec::new(words)
+                .action("Open", move |()| go_to(navs.active_now(), at.clone()))
+                .duration(std::time::Duration::from_secs(6)),
+        );
+    });
+}
+
 /// What lives inside the shell for the app above it: it hands the app the
 /// window's [`Shell`] (the round button and the pill's callbacks are the
 /// app's, given before the shell exists), and draws the naming sheet.
@@ -491,20 +339,23 @@ pub fn MobileHost(shell_slot: CopyValue<Option<Shell>>, naming: Signal<Option<Na
     if slot.peek().is_none() {
         slot.set(Some(shell));
     }
-    // A batch that finishes says how it went.
+    // A batch that is all through says so; what did not go stays in the
+    // uploads' line.
+    let navs = use_context::<Navs>();
     let uploads = use_uploads();
     let mut was_busy = use_hook(|| CopyValue::new(false));
     use_effect(move || {
         let s = uploads.0.read();
         let busy = s.busy();
-        if *was_busy.peek() && !busy && !s.said.is_empty() {
-            shell.toast(s.said.clone());
+        if *was_busy.peek() && !busy && !s.said.is_empty() && s.failed == 0 {
+            say_where(shell, navs, s.said.clone(), uploads.went_to());
         }
         was_busy.set(busy);
     });
     rsx! {
         NamingSheet { naming }
         UploadField {}
+        UploadSheet {}
     }
 }
 
@@ -547,34 +398,5 @@ mod tests {
         );
         let ids: Vec<String> = destinations().into_iter().map(|d| d.id).collect();
         assert_eq!(ids, ["drive", "search", "tags", "projects"]);
-    }
-
-    #[test]
-    fn an_upload_is_busy_until_every_file_is_through() {
-        let mut s = UploadState {
-            total: 2,
-            ..UploadState::default()
-        };
-        assert!(s.busy());
-        s.done = 2;
-        assert!(!s.busy());
-        assert!(!UploadState::default().busy());
-    }
-
-    #[test]
-    fn a_second_pick_joins_the_batch_going() {
-        let mut s = UploadState::default();
-        s.add(2);
-        s.finish_one(true);
-        s.add(3);
-        assert_eq!((s.done, s.total), (1, 5), "the first batch's count is kept");
-        for ok in [true, false, true, true] {
-            s.finish_one(ok);
-        }
-        assert!(!s.busy());
-        assert_eq!(s.said, "Uploaded 4 of 5; 1 refused");
-        // The next pick starts afresh.
-        s.add(1);
-        assert_eq!((s.done, s.total, s.failed), (0, 1, 0));
     }
 }

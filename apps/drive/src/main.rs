@@ -19,6 +19,7 @@ mod rules;
 mod shell;
 mod sites;
 mod tags;
+mod uploads;
 
 #[cfg(feature = "desktop")]
 mod desktop;
