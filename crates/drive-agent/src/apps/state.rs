@@ -224,6 +224,10 @@ impl Apps {
 
     fn look_at_blob(&self, hash: &str) -> Look {
         let me = self.a.device_id();
+        // The queue before the holders: a blob sent meanwhile is said to be
+        // on the node before it leaves the queue.
+        let item = self.a.pending.get(hash);
+        let queued = item.is_some() || self.a.pending.has(hash);
         let holders = space::holders(&self.a.space, hash);
         let mut computers: Vec<String> = space::devices(&self.a.space)
             .into_iter()
@@ -234,8 +238,8 @@ impl Apps {
         if self.has_bytes(hash) {
             computers.insert(0, self.this_computer());
         }
-        let state = if self.a.pending.has(hash) {
-            self.on_its_way(self.a.pending.get(hash).as_ref())
+        let state = if queued {
+            self.on_its_way(item.as_ref())
         } else if holders.is_empty() || holders.iter().any(|(_, how)| how == "stored") {
             SaveState::OnDrive {
                 computers: computers.len(),
