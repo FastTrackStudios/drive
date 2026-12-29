@@ -222,12 +222,37 @@ pub fn create_page(
 }
 
 /// A file's new content: its size and hash (the commit point of an upload).
+/// Over a version somebody else may have replaced meanwhile it is saved with
+/// [`crate::conflicts::save`], which loses neither.
 pub fn set_content(doc: &LoroDoc, id: TreeID, size: u64, hash: &str) -> loro::LoroResult<()> {
+    set_content_at(doc, id, size, hash, crate::now_ms())
+}
+
+/// [`set_content`], modified at `mtime` (ms).
+pub(crate) fn set_content_at(
+    doc: &LoroDoc,
+    id: TreeID,
+    size: u64,
+    hash: &str,
+    mtime: i64,
+) -> loro::LoroResult<()> {
     let m = tree(doc).get_meta(id)?;
-    m.insert("size", size as i64)?;
+    // Written even when it is the same (the document skips a value that is
+    // there already): of two saves made apart, one wins both its size and
+    // its hash, never one of each.
+    let size = size as i64;
+    if m.get("size").is_some() && n(&m, "size") == size {
+        m.delete("size")?;
+    }
+    m.insert("size", size)?;
     m.insert("hash", hash)?;
-    m.insert("mtime", crate::now_ms())?;
+    m.insert("mtime", mtime)?;
     Ok(())
+}
+
+/// An entry's metadata.
+pub(crate) fn meta(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<LoroMap> {
+    tree(doc).get_meta(id)
 }
 
 /// Move and/or rename.

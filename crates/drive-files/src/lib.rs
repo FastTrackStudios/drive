@@ -25,6 +25,7 @@
 pub mod adopt;
 #[cfg(feature = "storage")]
 pub mod blob;
+pub mod conflicts;
 pub mod hash;
 #[cfg(feature = "storage")]
 pub mod index;
