@@ -61,6 +61,12 @@ fn until(s: &Stream, what: &str, f: impl Fn(&StreamProgress) -> bool) -> StreamP
     }
 }
 
+/// In ms.
+fn mtime(p: &Path) -> u128 {
+    let t = std::fs::metadata(p).unwrap().modified().unwrap();
+    t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+}
+
 fn live_files(d: &Dev) -> usize {
     std::fs::read_dir(d.apps.cache.live_dir()).map_or(0, |r| r.count())
 }
@@ -68,9 +74,13 @@ fn live_files(d: &Dev) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_song_plays_from_its_first_seconds() {
     let w = world().await;
-    let (tracks, targets) = song(&w, 8, 20).await;
+    let (tracks, targets) = song(&w, 8, 40).await;
     let all: u64 = tracks.iter().map(|t| t.len() as u64).sum();
-    // A line that brings the song in about three times its length less.
+    // Their times on their computer, in ms.
+    let times: Vec<u128> = (0..8)
+        .map(|i| mtime(&w.v.disk.path().join(format!("Song/Track {i}.wav"))))
+        .collect();
+    // A line five times as quick as the song.
     w.v.apps
         .line_of(Line::new(12_000_000, Duration::from_millis(10)));
 
@@ -83,11 +93,6 @@ async fn a_song_plays_from_its_first_seconds() {
             })
             .unwrap();
         // Every file is there at once, of its full size, with its name.
-        let mtime = |i: usize| {
-            let f = std::fs::metadata(&s.file(i).unwrap().file.path).unwrap();
-            f.modified().unwrap()
-        };
-        let times: Vec<_> = (0..8).map(mtime).collect();
         for (i, t) in want.iter().enumerate() {
             let f = s.file(i).unwrap();
             assert_eq!(f.len(), t.len() as u64);
@@ -121,11 +126,13 @@ async fn a_song_plays_from_its_first_seconds() {
         let p = until(&s, "a rate", |p| p.wait_ms.is_some());
         assert_eq!(p.wait_ms, Some(0), "{p:?}");
         let p = until(&s, "the end", |p| p.done);
-        assert_eq!((p.files_done, p.bytes_done, p.ready_ms), (8, all, 20_000));
+        assert_eq!((p.files_done, p.bytes_done, p.ready_ms), (8, all, 40_000));
         for (i, t) in want.iter().enumerate() {
-            assert!(std::fs::read(&s.file(i).unwrap().file.path).unwrap() == *t);
+            let here = &s.file(i).unwrap().file.path;
+            assert!(std::fs::read(here).unwrap() == *t);
+            // (What an app keeps about a file by its time still holds.)
+            assert_eq!(mtime(here), times[i], "track {i}");
         }
-        assert_eq!(times, (0..8).map(mtime).collect::<Vec<_>>(), "times moved");
     })
     .await;
 
@@ -161,15 +168,17 @@ async fn located_the_song_comes_from_there() {
                 ..Default::default()
             })
             .unwrap();
-        s.plan(from_the_start(&s), Duration::ZERO).unwrap();
+        // All but the last minute's end of track 2.
+        let mut parts = from_the_start(&s);
+        parts[2].end -= 2_000_000;
+        s.plan(parts, Duration::ZERO).unwrap();
         s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
-        // To 40 s: what is there comes, not the 30 MB before it.
-        let far = 40 * SEC;
-        s.play_from(far).unwrap();
+        // To 40 s: what is there comes, not the 30 MB before it. (What was
+        // said of the song's start does not count.)
+        s.play_from(40 * SEC).unwrap();
         let t = Instant::now();
-        let p = until(&s, "a second from 40 s", |p| {
-            p.at_ms == 40_000 && p.ready_ms >= 1000
-        });
+        let p = s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
+        assert_eq!(p.at_ms, 40_000);
         assert!(t.elapsed() < 4 * SEC, "{:?}", t.elapsed());
         assert!(p.bytes_done < p.bytes / 2, "{p:?}");
         let at = 44 + 40 * AUDIO;
@@ -188,6 +197,42 @@ async fn located_the_song_comes_from_there() {
             .unwrap();
         assert_eq!((n, &tail[..100]), (100, &tracks[2][last as usize..]));
         assert!(t.elapsed() < 2 * SEC, "{:?}", t.elapsed());
+        // A lot in one go is no different.
+        let mut much = vec![0; 6_000_000];
+        s.file(3).unwrap().read_at(&mut much, 44, 20 * SEC).unwrap();
+        assert!(much == tracks[3][44..][..6_000_000]);
+    })
+    .await;
+}
+
+/// The line was slow for a while and the song played on: what it played by
+/// in silence is not brought first.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_has_been_played_by_comes_last() {
+    let w = world().await;
+    let (_, targets) = song(&w, 4, 60).await;
+    let line = Line::new(6_000_000, Duration::from_millis(10));
+    w.v.apps.line_of(line.clone());
+    app(w.b.dir.path(), move |c| {
+        let s = c
+            .stream(Streaming {
+                targets,
+                ..Default::default()
+            })
+            .unwrap();
+        s.plan(from_the_start(&s), Duration::ZERO).unwrap();
+        s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
+        line.set_rate(200_000);
+        for at in 1..=20 {
+            s.play_from(at * 3 * SEC / 2).unwrap();
+        }
+        line.set_rate(6_000_000);
+        let t = Instant::now();
+        let p = s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
+        assert_eq!(p.at_ms, 30_000);
+        assert!(t.elapsed() < 4 * SEC, "{:?}", t.elapsed());
+        let from = 44 + 20 * AUDIO;
+        assert!(!s.file(0).unwrap().is_here(from, from + 5 * AUDIO));
     })
     .await;
 }
@@ -222,10 +267,20 @@ async fn it_goes_on_after_the_line_drops_and_from_what_came_before() {
             .unwrap();
         let p = s.next(5 * SEC).unwrap().expect("news");
         assert!(p.bytes_done >= had, "{} of {had}", p.bytes_done);
-        for (_, conn) in apps.conns.lock().unwrap().iter() {
-            conn.close(0u32.into(), b"the line broke");
-        }
-        line.set_rate(50_000_000);
+        // Bytes waited for meanwhile come all the same.
+        let (f, last) = (s.file(2).unwrap(), tracks[2].len() - 70_000);
+        std::thread::scope(|t| {
+            let waits = t.spawn(|| {
+                let mut b = vec![0; 70_000];
+                f.read_at(&mut b, last as u64, 20 * SEC).map(|_| b)
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            for (_, conn) in apps.conns.lock().unwrap().iter() {
+                conn.close(0u32.into(), b"the line broke");
+            }
+            line.set_rate(50_000_000);
+            assert!(waits.join().unwrap().unwrap() == tracks[2][last..]);
+        });
         let p = until(&s, "the end", |p| p.done);
         assert_eq!((p.bytes_done, p.error), (all, None));
         for (i, t) in tracks.iter().enumerate() {
@@ -342,8 +397,8 @@ async fn a_file_of_the_tree_comes_from_the_node_and_stays() {
 }
 
 /// How long until a song of 60 tracks of 100 MB each on another computer
-/// plays (docs/app-files.md, "Measured"). By hand, in release, with 13 GB
-/// of room in `TMPDIR`:
+/// plays (docs/app-files.md, "Measured"). By hand, in release; it writes
+/// what the line carries in 30 s at most, for each `MBIT`:
 /// `cargo test --release -p drive-agent --bin drive -- --ignored --nocapture how_long_until`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "by hand: it moves gigabytes"]
@@ -355,12 +410,23 @@ async fn how_long_until_a_song_plays() {
             .unwrap_or(or)
     };
     // 100 MB of stereo 24/48 is 5 min 47 s.
-    let (tracks, secs) = (env("TRACKS", 60) as u8, env("SECS", 347));
-    let trip = Duration::from_millis(env("TRIP_MS", 20));
+    let (tracks, size) = (env("TRACKS", 60), env("SECS", 347) * AUDIO + 44);
+    let trip = Duration::from_millis(env("TRIP_MS", 30));
     let w = world().await;
-    let (_, targets) = song(&w, tracks, secs).await;
+    let d = w.v.disk.path().join("Song");
+    std::fs::create_dir_all(&d).unwrap();
+    // (Silence, which takes no room on the disk it is read from. Nothing on
+    // the way makes it smaller.)
+    let targets: Vec<String> = (0..tracks)
+        .map(|i| {
+            let f = std::fs::File::create(d.join(format!("Track {i}.wav"))).unwrap();
+            f.set_len(size).unwrap();
+            format!("Scratch:Song/Track {i}.wav")
+        })
+        .collect();
+    serve(w.b.apps.clone()).await.unwrap();
     for mbit in std::env::var("MBIT")
-        .unwrap_or_else(|_| "1000,500,200,100".into())
+        .unwrap_or_else(|_| "200,100,50".into())
         .split(',')
         .map(|m| m.trim().parse::<u64>().unwrap())
     {
@@ -394,7 +460,7 @@ async fn how_long_until_a_song_plays() {
                     bar.get_or_insert_with(|| t.elapsed());
                 }
                 // Safe to start: it will not run dry.
-                if (bar.is_some() && p.wait_ms == Some(0)) || t.elapsed() > 40 * SEC {
+                if (bar.is_some() && p.wait_ms == Some(0)) || t.elapsed() > 30 * SEC {
                     break p;
                 }
             };

@@ -19,8 +19,8 @@ mod plan;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use drive_files::space;
@@ -84,6 +84,8 @@ impl Origin {
 
 /// A file on its way.
 pub struct Track {
+    /// Its place in the stream.
+    file: u32,
     pub live: Arc<LiveFile>,
     /// Its time on its computer, in ms: it must stay the same file.
     mtime: i64,
@@ -98,6 +100,10 @@ pub struct Track {
     /// blob, once that computer has hashed it.
     old: AtomicBool,
     blob: tokio::sync::OnceCell<drive_transfer::Source>,
+    /// Answers that ended before their bytes did, and times it came whole
+    /// and was not what it should be.
+    short: AtomicU32,
+    wrong: AtomicU32,
 }
 
 impl Track {
@@ -119,6 +125,19 @@ pub struct Order {
     jumps: u64,
 }
 
+/// What plays when, and from where: what the order is made of. One change
+/// of it after the other.
+struct When {
+    parts: Vec<Part>,
+    parts_only: bool,
+    /// The requests that last said the one and the other: they may be
+    /// handled out of order.
+    parts_told: u64,
+    at_told: u64,
+    /// Where it played when the order was made.
+    ordered_at: u64,
+}
+
 /// Files being read while they arrive.
 pub struct Live {
     apps: Arc<Apps>,
@@ -126,8 +145,9 @@ pub struct Live {
     tracks: Vec<Option<Arc<Track>>>,
     /// Files (and their bytes) that were here from the start.
     had: (u64, u64),
-    plan: Mutex<(Vec<Part>, bool)>,
+    when: Mutex<When>,
     failed: Mutex<Vec<FileFailed>>,
+    /// Where it plays, in ms (changed under `when`).
     at: AtomicU64,
     order: watch::Sender<Arc<Order>>,
     /// Bytes an app waits for: (file, first chunk, end).
@@ -136,9 +156,8 @@ pub struct Live {
     came: AtomicU64,
     /// Lines that carry nothing now, and why.
     away: Mutex<HashMap<String, String>>,
-    /// The last request that said where it plays: they may be handled out
-    /// of order.
-    told: AtomicU64,
+    /// The app is done with it: nothing comes any more.
+    ended: AtomicBool,
 }
 
 impl Live {
@@ -160,14 +179,20 @@ impl Live {
             apps,
             tracks,
             had,
-            plan: Mutex::new((parts, parts_only)),
+            when: Mutex::new(When {
+                parts,
+                parts_only,
+                parts_told: 0,
+                at_told: 0,
+                ordered_at: at,
+            }),
             failed: Mutex::new(Vec::new()),
             at: AtomicU64::new(at),
             order: watch::channel(Arc::new(order)).0,
             needs: Mutex::new(Vec::new()),
             came: AtomicU64::new(0),
             away: Mutex::new(HashMap::new()),
-            told: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
         }))
     }
 
@@ -175,14 +200,16 @@ impl Live {
         self.tracks.get(file as usize)?.as_ref()
     }
 
-    /// Order it anew: from `at`, with the parts and files as they are.
-    fn reorder(&self, at: u64, jumped: bool) -> Result<(), String> {
-        let plan = {
-            let (parts, only) = &*self.plan.lock().expect("plan");
+    /// Order it anew, as `when` has it and with the files there are.
+    fn reorder(&self, when: &mut When, jumped: bool) -> Result<(), String> {
+        let sizes = {
             let failed = self.failed.lock().expect("failed");
-            Plan::new(sizes(&self.tracks, &failed), parts, *only)?
+            sizes(&self.tracks, &failed)
         };
+        let plan = Plan::new(sizes, &when.parts, when.parts_only)?;
+        let at = self.at.load(Ordering::Acquire);
         let wants = plan.order(at);
+        when.ordered_at = at;
         self.order.send_modify(|o| {
             *o = Arc::new(Order {
                 wants,
@@ -193,34 +220,49 @@ impl Live {
         Ok(())
     }
 
-    /// Whether request `id` is the newest of those that say where it plays.
-    fn newest(&self, id: u64) -> bool {
-        self.told.fetch_max(id, Ordering::AcqRel) <= id
-    }
-
-    /// When each part plays, and from where.
+    /// Request `id` says when each part plays, and from where.
     fn set_plan(&self, id: u64, parts: Vec<Part>, at: u64) -> Result<(), String> {
-        if !self.newest(id) {
+        let mut when = self.when.lock().expect("when");
+        if id < when.parts_told {
             return Ok(());
         }
-        let only = self.plan.lock().expect("plan").1;
-        Plan::new(sizes(&self.tracks, &[]), &parts, only)?;
-        self.plan.lock().expect("plan").0 = parts;
-        self.at.store(at, Ordering::Release);
-        self.reorder(at, false)
+        let was = std::mem::replace(&mut when.parts, parts);
+        let was_at = self.at.load(Ordering::Acquire);
+        // (Told where it plays since then: that stands.)
+        if id > when.at_told {
+            self.at.store(at, Ordering::Release);
+        }
+        if let Err(e) = self.reorder(&mut when, false) {
+            when.parts = was;
+            self.at.store(was_at, Ordering::Release);
+            return Err(e);
+        }
+        when.parts_told = id;
+        when.at_told = when.at_told.max(id);
+        Ok(())
     }
 
-    /// It plays from `at` now.
+    /// Request `id` says it plays from `at` now.
     fn play_from(&self, id: u64, at: u64) -> Result<(), String> {
-        if !self.newest(id) {
+        let mut when = self.when.lock().expect("when");
+        if id < when.at_told {
             return Ok(());
         }
+        when.at_told = id;
         let was = self.at.swap(at, Ordering::AcqRel);
-        // Playing on, what was ordered still stands.
-        if at < was || at > was + JUMP_MS {
-            return self.reorder(at, true);
+        let jumped = at.abs_diff(was) > JUMP_MS;
+        // Playing on, the order stands for a while. Then it is made anew,
+        // so that what has been played by comes last.
+        if jumped || at < when.ordered_at || at > when.ordered_at + JUMP_MS {
+            return self.reorder(&mut when, jumped);
         }
         Ok(())
+    }
+
+    /// The last request about its plan that its progress knows of.
+    fn told(&self) -> u64 {
+        let when = self.when.lock().expect("when");
+        when.at_told.max(when.parts_told)
     }
 
     /// Bytes `start..end` of a file, before everything else.
@@ -240,23 +282,40 @@ impl Live {
             return Ok(());
         }
         let (a, b) = ((start / CHUNK) as u32, end.div_ceil(CHUNK) as u32);
-        if !t.live.has_all(a, b) {
-            self.needs.lock().expect("needs").push((file, a, b));
-            // (The lanes look at the needs whenever the order is told.)
-            self.order.send_modify(|_| {});
+        if t.live.has_all(a, b) {
+            return Ok(());
         }
+        self.want_now(file, a, b);
         let here = t.live.wait_for(a, b);
         tokio::pin!(here);
         loop {
             tokio::select! {
                 () = &mut here => return Ok(()),
-                () = tokio::time::sleep(Duration::from_millis(500)) => {
-                    if let Some(e) = why() {
-                        return Err(e);
-                    }
-                }
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            if let Some(e) = why() {
+                return Err(e);
+            }
+            if self.ended.load(Ordering::Acquire) {
+                return Err("the stream has ended".into());
+            }
+            // What was asked for did not come (the line broke, the song
+            // was located): ask again.
+            if (a..b).any(|c| t.live.open_to_ask(c)) {
+                self.want_now(file, a, b);
             }
         }
+    }
+
+    fn want_now(&self, file: u32, a: u32, b: u32) {
+        {
+            let mut needs = self.needs.lock().expect("needs");
+            if !needs.contains(&(file, a, b)) {
+                needs.push((file, a, b));
+            }
+        }
+        // (The lanes look at the needs whenever the order is told.)
+        self.order.send_modify(|_| {});
     }
 
     /// `file` cannot be had any more.
@@ -269,7 +328,8 @@ impl Live {
             tracing::info!(apps.outcome = "failed", apps.error = %error, "a file of a stream cannot be had");
             failed.push(FileFailed { file, error });
         }
-        let _ = self.reorder(self.at.load(Ordering::Acquire), false);
+        let mut when = self.when.lock().expect("when");
+        let _ = self.reorder(&mut when, false);
     }
 
     fn whole(&self) -> bool {
@@ -277,6 +337,8 @@ impl Live {
     }
 
     fn progress(&self, stream: u64, rate: u64) -> StreamProgress {
+        // (First: what is read after it is at least as new.)
+        let told = self.told();
         let order = self.order.borrow().clone();
         let at = self.at.load(Ordering::Acquire);
         let s = order.plan.standing(&order.wants, at, rate, |f, c| {
@@ -305,6 +367,7 @@ impl Live {
             bytes_done: self.had.1 + s.bytes_done,
             rate,
             at_ms: at,
+            told,
             ready_ms: s.ready_ms,
             wait_ms: s.wait_ms,
             failed: self.failed.lock().expect("failed").clone(),
@@ -318,7 +381,6 @@ impl Live {
         self.tracks
             .iter()
             .flatten()
-            .filter(|t| !t.live.whole())
             .flat_map(|t| {
                 let o = t.origins.lock().expect("origins");
                 o.iter().map(|o| o.key().to_string()).collect::<Vec<_>>()
@@ -336,7 +398,7 @@ impl Drop for Live {
         if let Ok(rt) = tokio::runtime::Handle::try_current()
             && !tracks.is_empty()
         {
-            rt.spawn(async move { apps.settle(tracks).await });
+            rt.spawn(async move { apps.settle(tracks, None).await });
         }
     }
 }
@@ -398,8 +460,9 @@ pub(crate) async fn start(c: Arc<ConnCtx>, id: u64, w: Streaming) {
         );
     }
     let apps = &c.apps;
-    let got: Vec<(StreamFile, Option<Arc<Track>>)> = futures::stream::iter(w.targets.clone())
-        .map(|t| async move { apps.stream_file(t).await })
+    let off = &Off::default();
+    let got: Vec<(StreamFile, Option<Track>)> = futures::stream::iter(w.targets.clone())
+        .map(|t| async move { apps.stream_file(t, off).await })
         .buffered(32)
         .collect()
         .await;
@@ -419,7 +482,11 @@ pub(crate) async fn start(c: Arc<ConnCtx>, id: u64, w: Streaming) {
             }),
             _ => {}
         }
-        tracks.push(t.filter(|_| f.file.is_some()));
+        let there = f.file.is_some();
+        tracks.push(t.filter(|_| there).map(|mut t| {
+            t.file = i as u32;
+            Arc::new(t)
+        }));
         files.push(f);
     }
     let need: u64 = tracks.iter().flatten().map(|t| t.live.left()).sum();
@@ -452,7 +519,9 @@ pub(crate) fn end(c: &ConnCtx, stream: u64) {
     if let Some(t) = c.tasks.lock().expect("tasks").remove(&stream) {
         t.abort();
     }
-    c.streams.lock().expect("streams").remove(&stream);
+    if let Some(s) = c.streams.lock().expect("streams").remove(&stream) {
+        s.ended.store(true, Ordering::Release);
+    }
 }
 
 fn of(c: &ConnCtx, stream: u64) -> Result<Arc<Live>, String> {
@@ -497,15 +566,20 @@ async fn run(c: Arc<ConnCtx>, id: u64, s: Arc<Live>) {
     let mut last = None;
     let mut synced = Instant::now();
     let mut settled = false;
-    loop {
+    // (An app that left while its files were looked for: this began after
+    // everything it had started was stopped.)
+    while !c.tx.is_closed() {
         rate.told(s.came.load(Ordering::Acquire));
         let p = s.progress(id, rate.now());
         // While it may start any moment, that is said sooner.
         let wait = if p.done || p.ready_ms > 4000 { 250 } else { 50 };
-        if p.done && !settled && s.whole() {
+        if !s.whole() {
+            settled = false;
+        } else if p.done && !settled {
             settled = true;
             let (apps, tracks) = (s.apps.clone(), s.tracks.iter().flatten().cloned().collect());
-            tokio::spawn(async move { apps.settle(tracks).await });
+            let of = Arc::downgrade(&s);
+            tokio::spawn(async move { apps.settle(tracks, Some(of)).await });
         }
         if last.as_ref() != Some(&p) {
             c.event(Event::Stream(p.clone()));
@@ -518,6 +592,15 @@ async fn run(c: Arc<ConnCtx>, id: u64, s: Arc<Live>) {
         }
         tokio::time::sleep(Duration::from_millis(wait)).await;
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 fn sync(tracks: &[Arc<Track>]) {
@@ -541,14 +624,30 @@ struct Found {
     blob: Option<drive_transfer::Source>,
 }
 
+/// Computers that did not answer while a stream's files were looked for,
+/// and what was said of them: the rest of their files do not wait again.
+#[derive(Default)]
+struct Off(Mutex<HashMap<String, String>>);
+
+impl Off {
+    fn why(&self, device: &str) -> Option<String> {
+        self.0.lock().expect("off").get(device).cloned()
+    }
+
+    fn add(&self, device: &str, why: &str) {
+        let mut off = self.0.lock().expect("off");
+        off.insert(device.into(), why.into());
+    }
+}
+
 enum Is {
     Here(PathBuf, u64, Option<String>, How),
     There(Found),
 }
 
 impl Apps {
-    async fn stream_file(&self, target: String) -> (StreamFile, Option<Arc<Track>>) {
-        match self.arriving(&target).await {
+    async fn stream_file(&self, target: String, off: &Off) -> (StreamFile, Option<Track>) {
+        match self.arriving(&target, off).await {
             Ok((file, track)) => (
                 StreamFile {
                     map: track.as_ref().map(|t| t.live.map_path.clone()),
@@ -575,9 +674,13 @@ impl Apps {
         }
     }
 
-    async fn arriving(&self, target: &str) -> Result<(LocalFile, Option<Arc<Track>>), String> {
+    async fn arriving(
+        &self,
+        target: &str,
+        off: &Off,
+    ) -> Result<(LocalFile, Option<Track>), String> {
         let src = self.resolve(target).await?;
-        let there = match self.is_where(&src).await? {
+        let there = match self.is_where(&src, off).await? {
             Is::Here(path, size, hash, how) => {
                 let mut f = LocalFile::at(path, size, hash, how);
                 self.name_it(target, &src, &mut f, false).await;
@@ -598,6 +701,7 @@ impl Apps {
             .map_err(|e| format!("this computer's disk: {e}"))?;
         f.path = live.path.clone();
         let track = Track {
+            file: 0,
             live,
             mtime: there.mtime,
             hash: there.hash,
@@ -605,22 +709,27 @@ impl Apps {
             origins: Mutex::new(there.origins),
             old: AtomicBool::new(there.blob.is_some()),
             blob: tokio::sync::OnceCell::new_with(there.blob),
+            short: AtomicU32::new(0),
+            wrong: AtomicU32::new(0),
         };
-        Ok((f, Some(Arc::new(track))))
+        Ok((f, Some(track)))
     }
 
     /// The live file of what was found: the one another stream has open,
     /// else the one on disk.
     fn live_file(&self, f: &Found, ext: &str) -> std::io::Result<Arc<LiveFile>> {
+        // (With its extension: the same bytes under another one are another
+        // file here, with a map of its own.)
         let id = file::id_of(&match (&f.name, &f.hash) {
-            (Some(name), _) => format!("{name}|{}|{}", f.size, f.mtime),
-            (None, hash) => format!("b:{}", hash.as_deref().unwrap_or_default()),
+            (Some(name), _) => format!("{name}|{}|{}|{ext}", f.size, f.mtime),
+            (None, hash) => format!("b:{}|{ext}", hash.as_deref().unwrap_or_default()),
         });
         let mut open = self.live.lock().expect("live");
         open.retain(|_, f| f.strong_count() > 0);
-        if let Some(l) = open.get(&id).and_then(std::sync::Weak::upgrade)
-            && !l.is_kept()
-        {
+        if let Some(l) = open.get(&id).and_then(Weak::upgrade) {
+            // (Kept, and let go of by the cache since: this name of it is
+            // read again, and kept again.)
+            l.set_kept(false);
             return Ok(l);
         }
         let mtime = f.name.is_some().then_some(f.mtime);
@@ -635,7 +744,7 @@ impl Apps {
         Ok(l)
     }
 
-    async fn is_where(&self, src: &Source) -> Result<Is, String> {
+    async fn is_where(&self, src: &Source, off: &Off) -> Result<Is, String> {
         match src {
             Source::Local { path, size } => Ok(Is::Here(path.clone(), *size, None, How::Local)),
             Source::Tree { hash, size } => self.content_is(hash, Some(*size)).await,
@@ -646,7 +755,7 @@ impl Apps {
                 ask,
                 name,
                 ..
-            } => self.remote_is(device, device_name, ask, name).await,
+            } => self.remote_is(device, device_name, ask, name, off).await,
         }
     }
 
@@ -724,6 +833,7 @@ impl Apps {
         device_name: &str,
         ask: &Ask,
         name: &str,
+        off: &Off,
     ) -> Result<Is, String> {
         let within = if crate::daemon::online_devices(&self.a).contains(device) {
             STAT_WITHIN_ON
@@ -731,13 +841,17 @@ impl Apps {
             STAT_WITHIN
         };
         let stat = Ask::Stat(Box::new(ask.clone()));
-        let asked = tokio::time::timeout(within, self.ask(device, &stat))
-            .await
-            .unwrap_or_else(|_| Err("no answer in time".into()));
+        let asked = match off.why(device) {
+            Some(why) => Err(why),
+            None => tokio::time::timeout(within, self.ask(device, &stat))
+                .await
+                .unwrap_or_else(|_| Err("no answer in time".into())),
+        };
         let (addr, mut ans) = match asked {
             Ok(got) => got,
             Err(e) => {
                 tracing::debug!(error = %e, "a computer of a streamed file cannot be reached");
+                off.add(device, &e);
                 // Off: the copy fetched last time, if any.
                 return self
                     .cache
@@ -815,7 +929,7 @@ impl Apps {
     /// Check what came whole and keep it as any fetched file; sync the
     /// rest. One file at a time, and one stream after the other: a song is
     /// playing from the same disk.
-    async fn settle(&self, tracks: Vec<Arc<Track>>) {
+    async fn settle(&self, tracks: Vec<Arc<Track>>, of: Option<Weak<Live>>) {
         let lock = self.lock("settle");
         let _one = lock.lock().await;
         for t in tracks {
@@ -827,17 +941,29 @@ impl Apps {
                 continue;
             }
             match self.check_and_keep(&t).await {
-                Ok(()) => t.live.set_kept(),
-                Err(e) => tracing::warn!(
-                    apps.outcome = "unchecked",
-                    apps.error = %e,
-                    "a file that arrived could not be checked and kept"
-                ),
+                Ok(()) => t.live.set_kept(true),
+                Err(e) => {
+                    tracing::warn!(
+                        apps.outcome = "unchecked",
+                        apps.error = %e,
+                        "a file that arrived could not be checked and kept"
+                    );
+                    // It came twice and was wrong twice: a third time is
+                    // no better.
+                    if t.wrong.load(Ordering::Acquire) > 1
+                        && let Some(s) = of.as_ref().and_then(Weak::upgrade)
+                    {
+                        s.fail(t.file, "what comes is not the file it should be".into());
+                    }
+                }
             }
         }
     }
 
     async fn check_and_keep(&self, t: &Track) -> Result<(), String> {
+        // First what came, for good: its computer may be off by now.
+        let live = t.live.clone();
+        blocking(move || live.sync()).await?;
         let hash = match (&t.hash, t.origin()) {
             (Some(h), _) => h.clone(),
             (None, Some(Origin::Device { id, ask, .. })) => {
@@ -852,14 +978,9 @@ impl Apps {
             _ => return Err("nobody says what it must be".into()),
         };
         let live = t.live.clone();
-        let came = tokio::task::spawn_blocking(move || {
-            live.sync()?;
-            drive_files::hash::of_file(&live.path)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        let came = blocking(move || drive_files::hash::of_file(&live.path)).await?;
         if came != hash {
+            t.wrong.fetch_add(1, Ordering::AcqRel);
             t.live.forget().map_err(|e| e.to_string())?;
             return Err("what came is not the file it should be; it comes again".into());
         }

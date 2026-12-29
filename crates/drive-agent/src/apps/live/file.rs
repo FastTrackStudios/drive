@@ -166,17 +166,23 @@ impl LiveFile {
     /// Write whole chunks from chunk `first` on (the file's last may be
     /// short). Returns the bytes that were not here before.
     pub fn put(&self, first: u32, bytes: &[u8]) -> io::Result<u64> {
-        write_at(&self.data, bytes, u64::from(first) * CHUNK)?;
-        let _ = self.data.set_modified(self.time);
-        let mut new = 0;
-        for (i, piece) in bytes.chunks(CHUNK as usize).enumerate() {
-            let c = first + i as u32;
-            if piece.len() as u64 != chunk_len(self.size, c) {
+        // (What is here already is never written again: it may be a file
+        // of the cache by now, which this is another name of.)
+        let fresh: Vec<(u32, &[u8])> = (first..)
+            .zip(bytes.chunks(CHUNK as usize))
+            .filter(|(c, _)| !self.has(*c))
+            .collect();
+        for (c, piece) in &fresh {
+            if piece.len() as u64 != chunk_len(self.size, *c) {
                 return Err(io::Error::other("a chunk of the wrong length"));
             }
-            if self.has(c) {
-                continue;
-            }
+            write_at(&self.data, piece, u64::from(*c) * CHUNK)?;
+        }
+        if !fresh.is_empty() {
+            let _ = self.data.set_modified(self.time);
+        }
+        let mut new = 0;
+        for (c, piece) in fresh {
             write_at(&self.map, &[HERE], u64::from(c))?;
             if self.here[c as usize].swap(HERE, Ordering::AcqRel) == MISSING {
                 self.missing.fetch_sub(1, Ordering::AcqRel);
@@ -233,8 +239,8 @@ impl LiveFile {
         self.kept.load(Ordering::Acquire)
     }
 
-    pub fn set_kept(&self) {
-        self.kept.store(true, Ordering::Release);
+    pub fn set_kept(&self, kept: bool) {
+        self.kept.store(kept, Ordering::Release);
     }
 }
 

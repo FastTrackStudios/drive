@@ -15,7 +15,7 @@ use super::resolve::Source;
 use super::*;
 use crate::agent::{Agent, Config};
 
-mod line;
+pub(super) mod line;
 mod live;
 mod opening;
 

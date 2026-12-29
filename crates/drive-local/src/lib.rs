@@ -181,7 +181,15 @@ impl Inner {
     }
 
     fn call_value(&self, op: Op, timeout: Option<Duration>) -> Result<serde_json::Value> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.call_as(self.new_id(), op, timeout)
+    }
+
+    fn new_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A request under an id of [`Inner::new_id`].
+    fn call_as(&self, id: u64, op: Op, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let (tx, rx) = mpsc::channel();
         self.waiting.lock().expect("waiting").insert(id, tx);
         // Checked after the waiter is in: a reader that stopped before it

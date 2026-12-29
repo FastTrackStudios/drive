@@ -89,6 +89,10 @@ pub struct StreamProgress {
     pub rate: u64,
     /// Where it plays (as last told).
     pub at_ms: u64,
+    /// The id of the last request (`stream_plan`, `stream_at`) this knows
+    /// of: news from before it says nothing of what was asked since.
+    #[serde(default)]
+    pub told: u64,
     /// From there, this much can be played with what is here.
     pub ready_ms: u64,
     /// Started after this long, it plays to its end without running dry at

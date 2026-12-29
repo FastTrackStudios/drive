@@ -45,8 +45,10 @@ pub use leases::Leases;
 pub const DEFAULT_BUDGET_GIB: u64 = 100;
 /// A Unix socket's path must be shorter than this (macOS: 104 bytes).
 const SOCKET_PATH_MAX: usize = 100;
-/// Longest request line accepted.
-const MAX_LINE: usize = 1 << 20;
+/// Longest request line accepted: a plan of a hundred thousand clips. A
+/// longer one ends the connection, since where the next begins is not
+/// known.
+const MAX_LINE: usize = 16 << 20;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -550,6 +552,10 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut String)
         buf.clear();
         let n = (&mut *r).take(MAX_LINE as u64).read_line(buf).await.ok()?;
         if n == 0 {
+            return None;
+        }
+        if n == MAX_LINE && !buf.ends_with('\n') {
+            tracing::warn!(apps.bytes = n, "a request was too long; the app is let go");
             return None;
         }
         let l = buf.trim();

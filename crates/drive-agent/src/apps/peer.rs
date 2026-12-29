@@ -134,11 +134,11 @@ impl ProtocolHandler for Handler {
                         }),
                         Some(a),
                     ) => {
-                        let file = file_of(&a, apps.upgrade().as_deref(), &of);
-                        drop(a);
                         let _ = send.set_priority(rank);
                         // (A content is the same whatever its file's time.)
                         let mtime = (!matches!(*of, Ask::Blob(_))).then_some(mtime);
+                        let near = apps.upgrade();
+                        let file = blocking(move || file_of(&a, near.as_deref(), &of)).await;
                         pace(&apps, rank, 0).await;
                         read_out(&mut send, file, start..end, size, mtime, |n| {
                             pace(&apps, rank, n)
@@ -260,7 +260,7 @@ async fn read_out<P: Future<Output = ()>>(
             return Err("not a range of that file".to_string());
         }
         blocking(move || {
-            let f = std::fs::File::open(&file).map_err(|e| e.to_string())?;
+            let f = crate::browse::open_read_only(&file).map_err(|e| e.to_string())?;
             same(&f)?;
             Ok(Arc::new(f))
         })
@@ -399,7 +399,7 @@ pub(crate) fn blob_file(a: &Agent, apps: Option<&Apps>, hash: &str) -> Result<Pa
         return Ok(p);
     }
     if let Some(f) = a.pending.get(hash).and_then(|i| i.in_place)
-        && f.path.is_file()
+        && f.unchanged()
     {
         return Ok(f.path);
     }

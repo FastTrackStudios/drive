@@ -51,6 +51,14 @@ pub struct InPlace {
     pub mtime: i64,
 }
 
+impl InPlace {
+    /// Whether the file is still what was hashed.
+    pub fn unchanged(&self) -> bool {
+        crate::working::disk_now(&self.path)
+            .is_some_and(|d| d.size == self.size && d.mtime == self.mtime)
+    }
+}
+
 impl Item {
     /// What the mount's `user.drive.upload` shows.
     pub fn describe(&self) -> String {
