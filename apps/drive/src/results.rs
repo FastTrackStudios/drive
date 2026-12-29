@@ -2,7 +2,9 @@
 //! there are, said so that two alike can be told apart (its folder, its
 //! computer, the words that matched), and how many things a tag is on.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, Status, use_doc, use_docs, use_drive};
@@ -22,8 +24,9 @@ use crate::tags::target_of;
 
 /// Files asked for by name in one go.
 const BY_NAME: usize = 500;
-/// Tagged files asked for in one go: the answer holds at most a thousand
-/// copies, so this leaves room for five of each.
+/// The most copies one answer holds.
+const COPIES: usize = 1000;
+/// Tagged files asked for in one go: room for five copies of each.
 const BY_CONTENT: usize = 200;
 
 // ── a file once ─────────────────────────────────────────────────────────
@@ -105,7 +108,11 @@ pub fn once(items: Vec<Item>, same: Same) -> Vec<Item> {
         }
     }
     for (i, places) in out.iter_mut().zip(places) {
-        i.copies = i.copies.max(places);
+        // One found once keeps what it says of itself: a file still on its
+        // way to the Drive has no copy yet.
+        if places > 1 {
+            i.copies = i.copies.max(places);
+        }
     }
     out
 }
@@ -121,10 +128,12 @@ pub fn place_line(i: &Item) -> String {
             // At the top of what is shared: what that is called.
             None => at.next().unwrap_or_default().to_string(),
         },
+        // `Drive · /Songs/Harbor`; nothing for the top of the Drive.
         Src::Tree { .. } => {
-            i.at.rsplit(['/', '›', '·'])
+            let way = i.at.split_once(" · ").map_or("", |(_, way)| way);
+            way.rsplit(['/', '›'])
                 .next()
-                .unwrap_or_default()
+                .unwrap_or(way)
                 .trim()
                 .to_string()
         }
@@ -209,10 +218,10 @@ struct There {
 impl There {
     /// The documents as they are; one that has not come in yet hides
     /// nothing.
-    fn of(files: &Doc, reg: &Doc) -> There {
-        let r = reg.synced().then(|| reg.loro());
+    fn of(files: &Doc, reg: &Doc, offline: bool) -> There {
+        let r = arrived(reg, offline).then(|| reg.loro());
         There {
-            files: files.synced().then(|| files.loro()),
+            files: arrived(files, offline).then(|| files.loro()),
             locations: r
                 .as_ref()
                 .map(|r| space::locations(r).into_iter().map(|l| l.id).collect()),
@@ -281,11 +290,33 @@ fn counts(lib: &Library, there: &There) -> HashMap<String, usize> {
         .collect()
 }
 
-/// [`counts`] of a space's tags, live.
-pub fn use_tag_counts(space: &str, lib: &Library) -> HashMap<String, usize> {
+/// What tag counts were made from: the space, whether the server was out of
+/// reach, and the documents as they were.
+type CountedFrom = (String, bool, [u64; 3]);
+
+/// How many things carry each tag, by its id.
+pub type Counts = Rc<HashMap<String, usize>>;
+
+/// [`counts`] of a space's tags, live. Made again only when what they come
+/// from changed, not at every key typed beside them.
+pub fn use_tag_counts(space: &str, lib: &Library) -> Counts {
+    let doc = use_doc(tags::tags_doc(space));
     let files = use_doc(files_doc(space));
     let reg = use_doc(space_doc(space));
-    counts(lib, &There::of(&files, &reg))
+    let offline = use_offline();
+    let last = use_hook(|| Rc::new(RefCell::new(None::<(CountedFrom, Counts)>)));
+    let from: CountedFrom = (
+        space.to_string(),
+        offline,
+        [doc.rev(), files.rev(), reg.rev()],
+    );
+    let kept = last.borrow().as_ref().filter(|l| l.0 == from).cloned();
+    if let Some((_, made)) = kept {
+        return made;
+    }
+    let made = Rc::new(counts(lib, &There::of(&files, &reg, offline)));
+    *last.borrow_mut() = Some((from, made.clone()));
+    made
 }
 
 // ── the search as typed ─────────────────────────────────────────────────
@@ -296,13 +327,15 @@ fn understood(q: &str, lib: &Library) -> Option<Search> {
     match Search::new(q, lib) {
         Ok(s) => s,
         Err(_) => {
-            let words: Vec<String> = q
-                .replace(['"', '(', ')'], " ")
-                .split_whitespace()
-                .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
-                .map(|w| format!("\"{w}\""))
-                .collect();
-            Search::new(&words.join(" "), lib).ok().flatten()
+            let bare = q.replace(['"', '(', ')'], " ");
+            let is_word = |w: &&str| !matches!(w.to_lowercase().as_str(), "and" | "or" | "not");
+            let mut words: Vec<&str> = bare.split_whitespace().filter(is_word).collect();
+            if words.is_empty() {
+                // Nothing but operators: names can hold those too.
+                words = bare.split_whitespace().collect();
+            }
+            let quoted: Vec<String> = words.iter().map(|w| format!("\"{w}\"")).collect();
+            Search::new(&quoted.join(" "), lib).ok().flatten()
         }
     }
 }
@@ -369,6 +402,13 @@ fn parts_of(e: &Expr, lib: &Library, not: bool, out: &mut Vec<Part>) {
 fn without(q: &str, typed: &str) -> String {
     let bare = |w: &str| w.replace('"', "").to_lowercase();
     let is = |w: &str, op: &str| w.eq_ignore_ascii_case(op);
+    // With a quote still open each word stands alone, as in [`understood`].
+    let open = !q.matches('"').count().is_multiple_of(2);
+    let q = if open {
+        q.replace('"', " ")
+    } else {
+        q.to_string()
+    };
     let mut words: Vec<String> = Vec::new();
     let (mut word, mut quoted) = (String::new(), false);
     for c in q.chars().chain([' ']) {
@@ -484,9 +524,19 @@ async fn answer(to: &Asked) -> (Option<Vec<Value>>, bool) {
     let mut hits = Vec::new();
     let mut more = false;
     let mut silent = false;
-    for some in to.contents.chunks(BY_CONTENT) {
+    let mut wanted: Vec<&[String]> = to.contents.chunks(BY_CONTENT).collect();
+    while let Some(some) = wanted.pop() {
         match post_search(&url, some).await {
-            Some(v) => hits.extend(results_of(v)),
+            Some(v) => {
+                let found = results_of(v);
+                if found.len() >= COPIES && some.len() > 1 {
+                    // It is full, some may be missing: fewer at a time.
+                    let (a, b) = some.split_at(some.len() / 2);
+                    wanted.extend([a, b]);
+                } else {
+                    hits.extend(found);
+                }
+            }
             None => silent = true,
         }
     }
@@ -506,7 +556,7 @@ async fn answer(to: &Asked) -> (Option<Vec<Value>>, bool) {
 /// Every copy of these contents: they go in the body, a tag can be on more
 /// files than an address can name.
 async fn post_search(url: &str, sampled: &[String]) -> Option<Value> {
-    let body = serde_json::json!({ "sampled": sampled, "limit": 1000 }).to_string();
+    let body = serde_json::json!({ "sampled": sampled, "limit": COPIES }).to_string();
     let (status, bytes) = crate::host::request(
         "POST",
         url,
@@ -627,7 +677,7 @@ fn Results(space: String, wanted: Wanted) -> Element {
     let got = rows().filter(|a| a.to == to);
     let silent = got.as_ref().is_some_and(|a| a.hits.is_none());
     let more = got.as_ref().is_some_and(|a| a.more);
-    let busy = got.is_none() || !arrived(&doc, offline) || !arrived(&files, offline);
+    let busy = got.is_none() || [&doc, &files, &reg].iter().any(|d| !arrived(d, offline));
 
     // What is marked in the names below.
     let look = match (&wanted, &search) {
@@ -761,7 +811,7 @@ fn Results(space: String, wanted: Wanted) -> Element {
     // A tag says the number the sidebar and the tag list say; what of it no
     // computer has now is told below the list.
     let carried = match &wanted {
-        Wanted::Tag(id) => counts(&lib, &There::of(&files, &reg))
+        Wanted::Tag(id) => counts(&lib, &There::of(&files, &reg, offline))
             .get(id)
             .copied()
             .unwrap_or(0),
@@ -1016,6 +1066,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_still_on_its_way_has_no_copy_yet() {
+        let mut new = in_drive("Vox.wav", "1", "h");
+        new.copies = 0;
+        assert_eq!(once(vec![new], Same::Named)[0].copies, 0);
+    }
+
+    #[test]
+    fn a_folder_of_any_name_is_said_whole() {
+        let mut song = in_drive("Vox.wav", "1", "h");
+        song.at = "Drive · /Songs/Harbor · live".into();
+        assert_eq!(place_line(&song), "Harbor · live · Drive");
+        song.at = "Drive · /".into();
+        assert_eq!(place_line(&song), "Drive");
+    }
+
+    #[test]
     fn the_drives_own_copy_joins_the_one_the_server_keeps() {
         let mut kept = indexed("Vox.wav", "Studio PC", "Takes", "a", false);
         kept.available = Some("full".into());
@@ -1071,16 +1137,18 @@ mod tests {
         assert_eq!(without("\"bass guitar\" take", "bass guitar"), "take");
         assert_eq!(without("tag:mix take", "tag:mix"), "take");
         assert_eq!(without("drums", "drums"), "");
+        assert_eq!(without("\"drums live", "drums"), "live");
     }
 
     #[test]
     fn a_half_typed_search_still_looks_for_its_words() {
         let lib = Library::load(&LoroDoc::new());
-        for q in ["rock (live", "rock live AND", "\"rock live"] {
+        for q in ["rock (live", "rock live AND", "rock live or", "\"rock live"] {
             let s = understood(q, &lib).unwrap();
             assert!(s.is_plain(), "{q}");
             assert_eq!(s.hints().words, ["live", "rock"], "{q}");
         }
+        assert_eq!(understood("and", &lib).unwrap().hints().words, ["and"]);
         assert!(understood("(", &lib).is_none());
     }
 
