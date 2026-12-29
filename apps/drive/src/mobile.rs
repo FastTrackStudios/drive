@@ -17,7 +17,7 @@ use drive_spine::tags::{self, NewTag};
 
 use crate::browser::Inspector;
 use crate::nav::{At, InTab, Nav, Navs, Place};
-use crate::uploads::{UPLOAD, UploadField, UploadSheet, folder_on_show, go_to, in_app, use_within};
+use crate::uploads::{UPLOAD, UploadField, UploadSheet, folder_for_new, go_to, in_app, use_within};
 
 /// A tab's navigation is the same as another's when it is the same tab's
 /// (what a component given one compares).
@@ -91,6 +91,9 @@ fn focus_search() {
         "(function(){var f=function(){var el=document.querySelector('.as-search input');if(el){el.focus();return true;}return false;};if(!f()){requestAnimationFrame(function(){if(!f()){setTimeout(f,50);}});}})()",
     );
 }
+
+/// Whether there is a file field to press (Blitz has none).
+const PICKS_FILES: bool = cfg!(target_arch = "wasm32");
 
 /// What the round button can make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +181,7 @@ const EVENT: Icon = Icon(&[
     "M16 18h6",
     "M16 2v3",
     "M19 15v6",
-    "M21 11.5V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2h8.3",
+    "M21 11.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8.3",
     "M3 9h18",
     "M8 2v3",
 ]);
@@ -196,7 +199,12 @@ pub fn new_action(
         };
         let place = navs.active_now().place.peek().clone();
         let in_drive = matches!(place, Place::Drive(_));
-        match offers(&place) {
+        let made: Vec<New> = offers(&place)
+            .iter()
+            .copied()
+            .filter(|new| *new != New::Files || PICKS_FILES)
+            .collect();
+        match made.as_slice() {
             [only] => only.make(navs, naming),
             several => shell.menu(
                 0.0,
@@ -302,7 +310,7 @@ fn NameForm(naming: Signal<Option<Naming>>, what: Naming) -> Element {
         // What to say, and where the thing is.
         let (said, at) = match what {
             Naming::Folder => {
-                let id = files.edit(|d| tree::mkdir(d, folder_on_show(nav), &n).ok());
+                let id = files.edit(|d| tree::mkdir(d, folder_for_new(d, nav), &n).ok());
                 let at = id.map(|id| At {
                     place: Place::Drive(Some(tree::id_string(id))),
                     within: within.clone(),
@@ -348,10 +356,12 @@ fn NameForm(naming: Signal<Option<Naming>>, what: Naming) -> Element {
                 (format!("Made the tag {n}"), at)
             }
         };
-        match at {
-            Some(at) => say_where(shell, navs, said, Some(at)),
-            None => shell.toast("That didn't work"),
+        if at.is_none() {
+            // The name stays, to be tried again.
+            shell.toast("That didn't work");
+            return;
         }
+        say_where(shell, navs, said, at);
         naming.set(None);
     });
     rsx! {

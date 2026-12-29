@@ -14,10 +14,11 @@ use dioxus::html::FileData;
 use dioxus::prelude::*;
 use drive_dioxus::env::{self, Dragged, Drags, LocalFile};
 use drive_dioxus::{Doc, KeptOpen, use_doc, use_drive};
+use drive_files::adopt::{self, Adoption};
 use drive_files::{files_doc, hash, space, space_doc, tree};
 use loro::{LoroDoc, TreeID};
 
-use crate::common::{human, number, undoable};
+use crate::common::{counted, human, number, undoable};
 use crate::nav::{At, Nav, Navs, Place};
 
 pub const UPLOAD: Icon = Icon(&[
@@ -120,6 +121,11 @@ impl Stage {
     fn open(self) -> bool {
         self == Stage::Waiting || self.going()
     }
+
+    /// Whether it may go again.
+    fn ended(self) -> bool {
+        matches!(self, Stage::Failed(_) | Stage::Stopped)
+    }
 }
 
 /// One file of the batch.
@@ -180,7 +186,7 @@ impl Pace {
     }
 }
 
-/// The files of the batch, in the order they were given.
+/// The files of the batch, in the order they were given (so by their id).
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Batch {
     rows: Vec<Row>,
@@ -193,10 +199,11 @@ struct Batch {
 impl Batch {
     /// More files: a new batch, or added to the one going (a second pick
     /// while the first uploads must not reset its count, drive#64). What
-    /// failed before stays, to be tried again. Gives their ids.
+    /// failed before stays, to be tried again, and what was stopped, for its
+    /// Undo. Gives their ids.
     fn add(&mut self, files: impl Iterator<Item = (String, u64)>) -> Vec<u64> {
         if !self.busy() {
-            self.rows.retain(|r| matches!(r.stage, Stage::Failed(_)));
+            self.rows.retain(|r| r.stage != Stage::Done);
             self.pace = Pace::default();
         }
         self.stopped = false;
@@ -214,12 +221,17 @@ impl Batch {
         (first..=self.last_id).collect()
     }
 
+    fn at(&self, id: u64) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |r| r.id).ok()
+    }
+
     fn row(&mut self, id: u64) -> Option<&mut Row> {
-        self.rows.iter_mut().find(|r| r.id == id)
+        let at = self.at(id)?;
+        self.rows.get_mut(at)
     }
 
     fn has(&self, id: u64) -> bool {
-        self.rows.iter().any(|r| r.id == id)
+        self.at(id).is_some()
     }
 
     fn busy(&self) -> bool {
@@ -267,8 +279,8 @@ impl Batch {
 
     /// The person takes these back.
     fn stop(&mut self, ids: &[u64]) {
-        for r in &mut self.rows {
-            if r.stage.open() && ids.contains(&r.id) {
+        for id in ids {
+            if let Some(r) = self.row(*id).filter(|r| r.stage.open()) {
                 r.stage = Stage::Stopped;
                 r.sent = 0;
             }
@@ -276,13 +288,20 @@ impl Batch {
         self.stopped = !self.busy();
     }
 
+    /// Done with it: what failed is let go. What was stopped a moment ago
+    /// can still be put back.
+    fn close(&mut self) {
+        self.rows.retain(|r| r.stage == Stage::Stopped);
+    }
+
     /// These wait again: they failed, or were stopped.
     fn again(&mut self, ids: &[u64]) {
         if !self.busy() {
             self.pace = Pace::default();
         }
-        for r in &mut self.rows {
-            if matches!(r.stage, Stage::Failed(_) | Stage::Stopped) && ids.contains(&r.id) {
+        for id in ids {
+            let row = self.row(*id);
+            if let Some(r) = row.filter(|r| r.stage.ended()) {
                 r.stage = Stage::Waiting;
                 self.stopped = false;
             }
@@ -406,7 +425,7 @@ fn may_start(going: &[u64], next: u64) -> bool {
 /// What a batch came to.
 fn outcome(done: usize, failed: usize) -> String {
     if failed == 0 {
-        return format!("Uploaded {}", crate::common::counted(done, "file"));
+        return format!("Uploaded {}", counted(done, "file"));
     }
     format!(
         "Uploaded {} of {}, {} not uploaded",
@@ -471,9 +490,10 @@ impl Target {
 
     /// The bytes are up: the file into the folder.
     fn keep(&self, path: &str, size: u64, hash: &str) -> Result<(), Why> {
+        let adopted = adopt::adoptions(&self.reg.peek());
         let kept = self
             .files
-            .edit(|d| keep_in(d, self.folder, path, size, hash));
+            .edit(|d| keep_in(d, &adopted, self.folder, path, size, hash));
         if !kept {
             return Err(Why::NoFolder);
         }
@@ -489,31 +509,59 @@ impl Target {
 ///
 /// A file of that name gets the new bytes; a folder of that name keeps its
 /// own, and the file goes beside it (listed as `name (2)`) rather than
-/// nowhere (drive#64).
-fn keep_in(d: &LoroDoc, folder: Option<TreeID>, path: &str, size: u64, hash: &str) -> bool {
+/// nowhere (drive#64). So does what is called as a computer's folder shown
+/// there (`adopted`), which would hide it.
+fn keep_in(
+    d: &LoroDoc,
+    adopted: &[Adoption],
+    folder: Option<TreeID>,
+    path: &str,
+    size: u64,
+    hash: &str,
+) -> bool {
     if folder.is_some_and(|f| tree::entry(d, f).is_none()) {
         return false;
     }
+    let mut base = folder.map(|f| tree::path_of(d, f)).unwrap_or_default();
     let mut folders: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let Some(name) = folders.pop() else {
         return false;
     };
     let mut at = folder;
     for part in folders {
+        let part = in_sight(adopted, &base, part);
         let there = tree::children(d, at)
             .into_iter()
             .find(|e| e.dir && e.name == part)
             .map(|e| e.id);
-        at = there.or_else(|| tree::mkdir(d, at, part).ok());
+        at = there.or_else(|| tree::mkdir(d, at, &part).ok());
         if at.is_none() {
             return false;
         }
+        base = adopt::join(&base, &part);
     }
-    let id = match tree::lookup(d, at, name) {
+    let name = in_sight(adopted, &base, name);
+    let id = match tree::lookup(d, at, &name) {
         Some(x) if !x.dir => Some(x.id),
-        _ => tree::create_file(d, at, name).ok(),
+        _ => tree::create_file(d, at, &name).ok(),
     };
     id.is_some_and(|id| tree::set_content(d, id, size, hash).is_ok())
+}
+
+/// The name under which `name` can be seen in the folder `base`: its own,
+/// or `name (2)` where a computer's folder is shown under it.
+fn in_sight(adopted: &[Adoption], base: &str, name: &str) -> String {
+    let hidden = |name: &str| {
+        let path = adopt::join(base, name);
+        adopted.iter().any(|a| a.at == path)
+    };
+    let mut seen = name.to_string();
+    let mut n = 2;
+    while hidden(&seen) {
+        seen = format!("{name} ({n})");
+        n += 1;
+    }
+    seen
 }
 
 /// The hash a file is kept under, read a piece at a time.
@@ -736,11 +784,13 @@ impl Uploads {
         self.take_back(shell, ids, words);
     }
 
-    /// Done with the batch: what failed is let go.
+    /// Done with the batch ([`Batch::close`]).
     fn close(self) {
         let mut work = self.1;
-        work.batch.with_mut(|b| b.rows.clear());
-        work.jobs.write().clear();
+        work.batch.with_mut(Batch::close);
+        let batch = work.batch.peek();
+        work.jobs.write().retain(|id, _| batch.has(*id));
+        drop(batch);
         self.tell();
     }
 
@@ -818,11 +868,16 @@ fn is_litter(path: &str) -> bool {
 
 /// The folder of the Drive tree on show (`None`: its top, or somewhere
 /// else).
-pub fn folder_on_show(nav: Nav) -> Option<TreeID> {
+fn folder_on_show(nav: Nav) -> Option<TreeID> {
     match &*nav.place.peek() {
         Place::Drive(Some(f)) => tree::parse_id(f),
         _ => None,
     }
+}
+
+/// The folder on show, for something new: never the Trash or in it.
+pub fn folder_for_new(files: &LoroDoc, nav: Nav) -> Option<TreeID> {
+    folder_on_show(nav).filter(|f| !tree::in_trash(files, *f))
 }
 
 /// The other org whose Drive is on show, if one is: anywhere but in a
@@ -1007,6 +1062,7 @@ fn UploadRow(row: Row) -> Element {
 #[component]
 pub fn UploadField() -> Element {
     let navs = use_context::<Navs>();
+    let shell = use_shell();
     let uploads = use_uploads();
     let within = use_within(navs);
     let space = within.clone().unwrap_or(use_drive().org);
@@ -1016,28 +1072,38 @@ pub fn UploadField() -> Element {
     // The Drive as last drawn: files may be dropped long after.
     let mut drive = use_hook(|| CopyValue::new(None::<(Doc, Doc, Option<String>)>));
     drive.set(Some((files.clone(), reg, within)));
-    let take = move |picked: Vec<(LocalFile, String)>| {
-        let here = drive.peek().clone();
-        if let Some((files, reg, within)) = here {
-            let folder = folder_on_show(navs.active_now());
-            uploads.add(Target::new(files, reg, folder, within), picked);
-        }
+    // Where files given now go.
+    let here = move || {
+        let (files, reg, within) = drive.peek().clone()?;
+        let folder = folder_for_new(&files.peek(), navs.active_now());
+        Some(Target::new(files, reg, folder, within))
     };
     use_future(move || async move {
         let drags = Drags::listen();
+        // Where each drop goes: where the person was as they let go.
+        let mut into = VecDeque::<Option<Target>>::new();
         loop {
             match drags.next().await {
                 Dragged::Over(on) => over.set(on),
-                Dragged::Dropped(mut dropped) => {
-                    dropped.retain(|(_, path)| !is_litter(path));
-                    take(dropped);
+                Dragged::LetGo => into.push_back(here()),
+                Dragged::Dropped { mut files, missed } => {
+                    files.retain(|(_, path)| !is_litter(path));
+                    if missed > 0 {
+                        shell.toast(format!("{} couldn't be read", counted(missed, "file")));
+                    } else if files.is_empty() {
+                        shell.toast("That folder is empty");
+                    }
+                    if let Some(to) = into.pop_front().flatten() {
+                        uploads.add(to, files);
+                    }
                 }
             }
         }
     });
     let into = over().then(|| {
-        folder_on_show(navs.active_now())
-            .and_then(|f| tree::entry(&files.peek(), f))
+        let files = files.peek();
+        folder_for_new(&files, navs.active_now())
+            .and_then(|f| tree::entry(&files, f))
             .map_or_else(|| "Drive".to_string(), |e| e.name)
     });
     rsx! {
@@ -1047,7 +1113,9 @@ pub fn UploadField() -> Element {
             multiple: true,
             style: "display: none;",
             onchange: move |e: FormEvent| {
-                take(with_paths(&e.files()));
+                if let Some(to) = here() {
+                    uploads.add(to, with_paths(&e.files()));
+                }
                 // So that picking the same file again is a change again.
                 crate::host::eval("document.getElementById('drive-upload').value = ''");
             },
@@ -1147,6 +1215,20 @@ mod tests {
     }
 
     #[test]
+    fn an_undo_works_after_more_files_came_and_the_line_was_closed() {
+        let mut b = given(&[4, 4]);
+        let left = b.open();
+        b.stop(&left);
+        b.add(std::iter::once(("more".to_string(), 4)));
+        go(&mut b, &[Err(Why::Full)]);
+        assert_eq!(b.count(), (0, 1));
+        b.close();
+        assert_eq!(b.count(), (0, 0));
+        b.again(&left);
+        assert_eq!(b.open(), left);
+    }
+
+    #[test]
     fn small_files_go_together_and_a_big_one_alone() {
         assert!(may_start(&[], 5 << 30));
         assert!(may_start(&[10, 10], 10));
@@ -1204,19 +1286,44 @@ mod tests {
     #[test]
     fn a_dropped_folder_keeps_its_folders() {
         let d = LoroDoc::new();
-        assert!(keep_in(&d, None, "Album/Drums/kick.wav", 3, "h1"));
-        assert!(keep_in(&d, None, "Album/Drums/snare.wav", 4, "h2"));
+        assert!(keep_in(&d, &[], None, "Album/Drums/kick.wav", 3, "h1"));
+        assert!(keep_in(&d, &[], None, "Album/Drums/snare.wav", 4, "h2"));
         // The same file again gets the new bytes.
-        assert!(keep_in(&d, None, "Album/Drums/kick.wav", 5, "h3"));
+        assert!(keep_in(&d, &[], None, "Album/Drums/kick.wav", 5, "h3"));
         let kick = tree::resolve(&d, "Album/Drums/kick.wav").unwrap().unwrap();
         assert_eq!((kick.size, kick.hash.as_str()), (5, "h3"));
         assert_eq!(tree::files(&d).iter().filter(|(_, e)| !e.dir).count(), 2);
         // Into a folder on show, and beside a folder of the file's name.
         let album = tree::resolve(&d, "Album").unwrap().unwrap().id;
-        assert!(keep_in(&d, Some(album), "Drums", 1, "h4"));
+        assert!(keep_in(&d, &[], Some(album), "Drums", 1, "h4"));
         let names = tree::children(&d, Some(album));
         assert_eq!(names.iter().filter(|e| !e.dir).count(), 1);
         assert_eq!(names.iter().filter(|e| e.dir).count(), 1);
+    }
+
+    #[test]
+    fn nothing_goes_where_a_computers_folder_hides_it() {
+        let d = LoroDoc::new();
+        let adopted = [Adoption {
+            at: "Band/Songs".into(),
+            location: "l".into(),
+            sub: String::new(),
+            by: "d".into(),
+            added: 0,
+        }];
+        assert!(keep_in(&d, &adopted, None, "Band/Songs/one.wav", 1, "h1"));
+        assert!(keep_in(&d, &adopted, None, "Band/Songs/two.wav", 1, "h2"));
+        let band = tree::resolve(&d, "Band").unwrap().unwrap().id;
+        let names: Vec<String> = tree::children(&d, Some(band))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["Songs (2)"]);
+        let one = tree::resolve(&d, "Band/Songs (2)/one.wav");
+        assert_eq!(one.unwrap().unwrap().hash, "h1");
+        // Elsewhere the name is free.
+        assert!(keep_in(&d, &adopted, None, "Songs/one.wav", 1, "h1"));
+        assert!(tree::resolve(&d, "Songs/one.wav").is_some());
     }
 
     #[test]
