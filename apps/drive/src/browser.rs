@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use app_shell::ui::{IconView, icons};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_docs};
 use drive_files::{adopt, files_doc, space, space_doc, tree};
@@ -29,6 +30,7 @@ pub fn icon(name: &str) -> String {
 
 pub use crate::common::human;
 pub use crate::items::Items;
+use crate::look;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
 use crate::shell::browsable;
 
@@ -1100,11 +1102,30 @@ pub(crate) fn safe_href(url: String) -> Option<String> {
     }
 }
 
+/// Where an item is, as steps into it: `Studio PC › Samples › Drums`.
+fn steps_to(at: &str) -> String {
+    let (place, folder) = at.split_once(" · /").unwrap_or((at, ""));
+    place
+        .trim_start_matches("on ")
+        .split(" · ")
+        .chain(folder.split('/'))
+        .filter(|step| !step.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" › ")
+}
+
+/// The picked item: what it is, where it and its copies are, its tags and
+/// comments. On a phone it is a sheet, over the page or over the open file.
 #[component]
 pub fn Inspector(space: String) -> Element {
     let mut nav = use_nav();
     let reg = use_doc(space_doc(&space));
-    let Some(item) = (nav.selected)() else {
+    let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
+    // Its own element id: several open tabs (or the phone sheet beside a
+    // hidden pane) each have a player, and the comments must pin to and
+    // seek the one beside them (drive#64).
+    let own_player = use_hook(review_player_id);
+    let Some(item) = (nav.selected)().map(|i| look::as_of_now(i, &reg)) else {
         return rsx! {
             aside { class: "inspector",
                 p { class: "empty", "Pick a file to see what it is and where its copies are." }
@@ -1114,28 +1135,37 @@ pub fn Inspector(space: String) -> Element {
     let r = reg.loro();
     let up = online(&reg);
     let download = file_url(&item, &space);
-    let (where_, open_link) = match &item.src {
-        Src::Doc { id, .. } => (
-            app_label(&item.kind.app),
-            item.kind.link(id).and_then(safe_href),
-        ),
-        _ => (item.at.clone(), None),
+    let open_link = match &item.src {
+        Src::Doc { id, .. } => item.kind.link(id).and_then(safe_href),
+        _ => None,
     };
-    let can_view = download.is_some() && viewable(&item);
-    // Read it at once when that is cheap: from the node, or a small file
-    // from a computer (asked of its agent).
-    let inline = can_view
-        && (matches!(item.src, Src::Tree { .. })
-            || item.available.is_some()
-            || item.size <= INLINE_FROM_DEVICE);
+    let place = match &item.src {
+        Src::Doc { .. } => app_label(&item.kind.app),
+        _ => steps_to(&item.at),
+    };
+    let kind = look::view_kind(&item).filter(|_| download.is_some());
+    let media = matches!(
+        kind,
+        Some(drive_view::ViewKind::Audio | drive_view::ViewKind::Video)
+    );
+    // The open file has the picture (and the one player) already; a phone's
+    // sheet is for the words. A sound or a video is only read once played,
+    // when it is not cheap to.
+    let looking = (nav.preview)();
+    let shown = kind.is_some() && !looking && (media || (cheap(&item) && !phone));
+    let player = if looking {
+        media.then(|| look_player_id(nav))
+    } else {
+        media.then_some(own_player)
+    };
+    let away = look::lookable(&item) && download.is_none() && !item.online;
     let big_thumb = sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024);
-    let peaks = sidecar_url(&item, &space, drive_sidecars::Kind::Peaks);
     rsx! {
         aside { class: "inspector",
             div { class: "ihead",
                 button { class: "x", title: "Close", onclick: move |_| nav.selected.set(None), "✕" }
             }
-            if inline && let Some(url) = download.clone() {
+            if let Some(url) = download.clone().filter(|_| shown) {
                 div { class: "ipreview",
                     drive_view::Viewer {
                         key: "{url}",
@@ -1146,81 +1176,97 @@ pub fn Inspector(space: String) -> Element {
                         size: item.size,
                         bearer: drive_dioxus::auth::bearer(),
                         compact: true,
-                        peaks: peaks.clone(),
+                        light: !cheap(&item),
+                        peaks: sidecar_url(&item, &space, drive_sidecars::Kind::Peaks),
                         poster: big_thumb.clone(),
+                        player: player.clone(),
                     }
                 }
             } else {
                 KindIcon { key: "{item.key()}", icon: icon(&item.kind.icon), thumb: big_thumb.clone(), class: "ibox" }
             }
             h2 { class: "iname", "{item.name}" }
-            span { class: "ikind", "{item.kind.name}" }
+            span { class: "ikind", "{look::what(&item)}" }
             div { class: "iacts",
                 if let Some(href) = open_link {
                     a { class: "primary", href: "{href}", "Open in {app_label(&item.kind.app)}" }
                 }
-                if can_view {
-                    button { class: "primary", onclick: move |_| nav.preview.set(true), "Preview" }
+                if kind.is_some() && !looking {
+                    button {
+                        class: "primary",
+                        onclick: move |_| {
+                            nav.info.set(false);
+                            nav.preview.set(true);
+                        },
+                        "Open"
+                    }
                 }
-                if let Some(href) = download.clone() {
-                    a { class: "primary ghost", href: "{href}", "Download" }
+                if let Some(url) = download.clone() {
+                    look::Download { url, name: item.name.clone() }
+                }
+                if let Some(hash) = &item.available {
+                    ShareLink { hash: hash.clone(), name: item.name.clone() }
+                }
+                if away {
+                    look::IsOff { keeper: look::keeper(&item, &reg) }
                 }
             }
             section { class: "isec",
                 h4 { "Details" }
-                Row { k: "Kind", v: item.kind.name.clone() }
-                if !item.dir {
-                    Row { k: "Size", v: human(item.size) }
+                if !place.is_empty() {
+                    Row { k: "Where", v: place }
                 }
                 if item.mtime > 0 {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
-                Row { k: "Where", v: where_ }
-                if let Some(h) = &item.available {
-                    Row { k: "Reachable", v: "anywhere (kept on the node)".to_string() }
-                    ShareLink { hash: h.clone(), name: item.name.clone() }
-                }
                 if let Src::Doc { peers, .. } = &item.src {
                     Row { k: "Open now", v: format!("{peers}") }
                 }
-                if let Src::Index { sampled, .. } = &item.src {
-                    if !sampled.is_empty() {
-                        Row { k: "Content", v: sampled.chars().take(12).collect::<String>() + "…" }
-                    }
+                match item.src.clone() {
+                    Src::Index { sampled, .. } if !item.dir && !sampled.is_empty() => rsx! {
+                        IndexCopies { space: space.clone(), sampled, size: item.size, item: item.clone() }
+                    },
+                    Src::Tree { hash, .. } if !item.dir => rsx! {
+                        TreeCopies { reg: reg.clone(), hash, up: up.clone() }
+                    },
+                    _ => rsx! {},
+                }
+            }
+            if let Some(k) = &item.kept {
+                section { class: "isec warn",
+                    h4 { "Not safe yet" }
+                    Row { k: "Copies", v: k["copies"].to_string() }
+                    Row { k: "Kinds of disk", v: k["media"].to_string() }
+                    Row { k: "In another place", v: k["offsite"].to_string() }
                 }
             }
             if let Src::Doc { id, .. } = &item.src {
                 crate::projects::DocProjects { reg: reg.clone(), doc_id: id.clone() }
             }
-            match item.src.clone() {
-                Src::Index { sampled, .. } if !item.dir => rsx! {
-                    IndexCopies { space: space.clone(), sampled, size: item.size }
-                },
-                Src::Tree { id, hash } if !item.dir => rsx! {
-                    TreeCopies { reg: reg.clone(), id, hash, up: up.clone(), devices: space::devices(&r) }
-                },
-                _ => rsx! {},
+            if let Src::Tree { id, .. } = &item.src {
+                if !item.dir {
+                    KeepOn { reg: reg.clone(), id: id.clone(), devices: space::devices(&r) }
+                }
             }
             crate::browse::InspectorActions { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::tags::ItemTags { key: "{item.key()}", space: space.clone(), item: item.clone() }
             if !item.dir {
-                ItemComments { item: item.clone(), download: download.clone() }
-            }
-            if let Some(k) = &item.kept {
-                section { class: "isec warn",
-                    h4 { "Short of its policy" }
-                    Row { k: "Copies", v: k["copies"].to_string() }
-                    Row { k: "Media", v: k["media"].to_string() }
-                    Row { k: "Offsite", v: k["offsite"].to_string() }
-                }
+                ItemComments { item: item.clone(), player }
             }
         }
     }
 }
 
 /// Files read from a computer (through its agent) for the inspector's
-/// preview without asking; bigger ones wait for Preview.
+/// picture without asking; bigger ones wait to be opened.
 const INLINE_FROM_DEVICE: u64 = 8 << 20;
+
+/// Whether reading it costs little: it is on the node, or small.
+pub fn cheap(item: &Item) -> bool {
+    matches!(item.src, Src::Tree { .. })
+        || item.available.is_some()
+        || item.size <= INLINE_FROM_DEVICE
+}
 
 /// Where a file's bytes can be read now: the node's copy, or its computer
 /// through the node (`None`: nowhere reachable, or not a file).
@@ -1229,9 +1275,8 @@ pub fn file_url(item: &Item, space: &str) -> Option<String> {
         return None;
     }
     match &item.src {
-        Src::Tree { hash, .. } => {
-            (!hash.is_empty()).then(|| format!("/blobs/{hash}?name={}", enc(&item.name)))
-        }
+        Src::Tree { hash, .. } => (item.online && !hash.is_empty())
+            .then(|| format!("/blobs/{hash}?name={}", enc(&item.name))),
         Src::Index { location, path, .. } => match &item.available {
             Some(h) => Some(format!("/blobs/{h}?name={}", enc(&item.name))),
             None => item
@@ -1341,14 +1386,22 @@ pub fn KindIcon(icon: String, thumb: Option<String>, #[props(default)] class: St
     }
 }
 
-/// Whether Drive has a viewer for it.
-/// Quick Look, as on a Mac: Space opens the picked file full screen and
-/// closes it again; the arrow keys pick the next or previous item (a row
-/// at a time in the grid), and an open preview follows. Keys typed into a
-/// field, a button or a link are theirs.
+/// Quick Look, as on a Mac: Space opens the picked file and closes it again;
+/// the arrow keys pick the next or previous item (a row at a time in the
+/// grid), or go on to the next file while one is open; Escape and the
+/// browser's Back close it. Keys typed into a field are its own, as are a
+/// button's on the page. An iPhone sends no `contextmenu` for a long press:
+/// it is made here, for whatever lists offer a menu.
 const QUICK_LOOK_JS: &str = r#"
 const keys = [' ', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
-const own = (t) => t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(t.tagName));
+const open = () => document.querySelector('[data-active-tab="1"] .fullview');
+const own = (e) => {
+  const t = e.target;
+  if (!t || !t.tagName) return false;
+  if (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return true;
+  if (['AUDIO', 'VIDEO', 'SUMMARY'].includes(t.tagName)) return e.key !== 'Escape';
+  return ['BUTTON', 'A'].includes(t.tagName) && (e.key === ' ' || !open());
+};
 const columns = () => {
   const cells = document.querySelectorAll('[data-active-tab="1"] .grid > .cell');
   if (!cells.length) return 1;
@@ -1358,8 +1411,10 @@ const columns = () => {
   return Math.max(n, 1);
 };
 const onKey = (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey || !keys.includes(e.key) || own(e.target)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || !keys.includes(e.key) || own(e)) return;
   if (!document.body.dataset.picked) return;
+  // Words being written are saved or let go of first.
+  if (open()?.querySelector('.dv-edit')) return;
   if (e.key !== 'Escape') e.preventDefault();
   dioxus.send(e.key + ':' + columns());
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1367,11 +1422,47 @@ const onKey = (e) => {
     if (on) on.scrollIntoView({ block: 'nearest' });
   }));
 };
-if (window.__driveQuickLook) window.removeEventListener('keydown', window.__driveQuickLook);
-window.__driveQuickLook = onKey;
-window.addEventListener('keydown', onKey);
+const onBack = () => { if (!history.state?.driveLook) dioxus.send('Back:1'); };
+// Zoomed in with two fingers, one finger moves the photo about.
+const onZoom = () => document.body.toggleAttribute('data-zoomed', visualViewport.scale > 1.02);
+for (const [on, name, f] of window.__driveQuickLook || []) on.removeEventListener(name, f);
+const heard = [[window, 'keydown', onKey], [window, 'popstate', onBack]];
+if (window.visualViewport) heard.push([visualViewport, 'resize', onZoom]);
+if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+  let wait = 0, from = null, held = false;
+  const let_go = () => clearTimeout(wait);
+  const down = (e) => {
+    let_go();
+    held = false;
+    const at = e.touches[0];
+    const cell = at.target.closest?.('[role="option"]');
+    if (e.touches.length > 1 || !cell) return;
+    from = at;
+    wait = setTimeout(() => {
+      held = true;
+      const { clientX, clientY } = from;
+      cell.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX, clientY }));
+    }, 500);
+  };
+  const move = (e) => {
+    const at = e.touches[0];
+    if (from && Math.hypot(at.clientX - from.clientX, at.clientY - from.clientY) > 10) let_go();
+  };
+  // The finger that asked for the menu does not also press the file.
+  const up = (e) => { let_go(); if (held) e.preventDefault(); held = false; };
+  heard.push([window, 'touchstart', down], [window, 'touchmove', move], [window, 'touchend', up], [window, 'touchcancel', let_go]);
+}
+window.__driveQuickLook = heard;
+for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: name !== 'touchend' });
 await new Promise(() => {});
 "#;
+
+/// An open file is a step in the browser's history, so that Back closes it
+/// (a phone's back gesture too) and does not leave Drive.
+const LOOK_OPENED_JS: &str =
+    "if (!history.state?.driveLook) history.pushState({ ...history.state, driveLook: true }, '')";
+/// Closed another way: that step is taken back.
+const LOOK_CLOSED_JS: &str = "if (history.state?.driveLook) history.back()";
 
 /// Quick Look on the active tab.
 pub fn use_quick_look(navs: crate::nav::Navs) {
@@ -1393,24 +1484,33 @@ pub fn use_quick_look(navs: crate::nav::Navs) {
             "delete document.body.dataset.picked"
         });
     });
+    let open = use_memo(move || navs.active().looking());
+    use_effect(move || {
+        crate::host::eval(if open() {
+            LOOK_OPENED_JS
+        } else {
+            LOOK_CLOSED_JS
+        });
+    });
 }
 
 fn quick_look_key(mut nav: Nav, key: &str, columns: usize) {
-    let open = *nav.preview.peek();
+    if *nav.preview.peek() {
+        match key {
+            "ArrowUp" | "ArrowLeft" => look::step(nav, false),
+            "ArrowDown" | "ArrowRight" => look::step(nav, true),
+            _ => look::close(nav),
+        }
+        return;
+    }
     match key {
         " " => {
-            if open {
-                nav.preview.set(false);
-            } else if nav.selected.peek().as_ref().is_some_and(viewable) {
-                nav.preview.set(true);
+            let picked = nav.selected.peek().clone();
+            if let Some(item) = picked {
+                look::open(nav, item);
             }
         }
-        "Escape" => {
-            if open {
-                nav.preview.set(false);
-            }
-        }
-        _ => {
+        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
             let items = nav.visible.read().clone();
             let grid = *nav.view.peek() == View::Grid;
             let step = match key {
@@ -1419,20 +1519,12 @@ fn quick_look_key(mut nav: Nav, key: &str, columns: usize) {
             };
             let forward = matches!(key, "ArrowDown" | "ArrowRight");
             let current = nav.selected.peek().as_ref().map(Item::key);
-            let Some(next) = step_to(&items, current.as_deref(), step, forward) else {
-                return;
-            };
-            if open && !viewable(&next) {
-                nav.preview.set(false);
+            if let Some(next) = step_to(&items, current.as_deref(), step, forward) {
+                nav.selected.set(Some(next));
             }
-            nav.selected.set(Some(next));
         }
+        _ => {}
     }
-}
-
-/// Quick Look's next (or previous) file: what a swipe on a phone does.
-pub fn quick_look_step(nav: Nav, forward: bool) {
-    quick_look_key(nav, if forward { "ArrowRight" } else { "ArrowLeft" }, 1);
 }
 
 /// The item `step` places on from `current` (the first one when nothing
@@ -1446,12 +1538,6 @@ fn step_to(items: &[Item], current: Option<&str>, step: usize, forward: bool) ->
         Some(i) => i.saturating_sub(step),
     };
     items.get(next).cloned()
-}
-
-pub fn viewable(item: &Item) -> bool {
-    !item.dir
-        && !matches!(item.src, Src::Doc { .. })
-        && drive_view::ViewKind::pick(&item.kind.id, &item.kind.parent, &item.name).is_some()
 }
 
 /// Keep bytes on the node: their hash, or why not.
@@ -1487,21 +1573,43 @@ async fn edit_pdf(hash: &str, edits: &[drive_view::PageEdit]) -> Result<(String,
     Ok((s(&v, "hash"), v["size"].as_u64().unwrap_or(0)))
 }
 
-/// The picked file, full screen: its viewer, with quick edits for files of
-/// the space's own tree (a new version of the file, as an upload makes).
+/// The element id of the open file's player, in this tab.
+fn look_player_id(nav: Nav) -> String {
+    format!("drive-look-{}", nav.pane.peek())
+}
+
+/// The picked file, open over the page: its viewer (or, when nothing draws
+/// it or its computer is off, what it is), the files next to it, and quick
+/// edits for files of the space's own tree (a new version of the file, as an
+/// upload makes). It stays mounted while it is closed, so a file being saved
+/// is saved whatever the person opens meanwhile.
 #[component]
 pub fn Preview(space: String) -> Element {
-    let mut nav = use_nav();
+    let nav = use_nav();
+    let shell = app_shell::ui::use_shell();
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
-    let mut status = use_signal(String::new);
-    let mut anchor = use_signal(|| None::<drive_view::Anchor>);
-    let Some(item) = (nav.selected)() else {
+    // The file (its key) being saved, and the one (its URL) being edited.
+    let mut saving = use_signal(|| None::<String>);
+    let mut editing = use_signal(|| None::<String>);
+    // Gone from it with the browser's Back: nothing is edited any more.
+    use_effect(move || {
+        if !(nav.preview)() && editing.peek().is_some() {
+            editing.set(None);
+        }
+    });
+    let item = (nav.selected)()
+        .filter(|i| (nav.preview)() && look::lookable(i))
+        .map(|i| look::as_of_now(i, &reg));
+    let beside = item
+        .as_ref()
+        .map(|i| look::beside(&nav.visible.read(), &i.key()))
+        .unwrap_or_default();
+    look::use_ready(look::next_pictures(&beside, &space));
+    let Some(item) = item else {
         return rsx! {};
     };
-    let Some(url) = file_url(&item, &space) else {
-        return rsx! {};
-    };
+    let url = file_url(&item, &space);
     // A new version of a tree file: point its entry at `hash`.
     let commit = {
         let files = files.clone();
@@ -1525,8 +1633,12 @@ pub fn Preview(space: String) -> Element {
                 id: id.clone(),
                 hash,
             };
+            // Unless another file was opened meanwhile.
             let mut sel = nav.selected;
-            sel.set(Some(next));
+            let still = sel.peek().as_ref().map(Item::key) == Some(next.key());
+            if still {
+                sel.set(Some(next));
+            }
         }
     };
     let editable = matches!(item.src, Src::Tree { .. });
@@ -1537,14 +1649,17 @@ pub fn Preview(space: String) -> Element {
             let item = item.clone();
             let commit = commit.clone();
             spawn(async move {
-                status.set("Saving…".into());
-                match put_blob(&bytes).await {
+                saving.set(Some(item.key()));
+                let name = item.name.clone();
+                let said = match put_blob(&bytes).await {
                     Ok(hash) => {
                         commit(item, hash, bytes.len() as u64);
-                        status.set("Saved".into());
+                        format!("Saved {name}")
                     }
-                    Err(e) => status.set(format!("Not saved: {e}")),
-                }
+                    Err(e) => format!("{name} was not saved: {e}"),
+                };
+                saving.set(None);
+                shell.toast(said);
             });
         })
     });
@@ -1558,43 +1673,124 @@ pub fn Preview(space: String) -> Element {
                     let hash = hash.clone();
                     let commit = commit.clone();
                     spawn(async move {
-                        status.set("Editing the PDF…".into());
-                        match edit_pdf(&hash, &edits).await {
+                        saving.set(Some(item.key()));
+                        let name = item.name.clone();
+                        let said = match edit_pdf(&hash, &edits).await {
                             Ok((new, size)) => {
                                 commit(item, new, size);
-                                status.set("Saved".into());
+                                format!("Saved {name}")
                             }
-                            Err(e) => status.set(format!("Not edited: {e}")),
-                        }
+                            Err(e) => format!("{name} was not changed: {e}"),
+                        };
+                        saving.set(None);
+                        shell.toast(said);
                     });
                 },
             ))
         }
         _ => None,
     };
-    let close = move |_| nav.preview.set(false);
-    let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
+    let phone = shell.form() == app_shell::ui::FormFactor::Phone;
+    let kind = look::view_kind(&item);
+    let shown = url.clone().filter(|_| kind.is_some());
+    // While words are edited, only Save and Cancel lead out of it.
+    let busy = shown.is_some() && editing() == shown;
+    let many = beside.of > 1 && !busy;
+    // A finger takes a picture along; elsewhere it scrolls, or plays.
+    let swiped = phone && (shown.is_none() || kind == Some(drive_view::ViewKind::Image));
     let header = rsx! {
         header { class: "fvhead",
-            img { class: "fvicon", src: icon(&item.kind.icon), alt: "" }
             div { class: "fvname",
-                b { "{item.name}" }
-                span { class: "ikind", "{item.kind.name} · {human(item.size)}" }
+                if shown.is_some() {
+                    img { class: "fvicon", src: icon(&item.kind.icon), alt: "" }
+                    div {
+                        b { title: "{item.name}", "{item.name}" }
+                        span { class: "ikind", "{look::what(&item)}" }
+                    }
+                }
             }
-            if !status().is_empty() {
-                span { class: "fvstatus", "{status}" }
+            if saving() == Some(item.key()) {
+                span { class: "fvstatus", "Saving…" }
             }
-            a { class: "primary ghost", href: "{url}", "Download" }
-            button { class: "x", title: "Close (Esc)", onclick: close, "✕" }
+            if many && !phone {
+                look::Steps { nav, at: beside.at, of: beside.of }
+            }
+            if let Some(url) = shown.clone() {
+                if !busy {
+                    look::Download { url, name: item.name.clone() }
+                }
+            }
+            if phone {
+                button {
+                    class: "fvbtn",
+                    title: "Details",
+                    "aria-label": "Details",
+                    onclick: move |_| {
+                        let mut info = nav.info;
+                        info.set(true);
+                    },
+                    IconView { icon: look::INFO, size: 22.0 }
+                }
+            }
+            if !busy {
+                button {
+                    class: "fvbtn",
+                    title: "Close (Esc)",
+                    "aria-label": "Close",
+                    onclick: move |_| look::close(nav),
+                    IconView { icon: icons::X, size: 20.0 }
+                }
+            }
+        }
+    };
+    let body = rsx! {
+        // Another file is another page: at its top, not where the last one
+        // was scrolled to.
+        for key in [item.key()] {
+            div { key: "{key}", class: "fvbody",
+                if let Some(url) = shown.clone() {
+                    drive_view::Viewer {
+                        key: "{url}",
+                        kind: item.kind.id.clone(),
+                        parent: item.kind.parent.clone(),
+                        name: item.name.clone(),
+                        url: url.clone(),
+                        size: item.size,
+                        bearer: drive_dioxus::auth::bearer(),
+                        on_save: on_save.filter(|_| !phone),
+                        on_pdf_edit: on_pdf_edit.filter(|_| !phone),
+                        peaks: sidecar_url(&item, &space, drive_sidecars::Kind::Peaks),
+                        poster: sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024),
+                        on_editing: Some(EventHandler::new(move |on: bool| editing.set(on.then(|| url.clone())))),
+                        player: Some(look_player_id(nav)),
+                    }
+                } else if let Some(url) = url.clone() {
+                    look::AsItIs { space: space.clone(), item: item.clone(), url }
+                } else {
+                    look::Away { space: space.clone(), item: item.clone(), reg: reg.clone() }
+                }
+            }
         }
     };
     rsx! {
         div {
             class: if phone { "fullview phone" } else { "fullview" },
-            tabindex: "0",
+            role: "dialog",
+            "aria-label": "{item.name}",
+            tabindex: "-1",
+            onmounted: move |e: MountedEvent| async move {
+                let _ = e.data().set_focus(true).await;
+            },
             onkeydown: move |e: KeyboardEvent| {
-                if e.key().to_string() == "Escape" {
-                    nav.preview.set(false);
+                if busy {
+                    return;
+                }
+                match e.key().to_string().as_str() {
+                    "Escape" => look::close(nav),
+                    // A page hears these on its own (QUICK_LOOK_JS).
+                    "ArrowLeft" if cfg!(not(target_arch = "wasm32")) => look::step(nav, false),
+                    "ArrowRight" if cfg!(not(target_arch = "wasm32")) => look::step(nav, true),
+                    _ => {}
                 }
             },
             if phone {
@@ -1602,30 +1798,19 @@ pub fn Preview(space: String) -> Element {
             } else {
                 {header}
             }
-            div { class: "fvbody",
-                drive_view::Viewer {
-                    key: "{url}",
-                    kind: item.kind.id.clone(),
-                    parent: item.kind.parent.clone(),
-                    name: item.name.clone(),
-                    url: url.clone(),
-                    size: item.size,
-                    bearer: drive_dioxus::auth::bearer(),
-                    on_anchor: (!phone).then(|| EventHandler::new(move |a| anchor.set(Some(a)))),
-                    on_save: on_save.filter(|_| !phone),
-                    on_pdf_edit: on_pdf_edit.filter(|_| !phone),
-                    peaks: sidecar_url(&item, &space, drive_sidecars::Kind::Peaks),
-                    poster: sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024),
-                }
+            if swiped {
+                crate::mobile::QuickLookSwipe { nav, picture: true, {body} }
+            } else {
+                {body}
             }
-            if let Some(a) = anchor() {
-                footer { class: "fvfoot", title: "Where a comment would hang", "{a.describe()}" }
+            if many && phone {
+                look::Steps { nav, at: beside.at, of: beside.of }
             }
         }
     }
 }
 
-/// A link to a file kept on the node, to copy and send.
+/// Copies a link to a file kept on the node, to send.
 #[component]
 fn ShareLink(hash: String, name: String) -> Element {
     let origin = crate::host::origin();
@@ -1633,18 +1818,16 @@ fn ShareLink(hash: String, name: String) -> Element {
     // The link copied, not just "something was": the same panel showing
     // another file's link says "Copy link" again (drive#64).
     let mut copied = use_signal(|| None::<String>);
-    let u = url.clone();
+    let done = copied().as_deref() == Some(url.as_str());
     rsx! {
-        div { class: "share",
-            input { readonly: true, value: "{url}" }
-            button {
-                class: "primary ghost",
-                onclick: move |_| {
-                    crate::host::copy_text(&u);
-                    copied.set(Some(u.clone()));
-                },
-                if copied().as_deref() == Some(url.as_str()) { "Copied" } else { "Copy link" }
-            }
+        button {
+            class: "primary ghost",
+            onclick: move |_| {
+                if crate::host::copy_text(&url) {
+                    copied.set(Some(url.clone()));
+                }
+            },
+            if done { "Copied" } else { "Copy link" }
         }
     }
 }
@@ -1659,61 +1842,93 @@ fn Row(k: String, v: String) -> Element {
     }
 }
 
-/// Copies of an indexed file: every location holding the same content.
+/// Every copy the node knows of a file with this content (`None`: it did not
+/// say).
+pub async fn copies_of(space: &str, sampled: &str, size: u64) -> Option<Vec<Value>> {
+    get(format!(
+        "/copies?space={}&sampled={}&size={size}",
+        enc(space),
+        enc(sampled)
+    ))
+    .await?["copies"]
+        .as_array()
+        .cloned()
+}
+
+/// Where a file's copies are, in words, from the computer each is on (the
+/// file's own first): `On Studio PC, 2 more computers`.
+fn copies_words(on: &[String]) -> String {
+    let mut computers: Vec<&String> = Vec::new();
+    for name in on {
+        if !computers.contains(&name) {
+            computers.push(name);
+        }
+    }
+    match computers.as_slice() {
+        [] => String::new(),
+        [one] if on.len() > 1 => format!("{} on {one}", on.len()),
+        [one] => format!("Only on {one}"),
+        [one, other] => format!("On {one} and {other}"),
+        [one, more @ ..] => format!("On {one}, {} more computers", more.len()),
+    }
+}
+
+/// Where an indexed file's copies are: every location holding the same
+/// content; each place, and the content's own number, under More.
 #[component]
-fn IndexCopies(space: String, sampled: String, size: u64) -> Element {
-    let rows = use_resource(use_reactive!(|(space, sampled, size)| async move {
-        get(format!(
-            "/copies?space={}&sampled={}&size={size}",
-            enc(&space),
-            enc(&sampled)
-        ))
-        .await
+fn IndexCopies(space: String, sampled: String, size: u64, item: Item) -> Element {
+    let key = sampled.clone();
+    let rows = use_resource(use_reactive!(|(space, key, size)| async move {
+        copies_of(&space, &key, size).await
     }));
-    let copies = rows()
-        .flatten()
-        .and_then(|v| v["copies"].as_array().cloned())
-        .unwrap_or_default();
-    let mut devices: Vec<String> = copies.iter().map(|c| s(c, "device_name")).collect();
-    devices.dedup();
+    let copies = match rows() {
+        None => return rsx! { Row { k: "Copies", v: "Counting…" } },
+        Some(None) => return rsx! { Row { k: "Copies", v: "Could not be counted" } },
+        Some(Some(copies)) => copies,
+    };
+    // This one first.
+    let here = |c: &Value| matches!(&item.src, Src::Index { location, path, .. } if *location == s(c, "location") && *path == s(c, "path"));
+    let (mut all, others): (Vec<&Value>, Vec<&Value>) = copies.iter().partition(|c| here(c));
+    all.extend(others);
+    let on: Vec<String> = all
+        .iter()
+        .map(|c| match s(c, "device_name") {
+            name if name.is_empty() => s(c, "location_name"),
+            name => name,
+        })
+        .collect();
     rsx! {
-        section { class: "isec",
-            h4 { "Copies · {copies.len()}" }
-            if rows().is_none() {
-                p { class: "hint", "Looking…" }
-            }
-            for (i , c) in copies.iter().enumerate() {
+        if !on.is_empty() {
+            Row { k: "Copies", v: copies_words(&on) }
+        }
+        details { class: "imore",
+            summary { "More" }
+            for (i , c) in all.iter().enumerate() {
                 div { key: "{i}", class: "copy",
-                    span { class: if c["online"].as_bool() == Some(true) { "dot on" } else { "dot" } }
+                    span { class: if c["online"] == true { "dot on" } else { "dot" } }
                     div { class: "cmain",
                         b { "{s(c, \"device_name\")} · {s(c, \"location_name\")}" }
-                        span { "/{s(c, \"path\")}" }
+                        span { title: "{s(c, \"path\")}", "{s(c, \"path\")}" }
                     }
                     if !s(c, "site").is_empty() {
                         span { class: "chip", "{s(c, \"site\")}" }
                     }
                 }
             }
-            p { class: "hint", "Found by content (a sampled hash and the size): likely the same bytes." }
+            Row { k: "Content", v: sampled.chars().take(12).collect::<String>() }
         }
     }
 }
 
-/// Where a Drive file's bytes are, and keeping it on a device.
+/// Where a Drive file's copies are; each holder under More.
 #[component]
-fn TreeCopies(
-    reg: Doc,
-    id: String,
-    hash: String,
-    up: Vec<String>,
-    devices: Vec<space::Device>,
-) -> Element {
+fn TreeCopies(reg: Doc, hash: String, up: Vec<String>) -> Element {
     let r = reg.loro();
-    let holders = space::holders(&r, &hash);
+    let devices = space::devices(&r);
     let storages = space::storages(&r);
     let name_of = |who: &str| -> String {
         if who == "node" {
-            return "This node".into();
+            return "the server".into();
         }
         devices
             .iter()
@@ -1725,21 +1940,41 @@ fn TreeCopies(
                     .find(|s| s.id == who)
                     .map(|s| s.name.clone())
             })
-            .unwrap_or_else(|| who.chars().take(6).collect())
+            .unwrap_or_else(|| "another computer".into())
     };
+    let holders: Vec<(bool, String)> = space::holders(&r, &hash)
+        .iter()
+        .map(|(who, _)| (who == "node" || up.contains(who), name_of(who)))
+        .collect();
+    let on: Vec<String> = holders.iter().map(|(_, name)| name.clone()).collect();
+    if on.is_empty() {
+        return rsx! {};
+    }
     rsx! {
-        section { class: "isec",
-            h4 { "Copies · {holders.len()}" }
-            for (who , how) in holders.iter() {
-                div { key: "{who}", class: "copy",
-                    span { class: if who == "node" || up.contains(who) { "dot on" } else { "dot" } }
+        Row { k: "Copies", v: copies_words(&on) }
+        details { class: "imore",
+            summary { "More" }
+            for (i , (here , name)) in holders.iter().enumerate() {
+                div { key: "{i}", class: "copy",
+                    span { class: if *here { "dot on" } else { "dot" } }
                     div { class: "cmain",
-                        b { "{name_of(who)}" }
-                        span { "{how}" }
+                        b { "{name}" }
                     }
                 }
             }
+            Row { k: "Content", v: hash.chars().take(12).collect::<String>() }
         }
+    }
+}
+
+/// The computers that always keep a Drive file, even when short of room.
+#[component]
+fn KeepOn(reg: Doc, id: String, devices: Vec<space::Device>) -> Element {
+    let r = reg.loro();
+    if devices.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
         section { class: "isec",
             h4 { "Keep offline on" }
             for d in devices.iter() {
@@ -1764,15 +1999,14 @@ fn TreeCopies(
                     }
                 }
             }
-            p { class: "hint", "That device fetches it and keeps it, even when it is short on room." }
         }
     }
 }
 
-/// An item's comments, with a player for audio and video so a note can
-/// be pinned to a moment (and a moment played back).
+/// An item's comments. `player`: the element its sound or video plays in, so
+/// a note can be pinned to a moment (and a moment played back).
 #[component]
-fn ItemComments(item: Item, download: Option<String>) -> Element {
+fn ItemComments(item: Item, player: Option<String>) -> Element {
     let (target, version) = match &item.src {
         Src::Tree { id, hash } => (
             drive_spine::comments::Target::File(id.clone()),
@@ -1796,26 +2030,8 @@ fn ItemComments(item: Item, download: Option<String>) -> Element {
         // A browsed file has no lasting place to pin comments to.
         Src::Browse { .. } | Src::Logical { .. } => return rsx! {},
     };
-    let family = if item.kind.parent.is_empty() {
-        item.kind.id.clone()
-    } else {
-        item.kind.parent.clone()
-    };
-    let media = matches!(family.as_str(), "audio" | "video") && download.is_some();
-    // Its own element id: several open tabs (or the phone sheet beside a
-    // hidden pane) each have a player, and the comments must pin to and
-    // seek the one beside them (drive#64).
-    let player_id = use_hook(review_player_id);
-    let player = media.then(|| player_id.clone());
     rsx! {
         section { class: "isec",
-            if media {
-                if family == "video" {
-                    video { id: "{player_id}", class: "iplayer", controls: true, preload: "none", src: download.clone().unwrap_or_default() }
-                } else {
-                    audio { id: "{player_id}", class: "iplayer", controls: true, preload: "none", src: download.clone().unwrap_or_default() }
-                }
-            }
             drive_dioxus::comments::CommentsPanel { key: "{item.key()}", target, version, player }
         }
     }
@@ -1830,7 +2046,37 @@ fn review_player_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Speaks, needs_update, review_player_id, safe_href, speaks_of};
+    use super::{
+        Speaks, copies_words, needs_update, review_player_id, safe_href, speaks_of, steps_to,
+    };
+
+    #[test]
+    fn copies_are_told_by_their_computers() {
+        let words =
+            |on: &[&str]| copies_words(&on.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(words(&["Studio PC"]), "Only on Studio PC");
+        assert_eq!(words(&["Studio PC", "Studio PC"]), "2 on Studio PC");
+        assert_eq!(
+            words(&["Studio PC", "Home Server", "Studio PC"]),
+            "On Studio PC and Home Server"
+        );
+        assert_eq!(
+            words(&["Studio PC", "Home Server", "Laptop"]),
+            "On Studio PC, 2 more computers"
+        );
+    }
+
+    #[test]
+    fn where_it_is_reads_as_steps() {
+        assert_eq!(
+            steps_to("Studio PC · Samples · /Drums/Kicks"),
+            "Studio PC › Samples › Drums › Kicks"
+        );
+        assert_eq!(steps_to("Studio PC · Samples · /"), "Studio PC › Samples");
+        assert_eq!(steps_to("Drive · /"), "Drive");
+        assert_eq!(steps_to("on Studio PC · Songs"), "Studio PC › Songs");
+        assert_eq!(steps_to(""), "");
+    }
 
     #[test]
     fn an_older_device_or_one_lacking_a_capability_wants_updating() {

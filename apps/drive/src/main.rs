@@ -10,6 +10,7 @@ mod common;
 mod files;
 mod host;
 mod items;
+mod look;
 mod mobile;
 mod nav;
 mod notes;

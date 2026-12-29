@@ -431,8 +431,9 @@ fn ProjectList(space: String) -> Element {
 
 // ── the inspector, Quick Look ───────────────────────────────────────────
 
-/// The inspector as a bottom sheet while a file is picked (a phone): the
-/// tab's own, rendered at the shell's root with the tab's navigation.
+/// The inspector as a bottom sheet while a file's details are asked for (a
+/// phone): the tab's own, rendered at the shell's root with the tab's
+/// navigation, over the page or the open file.
 #[component]
 pub fn InspectorSheet(nav: Nav, space: String, open: bool) -> Element {
     let render = Callback::new(move |()| {
@@ -442,14 +443,19 @@ pub fn InspectorSheet(nav: Nav, space: String, open: bool) -> Element {
             }
         }
     });
-    let mut selected = nav.selected;
+    let (mut info, mut selected) = (nav.info, nav.selected);
     rsx! {
         Sheet {
             open,
             render,
             detent: Detent::Medium,
             detents: vec![Detent::Medium, Detent::Large],
-            on_close: move |()| selected.set(None),
+            on_close: move |()| {
+                info.set(false);
+                if !*nav.preview.peek() {
+                    selected.set(None);
+                }
+            },
         }
     }
 }
@@ -462,21 +468,26 @@ pub fn WithTab(nav: Nav, children: Element) -> Element {
     rsx! { {children} }
 }
 
-/// Quick Look's header on a phone: swipe left for the next file, right for
-/// the one before, down to close.
+/// Quick Look on a phone, its header or a `picture`: swipe left for the next
+/// file, right for the one before, down to close.
 #[component]
-pub fn QuickLookSwipe(nav: Nav, children: Element) -> Element {
-    let mut nav = nav;
+pub fn QuickLookSwipe(nav: Nav, #[props(default)] picture: bool, children: Element) -> Element {
+    let grow = if picture { "1 1 0px" } else { "none" };
     rsx! {
-        Swipeable {
-            style: "flex: none; min-width: 0; display: flex;".to_string(),
-            on_swipe: move |s: Swipe| match s {
-                Swipe::Left => crate::browser::quick_look_step(nav, true),
-                Swipe::Right => crate::browser::quick_look_step(nav, false),
-                Swipe::Down => nav.preview.set(false),
-                Swipe::Up => {}
-            },
-            {children}
+        // Two fingers on a picture are the browser's zoom (mobile.css).
+        div {
+            class: if picture { "fvswipe" } else { "" },
+            style: "flex: {grow}; min-width: 0; min-height: 0; display: flex;",
+            Swipeable {
+                style: "flex: 1 1 0px; min-width: 0; min-height: 0; display: flex;".to_string(),
+                on_swipe: move |s: Swipe| match s {
+                    Swipe::Left => crate::look::step(nav, true),
+                    Swipe::Right => crate::look::step(nav, false),
+                    Swipe::Down => crate::look::close(nav),
+                    Swipe::Up => {}
+                },
+                {children}
+            }
         }
     }
 }
