@@ -44,8 +44,8 @@
    day and time, then how it repeats and Add, each as wide as the page. */
 .evform { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .evwhat { flex: 100 1 220px; }
-.evpair { flex: 1 1 280px; min-width: 0; display: flex; gap: 8px; }
-.evend { flex-basis: 224px; }
+.evpair { flex: 1 1 320px; min-width: 0; display: flex; gap: 8px; }
+.evend { flex-basis: 244px; }
 .evfield { height: 42px; min-width: 0; margin: 0; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); color: var(--ink); padding: 0 12px; outline: none; }
 .evfield:focus { border-color: var(--accent); }
 .evpair input.evfield { flex: 1 1 0; appearance: none; -webkit-appearance: none; text-align: left; }
@@ -121,11 +121,14 @@ textarea.notetext { position: relative; height: 100%; resize: none; overflow: hi
 @media (max-width: 599px), (pointer: coarse) {
   .notebin { height: 44px; }
   .noterow { min-height: 58px; padding-block: 10px; }
+  /* Fields are 16px for fingers; a title stays a title. */
+  .daypage.notes .noteopen input.notetitle { font-size: 22px; }
   .noteacts .primary { height: 44px; }
 }
 @media (max-width: 599px) {
   .notegrid { grid-template-columns: minmax(0, 1fr); }
   .noteside { position: static; }
+  .evpair input.evfield { padding: 0 9px; }
   .notelist { max-height: none; overflow: visible; }
   .noteopen { background: none; border: 0; }
   .notebar { padding: 0; border-radius: 0; background: var(--desk); }
