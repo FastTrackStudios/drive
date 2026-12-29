@@ -18,11 +18,16 @@ local path at disk speed, wherever the file lives (#48). Written
   serde_json only; no async runtime). It finds the agent by its folder
   (`DRIVE_AGENT_DIR`, else the agent's default). When no agent answers, it
   fails at once with `Error::NotRunning` ("start it with `drive serve`").
-- **`open(target)`** gives `LocalFile { path, size, hash, how }`:
+- **`open_progress(target)`** gives the same as `open`, and says how it goes
+  while it does: how much is here, how quick, from which computer. It can
+  be given up at any moment. An app's screen uses this one.
+- **`open(target)`** gives `LocalFile { path, size, hash, how, name, id,
+  key, drive_path }`:
 
   | Where the file is | The path | `how` |
   |---|---|---|
   | one of this device's locations, or a path on its disks | the file itself, never copied. Read it, never write it: it is the owner's file. | `local` |
+  | the Drive tree, in a working copy or an adopted folder of this device | the file itself: saving it there is saving it to Drive | `local` |
   | the Drive tree, its bytes in the agent's cache | `<agent>/cache/<blake3>`, the copy the mount and `drive status PATH` see | `cached` |
   | the Drive tree, not here | fetched into that cache: from a device that keeps it (iroh), else the node (HTTP, by range), else one of this device's storages | `fetched` |
   | another computer | that computer makes it fetchable, and it comes over iroh-blobs into the app cache (`<agent>/app-cache/objects/…`) | `fetched`, then `cached` |
@@ -31,6 +36,13 @@ local path at disk speed, wherever the file lives (#48). Written
   The mount is never the answer. It is FUSE without passthrough, so
   reading through it is not disk speed. A cached file is the same bytes at
   a plain path.
+- **What Drive knows it as** comes with the file: its `name` (a cached
+  path is named by its hash), its `id` in the Drive tree, which stays
+  through renames and moves, where it is there now (`drive_path`), and the
+  `key` its tags, fields and comments are kept under: `file:<id>` for a
+  file of the tree, `content:<sampled hash>` for a file of a computer's own
+  folder. It is what `drive tag` and the Drive app use, so an app that
+  shows or sets a file's tags needs nothing else.
 - **Targets** are the names the MCP tools take: `drive:PATH`,
   `LOCATION:PATH`, `content:HASH` (a full BLAKE3, or the sampled hash an
   index has), `file:<tree id>`, an absolute path here, and `DEVICE:/path`
@@ -41,6 +53,13 @@ local path at disk speed, wherever the file lives (#48). Written
   come and the hash checks out, so a partial file is never handed out. A
   fetch that stopped (the app cancelled, the agent was killed, the network
   went) continues from the partial's length the next time anyone asks.
+- **Nothing waits for ever.** A fetch no byte of which comes for 30 s has
+  failed, and says so; what came is kept. A computer that is off is an
+  error within ten seconds, never a wait.
+- **A song on another computer plays while it arrives**: `stream(files)`
+  puts every file on this disk at its full size at once and brings the
+  bytes in the order the song needs them
+  ([below](#a-song-on-another-computer)).
 - **Leases.** Whatever an app opens or warms is pinned while its
   connection lives (or until it releases it). The app cache's eviction
   and the placement pass never let go of a pinned file. `drive status`
@@ -48,14 +67,25 @@ local path at disk speed, wherever the file lives (#48). Written
 
 Code: `crates/drive-local` (the client and the wire types) and
 `crates/drive-agent/src/apps/` (the server: `resolve.rs`, `cache.rs`,
-`leases.rs`, `peer.rs`, `warm.rs`, `watch.rs`).
+`leases.rs`, `peer.rs`, `warm.rs`, `watch.rs`, `live/`).
 
 ## The API
 
 ```rust
 let drive = drive_local::Client::connect("studio")?;        // or connect_in(dir, app)
 
-drive.open("Samples:Kits/Acoustic/kick.wav")?;               // LocalFile
+drive.agent();                                               // its version, this computer's id and name
+drive.can(can::ANSWERS_ALL);                                 // what this agent knows beyond the first requests
+
+drive.open("Samples:Kits/Acoustic/kick.wav")?;               // LocalFile, once every byte is here
+let o = drive.open_progress(target)?;                        // or step by step:
+match o.next(Duration::from_millis(16)) {                    // None: nothing new
+    Some(Step::Fetching { done, size, rate, eta, from }) => {}
+    Some(Step::Ready(file)) => {}
+    Some(Step::Failed(why)) => {}
+    None => {}
+}
+o.wait(|step| keep_going(step))?;                            // or to the end, on a thread of its own
 drive.open_with(target, OpenOptions { lease: true, hash: true })?;
 drive.resolve_many(&media_list)?;                            // Vec<Resolved>, in order
 
@@ -71,6 +101,7 @@ job.cancel()?;
 
 let w = drive.watch("drive:Songs/Amazing Grace/Take 3.wav")?;
 w.recv();                                                    // Event::Changed { size, hash } | Event::Gone
+                                                             // | Event::Unreachable { device } | Event::Reachable
 
 drive.release(target)?; drive.release_all()?;
 drive.pins()?; drive.status()?;
@@ -97,6 +128,11 @@ request's id (`job`, `watch`), and a job's answer always comes before its
 first event. The first request must be `hello` (the app's name, and the
 token on a port). Anything else first closes the connection.
 
+The answer to `hello` says who the agent is and what it can do beyond the
+first version (`can`). An app newer than the agent asks `Client::can`
+first; a request the agent does not know is answered with an error, so
+nothing waits for an answer that never comes.
+
 ```text
 {"id":1,"op":"hello","app":"studio"}
 {"id":2,"op":"open","target":"Samples:Kits/kick.wav"}
@@ -113,7 +149,7 @@ the database itself only when no agent answers (drive#157).
 ## For an audio engine
 
 ```rust
-use drive_local::{Client, Event, Priority, Warm};
+use drive_local::{Client, Event, LocalFile, Priority, Step, Warm};
 
 /// Load a session: every clip's media as a path the engine can mmap.
 fn load_session(clips: &[String]) -> Result<Vec<std::path::PathBuf>, drive_local::Error> {
@@ -137,6 +173,12 @@ fn load_session(clips: &[String]) -> Result<Vec<std::path::PathBuf>, drive_local
         }
     }
     Ok(paths)
+}
+
+/// Open one file with a bar and a Cancel button: called on a thread of its
+/// own, `show` draws and answers whether to go on.
+fn open(drive: &Client, target: &str, show: impl Fn(&Step) -> bool) -> Result<LocalFile, drive_local::Error> {
+    drive.open_progress(target)?.wait(|step| show(step))
 }
 
 /// Before a gig: bring a whole setlist's audio here, with a progress bar.
@@ -175,11 +217,87 @@ fn follow(drive: &Client, target: &str, reload: impl Fn(&std::path::Path)) -> Re
 times each step (`cargo run -p drive-local --example engine -- --dir
 AGENT_DIR TARGET…`).
 
+## A song on another computer
+
+A song of 60 tracks of 100 MB each is 6 GB. Over a line of 200 Mbit/s that
+is four minutes; its first bar is a second's worth. So an engine does not
+open such files, it reads them while they arrive:
+
+```rust
+use std::io::Read;
+use std::time::Duration;
+use drive_local::{Client, Part, Streaming};
+
+let drive = Client::connect("studio-engine")?;
+let song = drive.stream(Streaming { targets: tracks.clone(), ..Default::default() })?;
+
+// Every file is there, at its full size: `song.file(i)` has its path, and
+// the ones that are on this computer anyway are simply those files.
+let mut parts = Vec::new();
+for (i, clip) in clips.iter().enumerate() {
+    // The headers come first. A decoder reads one like any file, and waits
+    // for just the bytes it touches.
+    let file = song.file(clip.track).ok_or("no such track")?;
+    let format = read_header(file.reader(Duration::from_secs(10)))?;
+    parts.push(Part {
+        file: clip.track as u32,
+        start: format.byte_of(clip.from), end: format.byte_of(clip.to),
+        at_ms: clip.at_ms, len_ms: clip.len_ms,
+    });
+}
+// When each part plays: the bytes come in that order from here on.
+song.plan(parts, playhead)?;
+
+// Hold Play until half a bar is here…
+song.until_ready(Duration::from_secs(1), Duration::from_secs(20), |p| show(p))?;
+// …and then, in the thread that feeds playback, never wait:
+match song.file(i).unwrap().read_now(&mut buf, at)? {
+    Some(n) => play(&buf[..n]),
+    None => silence(),              // not here yet: `read_now` returns at once
+}
+song.play_from(new_playhead)?;      // located, looped, or every second or so
+```
+
+- **The files.** Each is a real file of its final size, time and
+  extension, with holes where nothing came yet. Beside it is a map with one
+  byte per 64 KiB (`CHUNK`): 0, not here. `is_here` and `read_now` look at
+  that map; they ask nobody and never wait, so they may be called from the
+  thread that fills the playback buffers. Reading a hole through the path
+  gives zeros: whoever uses the path has to ask first.
+- **The order.** The front of every file (its header); then what plays,
+  by when it plays, from the playhead on; then what plays before the
+  playhead; then what no part names, unless `parts_only`. Near the playhead
+  a second of each track is asked for at a time, further away more. What an
+  app waits for with `read_at` goes before everything.
+- **Jumps.** `play_from` more than two seconds away lets go of what was
+  under way and starts from the new place.
+- **When to start.** `StreamProgress` says how much can be played from the
+  playhead (`ready_ms`), and how long to wait so that it never runs dry at
+  the line's speed (`wait_ms`; 0: start). A line quicker than the song needs
+  no wait beyond the first second or two.
+- **How much at once.** Per computer, as much as its line carries in 0.4 s
+  (0.75 to 24 MB), in up to 48 answers side by side, the sooner needed ones
+  first. So a jump never waits behind a long queue.
+- **When a line drops** the stream goes on by itself once it is back, or
+  from another computer or the node that has the same content; `error` says
+  so meanwhile. A file that is gone or was changed is in `failed`, and the
+  song plays without it.
+- **Afterwards.** A file that is whole is checked against its hash and is
+  then a file of the cache like any other, not a second copy. Of a song
+  closed half way, what came stays for a week and the next stream goes on
+  from it.
+- **The other computer** reads out just those bytes, without hashing the
+  file first: a cold song on a slow disk would otherwise stand still until
+  all 6 GB were read. That is why bytes that are still arriving are checked
+  only when the file is whole. An older agent there gives the same bytes
+  as a blob, after hashing each file once.
+
 ## The app cache
 
 - In the agent's folder: `<agent>/app-cache/objects/<h[..2]>/<h>`, named by
   the full BLAKE3. Its journal is `index.jsonl`, compacted when it opens.
-  Fetches in progress are in `partial/`.
+  Fetches in progress are in `partial/`, files read while they arrive in
+  `live/`.
 - **Budget:** 100 GiB unless set (`drive apps budget GIB`, or
   `apps.budget_gib` in `config.json`; read when the agent starts). Before
   a fetch, room is made for it. After it, the least recently used entries
@@ -190,8 +308,8 @@ AGENT_DIR TARGET…`).
   `DEVICE:/path` was when it was fetched (hash, size, time). That is how a
   file of a computer that is off still opens from the cache.
 - **Derived data only.** This is the one place, with the kache store, where
-  the agent deletes files on its own. Only plain files under `objects/`
-  and `partial/` of that folder are deleted, and every removal goes through
+  the agent deletes files on its own. Only plain files under `objects/`,
+  `partial/` and `live/` of that folder are deleted, and every removal goes through
   one function that checks this (a symlink is never followed). Partials
   untouched for a week go when the cache opens. A location's files and the
   user's files are never touched.
@@ -210,7 +328,15 @@ the handshake. One JSON request per stream:
 {"provide_path":{"path":"/Volumes/Samples/kick.wav"}}
 {"blob":"<blake3>"}
   -> {"hash":"<blake3>","size":N,"mtime":MS} | {"err":"…"}
+{"stat":{"provide_location":{…}}}
+  -> {"size":N,"mtime":MS}, and "hash" when it is known already
+{"read":{"of":{"provide_location":{…}},"start":A,"end":B,"size":N,"mtime":MS,"rank":R}}
+  -> {"size":N,"mtime":MS} and a line break, then the bytes | {"err":"…"}
 ```
+
+`stat` and `read` never hash a file. `read` gives nothing of a file that is
+not of that size and time any more, and the higher its rank, the sooner its
+bytes go among all that is being read.
 
 An answer means the file is fetchable from that device now, as an
 iroh-blobs blob named by its full BLAKE3, served read-only in place
@@ -231,7 +357,9 @@ The first ask for a file hashes it there, once per size and time.
   the file again only when its size or time changed.
 
 Each new version sends `Event::Changed { size, hash }`. A file that is gone
-sends `Event::Gone`. A computer that is off sends nothing until it is back.
+sends `Event::Gone`. A computer that does not answer sends
+`Event::Unreachable` once, and `Event::Reachable` when it is back; what
+changed meanwhile then comes as `Event::Changed`.
 
 ## The command line
 
@@ -264,6 +392,15 @@ came stays in the cache, unpinned.
 | `warming_a_project_streams_progress_and_watches_see_new_versions` | a project's audio (3 `.wav`, not the note) warmed from the other computer at high priority: fetching and ready events per file, totals, done. Warmed again, all are here and held. A local file's new version and a tree file's new hash reach their watchers. |
 | `warming_a_project_takes_its_drive_tree_parts` | a project with a Drive-tree part and a location part warms the tree folder's files (not its neighbours) and the location folder's. |
 | `warming_another_orgs_project_takes_its_parts_on_this_orgs_computers` | `church/Amazing Grace`, whose part is lent from this org's location, warms that folder; its part on another org's computer is left out; an unknown project is an error. |
+| `opening::an_opened_file_carries_the_key_its_tags_are_under` | a tree file by path and by id, another computer's file by name and by content, a file on this disk outside every location: each with its name and the key its tags are under. |
+| `opening::a_drive_file_in_a_working_copy_here_is_the_real_file` | `drive:` paths inside an adopted folder and a working copy open the file on disk, not a copy of it, and the file by its path on disk has the same id. |
+| `opening::an_open_says_how_far_it_is_and_is_given_up` | 64 MB from the other computer: steps with its name, given up part way, opened again from there. |
+| `opening::a_request_the_agent_does_not_know_is_answered`, `opening::a_watch_says_once_that_its_computer_is_off` | a newer app's request gets an error at once; a computer that goes off is said once, and that it is back once. |
+| `live::a_song_plays_from_its_first_seconds` | 8 tracks over a line of 12 MB/s: all there at full size at once, headers first, two seconds of every track readable with less than half of the song here, "start now" said, the whole song right at the end, kept in the cache once and the files' times never moved. |
+| `live::located_the_song_comes_from_there` | a jump to 40 s brings a second of every track from there within 4 s, not the 30 MB before it; bytes at a file's end, in no plan, come at once when asked for. |
+| `live::it_goes_on_after_the_line_drops_and_from_what_came_before` | closed at a quarter, it goes on from there; the connection is cut, and it goes on by itself. |
+| `live::a_track_that_changes_meanwhile_fails_alone`, `live::an_older_agent_gives_its_files_as_blobs`, `live::a_file_of_the_tree_comes_from_the_node_and_stays` | as they say. |
+| `live::plan::tests::*`, `live::file::tests::*` | the order, what can play and when to start, as arithmetic; chunks in any order, only synced ones believed after a crash. |
 | `apps::cache::tests::*`, `apps::leases::tests::*` | LRU skips pinned entries; over budget rather than evict held ones; removals outside the cache refused; a planted symlink not followed; names and partials survive a restart; leases end by release or disconnect. |
 | `drive-local` `no_agent_is_a_clear_error`, `proto::tests::lines_round_trip` | no agent (or a stale socket) is `NotRunning`; the wire's shapes. |
 
@@ -289,6 +426,8 @@ socket.
 
 ## Next
 
+- `open` and `warm` of a file that is arriving for a stream fetch it on
+  their own; they could go on from what the stream has.
 - A cached file of another computer is checked with that computer on
   every open (174 µs). When its index is fresh and its size and time
   match, the cached copy could answer without asking.

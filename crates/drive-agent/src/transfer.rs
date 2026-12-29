@@ -6,7 +6,7 @@
 //! browsing (`browse::Rules`: inside the root, no escapes, never the
 //! agent's own folder).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use drive_files::space;
@@ -191,6 +191,13 @@ impl Agent {
         path: &str,
         fresh: bool,
     ) -> Result<drive_proto::Provided, String> {
+        let file = self.location_file(location, path)?;
+        self.provide_file(&file, fresh).await
+    }
+
+    /// Where a file of one of this device's locations is, confined to the
+    /// location's folder.
+    pub(crate) fn location_file(&self, location: &str, path: &str) -> Result<PathBuf, String> {
         let loc = self
             .my_locations()
             .into_iter()
@@ -199,9 +206,7 @@ impl Agent {
         if !loc.storage.is_empty() {
             return Err("in a storage, not on a disk here".into());
         }
-        let rules = location_rules(&loc.path, &self.dir);
-        let file = rules.resolve(&loc.path, path)?;
-        self.provide_file(&file, fresh).await
+        location_rules(&loc.path, &self.dir).resolve(&loc.path, path)
     }
 }
 

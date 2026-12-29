@@ -15,6 +15,8 @@ use super::resolve::Source;
 use super::*;
 use crate::agent::{Agent, Config};
 
+mod line;
+mod live;
 mod opening;
 
 #[cfg(unix)]

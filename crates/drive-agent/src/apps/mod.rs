@@ -14,12 +14,14 @@
 //!   app holds);
 //! - [`leases`]: what each connected app holds pinned;
 //! - [`peer`]: asking another computer to make a file fetchable;
+//! - [`live`]: files read while they arrive (a song on another computer);
 //! - [`warm`] and [`watch`]: bringing many files here ahead of use, and
 //!   noticing new versions.
 
 pub mod cache;
 mod known;
 pub mod leases;
+pub mod live;
 pub mod peer;
 pub mod resolve;
 pub mod warm;
@@ -94,6 +96,17 @@ pub struct Apps {
     conns: Mutex<HashMap<drive_transfer::EndpointId, iroh::endpoint::Connection>>,
     /// One fetch per content at a time.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Files being read while they arrive, by their id: streams of the same
+    /// file share it.
+    live: Mutex<HashMap<String, std::sync::Weak<live::LiveFile>>>,
+    /// The last dial to a device that failed, and when.
+    undialled: Mutex<HashMap<drive_transfer::EndpointId, (std::time::Instant, String)>>,
+    /// A test's line: what this computer reads out goes over it.
+    #[cfg(test)]
+    line: Mutex<Option<Arc<tests::line::Line>>>,
+    /// A test's older agent, which knows no `stat` and no `read`.
+    #[cfg(test)]
+    old: std::sync::atomic::AtomicBool,
     next_conn: AtomicU64,
 }
 
@@ -108,11 +121,22 @@ impl Apps {
             fetcher: OnceLock::new(),
             conns: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            undialled: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            line: Mutex::default(),
+            #[cfg(test)]
+            old: Default::default(),
             next_conn: AtomicU64::new(1),
         });
         // The mount, pins and placement fetch from other devices this way too.
         a.set_peers(&apps);
         Ok(apps)
+    }
+
+    #[cfg(test)]
+    fn line_of(&self, line: Arc<tests::line::Line>) {
+        *self.line.lock().expect("line") = Some(line);
     }
 
     fn lock(&self, hash: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -128,7 +152,7 @@ impl Apps {
             version: env!("CARGO_PKG_VERSION").into(),
             device: self.a.device_id(),
             name: self.a.cfg.lock().expect("cfg").device_name.clone(),
-            can: [can::ANSWERS_ALL].map(String::from).to_vec(),
+            can: [can::ANSWERS_ALL, can::STREAM].map(String::from).to_vec(),
         }
     }
 
@@ -381,6 +405,8 @@ pub(crate) struct ConnCtx {
     pub apps: Arc<Apps>,
     /// Running jobs and watches, by their request id.
     pub tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// Files it reads while they arrive, by the request's id.
+    pub streams: Mutex<HashMap<u64, Arc<live::Live>>>,
 }
 
 impl ConnCtx {
@@ -480,6 +506,7 @@ where
         tx,
         apps: apps.clone(),
         tasks: Mutex::new(HashMap::new()),
+        streams: Mutex::new(HashMap::new()),
     });
     let mut running = tokio::task::JoinSet::new();
     while let Some(line) = read_line(&mut lines, &mut buf).await {
@@ -619,6 +646,28 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             c.answer(id, r.map(json));
         }
         Op::Index(q) => c.answer(id, crate::indexes::answer(&apps.a, q).await),
+        Op::Stream(s) => live::start(c.clone(), id, s).await,
+        Op::StreamPlan {
+            stream,
+            parts,
+            at_ms,
+        } => c.answer(id, live::set_plan(&c, id, stream, parts, at_ms).map(json)),
+        Op::StreamAt { stream, at_ms } => {
+            c.answer(id, live::play_from(&c, id, stream, at_ms).map(json));
+        }
+        Op::StreamNeed {
+            stream,
+            file,
+            start,
+            end,
+        } => {
+            let r = live::need(&c, stream, file, start, end).await;
+            c.answer(id, r.map(json));
+        }
+        Op::StreamEnd { stream } => {
+            live::end(&c, stream);
+            c.answer(id, Ok(serde_json::Value::Null));
+        }
         Op::FpDelete { item } => c.answer(
             id,
             apps.a.fp_delete(&item).map(|()| serde_json::Value::Null),

@@ -85,6 +85,16 @@ pub fn valid_hash(h: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// A second name `to` for the file `from` (whatever half-fetched file has
+/// that name goes); a copy where the disk knows no second names.
+pub(super) fn link(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::remove_file(to) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
 fn fits_budget(used: u64, need: u64, budget: u64) -> bool {
     used.checked_add(need).is_some_and(|total| total <= budget)
 }
@@ -98,6 +108,10 @@ impl AppCache {
         let partial = root.join("partial");
         std::fs::create_dir_all(&objects)?;
         std::fs::create_dir_all(&partial)?;
+        super::live::believe_synced(
+            &root.join("live"),
+            std::time::Duration::from_millis(PARTIAL_KEEP_MS),
+        );
         let c = AppCache {
             root: root.to_path_buf(),
             objects,
@@ -164,6 +178,11 @@ impl AppCache {
     pub fn set_budget(&self, budget: u64, pinned: &dyn Fn(&str) -> bool) {
         self.budget.store(budget, Ordering::Relaxed);
         self.evict(None, 0, pinned);
+    }
+
+    /// Where files are that are read while they arrive.
+    pub fn live_dir(&self) -> PathBuf {
+        self.root.join("live")
     }
 
     pub fn object_path(&self, hash: &str) -> PathBuf {
@@ -233,7 +252,25 @@ impl AppCache {
                 n.1 += f.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
-        n
+        let live = super::live::stats(&self.live_dir());
+        (n.0 + live.0, n.1 + live.1)
+    }
+
+    /// Keep the file at `from` (whole, and checked against `hash`) as well,
+    /// under its hash: the same bytes on the disk, not a second copy where
+    /// the disk can do that. The caller holds the hash's lock.
+    pub fn take_in(
+        &self,
+        hash: &str,
+        size: u64,
+        from: &Path,
+        pinned: &dyn Fn(&str) -> bool,
+    ) -> io::Result<PathBuf> {
+        if !valid_hash(hash) {
+            return Err(io::Error::other("not a content hash"));
+        }
+        link(from, &self.partial_path(hash))?;
+        self.commit(hash, size, pinned)
     }
 
     /// Keep the finished partial of `hash` (`size` bytes, already checked

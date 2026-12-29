@@ -318,13 +318,23 @@ impl Apps {
         let path = self.a.cache_path(hash)?;
         if let Ok(m) = std::fs::metadata(&path) {
             on_bytes(m.len());
-            return Ok(LocalFile::at(path, m.len(), Some(hash.to_string()), How::Cached));
+            return Ok(LocalFile::at(
+                path,
+                m.len(),
+                Some(hash.to_string()),
+                How::Cached,
+            ));
         }
         let lock = self.lock(hash);
         let _g = lock.lock().await;
         if let Ok(m) = std::fs::metadata(&path) {
             on_bytes(m.len());
-            return Ok(LocalFile::at(path, m.len(), Some(hash.to_string()), How::Cached));
+            return Ok(LocalFile::at(
+                path,
+                m.len(),
+                Some(hash.to_string()),
+                How::Cached,
+            ));
         }
         // The mount (or a pin, or placement) is fetching it already: that
         // download, not a second one.
@@ -332,7 +342,12 @@ impl Apps {
             let path = d.await?;
             let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
             on_bytes(size);
-            return Ok(LocalFile::at(path, size, Some(hash.to_string()), How::Fetched));
+            return Ok(LocalFile::at(
+                path,
+                size,
+                Some(hash.to_string()),
+                How::Fetched,
+            ));
         }
         let started = std::time::Instant::now();
         let part = path.with_extension("part");
@@ -349,7 +364,12 @@ impl Apps {
             apps.ms = started.elapsed().as_millis() as u64,
             "a Drive file came into this device's cache for an app"
         );
-        Ok(LocalFile::at(path, size, Some(hash.to_string()), How::Fetched))
+        Ok(LocalFile::at(
+            path,
+            size,
+            Some(hash.to_string()),
+            How::Fetched,
+        ))
     }
 
     /// Fetch a tree blob into `part`: from a device that keeps it (iroh),
@@ -649,7 +669,7 @@ impl Apps {
         Ok(LocalFile::at(path, ans.size, Some(hash), How::Fetched))
     }
 
-    fn fetcher(&self) -> Result<Arc<drive_transfer::Fetcher>, String> {
+    pub(super) fn fetcher(&self) -> Result<Arc<drive_transfer::Fetcher>, String> {
         if let Some(f) = self.fetcher.get() {
             return Ok(f.clone());
         }

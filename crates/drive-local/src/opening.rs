@@ -79,7 +79,9 @@ impl Opening {
                             None => Step::Failed("the Drive agent gave no file".into()),
                         },
                         FileState::Failed => Step::Failed(
-                            f.error.clone().unwrap_or_else(|| "it cannot be opened".into()),
+                            f.error
+                                .clone()
+                                .unwrap_or_else(|| "it cannot be opened".into()),
                         ),
                         FileState::Cancelled => Step::Failed("cancelled".into()),
                         FileState::Queued | FileState::Fetching => {
