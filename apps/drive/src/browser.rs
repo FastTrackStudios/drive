@@ -1422,7 +1422,14 @@ const onKey = (e) => {
     if (on) on.scrollIntoView({ block: 'nearest' });
   }));
 };
-const onBack = () => { if (!history.state?.driveLook) dioxus.send('Back:1'); };
+const onBack = () => {
+  if (history.state?.driveLook) return;
+  const ours = window.__driveLookGone;
+  window.__driveLookGone = false;
+  // Another file is open by now, or words are half written: still a step.
+  if (open() && (ours || open().querySelector('.dv-edit'))) history.pushState({ ...history.state, driveLook: true }, '');
+  else if (!ours) dioxus.send('Back:1');
+};
 // Zoomed in with two fingers, one finger moves the photo about.
 const onZoom = () => document.body.toggleAttribute('data-zoomed', visualViewport.scale > 1.02);
 for (const [on, name, f] of window.__driveQuickLook || []) on.removeEventListener(name, f);
@@ -1464,8 +1471,9 @@ await new Promise(() => {});
 /// (a phone's back gesture too) and does not leave Drive.
 const LOOK_OPENED_JS: &str =
     "if (!history.state?.driveLook) history.pushState({ ...history.state, driveLook: true }, '')";
-/// Closed another way: that step is taken back.
-const LOOK_CLOSED_JS: &str = "if (history.state?.driveLook) history.back()";
+/// Closed another way: that step is taken back, and is not the person's.
+const LOOK_CLOSED_JS: &str =
+    "if (history.state?.driveLook) { window.__driveLookGone = true; history.back() }";
 
 /// Quick Look on the active tab.
 pub fn use_quick_look(navs: crate::nav::Navs) {
@@ -1595,7 +1603,7 @@ pub fn Preview(space: String) -> Element {
     // The file (its key) being saved, and the one (its URL) being edited.
     let mut saving = use_signal(|| None::<String>);
     let mut editing = use_signal(|| None::<String>);
-    // Gone from it with the browser's Back: nothing is edited any more.
+    // Left another way than by Save or Cancel: nothing is edited any more.
     use_effect(move || {
         if !(nav.preview)() && editing.peek().is_some() {
             editing.set(None);
