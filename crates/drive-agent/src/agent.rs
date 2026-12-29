@@ -292,6 +292,7 @@ pub struct Agent {
     peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
     /// The working copies' files by hash, for peers ([`crate::working`]).
     pub(crate) working_files: crate::working::by_hash::ByHash,
+    pub(crate) working: crate::working::Memory,
     /// Woken when a working copy should be reconciled soon: a file of one
     /// changed before its upload, so the tree points at bytes nobody has
     /// until the next pass sends the new ones (the daemon listens).
@@ -400,6 +401,7 @@ impl Agent {
             in_flight: Default::default(),
             peers: Default::default(),
             working_files: Default::default(),
+            working: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
         }
     }
@@ -768,9 +770,14 @@ impl Agent {
     /// queued for the node ([`Agent::write_back`]), then one try at
     /// sending them now (a failed try stays queued, sent later). Returns
     /// the hash and size; the caller then commits the tree.
-    pub async fn upload(&self, file_id: TreeID, src: &Path) -> Result<(String, u64), String> {
-        let id = tree::id_string(file_id);
-        let _busy = self.busy_while(&id, State::Uploading);
+    /// `shown`: the entry it is shown on meanwhile, if there is one yet.
+    pub async fn upload(
+        &self,
+        shown: impl Into<Option<TreeID>>,
+        src: &Path,
+    ) -> Result<(String, u64), String> {
+        let id = shown.into().map(tree::id_string);
+        let _busy = id.map(|id| self.busy_while(&id, State::Uploading));
         let (h, size) = self.keep_here(src).await?;
         if self.pending.has(&h) {
             let _ = self.send_pending(&h).await;
@@ -812,7 +819,8 @@ impl Agent {
                 .map_err(|e| e.to_string())?
                 .len();
             let (cached, here) = self.cached(&h)?;
-            if here {
+            // (One of another length is what a power cut left of it.)
+            if here && std::fs::metadata(&cached).is_ok_and(|m| m.len() == size) {
                 let _ = tokio::fs::remove_file(&tmp).await;
             } else {
                 tokio::fs::rename(&tmp, &cached)
@@ -1067,15 +1075,67 @@ impl Agent {
         parent: Option<TreeID>,
         name: &str,
     ) -> Result<Entry, String> {
+        let there = tree::lookup(&self.files, parent, name);
+        if let Some(e) = &there {
+            Self::takes_bytes(e)?;
+        }
+        // Its bytes first, then its entry with them: one without would be an
+        // empty file to every other computer.
+        let busy = there.as_ref().map(|e| e.id).or(parent);
+        let (h, size) = self.upload(busy, src).await?;
         let id = match tree::lookup(&self.files, parent, name) {
-            Some(e) if !e.dir => e.id,
-            Some(_) => return Err(format!("{name} is a folder")),
+            Some(e) => Self::takes_bytes(&e).map(|()| e.id)?,
             None => tree::create_file(&self.files, parent, name).map_err(|e| e.to_string())?,
         };
-        let (h, size) = self.upload(id, src).await?;
-        tree::set_content(&self.files, id, size, &h).map_err(|e| e.to_string())?;
+        let base = there
+            .filter(|e| e.id == id)
+            .map_or(String::new(), |e| e.hash);
+        self.save_content(id, size, &h, Some(&base))?;
         self.commit_files();
         tree::entry(&self.files, id).ok_or_else(|| "the file vanished".to_string())
+    }
+
+    /// Refused for what a file's bytes cannot be put in: a folder, and a
+    /// page, whose text is in its document (they would be kept and shown to
+    /// nobody).
+    pub(crate) fn takes_bytes(e: &Entry) -> Result<(), String> {
+        match e {
+            e if e.dir => Err(format!("{} is a folder", e.name)),
+            e if !e.page.is_empty() => Err(format!(
+                "{} is a page: edit it in the app or in a working copy",
+                e.name
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// A tree file's new content, saved on this device by a program that had
+    /// the version `base` (its hash; `None`: it replaces whatever is there).
+    /// A version it did not know of is kept beside the file
+    /// ([`drive_files::conflicts`]). Not committed.
+    pub(crate) fn save_content(
+        &self,
+        id: TreeID,
+        size: u64,
+        hash: &str,
+        base: Option<&str>,
+    ) -> Result<(), String> {
+        use drive_files::conflicts::{Content, Saver, device_names, save};
+        let (device, names) = (self.device_id(), device_names(&self.space));
+        let by = Saver {
+            device: &device,
+            names: &names,
+        };
+        let beside =
+            save(&self.files, id, Content { hash, size }, base, by).map_err(|e| e.to_string())?;
+        for copy in beside {
+            tracing::info!(
+                file.id = %tree::id_string(id),
+                file.copy = %tree::path_of(&self.files, copy),
+                "a version saved meanwhile was kept beside the file"
+            );
+        }
+        Ok(())
     }
 }
 

@@ -770,6 +770,9 @@ async fn a_view_ahead_of_a_tree_that_lost_changes_keeps_every_version() {
     view.save(&state).unwrap();
     a.drive.synced(&a.files_id).await;
 
+    // At first they may only be late (another process still sends them).
+    let late = a.reconcile(&w).await.unwrap_err();
+    assert!(late.contains("behind the last sync"), "{late}");
     let done = a.reconcile(&w).await.unwrap();
     assert!(done.errors.is_empty(), "{done:?}");
     in_tree(&a, "Studio/Songs/Song B/new.txt", b"a new file").await;
@@ -948,7 +951,15 @@ async fn a_new_file_whose_upload_was_cut_short_keeps_its_name() {
     let song = tree::resolve(&a.files, "Studio/Songs/Song B")
         .flatten()
         .unwrap();
-    tree::create_file(&a.files, Some(song.id), "take.wav").unwrap();
+    let id = tree::create_file(&a.files, Some(song.id), "take.wav").unwrap();
+    // Long enough ago that nobody can still be writing it.
+    let two_days = 2 * 24 * 60 * 60 * 1000;
+    a.files
+        .get_tree("files")
+        .get_meta(id)
+        .unwrap()
+        .insert("mtime", drive_files::now_ms() - two_days)
+        .unwrap();
     a.commit_files();
     std::fs::write(folder.join("Song B/take.wav"), b"a long take").unwrap();
     let done = a.reconcile(&w).await.unwrap();
@@ -1080,6 +1091,7 @@ async fn a_file_made_elsewhere_during_the_pass_is_not_replaced() {
     let mut pass = super::Pass {
         root: tree::parse_id(&w.root).unwrap(),
         folder: &folder,
+        folder_id: super::folder_id(&folder),
         disk: &disk,
         tree: &in_tree_then,
         tree_dirs: Default::default(),

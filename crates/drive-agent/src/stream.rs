@@ -96,14 +96,15 @@ pub(crate) async fn object_to_file(
 /// renamed over anything: a power cut after the rename could otherwise
 /// leave an empty file where a whole one was.
 pub(crate) async fn on_disk(file: &Path) -> Result<u64, String> {
-    let f = tokio::fs::File::open(file)
-        .await
-        .map_err(|e| e.to_string())?;
-    f.sync_all().await.map_err(|e| e.to_string())?;
-    f.metadata()
-        .await
-        .map(|m| m.len())
-        .map_err(|e| e.to_string())
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(path)?;
+        crate::pending::sync_file(&f)?;
+        f.metadata().map(|m| m.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// A file on disk into `tmp`, a piece at a time, checked against `hash`

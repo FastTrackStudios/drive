@@ -297,23 +297,6 @@ fn unchanged_on_disk(d: &OnDisk, s: &Synced) -> bool {
     d.size == s.size && d.mtime == s.mtime
 }
 
-/// `name.ext` → `name (conflict DEVICE YYYY-MM-DD).ext`.
-pub fn conflict_name(rel: &str, device: &str, date: &str) -> String {
-    let (dir, name) = match rel.rsplit_once('/') {
-        Some((d, n)) => (Some(d), n),
-        None => (None, rel),
-    };
-    let tag = format!(" (conflict {device} {date})");
-    let named = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem}{tag}.{ext}"),
-        _ => format!("{name}{tag}"),
-    };
-    match dir {
-        Some(d) => format!("{d}/{named}"),
-        None => named,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,15 +497,5 @@ mod tests {
                 hash: "h".into()
             }]
         );
-    }
-
-    #[test]
-    fn conflict_names_keep_the_extension_and_the_folder() {
-        assert_eq!(
-            conflict_name("Mix/song.rpp", "Laptop", "2026-11-24"),
-            "Mix/song (conflict Laptop 2026-11-24).rpp"
-        );
-        assert_eq!(conflict_name("README", "L", "d"), "README (conflict L d)");
-        assert_eq!(conflict_name(".hidden", "L", "d"), ".hidden (conflict L d)");
     }
 }

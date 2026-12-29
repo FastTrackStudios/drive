@@ -29,6 +29,9 @@ pub(super) struct Seen {
     pub tree_at: Vec<u8>,
     /// The folders on both sides.
     pub dirs: BTreeSet<String>,
+    /// Which folder on disk it was ([`super::folder_id`]).
+    #[serde(default)]
+    pub folder: Option<u64>,
 }
 
 impl Seen {
@@ -103,6 +106,7 @@ mod tests {
             seen: Seen {
                 tree_at: tree.oplog_vv().encode(),
                 dirs: ["Audio".to_string()].into(),
+                folder: Some(7),
             },
         };
         v.save(&path).unwrap();

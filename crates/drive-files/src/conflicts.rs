@@ -599,6 +599,8 @@ mod tests {
             (c.of.as_str(), c.device.as_str(), c.date.as_str()),
             ("mix.v2.rpp", "Studio PC", "2026-12-29")
         );
+        assert_eq!(copy_name("README", "L", "d"), "README (conflict L d)");
+        assert_eq!(copy_name(".hidden", "L", "d"), ".hidden (conflict L d)");
         let c = parse("notes (conflict Laptop 2026-12-29 3)").unwrap();
         assert_eq!((c.of.as_str(), c.date.as_str()), ("notes", "2026-12-29 3"));
         // A device whose name could end the tag or start a folder.

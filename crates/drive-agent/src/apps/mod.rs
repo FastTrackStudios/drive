@@ -581,10 +581,12 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             name,
             parent,
             from,
+            base,
         } => {
+            let (name, parent) = (name.as_deref(), parent.as_deref());
             let r = apps
                 .a
-                .fp_modify(&item, name.as_deref(), parent.as_deref(), from.as_deref())
+                .fp_modify(&item, name, parent, from.as_deref(), base.as_deref())
                 .await;
             c.answer(id, r.map(json));
         }

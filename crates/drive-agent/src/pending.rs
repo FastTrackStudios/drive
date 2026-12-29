@@ -286,7 +286,7 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        sync_file(&f)?;
         std::fs::rename(&tmp, dest)?;
         sync_dir(dest)
     })();
@@ -300,9 +300,46 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// the disk.
 pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     match path.parent() {
-        Some(d) => std::fs::File::open(d)?.sync_all(),
+        Some(d) => sync_folder(d),
         None => Ok(()),
     }
+}
+
+/// A folder's own list of names, on the disk. Done when its file system
+/// does not know how (some network shares): there is nothing more to ask.
+pub(crate) fn sync_folder(dir: &Path) -> std::io::Result<()> {
+    match sync_file(&std::fs::File::open(dir)?) {
+        Err(e) if is_unsupported(&e) => Ok(()),
+        r => r,
+    }
+}
+
+/// A file's bytes, on the disk: as far as its file system can (macOS asks
+/// for the drive's own cache to be emptied too, which shares refuse).
+pub(crate) fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
+    match f.sync_all() {
+        #[cfg(unix)]
+        Err(e) if is_unsupported(&e) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for as long as `f` is.
+            match unsafe { libc::fsync(f.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+        r => r,
+    }
+}
+
+fn is_unsupported(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let known = matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+    );
+    #[cfg(not(unix))]
+    let known = true;
+    known || e.kind() == std::io::ErrorKind::Unsupported
 }
 
 #[cfg(test)]

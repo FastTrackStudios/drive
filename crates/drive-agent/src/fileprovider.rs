@@ -288,36 +288,50 @@ impl Agent {
         if tree::lookup(&self.files, p, name).is_some() {
             return Err(format!("exists: {name}"));
         }
+        // Its bytes first, then its entry with them: an upload cut short
+        // leaves no empty file behind, and the system's next try is not a
+        // second one.
+        let bytes = match from {
+            Some(src) if !dir => Some(self.upload(p, src).await?),
+            _ => None,
+        };
+        if tree::lookup(&self.files, p, name).is_some() {
+            return Err(format!("exists: {name}"));
+        }
         let id = if dir {
             tree::mkdir(&self.files, p, name)
         } else {
             tree::create_file(&self.files, p, name)
         }
         .map_err(|e| e.to_string())?;
-        if let (false, Some(src)) = (dir, from) {
-            let (hash, size) = self.upload(id, src).await?;
-            tree::set_content(&self.files, id, size, &hash).map_err(|e| e.to_string())?;
+        if let Some((hash, size)) = bytes {
+            self.save_content(id, size, &hash, None)?;
         }
         self.commit_files();
         let (p, e) = self.fp_entry(id)?;
         Ok(self.fp_item_of(p, &e))
     }
 
+    /// `base`: the content version ([`FpItem::content`]) the new bytes were
+    /// made from, when the system says it. A newer one that arrived since is
+    /// kept beside the file.
     pub async fn fp_modify(
         &self,
         id: &str,
         name: Option<&str>,
         parent: Option<&str>,
         from: Option<&Path>,
+        base: Option<&str>,
     ) -> Result<FpItem, String> {
         let t = parse(id)?.ok_or("the top cannot be changed")?;
         let (at, e) = self.fp_entry(t)?;
         if let Some(src) = from {
-            if e.dir {
-                return Err(format!("{} is a folder", e.name));
-            }
+            Self::takes_bytes(&e)?;
+            let base = base.and_then(|b| b.split_once(':')).map(|(hash, _)| hash);
             let (hash, size) = self.upload(t, src).await?;
-            tree::set_content(&self.files, t, size, &hash).map_err(|x| x.to_string())?;
+            // (Put in the Trash elsewhere meanwhile: said, and tried again.)
+            self.fp_entry(t)?;
+            self.save_content(t, size, &hash, base.or(Some(&e.hash)))?;
         }
         if name.is_some() || parent.is_some() {
             let to = match parent {
