@@ -41,7 +41,8 @@ pub enum Place {
     Kind(String),
     /// An app's documents.
     App(String),
-    /// The files a policy finds short of copies.
+    /// The files short of copies: those a policy finds, those of a place
+    /// (by the one's or the other's id), or all of them (empty).
     AtRisk(String),
     /// A project: its parts, wherever they are, and its documents.
     Project(String),

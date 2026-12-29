@@ -1,185 +1,483 @@
-//! A space's devices (online or not, their roles, pairing a new one) and
-//! its storages, live.
+//! The computers and storages of an org, in people's words: what each is,
+//! whether it is on or when it was last seen, how much room it has, and its
+//! folders. Adding a computer or a phone starts here.
 
 use dioxus::prelude::*;
-use drive_dioxus::{use_doc, use_drive};
-use drive_files::{space, space_doc};
+use drive_dioxus::comments::ago;
+use drive_dioxus::{Doc, use_doc, use_drive};
+use drive_files::space::{self, Device, Location, Volume};
+use drive_files::space_doc;
 
-use crate::browser::{needs_update, online, speaking};
+use crate::browser::{Place, device_icon, icon, needs_update, online, speaking, use_nav};
+use crate::common::{Nothing, Waiting, counted, human};
+use crate::page::{Head, Meter, quoted, use_connected};
 
-/// Devices and storages, with the debug switch for raw documents.
+/// Computers, storages, and the switch for developers.
 #[component]
 pub fn DevicesPage(space: String) -> Element {
-    let mut nav = crate::browser::use_nav();
+    let mut nav = use_nav();
     if space.is_empty() {
         return rsx! {
-            div { class: "pane",
-                p { class: "empty",
-                    "No space yet. On a computer: "
-                    code { "drive-agent init --node <this node>/sync --space home --name \"My PC\"" }
-                }
+            div { class: "pg",
+                Head { title: "Devices & storage" }
+                Nothing { icon: "Devices", words: "No org yet" }
             }
         };
     }
+    let reg = use_doc(space_doc(&space));
+    let connected = use_connected();
+    let mut adding = use_signal(|| false);
     let ctx = use_drive();
     let out = ctx.clone();
+    let r = reg.loro();
+    let devices = space::devices(&r);
+    let known = reg.synced() || !devices.is_empty();
+    let note = if devices.is_empty() {
+        String::new()
+    } else {
+        counted(devices.len(), "computer")
+    };
     rsx! {
-        div { class: "pane",
-            if ctx.signed_in {
-                h2 { class: "sec", "Account" }
-                div { class: "device",
-                    div { class: "dmain",
-                        b { if ctx.who.is_empty() { "Signed in" } else { "{ctx.who}" } }
-                        span { class: "s1", "Signed in for every app on this address · org {ctx.org}" }
+        div { class: "pg",
+            Head { title: "Devices & storage", note,
+                if known {
+                    button {
+                        class: if adding() { "primary ghost" } else { "primary" },
+                        "aria-expanded": adding(),
+                        onclick: move |_| adding.set(!adding()),
+                        if adding() { "Close" } else { "Add a computer or phone" }
                     }
-                    button { class: "primary ghost", onclick: move |_| out.sign_out(), "Sign out" }
                 }
             }
-            h2 { class: "sec", "Devices" }
-            Devices { space: space.clone() }
-            h2 { class: "sec", "Storage" }
-            Storage { space: space.clone() }
-            h2 { class: "sec", "Developer" }
-            label { class: "pin",
+            if adding() {
+                AddOne { space: space.clone(), reg: reg.clone(), connected }
+            }
+            if !known {
+                Waiting { rows: 3 }
+            } else if devices.is_empty() {
+                Nothing { icon: "Laptop", words: "No computers yet" }
+            } else {
+                Devices { reg: reg.clone(), connected }
+            }
+            h2 { "Storage" }
+            Storage { reg: reg.clone(), connected }
+            if ctx.signed_in {
+                h2 { "Account" }
+                div { class: "pgrows",
+                    div { class: "pgrow",
+                        div { class: "pgsays",
+                            b { if ctx.who.is_empty() { "Signed in" } else { "{ctx.who}" } }
+                        }
+                        button { class: "primary ghost", onclick: move |_| out.sign_out(), "Sign out" }
+                    }
+                }
+            }
+            h2 { "Developer" }
+            label { class: "pgswitch",
                 input {
                     r#type: "checkbox",
                     checked: (nav.debug)(),
                     onchange: move |e: FormEvent| nav.debug.set(e.checked()),
                 }
-                span { "Show raw documents in the sidebar" }
+                "Raw documents in the sidebar"
             }
         }
     }
 }
 
+/// Every computer, with its room and its folders.
 #[component]
-fn Devices(space: String) -> Element {
-    let reg = use_doc(space_doc(&space));
-    let ctx = use_drive();
-    let mut code = use_signal(|| None::<String>);
+fn Devices(reg: Doc, connected: bool) -> Element {
+    let nav = use_nav();
     let r = reg.loro();
     let up = online(&reg);
     let speaks = speaking(&reg);
-    let devices = space::devices(&r);
+    let volumes = space::volumes(&r);
+    let locations = space::locations(&r);
     rsx! {
-        div { class: "devices",
-            for d in devices.iter() {
+        div { class: "pgrows",
+            for d in space::devices(&r) {
                 {
                     let live = up.contains(&d.id);
-                    let update = needs_update(&speaks, &d.id, None);
-                    let held = r
-                        .get_map("holdings")
-                        .get(&d.id)
-                        .and_then(|v| v.into_container().ok())
-                        .and_then(|c| c.into_map().ok())
-                        .map_or(0, |m| m.len());
-                    let by = devices.iter().find(|x| x.id == d.approved_by).map_or(d.approved_by.clone(), |x| x.name.clone());
-                    let server = drive_files::placement::Role::of(&d.roles) == drive_files::placement::Role::StorageServer;
-                    let active = space::active(&r, &d.id);
-                    let keeps = if server {
-                        "storage server · keeps everything".to_string()
-                    } else if active.is_empty() {
-                        "workstation · keeps its pins".to_string()
-                    } else {
-                        format!("workstation · working on {}", active.iter().map(|p| if p.is_empty() { "everything".to_string() } else { format!("/{p}") }).collect::<Vec<_>>().join(", "))
-                    };
+                    let old = needs_update(&speaks, &d.id, None).is_some();
+                    let seen = last_seen(&d.id, &volumes, &locations);
+                    let room = room(&d.id, &volumes);
+                    let folders: Vec<Location> =
+                        locations.iter().filter(|l| l.device == d.id && l.storage.is_empty()).cloned().collect();
                     rsx! {
-                        div { key: "{d.id}", class: "device",
-                            span { class: if live { "dot on" } else { "dot" } }
-                            div { class: "dmain",
+                        div { key: "{d.id}", class: "pgdevice",
+                            img { src: icon(device_icon(&d)), alt: "", draggable: false }
+                            div { class: "pgsays",
                                 b { "{d.name}" }
-                                span { class: "s1", "{d.kind} · {d.os} · approved by {by}" }
-                                span { class: if server { "s1 role server" } else { "s1 role" }, "{keeps}" }
-                                if let Some(why) = &update {
-                                    span { class: "s1", "Update Drive on {d.name}: {why}." }
+                                span { class: "pgunder",
+                                    "{what_it_is(&d)}"
+                                    if connected {
+                                        " · "
+                                        OnOff { on: live, seen }
+                                    }
+                                }
+                                if old {
+                                    span { class: "pgunder pgwarn", "Its Drive needs an update" }
                                 }
                             }
-                            span { class: "count", "{held} blobs here" }
-                            if let Some(why) = &update {
-                                span { class: "badge warn", title: "{why}", "update Drive" }
+                            if let Some((free, total)) = room {
+                                Room { free, total }
                             }
-                            span { class: if live { "badge on" } else { "badge" },
-                                if live { "online" } else { "offline" }
+                            if !folders.is_empty() {
+                                div { class: "pgfolders",
+                                    for l in folders {
+                                        button {
+                                            key: "{l.id}",
+                                            class: "pgchip",
+                                            title: "{l.name}",
+                                            onclick: {
+                                                let place = Place::Location { loc: l.id.clone(), path: String::new() };
+                                                move |_: MouseEvent| nav.go(place.clone())
+                                            },
+                                            img { src: icon("Folder"), alt: "", draggable: false }
+                                            span { "{l.name}" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        div { class: "capture",
-            button {
-                class: "primary",
-                onclick: move |_| {
-                    let c = reg.edit(|d| space::invite(d, "the Drive app").ok());
-                    code.set(c);
-                },
-                "Add a device"
-            }
-        }
-        if let Some(c) = code() {
-            div { class: "pairing",
-                b { "Pairing code: {c}" }
-                span { "Valid ten minutes. On the new computer:" }
-                code {
-                    "drive-agent join --node wss://{host()}/sync --space {space} --name \"New PC\" --code {c}"
-                }
-            }
-        }
-        p { class: "hint", "A device is online while its agent is connected. {ctx.me.peek().name} (this browser) is a guest, not a device." }
     }
 }
 
-fn host() -> String {
-    crate::host::host()
+/// `On`, or when it was last seen.
+#[component]
+fn OnOff(on: bool, seen: Option<i64>) -> Element {
+    rsx! {
+        span { class: if on { "pgon on" } else { "pgon" },
+            i {}
+            "{on_or_seen(on, seen)}"
+        }
+    }
 }
 
+/// What is free of a computer's disks.
 #[component]
-fn Storage(space: String) -> Element {
-    let reg = use_doc(space_doc(&space));
+fn Room(free: u64, total: u64) -> Element {
+    let used = crate::page::percent(total - free, total);
+    let words = format!("{} free of {}", human(free), human(total));
+    let tone = if used >= 90 { "warn" } else { "" };
+    rsx! {
+        div { class: "pgroom",
+            span { "{words}" }
+            Meter { percent: used, label: "{words}", tone }
+        }
+    }
+}
+
+/// What to do on the one that is added: a computer runs a command that
+/// holds a code made for it, a phone opens this address.
+#[component]
+fn AddOne(space: String, reg: Doc, connected: bool) -> Element {
+    let shell = app_shell::ui::use_shell();
+    let mut name = use_signal(String::new);
+    let mut code = use_signal(|| None::<String>);
+    let origin = crate::host::origin();
+    // The address a phone opens; this computer's own name for itself leads
+    // nowhere from there.
+    let link = (!is_this_computer(&crate::host::host())).then(|| origin.clone());
+    let copy = move |text: &str, done: &str| {
+        if crate::host::copy_text(text) {
+            shell.toast(done);
+        } else {
+            shell.toast("Could not copy");
+        }
+    };
+    let for_computer = move |_| {
+        // One code is good for one computer: a second press makes another.
+        let Some(c) = reg.edit(|d| space::invite(d, "the Drive app").ok()) else {
+            shell.toast("Could not make a code");
+            return;
+        };
+        copy(
+            &setup_command(&origin, &space, &name(), &c),
+            "Copied: run it on the new computer within 10 minutes",
+        );
+        code.set(Some(c));
+    };
+    rsx! {
+        div { class: "pgadd",
+            div { class: "pgway",
+                b { "Computer" }
+                input {
+                    "aria-label": "Name of the computer",
+                    placeholder: "Name",
+                    value: "{name}",
+                    oninput: move |e| name.set(e.value()),
+                }
+                button { class: "primary", disabled: !connected, onclick: for_computer, "Copy setup command" }
+                if let Some(c) = code() {
+                    span { class: "pgcode", "{c}" }
+                    span { class: "pgunder", "Good for 10 minutes" }
+                }
+            }
+            if let Some(link) = link {
+                div { class: "pgway",
+                    b { "Phone or tablet" }
+                    span { class: "pglink", "{link}" }
+                    button {
+                        class: "primary ghost",
+                        onclick: move |_| copy(&link, "Link copied"),
+                        "Copy link"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// This server and every storage a computer runs, with how much each keeps.
+#[component]
+fn Storage(reg: Doc, connected: bool) -> Element {
     let r = reg.loro();
     let devices = space::devices(&r);
     let up = online(&reg);
-    let count = |who: &str| -> usize {
-        r.get_map("holdings")
-            .get(who)
-            .and_then(|v| v.into_container().ok())
-            .and_then(|c| c.into_map().ok())
-            .map_or(0, |m| m.len())
-    };
+    let kept = |who: &str| counted(held(&r, who), "file");
     rsx! {
-        div { class: "devices",
-            div { class: "device",
-                span { class: "dot on" }
-                div { class: "dmain",
-                    b { "The node" }
-                    span { class: "s1", "always on · this server's disk" }
+        div { class: "pgrows",
+            div { class: "pgrow",
+                img { src: icon("Server"), alt: "", draggable: false }
+                div { class: "pgsays",
+                    b { "This server" }
+                    span { class: "pgunder",
+                        "{kept(\"node\")}"
+                        if connected {
+                            " · "
+                            OnOff { on: true, seen: None }
+                        }
+                    }
                 }
-                span { class: "count", "{count(\"node\")} blobs" }
-                span { class: "badge on", "online" }
             }
             for s in space::storages(&r) {
                 {
-                    let by = devices.iter().find(|d| d.id == s.device).map_or("?".to_string(), |d| d.name.clone());
+                    let on = devices.iter().find(|d| d.id == s.device).map(|d| d.name.clone());
                     let live = up.contains(&s.device);
+                    let (picture, what) = storage_kind(&s.scheme);
+                    let what = match on {
+                        Some(on) => format!("{what} on {on}"),
+                        None => what.to_string(),
+                    };
                     rsx! {
-                        div { key: "{s.id}", class: "device",
-                            span { class: if live { "dot on" } else { "dot" } }
-                            div { class: "dmain",
+                        div { key: "{s.id}", class: "pgrow",
+                            img { src: icon(picture), alt: "", draggable: false }
+                            div { class: "pgsays",
                                 b { "{s.name}" }
-                                span { class: "s1", "{s.scheme} · {s.location} · run by {by}" }
-                            }
-                            span { class: "count", "{count(&s.id)} blobs" }
-                            span { class: if live { "badge on" } else { "badge" },
-                                if live { "reachable" } else { "its device is offline" }
+                                span { class: "pgunder", title: "{s.location}",
+                                    "{what} · {kept(&s.id)}"
+                                    if connected {
+                                        " · "
+                                        OnOff { on: live, seen: None }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        p { class: "hint",
-            "Add storage from the device that will run it (its credentials stay there): "
-            code { "drive-agent storage add fs|s3|webdav NAME …" }
+    }
+}
+
+// ── in words ────────────────────────────────────────────────────────────
+
+/// `Laptop · macOS`: what a computer is, as its picture shows it.
+pub fn what_it_is(d: &Device) -> String {
+    let what = match device_icon(d) {
+        "PC" => "Computer",
+        "Mobile" => "Phone",
+        other => other,
+    };
+    let os = match d.os.to_lowercase().as_str() {
+        "linux" => "Linux",
+        "macos" | "darwin" => "macOS",
+        "windows" => "Windows",
+        "ios" => "iOS",
+        "android" => "Android",
+        _ => return what.to_string(),
+    };
+    format!("{what} · {os}")
+}
+
+pub fn on_or_seen(on: bool, seen: Option<i64>) -> String {
+    match seen {
+        _ if on => "On".to_string(),
+        Some(at) => format!("Last seen {}", ago(at)),
+        None => "Off".to_string(),
+    }
+}
+
+/// When a computer last said anything: it reports its disks every ten
+/// minutes, and a folder whenever it has looked through it.
+pub fn last_seen(device: &str, volumes: &[Volume], locations: &[Location]) -> Option<i64> {
+    let disks = volumes
+        .iter()
+        .filter(|v| v.device == device)
+        .map(|v| v.seen);
+    let folders = locations
+        .iter()
+        .filter(|l| l.device == device)
+        .map(|l| l.built);
+    disks.chain(folders).max().filter(|at| *at > 0)
+}
+
+/// What is free and what there is on the disks a computer had when it last
+/// reported them (one unplugged since is still listed, by its old report).
+fn room(device: &str, volumes: &[Volume]) -> Option<(u64, u64)> {
+    const ONE_REPORT_MS: i64 = 60_000;
+    let own = || {
+        volumes
+            .iter()
+            .filter(move |v| v.device == device && v.total > 0)
+    };
+    let last = own().map(|v| v.seen).max()?;
+    let (free, total) =
+        own()
+            .filter(|v| v.seen >= last - ONE_REPORT_MS)
+            .fold((0u64, 0u64), |(free, total), v| {
+                let (has, all) = (v.free.max(0) as u64, v.total as u64);
+                (free + has.min(all), total + all)
+            });
+    Some((free, total))
+}
+
+/// A storage's picture and what it is.
+fn storage_kind(scheme: &str) -> (&'static str, &'static str) {
+    match scheme {
+        "s3" => ("Drive-AmazonS3", "Cloud storage"),
+        "webdav" => ("Drive-DAV", "Network storage"),
+        _ => ("HDD", "Disk"),
+    }
+}
+
+/// How many files a computer or a storage keeps for the Drive.
+fn held(r: &loro::LoroDoc, who: &str) -> usize {
+    r.get_map("holdings")
+        .get(who)
+        .and_then(|v| v.into_container().ok())
+        .and_then(|c| c.into_map().ok())
+        .map_or(0, |m| m.len())
+}
+
+/// Whether a host is only this computer's own name for itself.
+fn is_this_computer(host: &str) -> bool {
+    ["localhost", "127.", "[::1]"]
+        .iter()
+        .any(|own| host.starts_with(own))
+}
+
+/// What a new computer runs to join: `origin` is this server's address.
+fn setup_command(origin: &str, space: &str, name: &str, code: &str) -> String {
+    let node = match origin.split_once("://") {
+        Some(("http", host)) => format!("ws://{host}/sync"),
+        Some((_, host)) => format!("wss://{host}/sync"),
+        None => format!("wss://{origin}/sync"),
+    };
+    let name = match name.trim() {
+        "" => "New computer",
+        n => n,
+    };
+    format!(
+        "drive join --node {} --space {} --name {} --code {}",
+        quoted(&node),
+        quoted(space),
+        quoted(name),
+        quoted(code),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(name: &str, kind: &str, os: &str) -> Device {
+        Device {
+            id: "d".into(),
+            name: name.into(),
+            kind: kind.into(),
+            os: os.into(),
+            roles: Vec::new(),
+            approved_by: String::new(),
+            added: 0,
         }
+    }
+
+    fn disk(device: &str, total: i64, free: i64, seen: i64) -> Volume {
+        Volume {
+            device: device.into(),
+            name: String::new(),
+            mount: "/".into(),
+            fs: String::new(),
+            total,
+            free,
+            removable: false,
+            seen,
+        }
+    }
+
+    #[test]
+    fn a_computer_is_what_it_looks_like() {
+        for (name, kind, os, what) in [
+            ("Studio PC", "computer", "linux", "Computer · Linux"),
+            ("Mia's Laptop", "computer", "linux", "Laptop · Linux"),
+            ("MacBook Air", "computer", "macos", "Laptop · macOS"),
+            ("Mia's iPhone", "computer", "ios", "Phone · iOS"),
+            ("Kitchen", "tablet", "ios", "Tablet · iOS"),
+            ("Kitchen", "laptop", "", "Laptop"),
+            ("Pocket", "computer", "android", "Phone · Android"),
+            // It has microphones; it is no phone.
+            ("Microphone PC", "computer", "windows", "Computer · Windows"),
+        ] {
+            assert_eq!(what_it_is(&device(name, kind, os)), what);
+        }
+        let server = Device {
+            roles: vec![drive_files::placement::STORAGE_SERVER.into()],
+            ..device("Laptop in the closet", "computer", "linux")
+        };
+        assert_eq!(what_it_is(&server), "Server · Linux");
+    }
+
+    #[test]
+    fn a_computers_room_is_that_of_the_disks_it_has_now() {
+        let disks = [
+            disk("pc", 1000, 400, 900_000),
+            disk("pc", 500, 100, 900_010),
+            // Unplugged an hour ago.
+            disk("pc", 8000, 8000, 10),
+            disk("other", 70, 7, 900_000),
+        ];
+        assert_eq!(room("pc", &disks), Some((500, 1500)));
+        assert_eq!(room("phone", &disks), None);
+        assert_eq!(last_seen("pc", &disks, &[]), Some(900_010));
+        assert_eq!(last_seen("phone", &disks, &[]), None);
+    }
+
+    #[test]
+    fn on_is_said_before_when_it_was_seen() {
+        assert_eq!(on_or_seen(true, Some(5)), "On");
+        assert_eq!(on_or_seen(false, None), "Off");
+        assert!(on_or_seen(false, Some(5)).starts_with("Last seen "));
+    }
+
+    #[test]
+    fn the_setup_command_goes_where_this_app_is_from() {
+        assert_eq!(
+            setup_command("https://drive.example", "home", " Mia's PC ", "K7Q2XM"),
+            r"drive join --node wss://drive.example/sync --space home --name 'Mia'\''s PC' --code K7Q2XM"
+        );
+        assert_eq!(
+            setup_command("http://10.0.0.2:8096", "home", "", "K7Q2XM"),
+            "drive join --node ws://10.0.0.2:8096/sync --space home --name 'New computer' --code K7Q2XM"
+        );
+        assert!(is_this_computer("127.0.0.1:8096"));
+        assert!(is_this_computer("localhost:8096"));
+        assert!(!is_this_computer("drive.example"));
     }
 }

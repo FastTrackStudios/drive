@@ -14,6 +14,7 @@ mod mobile;
 mod nav;
 mod notes;
 mod orgs;
+mod page;
 mod projects;
 mod rules;
 mod shell;
@@ -90,6 +91,7 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
+        document::Stylesheet { href: page::STYLE }
         DriveProvider { shell::Browser {} }
     }
 }

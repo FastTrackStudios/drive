@@ -310,18 +310,31 @@ pub fn app_label(app: &str) -> String {
     }
 }
 
-/// A device's icon: a server, a phone, a laptop or a desktop.
+/// A device's icon: a server, a phone, a tablet, a laptop or a desktop. An
+/// agent says it is a `computer`, so its name and its system tell the rest.
 pub fn device_icon(d: &space::Device) -> &'static str {
     let name = d.name.to_lowercase();
+    let os = d.os.to_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|p| name.contains(p));
+    // Whole words only: a "Microphone PC" is no phone.
+    let word = |w: &str| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|part| part == w)
+    };
     if drive_files::placement::Role::of(&d.roles) == drive_files::placement::Role::StorageServer
         || d.kind == "server"
     {
         "Server"
-    } else if d.kind == "phone" || name.contains("iphone") || name.contains("phone") {
-        "Mobile"
-    } else if d.kind == "tablet" || name.contains("ipad") {
+    } else if d.kind == "tablet" || has(&["ipad", "tablet"]) {
         "Tablet"
-    } else if name.contains("laptop") || name.contains("macbook") || name.contains("voyager") {
+    } else if d.kind == "phone"
+        || os == "ios"
+        || os == "android"
+        || has(&["iphone"])
+        || word("phone")
+    {
+        "Mobile"
+    } else if d.kind == "laptop" || has(&["laptop", "macbook", "notebook", "thinkpad", "voyager"]) {
         "Laptop"
     } else {
         "PC"
@@ -982,58 +995,80 @@ fn LocationIgnores(reg: Doc, loc: String) -> Element {
     }
 }
 
-/// Every file of a kind, on every computer and in the Drive.
+/// Every file of a kind, on every computer and in the Drive (not in its
+/// Trash).
 #[component]
 fn KindView(space: String, kind: String) -> Element {
     let spine_doc = use_doc(spine::SPINE);
-    let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
+    let rev = reg.rev();
+    let own = crate::catalog::use_own_files(&space);
     let kinds = Kinds::load(&spine_doc.loro());
-    let exts = kinds.extensions_of(&kind).join(",");
-    let (sp, ex) = (space.clone(), exts.clone());
-    let rows = use_resource(use_reactive!(|(sp, ex)| async move {
-        get(format!(
-            "/search?space={}&exts={}&limit=500",
-            enc(&sp),
-            enc(&ex)
-        ))
-        .await
-    }));
-    let f = files.loro();
+    let exts = kinds.extensions_of(&kind);
+    let mut rows = crate::page::use_answer::<Value>(
+        format!(
+            "/search?space={}&exts={}&limit={LISTED}",
+            enc(&space),
+            enc(&exts.join(","))
+        ),
+        0,
+    );
+    // The list ends at a limit; how many there are is the totals' to say.
+    let stats = crate::page::use_answer::<Value>(format!("/stats?space={}", enc(&space)), rev);
     let r = reg.loro();
     let up = online(&reg);
     let family: Vec<String> = kinds.family(&kind).iter().map(|k| k.id.clone()).collect();
-    let mut items: Vec<Item> = tree::files(&f)
+    let mut items: Vec<Item> = own
         .iter()
         .filter(|(_, e)| family.contains(&kinds.of_file(&e.name, e.dir).id))
         .map(|(p, e)| tree_item(e, p, &r, &up, &kinds))
         .collect();
+    let mine = items.len();
+    let answer = rows();
+    let found = answer.as_ref().and_then(|a| a.as_ref());
     items.extend(
-        rows()
+        found
+            .and_then(|v| v["results"].as_array())
+            .into_iter()
             .flatten()
-            .and_then(|v| v["results"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
             .map(|h| hit_item(h, &kinds)),
     );
     let k = kinds.get(&kind).clone();
-    let n = items.len();
+    let total = stats().flatten().map(|v| {
+        let of = |e: &String| v["exts"][e.as_str()][0].as_u64().unwrap_or(0) as usize;
+        mine + exts.iter().map(of).sum::<usize>()
+    });
+    let note =
+        found.map(|_| crate::catalog::how_many(items.len(), total, items.len() - mine >= LISTED));
     rsx! {
         div { class: "viewhead",
             div { class: "kindtitle",
                 img { src: icon(&k.icon), alt: "" }
                 h1 { "{plural(&k.name)}" }
-                span { class: "count", "{n} files" }
+                if let Some(note) = note {
+                    span { class: "count", "{note}" }
+                }
             }
         }
-        Items {
-            items,
-            show_at: true,
-            empty: format!("No {} files on any computer.", k.name.to_lowercase()),
-            loading: rows().is_none(),
+        if matches!(answer, Some(None)) {
+            crate::common::Failed { words: "Drive can't be reached", on_again: move |()| rows.restart() }
+        } else if answer.is_none() && items.is_empty() {
+            div { class: "pg",
+                crate::common::Waiting { rows: 8 }
+            }
+        } else {
+            Items {
+                items,
+                show_at: true,
+                empty: format!("No {} yet", plural(&k.name).to_lowercase()),
+                loading: answer.is_none(),
+            }
         }
     }
 }
+
+/// How many files a kind's page lists: as many as the node gives at once.
+const LISTED: usize = 1000;
 
 /// An app's documents, each with its kind and a way to open it.
 #[component]
