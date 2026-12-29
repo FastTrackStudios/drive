@@ -37,6 +37,9 @@
 //! The search language over all of this is [`query`].
 
 pub mod query;
+mod removed;
+
+pub use removed::{Removed, take_away};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

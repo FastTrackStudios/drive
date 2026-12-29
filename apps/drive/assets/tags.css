@@ -1,5 +1,5 @@
 /* Tags and fields: chips, the keyboard adder, the
-   manager. A tag's colour comes in as --tag. */
+   manager, and what a tag or a search finds. A tag's color comes in as --tag. */
 
 .tagbox { display: flex; flex-direction: column; gap: 8px; }
 .taggroup { display: flex; flex-direction: column; gap: 5px; }
@@ -8,14 +8,15 @@
 .tagchip { display: inline-flex; align-items: center; max-width: 100%; height: 28px; border-radius: 14px; background: color-mix(in srgb, var(--tag, #52525b) 26%, transparent); border: 1px solid color-mix(in srgb, var(--tag, #52525b) 55%, transparent); color: var(--ink); font-size: 13px; font-weight: 600; }
 .tagchip.plain { --tag: #52525b; }
 .tagchip.solo { padding: 0 11px; }
-.tagchip .tagname { padding: 0 4px 0 11px; height: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tagchip .tagname { padding: 0 4px 0 11px; height: 100%; line-height: 26px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tagchip.solo .tagname { padding: 0; }
-.tagchip .tagname:hover { text-decoration: underline; }
+button.tagname:hover { text-decoration: underline; }
 .tagx { width: 26px; height: 26px; border-radius: 13px; color: var(--ink-3); font-size: 15px; line-height: 1; flex: none; }
 .tagx:hover { color: var(--ink); background: rgba(255,255,255,.08); }
 .tagadd { align-self: flex-start; height: 28px; padding: 0 12px; border-radius: 14px; border: 1px dashed var(--rule); color: var(--ink-2); font-size: 13px; background: transparent; }
 .tagadd:hover { color: var(--ink); border-color: var(--ink-3); }
-select.tagadd { appearance: none; color-scheme: dark; margin-top: 8px; }
+/* A select is as wide as its longest option: this one says two words. */
+select.tagadd { width: 84px; padding: 0 0 0 12px; margin-top: 8px; background-image: none; font: inherit; font-size: 13px; }
 
 .tagadder { position: relative; display: flex; flex-direction: column; gap: 4px; }
 .taginput { height: 34px; border-radius: 10px; border: 1px solid var(--accent); background: var(--surface); padding: 0 10px; outline: none; font-size: 14px; min-width: 0; }
@@ -39,42 +40,102 @@ select.tagadd { appearance: none; color-scheme: dark; margin-top: 8px; }
 .fieldkind { height: 34px; border-radius: 10px; border: 1px solid var(--rule); background: var(--surface); color: var(--ink); color-scheme: dark; }
 
 
-/* Results */
-.chip.tagmode { background: rgba(45,212,191,.14); color: var(--accent); }
+/* What a search or a tag finds */
+.resultshead .kindtitle { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 6px; }
+.resultshead h1 { min-width: 0; overflow-wrap: anywhere; }
+.count { white-space: nowrap; }
+.kindtitle { flex-wrap: wrap; }
+.clearsearch { height: 32px; margin-left: auto; padding: 0 12px; border-radius: 10px; background: var(--surface-2); color: var(--ink); font-size: 13px; font-weight: 650; }
+.clearsearch:hover { background: var(--rule); }
+.searchparts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
+.searchparts .tagchip { height: 32px; border-radius: 16px; font-size: 14px; }
+.searchparts .tagname { line-height: 30px; padding-right: 11px; }
+.searchparts .tagname:not(:last-child) { padding-right: 2px; }
 .searcherr { color: #fca5a5; font-size: 13px; margin: 6px 0 0; }
 .taghier { display: flex; flex-wrap: wrap; gap: 6px; }
-.taglink { font-size: 12.5px; color: var(--ink-2); background: var(--surface); border-radius: 8px; padding: 3px 8px; }
+.taglink { display: inline-flex; align-items: center; gap: 7px; height: 28px; max-width: 100%; font-size: 13px; color: var(--ink-2); background: var(--surface); border-radius: 9px; padding: 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .taglink:hover { color: var(--ink); background: var(--surface-2); }
-.tagprojects { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.tagprojects .chip { cursor: pointer; }
+.tagprojects { display: flex; flex-wrap: wrap; gap: 8px; flex-basis: 100%; padding: 4px 0; }
+.projectchip { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; max-width: 100%; padding: 4px 12px 4px 8px; border-radius: 10px; background: var(--surface); border: 1px solid var(--rule); font-size: 13.5px; font-weight: 600; text-align: left; }
+.projectchip:hover { background: var(--surface-2); }
+.projectchip img { width: 22px; height: 22px; flex: none; }
+.partial { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 18px; padding: 8px 8px 8px 14px; border-radius: 12px; background: rgba(240,194,75,.1); color: #f5d68a; font-size: 13.5px; }
+.partial .primary.small { height: 32px; padding: 0 12px; border-radius: 9px; font-size: 13px; flex: none; }
+.awayline { margin: 0; padding: 0 18px 40px; color: var(--ink-3); font-size: 13px; }
+.hit { border-radius: 3px; background: rgba(45,212,191,.28); }
+/* A found thing says its folder, its computer and in how many places it
+   is: two lines under the grid's picture. */
+.wheres > .cell { height: 198px; }
+.cell .cat { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; line-height: 1.3; overflow-wrap: anywhere; }
 
 /* The manager */
+.tagfind { width: 100%; height: 40px; margin-bottom: 12px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); outline: none; }
+.tagfind:focus { border-color: var(--accent); }
 .tagmgr { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.tagmgr.editing { grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); align-items: start; }
-.taglist { display: flex; flex-direction: column; gap: 2px; }
-.tagrow { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 10px; border-radius: 10px; text-align: left; }
+.tagmgr.editing { grid-template-columns: minmax(0, 1fr) 320px; align-items: start; }
+.taglist { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tagrow { display: flex; align-items: center; gap: 4px; min-height: 44px; border-radius: 10px; }
 .tagrow:hover { background: var(--surface); }
 .tagrow.on { background: var(--surface-2); }
-.tagmeta { color: var(--ink-3); font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tagcount { margin-left: auto; color: var(--ink-3); font-size: 13px; }
-.tageditor { display: flex; flex-direction: column; gap: 14px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 14px; padding: 14px 16px 18px; }
-.tagedhead { display: flex; align-items: center; justify-content: space-between; }
-.tagfield { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--ink-3); font-weight: 600; }
-.tagfield > input { height: 36px; border-radius: 10px; border: 1px solid var(--rule); background: var(--surface); padding: 0 10px; outline: none; font-size: 14px; font-weight: 400; color: var(--ink); }
+.tagopen { flex: 1 1 0; min-width: 0; min-height: 44px; padding: 4px 4px 4px 10px; display: flex; align-items: center; gap: 8px; text-align: left; }
+.tagopen .tagchip { flex: 0 1 auto; min-width: 0; }
+.tagopen .tagchip:hover { background: color-mix(in srgb, var(--tag, #52525b) 40%, transparent); }
+.tagmeta { flex: 1 1 0; color: var(--ink-3); font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tagcount { flex: none; color: var(--ink-3); font-size: 13px; font-variant-numeric: tabular-nums; }
+.tagedit { flex: none; height: 36px; padding: 0 12px; border-radius: 9px; color: var(--ink-3); font-size: 13px; font-weight: 600; }
+.tagedit:hover { color: var(--ink); background: var(--surface-2); }
+.tagrow.on .tagedit { color: var(--ink); }
+.tageditor { display: flex; flex-direction: column; gap: 16px; min-width: 0; background: var(--sheet); border: 1px solid var(--rule); border-radius: 14px; padding: 14px 16px 18px; }
+.tageditor.insheet { background: none; border: 0; padding: 4px 4px 24px; }
+.tagedhead { display: flex; align-items: center; justify-content: space-between; min-width: 0; }
+.tagfield { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--ink-3); font-weight: 600; }
+.tagfield > input { height: 38px; border-radius: 10px; border: 1px solid var(--rule); background: var(--surface); padding: 0 12px; outline: none; font-size: 14px; font-weight: 400; color: var(--ink); }
 .tagfield > input:focus { border-color: var(--accent); }
-.swatches { display: flex; flex-wrap: wrap; gap: 6px; }
-.swatch { width: 26px; height: 26px; border-radius: 13px; background: var(--tag); border: 2px solid transparent; }
-.swatch.on { border-color: var(--ink); }
-.tagcheck { display: flex; align-items: flex-start; gap: 9px; font-size: 13.5px; color: var(--ink-2); cursor: pointer; }
-.tagcheck input { width: 17px; height: 17px; margin-top: 2px; accent-color: var(--accent); }
+.tagfield .taginput.small { width: 132px; }
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; }
+.swatch { width: 28px; height: 28px; border-radius: 50%; background: var(--tag); }
+.swatch.on { box-shadow: 0 0 0 2px var(--sheet), 0 0 0 4px var(--ink); }
+.tagcheck { display: flex; align-items: center; gap: 10px; min-height: 32px; font-size: 14px; color: var(--ink-2); cursor: pointer; }
+.tagcheck input { width: 18px; height: 18px; flex: none; }
 .tagedacts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.tagedacts .primary { margin: 0; display: inline-flex; align-items: center; }
-.tagedacts .primary { height: 36px; border-radius: 10px; font-size: 14px; }
-.primary.tagdanger { background: #ef4444; color: #fff; }
+.tagedacts .primary { margin: 0; display: inline-flex; align-items: center; height: 36px; border-radius: 10px; font-size: 14px; }
+.tageditor.insheet .tagedacts .primary:last-child { margin-left: auto; }
 .primary.ghost.tagdanger { background: var(--surface-2); color: #fca5a5; }
+.tagnew { display: flex; flex-direction: column; gap: 16px; padding: 4px 4px 20px; }
+.tagnewname { height: 44px; border-radius: 12px; border: 1px solid var(--rule); background: var(--surface); padding: 0 14px; outline: none; font-size: 16px; }
+.tagnewname:focus { border-color: var(--accent); }
+.tagnew .primary:disabled { opacity: .4; }
 
+/* A finger needs 44 points. */
+@media (max-width: 599px), (pointer: coarse) {
+  .tagchip { height: 34px; border-radius: 17px; }
+  .tagchip .tagname { line-height: 32px; }
+  button.tagname { min-width: 32px; }
+  .tagx { position: relative; width: 34px; height: 34px; font-size: 18px; }
+  .tagx::after { content: ""; position: absolute; inset: -5px; }
+  .tagchips { gap: 10px; }
+  .tagadd, select.tagadd { height: 44px; min-height: 44px; border-radius: 22px; font-size: 16px; }
+  .tagadd { padding: 0 16px; }
+  select.tagadd { width: 104px; padding: 0 0 0 16px; }
+  .taginput, .taginput.small, .fieldval, .tagfield > input, .tagfind, .fieldkind { height: 44px; min-height: 44px; }
+  .taginput.small { width: 150px; border-radius: 22px; padding: 0 14px; }
+  textarea.fieldval { height: auto; }
+  .fieldnew { flex-wrap: wrap; }
+  .tagopt { height: 44px; font-size: 15px; }
+  .searchparts .tagchip { height: 38px; border-radius: 19px; }
+  .searchparts .tagname { line-height: 36px; }
+  .searchparts .tagx { width: 38px; height: 38px; }
+  .clearsearch, .taglink, .projectchip, .tagedit, .partial .primary.small, .tagedacts .primary { height: 44px; min-height: 44px; }
+  .taglink { padding: 0 14px; font-size: 14px; }
+  .tagedit { min-width: 52px; font-size: 14px; }
+  .swatches { gap: 4px; }
+  .swatch { width: 44px; height: 44px; border: 8px solid transparent; background-clip: padding-box; }
+  .swatch.on { box-shadow: inset 0 0 0 2px var(--ink); }
+  .tagcheck { min-height: 44px; font-size: 15px; }
+  .tagcheck input { width: 22px; height: 22px; }
+}
 @media (max-width: 599px) {
-  .tagmgr.editing { grid-template-columns: minmax(0, 1fr); }
-  .tagmgr.editing .tageditor { order: -1; }
-  .tagmanager .capture input { min-width: 0; }
+  .wheres > .cell { height: 184px; }
+  .tagmanager { padding-bottom: 120px; }
+  .awayline { padding-bottom: 120px; }
 }

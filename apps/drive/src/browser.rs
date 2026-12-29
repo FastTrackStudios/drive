@@ -30,7 +30,7 @@ pub fn icon(name: &str) -> String {
 
 pub use crate::common::human;
 use crate::common::{Failed, Nothing, Waiting};
-use crate::folder::{FolderHead, InProjects, KeptOn, NewFolder, amount, at_least, files_and_size};
+use crate::folder::{FolderHead, InProjects, KeptOn, NewFolder, amount, files_and_size};
 pub use crate::items::Items;
 use crate::look;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
@@ -1013,6 +1013,8 @@ fn KindView(space: String, kind: String) -> Element {
             .flatten()
             .map(|h| hit_item(h, &kinds)),
     );
+    // A file kept on several computers is one file.
+    let items = crate::results::once(items, crate::results::Same::Named);
     let k = kinds.get(&kind).clone();
     let total = stats().flatten().map(|v| {
         let of = |e: &String| v["exts"][e.as_str()][0].as_u64().unwrap_or(0) as usize;
