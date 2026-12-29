@@ -1114,3 +1114,137 @@ async fn a_file_made_elsewhere_during_the_pass_is_not_replaced() {
         "both, and the notes"
     );
 }
+
+/// The view cannot be written (a full disk) while everything else works:
+/// what was synced is remembered, so the person's next save is an edit and
+/// not a second version beside the first.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_that_cannot_be_saved_makes_no_conflicts() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let views = a.dir.join("working");
+    let allow = |mode| {
+        std::fs::set_permissions(&views, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o555);
+    for text in ["first mix", "second mix, longer", "third"] {
+        std::fs::write(folder.join("Song B/notes.txt"), text).unwrap();
+        let done = a.reconcile(&w).await.unwrap();
+        assert!(!done.errors.is_empty(), "it says so: {done:?}");
+        assert_eq!((done.conflicts, done.down), (0, 0), "{done:?}");
+        let h = drive_files::hash::of_bytes(text.as_bytes());
+        assert_eq!(tree_hash(&a, "Studio/Songs/Song B/notes.txt"), h);
+        assert_eq!(read(&folder.join("Song B/notes.txt")), text.as_bytes());
+    }
+    allow(0o755);
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    assert_eq!(names(&folder.join("Song B")), ["notes.txt"]);
+    let view = super::state::View::load(&state_file(&a, &w));
+    let h = drive_files::hash::of_bytes(b"third");
+    assert_eq!(view.files["Song B/notes.txt"].hash, h);
+}
+
+/// Another computer made a file's entry and is still copying its bytes: no
+/// empty file is made here, and the whole one comes once it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_still_being_written_elsewhere_is_left_alone() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    wait_until("the laptop sees the folder", || {
+        tree::resolve(&b.files, "Studio/Songs/Song B").is_some()
+    })
+    .await;
+    let song = tree::resolve(&b.files, "Studio/Songs/Song B")
+        .flatten()
+        .unwrap();
+    tree::create_file(&b.files, Some(song.id), "long take.wav").unwrap();
+    b.commit_files();
+    let rel = "Studio/Songs/Song B/long take.wav";
+    wait_until("the studio sees the entry", || {
+        tree::resolve(&a.files, rel).is_some()
+    })
+    .await;
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.down, done.trashed), (0, 0), "{done:?}");
+    assert_eq!(names(&folder.join("Song B")), ["notes.txt"]);
+
+    put(&b, "Studio/Songs/Song B", "long take.wav", b"all of it").await;
+    in_tree(&a, rel, b"all of it").await;
+    a.reconcile(&w).await.unwrap();
+    assert_eq!(read(&folder.join("Song B/long take.wav")), b"all of it");
+}
+
+/// Only the capitals of a folder change, in the Drive and then on disk: one
+/// folder on both sides, with its files, also on a disk that does not tell
+/// capitals apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_new_capitals_reach_the_other_side() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let in_drive = |a: &Agent| -> Vec<String> {
+        let songs = tree::resolve(&a.files, "Studio/Songs").flatten().unwrap();
+        let children = tree::children(&a.files, Some(songs.id));
+        let mut names: Vec<String> = children.into_iter().map(|e| e.name).collect();
+        names.sort();
+        names
+    };
+    let on_disk = |folder: &Path| -> Vec<String> {
+        let mut names = names(folder);
+        names.retain(|n| n != ".drive-trash");
+        names
+    };
+    let songs = tree::resolve(&a.files, "Studio/Songs").flatten().unwrap();
+    let b_id = tree::resolve(&a.files, "Studio/Songs/Song B")
+        .flatten()
+        .unwrap()
+        .id;
+    tree::rename(&a.files, b_id, Some(songs.id), "SONG B").unwrap();
+    for _ in 0..3 {
+        let done = a.reconcile(&w).await.unwrap();
+        assert_eq!((done.trashed, done.conflicts), (0, 0), "{done:?}");
+        assert!(done.errors.is_empty(), "{done:?}");
+    }
+    assert_eq!(on_disk(&folder), ["SONG B", "Song A"]);
+    assert_eq!(in_drive(&a), ["SONG B", "Song A"]);
+    assert_eq!(read(&folder.join("SONG B/notes.txt")), b"bridge twice");
+
+    std::fs::rename(folder.join("SONG B"), folder.join("song b")).unwrap();
+    for _ in 0..3 {
+        let done = a.reconcile(&w).await.unwrap();
+        assert_eq!((done.trashed, done.conflicts), (0, 0), "{done:?}");
+        assert!(done.errors.is_empty(), "{done:?}");
+    }
+    assert_eq!(on_disk(&folder), ["Song A", "song b"]);
+    assert_eq!(in_drive(&a), ["Song A", "song b"]);
+    let notes = tree::resolve(&a.files, "Studio/Songs/song b/notes.txt").flatten();
+    assert_eq!(
+        notes.unwrap().hash,
+        drive_files::hash::of_bytes(b"bridge twice")
+    );
+}
+
+/// Every file of a small folder deleted by a person, in the folder that was
+/// there all along: that is no missing disk, and it goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_every_file_of_the_same_folder_goes_through() {
+    let (a, _b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let notes = tree::resolve(&a.files, "Studio/Songs/Song B/notes.txt")
+        .flatten()
+        .unwrap()
+        .id;
+    for song in ["Song A", "Song B"] {
+        std::fs::remove_dir_all(folder.join(song)).unwrap();
+    }
+    let done = a.reconcile(&w).await.unwrap();
+    assert!(done.errors.is_empty(), "{done:?}");
+    assert_eq!(done.trashed, 3, "{done:?}");
+    assert!(tree::resolve(&a.files, "Studio/Songs/Song B/notes.txt").is_none());
+    // In the Drive's Trash, with their bytes.
+    assert!(tree::in_trash(&a.files, notes));
+    let h = drive_files::hash::of_bytes(b"bridge twice");
+    assert_eq!(a.fetch_bytes(&h).await.unwrap(), b"bridge twice");
+}
