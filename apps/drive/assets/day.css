@@ -25,7 +25,7 @@
 .tasktitle { position: relative; padding: 12px 0; font-size: 15px; line-height: 22px; }
 .tasktitle span { display: block; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tasktitle textarea { position: absolute; inset: 0; display: block; width: 100%; height: 100%; margin: 0; padding: 12px 0; border: 0; border-radius: 0; background: none; outline: none; resize: none; overflow: hidden; font: inherit; font-size: inherit; line-height: inherit; white-space: pre-wrap; overflow-wrap: anywhere; opacity: 0; cursor: text; }
-.tasktitle:focus-within { box-shadow: inset 0 -1px 0 var(--accent); }
+.tasktitle:focus-within::after { content: ""; position: absolute; inset: auto 0 9px; height: 1px; background: var(--accent); pointer-events: none; }
 .tasktitle:focus-within span { display: block; visibility: hidden; }
 .tasktitle:focus-within textarea { opacity: 1; }
 .done .tasktitle span { color: var(--ink-3); text-decoration: line-through; }
@@ -36,7 +36,7 @@
 /* An event, under its day. */
 .daygroup h2 { display: flex; align-items: baseline; gap: 8px; margin: 22px 2px 8px; font-size: 15px; font-weight: 650; }
 .daygroup h2 span { font-size: 13px; font-weight: 400; color: var(--ink-3); }
-.evtime { flex: none; width: 84px; padding: 13px 0 12px 12px; font-size: 14px; line-height: 21px; font-weight: 650; color: var(--live); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.evtime { flex: none; width: 90px; padding: 13px 0 12px 12px; font-size: 14px; line-height: 21px; font-weight: 650; color: var(--live); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .evtitle { padding: 12px 0; font-size: 15px; line-height: 22px; font-weight: 600; overflow-wrap: anywhere; }
 .evagain { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); }
 
@@ -95,25 +95,32 @@
 .notebin > * { pointer-events: none; }
 
 .noteopen { min-width: 0; background: var(--surface); border: 1px solid #1d1d22; border-radius: 14px; }
-.notebar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 6px 4px 20px; border-radius: 14px 14px 0 0; background: var(--surface); }
+.notebar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 4px 6px 4px max(20px, calc((100% - 680px) / 2)); border-radius: 14px 14px 0 0; background: var(--surface); }
 .noteback { flex: none; display: flex; align-items: center; gap: 6px; min-height: 44px; padding-right: 8px; font-weight: 600; color: var(--ink-2); }
 .noteback > * { pointer-events: none; }
 .notestate { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; min-width: 0; }
 .notecount { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
 .noteacts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .noteacts .primary { height: 36px; padding: 0 14px; border-radius: 10px; }
-/* The title and the text start at the same place, on lines that stay
-   easy to read however wide the page. */
+/* The state, the title and the text start at the same place, on lines
+   that stay easy to read however wide the page. */
 .notetitle, .notetext { display: block; width: 100%; margin: 0; padding-inline: max(20px, calc((100% - 680px) / 2)); border: 0; border-radius: 0; background: none; outline: none; }
-.notetitle { padding-top: 6px; padding-bottom: 4px; font-size: 22px; line-height: 30px; font-weight: 700; letter-spacing: -.01em; }
 /* What is typed lies over the same words unseen: these give the page its
    height and carry the others' carets. */
 .notepage { display: grid; grid-template-columns: minmax(0, 1fr); overflow-x: clip; }
-.notetext { grid-area: 1 / 1; padding-top: 8px; padding-bottom: 48px; font: 400 16px/1.6 var(--font); letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; }
-.notetext.mirror { min-height: max(320px, calc(100dvh - 300px)); color: transparent; pointer-events: none; }
-textarea.notetext { position: relative; height: 100%; resize: none; overflow: hidden; color: var(--ink); caret-color: var(--accent); }
+.notetitle, .notetext { grid-area: 1 / 1; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; }
+.notetitle { padding-top: 6px; padding-bottom: 4px; font: 700 22px/30px var(--font); letter-spacing: -.01em; }
+.notetext { padding-top: 8px; padding-bottom: 48px; font: 400 16px/1.6 var(--font); letter-spacing: normal; }
+.notetext.mirror { min-height: max(320px, calc(100dvh - 300px)); }
+.notepage .mirror { color: transparent; pointer-events: none; }
+.notepage textarea { position: relative; height: 100%; field-sizing: content; resize: none; overflow: hidden; color: var(--ink); caret-color: var(--accent); }
 .notetitle::placeholder, .notetext::placeholder { color: var(--ink-3); opacity: 1; }
-.notetitle:read-only, .notetext:read-only { color: var(--ink-2); }
+.notepage textarea:read-only { color: var(--ink-2); }
+/* Text boxes on an iPhone keep 3px of their own on each side: without
+   them the lines break like those of the words underneath. */
+@supports (-webkit-touch-callout: none) {
+  .notepage textarea, .tasktitle textarea { width: calc(100% + 6px); max-width: none; margin-inline: -3px; }
+}
 @media (hover: hover) and (pointer: fine) {
   .noterow:hover:not(.on) { background: rgba(255, 255, 255, .03); }
   .notebin:hover { color: var(--ink); }
@@ -121,8 +128,7 @@ textarea.notetext { position: relative; height: 100%; resize: none; overflow: hi
 @media (max-width: 599px), (pointer: coarse) {
   .notebin { height: 44px; }
   .noterow { min-height: 58px; padding-block: 10px; }
-  /* Fields are 16px for fingers; a title stays a title. */
-  .daypage.notes .noteopen input.notetitle { font-size: 22px; }
+  .notetitle { padding-top: 7px; padding-bottom: 7px; }
   .noteacts .primary { height: 44px; }
 }
 @media (max-width: 599px) {
@@ -133,6 +139,10 @@ textarea.notetext { position: relative; height: 100%; resize: none; overflow: hi
   .noteopen { background: none; border: 0; }
   .notebar { padding: 0; border-radius: 0; background: var(--desk); }
   .notetitle, .notetext { padding-inline: 0; }
+}
+
+@media (max-width: 359px) {
+  .daypage .seg button { min-width: 44px; padding: 0 8px; }
 }
 
 /* The raw documents. */

@@ -16,7 +16,7 @@ use drive_dioxus::{Presence, use_doc, use_docs, use_drive};
 
 use crate::common::{counted, number, undoable};
 use crate::day::{NothingIn, TRASH, entered, short};
-use crate::nav::{Place, use_nav};
+use crate::nav::{Nav, Place, use_nav};
 
 const NOTE_PREFIX: &str = "drive:note:";
 
@@ -99,6 +99,17 @@ fn glance(doc: &LoroDoc) -> Glance {
     }
 }
 
+/// The note made here last: while nothing is in it, it is on top of the
+/// list and has the caret in its title.
+static MADE: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// A new note, open. Nothing is kept of it until something is written.
+pub fn new_note(nav: Nav) {
+    let id = format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64);
+    *MADE.write() = Some(id.clone());
+    nav.go_home(Place::Note(id));
+}
+
 // ── the list ────────────────────────────────────────────────────────────
 
 /// The notes, the last changed first, and the open one beside them; on a
@@ -112,7 +123,7 @@ pub fn Notes(open: Option<String>) -> Element {
     // Each row knows its note and tells here what is in it.
     let glances = use_signal(HashMap::<String, Glance>::new);
     let mut bin = use_signal(|| false);
-    let mut made = use_signal(|| None::<String>);
+    let made = MADE();
     // The one beside the list while none was picked: it stays, whatever
     // others change meanwhile.
     let beside = use_signal(|| None::<String>);
@@ -125,10 +136,10 @@ pub fn Notes(open: Option<String>) -> Element {
         ids.push(id.clone());
     }
     ids.sort_by_cached_key(|id| {
-        let when = if made.read().as_ref() == Some(id) {
-            i64::MAX
-        } else {
-            read.get(id).map_or(0, |g| g.when)
+        let when = match read.get(id) {
+            Some(g) if !g.blank => g.when,
+            _ if made.as_ref() == Some(id) => i64::MAX,
+            _ => 0,
         };
         (Reverse(when), id.clone())
     });
@@ -158,6 +169,13 @@ pub fn Notes(open: Option<String>) -> Element {
             beside.set(current);
         }
     }));
+    // None deleted any more: the next one that is does not open the list
+    // of them by itself.
+    use_effect(use_reactive!(|deleted| {
+        if deleted == 0 && *bin.peek() {
+            bin.set(false);
+        }
+    }));
     let page = phone && open.is_some();
     rsx! {
         section { class: "pane daypage notes",
@@ -167,10 +185,8 @@ pub fn Notes(open: Option<String>) -> Element {
                     button {
                         class: "primary",
                         onclick: move |_| {
-                            let id = format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64);
-                            made.set(Some(id.clone()));
                             bin.set(false);
-                            nav.go(Place::Note(id));
+                            new_note(nav);
                         },
                         "New note"
                     }
@@ -216,7 +232,7 @@ pub fn Notes(open: Option<String>) -> Element {
                     Editor {
                         key: "{id}",
                         id: id.clone(),
-                        made: made.read().as_ref() == Some(&id),
+                        made: made.as_ref() == Some(&id),
                         phone,
                     }
                 }
@@ -310,7 +326,7 @@ fn caret_of(p: &Presence) -> Option<usize> {
 fn BackToNotes() -> Element {
     let nav = use_nav();
     rsx! {
-        button { class: "noteback", onclick: move |_| nav.go(Place::Notes),
+        button { class: "noteback", onclick: move |_| nav.back_to(Place::Notes),
             IconView { icon: icons::ARROW_LEFT, size: 18.0 }
             "Notes"
         }
@@ -421,7 +437,7 @@ fn Editor(
     let delete = {
         let (doc, name) = (doc.clone(), name_of(&loro));
         move |_: MouseEvent| {
-            nav.go(Place::Notes);
+            nav.back_to(Place::Notes);
             if blank {
                 return;
             }
@@ -467,30 +483,36 @@ fn Editor(
                     }
                 }
             }
-            input {
-                class: "notetitle",
-                "aria-label": "Title",
-                placeholder: "Title",
-                "enterkeyhint": "next",
-                readonly: gone,
-                value: "{title}",
-                onmounted: move |e: MountedEvent| async move {
-                    if made {
-                        let _ = e.data().set_focus(true).await;
-                    }
-                },
-                oninput: {
-                    let doc = doc.clone();
-                    move |e: FormEvent| {
-                        let v = e.value();
-                        doc.edit(|d: &LoroDoc| set_text(&d.get_text("title"), &v));
-                    }
-                },
-                onkeydown: move |e: KeyboardEvent| {
-                    if entered(&e) {
-                        crate::host::eval(&to_text);
-                    }
-                },
+            // Typed over the same words, so a long title wraps.
+            div { class: "notepage",
+                div { class: "notetitle mirror", aria_hidden: "true", "{title}\u{200b}" }
+                textarea {
+                    class: "notetitle",
+                    "aria-label": "Title",
+                    placeholder: "Title",
+                    rows: "1",
+                    "enterkeyhint": "next",
+                    readonly: gone,
+                    value: "{title}",
+                    onmounted: move |e: MountedEvent| async move {
+                        if made && blank {
+                            let _ = e.data().set_focus(true).await;
+                        }
+                    },
+                    oninput: {
+                        let doc = doc.clone();
+                        move |e: FormEvent| {
+                            let v = e.value().replace(['\r', '\n'], " ");
+                            doc.edit(|d: &LoroDoc| set_text(&d.get_text("title"), &v));
+                        }
+                    },
+                    onkeydown: move |e: KeyboardEvent| {
+                        if entered(&e) {
+                            e.prevent_default();
+                            crate::host::eval(&to_text);
+                        }
+                    },
+                }
             }
             div { class: "notepage",
                 div { class: "notetext mirror", aria_hidden: "true",

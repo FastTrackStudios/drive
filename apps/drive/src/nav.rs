@@ -275,6 +275,17 @@ impl Nav {
         });
     }
 
+    /// Back to `p` when it was there just before, else there like anywhere:
+    /// a way back that stepping back again does not undo.
+    pub fn back_to(self, p: Place) {
+        let came_from = self.back.peek().last().map(|(at, _)| at.place.clone());
+        if came_from.as_ref() == Some(&p) {
+            self.step(false);
+        } else {
+            self.go(p);
+        }
+    }
+
     pub fn can_step(&self, forward: bool) -> bool {
         if forward {
             !self.fwd.read().is_empty()
