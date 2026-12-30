@@ -20,6 +20,11 @@ use crate::nav::{Place, use_nav};
 
 const NOTE_PREFIX: &str = "drive:note:";
 
+/// A name for a note not written yet.
+pub fn new_id() -> String {
+    format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64)
+}
+
 /// Whether the document `id` (within its org) is a note.
 pub fn is_note(id: &str) -> bool {
     id.starts_with(NOTE_PREFIX)
@@ -167,7 +172,7 @@ pub fn Notes(open: Option<String>) -> Element {
                     button {
                         class: "primary",
                         onclick: move |_| {
-                            let id = format!("{NOTE_PREFIX}{}", (crate::host::random() * 1e9) as u64);
+                            let id = new_id();
                             made.set(Some(id.clone()));
                             bin.set(false);
                             nav.go(Place::Note(id));

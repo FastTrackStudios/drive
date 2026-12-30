@@ -40,6 +40,7 @@ mod share_keep;
 mod shell;
 mod sites;
 mod tags;
+mod uploads;
 mod working;
 
 #[cfg(feature = "desktop")]

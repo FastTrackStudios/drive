@@ -483,7 +483,10 @@ mod tests {
     fn a_computer_says_what_it_runs_and_who_let_it_in() {
         let studio = device("Studio PC", "computer", "linux");
         let said = |by: &str, build| came_in(std::slice::from_ref(&studio), by, build);
-        assert_eq!(said("d", Some("26.12.1")), "Drive 26.12.1 · approved by Studio PC");
+        assert_eq!(
+            said("d", Some("26.12.1")),
+            "Drive 26.12.1 · approved by Studio PC"
+        );
         assert_eq!(said("gone", None), "approved by gone");
         assert_eq!(said("created the space", None), "made this Drive");
         assert_eq!(said("", None), "");
