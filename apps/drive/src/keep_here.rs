@@ -393,6 +393,7 @@ mod tests {
     fn a_computer_that_is_off_or_too_old_is_not_asked() {
         let speaks = |capabilities: Option<&[&str]>| Speaks {
             version: 4,
+            build: None,
             capabilities: capabilities.map(|c| c.iter().map(|c| c.to_string()).collect()),
         };
         assert_eq!(
