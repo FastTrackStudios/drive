@@ -20,9 +20,10 @@ use crate::browser::{
 };
 use crate::common::{Failed, Nothing, Waiting, counted, human, number, undoable};
 use crate::files::{last_seen, on_or_seen};
-use crate::page::{Head, Meter, Tile, percent, quoted, use_answer, use_connected};
-
-const UNREACHABLE: &str = "Drive can't be reached";
+use crate::page::{
+    Answer, Head, Meter, NotYet, Tile, UNREACHABLE, node_rev, percent, quoted, use_answer,
+    use_connected,
+};
 
 // ── what the node answers ───────────────────────────────────────────────
 
@@ -89,6 +90,12 @@ struct Checked {
 }
 
 impl Checked {
+    /// Whether these policies, as they are now, are what was checked.
+    fn knows(&self, policies: &[Policy]) -> bool {
+        let checked = |p: &Policy| self.reports.iter().any(|r| r.policy == *p);
+        policies.iter().all(checked)
+    }
+
     /// How the files stand against everything asked of them. A node of
     /// before it said so (`all`) has only each policy's own count: then a
     /// place stands as the policy that finds the most short there says.
@@ -128,8 +135,32 @@ struct Short {
 /// gives.
 const AT_RISK_LISTED: usize = 1000;
 
-fn use_standing(space: &str, rev: u64) -> Resource<Option<Checked>> {
-    use_answer(format!("/protection?space={}&limit=0", enc(space)), rev)
+/// How the files stand against what is asked of them now: a check from
+/// before a policy was made or changed is no answer, the next one is on its
+/// way.
+fn use_standing(space: &str, reg: &Doc) -> (Answer<Checked>, Callback<()>) {
+    let url = format!("/protection?space={}&limit=0", enc(space));
+    let (answer, again) = use_answer::<Checked>(url, node_rev(reg));
+    let policies = space::policies(&reg.loro());
+    let current = answer.filter(|a| a.as_ref().is_none_or(|c| c.knows(&policies)));
+    (current, again)
+}
+
+/// The computers' folders that no policy covers: nothing checks whether they
+/// have copies. (A folder that is itself a copy needs none.)
+fn uncovered(policies: &[Policy], locations: &[Location]) -> Vec<Location> {
+    let covers = |p: &Policy, id: &String| p.scope.is_empty() || p.scope.contains(id);
+    folders_of(locations)
+        .filter(|l| !policies.iter().any(|p| covers(p, &l.id)))
+        .cloned()
+        .collect()
+}
+
+/// The folders of the computers, without those that are copies of one.
+fn folders_of(locations: &[Location]) -> impl Iterator<Item = &Location> {
+    locations
+        .iter()
+        .filter(|l| l.storage.is_empty() && l.mirror_of.is_empty())
 }
 
 /// How many files a list holds, in words. `total` is how many there are
@@ -212,9 +243,9 @@ pub fn Overview(space: String) -> Element {
     let nav = use_nav();
     let reg = use_doc(space_doc(&space));
     let spine_doc = use_doc(spine::SPINE);
-    let rev = reg.rev();
-    let mut stats = use_answer::<Stats>(format!("/stats?space={}", enc(&space)), rev);
-    let standing = use_standing(&space, rev);
+    let (stats, again) =
+        use_answer::<Stats>(format!("/stats?space={}", enc(&space)), node_rev(&reg));
+    let (standing, _) = use_standing(&space, &reg);
     let own = use_own_files(&space);
     let tree_doc = use_doc(files_doc(&space));
     let connected = use_connected();
@@ -226,7 +257,7 @@ pub fn Overview(space: String) -> Element {
     let volumes = space::volumes(&r);
     let up = online(&reg);
     let live = devices.iter().filter(|d| up.contains(&d.id)).count();
-    let Some(answer) = stats() else {
+    let Some(answer) = stats else {
         return rsx! {
             div { class: "pg",
                 Head { title: "Overview" }
@@ -238,7 +269,7 @@ pub fn Overview(space: String) -> Element {
         return rsx! {
             div { class: "pg",
                 Head { title: "Overview" }
-                Failed { words: UNREACHABLE, on_again: move |()| stats.restart() }
+                Failed { words: UNREACHABLE, on_again: again }
             }
         };
     };
@@ -246,9 +277,12 @@ pub fn Overview(space: String) -> Element {
     let bytes = st.bytes + own.iter().map(|(_, e)| e.size).sum::<u64>();
     let by_kind = shares(&st.exts, &own, &kinds);
     let latest = latest(&st.newest, &own, &r, &tree_doc.loro(), &up, &kinds);
-    let asked = !space::policies(&r).is_empty();
+    let policies = space::policies(&r);
+    let asked = !policies.is_empty();
     let safe = if asked || reg.synced() {
-        safety(standing().as_ref().map(Option::as_ref), asked)
+        let all = folders_of(&locations).count();
+        let covered = all - uncovered(&policies, &locations).len();
+        safety(standing.as_ref().map(Option::as_ref), asked, (covered, all))
     } else {
         Safety::checking()
     };
@@ -378,7 +412,7 @@ pub fn Overview(space: String) -> Element {
 #[derive(Debug, Default, PartialEq)]
 struct Safety {
     says: String,
-    under: &'static str,
+    under: String,
     tone: &'static str,
     waiting: bool,
 }
@@ -386,7 +420,7 @@ struct Safety {
 impl Safety {
     fn checking() -> Safety {
         Safety {
-            under: "Checking copies",
+            under: "Checking copies".to_string(),
             waiting: true,
             ..Safety::default()
         }
@@ -394,12 +428,17 @@ impl Safety {
 }
 
 /// `answer`: `None` while the files are checked, `Some(None)` when the node
-/// did not say; `asked`: whether anything is asked of them at all. Safe is
+/// did not say; `asked`: whether anything is asked of them at all;
+/// `covered`: of how many of the folders, and how many there are. Safe is
 /// only said when every file was counted and has its copies.
-fn safety(answer: Option<Option<&Checked>>, asked: bool) -> Safety {
-    let say = |says: &str, under, tone| Safety {
+fn safety(
+    answer: Option<Option<&Checked>>,
+    asked: bool,
+    (covered, folders): (usize, usize),
+) -> Safety {
+    let say = |says: &str, under: &str, tone| Safety {
         says: says.to_string(),
-        under,
+        under: under.to_string(),
         tone,
         waiting: false,
     };
@@ -413,7 +452,10 @@ fn safety(answer: Option<Option<&Checked>>, asked: bool) -> Safety {
     };
     match (all.files, all.short()) {
         (0, _) => say("No files yet", "Protection", ""),
-        (_, 0) => say("Safe", "All files copied", "good"),
+        (_, 0) if covered < folders => {
+            say("Safe", &format!("{covered} of {folders} folders"), "good")
+        }
+        (_, 0) => say("Safe", "All folders copied", "good"),
         (_, 1) => say("1 file", "needs more copies", "warn"),
         (_, n) => say(&format!("{} files", number(n)), "need more copies", "warn"),
     }
@@ -525,8 +567,8 @@ impl Made {
 fn Previews() -> Element {
     let shell = app_shell::ui::use_shell();
     let mut busy = use_signal(|| false);
-    let mut made = use_answer::<Made>("/sidecars/stats".to_string(), 0);
-    let Some(st) = made().flatten().filter(|m| m.count > 0) else {
+    let (made, again) = use_answer::<Made>("/sidecars/stats".to_string(), 0);
+    let Some(st) = made.flatten().filter(|m| m.count > 0) else {
         return rsx! {};
     };
     let freed = human(st.bytes);
@@ -544,12 +586,12 @@ fn Previews() -> Element {
             .await;
             let done = answer.is_some_and(|(status, _)| (200..300).contains(&status));
             busy.set(false);
-            shell.toast(if done {
-                format!("{freed} cleared")
+            if done {
+                shell.toast(format!("{freed} cleared"));
+                again.call(());
             } else {
-                "Could not clear the previews".to_string()
-            });
-            made.restart();
+                shell.toast("Could not clear the previews");
+            }
         });
     };
     rsx! {
@@ -641,30 +683,31 @@ pub fn Protection(space: String) -> Element {
     let nav = use_nav();
     let shell = app_shell::ui::use_shell();
     let reg = use_doc(space_doc(&space));
-    let mut standing = use_standing(&space, reg.rev());
+    let (standing, again) = use_standing(&space, &reg);
     let r = reg.loro();
     let locations = space::locations(&r);
-    if space::policies(&r).is_empty() {
+    let policies = space::policies(&r);
+    if policies.is_empty() {
         return rsx! {
             div { class: "pg",
                 Head { title: "Protection" }
                 if reg.synced() {
                     Unprotected { reg: reg.clone() }
                 } else {
-                    Waiting { rows: 4 }
+                    NotYet { doc: reg.clone() }
                 }
             }
         };
     }
-    let answer = standing();
-    let Some(checked) = answer.clone().flatten() else {
+    let asking = standing.is_none();
+    let Some(checked) = standing.flatten() else {
         return rsx! {
             div { class: "pg",
                 Head { title: "Protection" }
-                if answer.is_none() {
+                if asking {
                     Waiting { rows: 4 }
                 } else {
-                    Failed { words: UNREACHABLE, on_again: move |()| standing.restart() }
+                    Failed { words: UNREACHABLE, on_again: again }
                 }
             }
         };
@@ -674,9 +717,18 @@ pub fn Protection(space: String) -> Element {
         all.locations.iter().cloned().partition(|l| l.short() > 0);
     short.sort_by_key(|l| std::cmp::Reverse((l.short_bytes(), l.short())));
     let missing = all.short();
+    let uncovered = uncovered(&policies, &locations);
+    let folders = folders_of(&locations).count();
     let (verdict, tone) = match (all.files, missing) {
         (0, _) => ("No files to protect yet".to_string(), ""),
-        (_, 0) => ("Every file has its copies".to_string(), "good"),
+        (_, 0) if !uncovered.is_empty() => (
+            format!(
+                "{} of {folders} folders have their copies",
+                folders - uncovered.len()
+            ),
+            "",
+        ),
+        (_, 0) => ("Every folder has its copies".to_string(), "good"),
         (_, 1) => ("1 file needs more copies".to_string(), "warn"),
         (_, n) => (format!("{} files need more copies", number(n)), "warn"),
     };
@@ -730,6 +782,14 @@ pub fn Protection(space: String) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if !uncovered.is_empty() {
+                h2 { "Not protected" }
+                div { class: "pgrows",
+                    for l in uncovered {
+                        NoCopies { key: "{l.id}", place: named(&r, &locations, &l.id), id: l.id.clone() }
                     }
                 }
             }
@@ -826,6 +886,27 @@ fn PlaceStands(place: Named, at: Standing) -> Element {
     }
 }
 
+/// A folder nothing is asked of: a press opens it.
+#[component]
+fn NoCopies(place: Named, id: String) -> Element {
+    let nav = use_nav();
+    let to = Place::Location {
+        loc: id,
+        path: String::new(),
+    };
+    rsx! {
+        button { class: "pgnew", onclick: move |_| nav.go(to.clone()),
+            img { src: icon(place.picture), alt: "", draggable: false }
+            span { class: "pgsays",
+                b { title: "{place.name}", "{place.name}" }
+                if !place.of.is_empty() {
+                    span { class: "pgunder", "{place.of}" }
+                }
+            }
+        }
+    }
+}
+
 /// One thing asked of the files: how many copies, of what, and how it
 /// stands. `places` empty: of everything.
 #[component]
@@ -838,7 +919,9 @@ fn PolicyRow(report: Report, places: Vec<String>) -> Element {
     } else {
         places.join(", ")
     };
-    let stands = if done {
+    let stands = if report.files == 0 {
+        "No files yet".to_string()
+    } else if done {
         "All have them".to_string()
     } else {
         format!(
@@ -876,7 +959,11 @@ pub fn AtRisk(space: String, policy: String) -> Element {
     let r = reg.loro();
     let locations = space::locations(&r);
     let place = locations.iter().any(|l| l.id == of);
-    let policy = space::policies(&r).into_iter().find(|p| p.id == of);
+    let policies = space::policies(&r);
+    // Of files nothing is asked of, none is short: that is no good news.
+    let asked = !policies.is_empty()
+        && (!place || uncovered(&policies, &locations).iter().all(|l| l.id != of));
+    let policy = policies.into_iter().find(|p| p.id == of);
     // Whose files these are: until that is known, "every file has its
     // copies" would be said of nothing.
     let known = of.is_empty() || place || policy.is_some();
@@ -891,17 +978,16 @@ pub fn AtRisk(space: String, policy: String) -> Element {
         policy.map_or("Files at risk".to_string(), |p| p.name)
     };
     let by = if place { "location" } else { "policy" };
-    let mut rows = use_answer::<Short>(
+    let (answer, again) = use_answer::<Short>(
         format!(
             "/at-risk?space={}&{by}={}&limit={AT_RISK_LISTED}",
             enc(&space),
             enc(&of)
         ),
-        reg.rev(),
+        node_rev(&reg),
     );
     let kinds = Kinds::load(&spine_doc.loro());
-    let answer = rows();
-    let loading = answer.is_none() || (!known && !reg.synced());
+    let loading = answer.is_none() || (!(known && asked) && !reg.synced());
     let failed = matches!(answer, Some(None));
     let short = answer.flatten().unwrap_or_default();
     let cut = short.results.len() >= AT_RISK_LISTED;
@@ -931,9 +1017,11 @@ pub fn AtRisk(space: String, policy: String) -> Element {
             }
         }
         if failed {
-            Failed { words: UNREACHABLE, on_again: move |()| rows.restart() }
+            Failed { words: UNREACHABLE, on_again: again }
         } else if !loading && !known {
             Nothing { icon: "Lock", words: "This is no longer here" }
+        } else if !loading && !asked {
+            Nothing { icon: "Lock", words: "No protection yet" }
         } else if !loading && items.is_empty() {
             Nothing { icon: "Lock", words: "Every file here has its copies" }
         } else if !items.is_empty() {
@@ -997,22 +1085,88 @@ mod tests {
     }
 
     #[test]
+    fn a_check_from_before_a_policy_was_made_or_changed_is_no_answer() {
+        let checked = Checked {
+            reports: vec![report("two", vec![at("a", 5, 5)])],
+            all: None,
+        };
+        let two = checked.reports[0].policy.clone();
+        let changed = Policy {
+            copies: two.copies + 1,
+            ..two.clone()
+        };
+        let made = Policy {
+            id: "new".into(),
+            ..two.clone()
+        };
+        assert!(checked.knows(std::slice::from_ref(&two)));
+        assert!(!checked.knows(&[changed]));
+        assert!(!checked.knows(&[two, made]));
+    }
+
+    #[test]
+    fn folders_nothing_is_asked_of_are_not_safe() {
+        let folder = |id: &str, storage: &str, mirror_of: &str| Location {
+            id: id.into(),
+            name: id.into(),
+            device: "pc".into(),
+            path: String::new(),
+            volume: String::new(),
+            storage: storage.into(),
+            mirror_of: mirror_of.into(),
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+        };
+        let folders = [
+            folder("work", "", ""),
+            folder("photos", "", ""),
+            folder("backup", "disk", ""),
+            folder("mirror", "", "work"),
+        ];
+        let ids = |policies: &[Policy]| -> Vec<String> {
+            uncovered(policies, &folders)
+                .into_iter()
+                .map(|l| l.id)
+                .collect()
+        };
+        let everything = report("all", Vec::new()).policy;
+        let work = Policy {
+            scope: vec!["work".into()],
+            ..everything.clone()
+        };
+        assert_eq!(ids(&[]), ["work", "photos"]);
+        assert_eq!(ids(std::slice::from_ref(&work)), ["photos"]);
+        assert!(ids(&[work, everything]).is_empty());
+
+        let checked = Checked {
+            reports: vec![report("two", vec![at("work", 5, 5)])],
+            all: None,
+        };
+        let under = |covered| safety(Some(Some(&checked)), true, covered).under;
+        assert_eq!(under((1, 2)), "1 of 2 folders");
+        assert_eq!(under((2, 2)), "All folders copied");
+    }
+
+    #[test]
     fn safe_is_said_only_of_files_that_were_checked() {
         let checked = |files, ok| Checked {
             reports: vec![report("two", vec![at("a", files, ok)])],
             all: None,
         };
-        let say = |c: &Checked| safety(Some(Some(c)), true).says;
+        let say = |c: &Checked| safety(Some(Some(c)), true, (1, 1)).says;
         assert_eq!(say(&checked(5, 5)), "Safe");
         assert_eq!(say(&checked(5, 4)), "1 file");
         assert_eq!(say(&checked(12_527, 0)), "12,527 files");
         assert_eq!(say(&checked(0, 0)), "No files yet");
         // Still checking, no answer, nothing asked: none of them is safe.
-        assert!(safety(None, true).waiting);
+        let all = (1, 1);
+        assert!(safety(None, true, all).waiting);
         for not_said in [
-            safety(None, true),
-            safety(Some(None), true),
-            safety(None, false),
+            safety(None, true, all),
+            safety(Some(None), true, all),
+            safety(None, false, all),
         ] {
             assert_ne!(not_said.says, "Safe");
             assert_ne!(not_said.tone, "good");

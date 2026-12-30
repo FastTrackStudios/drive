@@ -445,6 +445,7 @@ fn EventForm(doc: Doc) -> Element {
         repeat.set(Repeat::Once);
     };
     let mut add_from_title = add.clone();
+    let mut add_from_date = add.clone();
     let mut add_from_time = add.clone();
     rsx! {
         div { class: "evform",
@@ -468,6 +469,11 @@ fn EventForm(doc: Doc) -> Element {
                     "aria-label": "Date",
                     value: "{date}",
                     oninput: move |e| date.set(e.value()),
+                    onkeydown: move |e: KeyboardEvent| {
+                        if entered(&e) {
+                            add_from_date();
+                        }
+                    },
                 }
                 input {
                     class: "evfield",

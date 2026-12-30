@@ -87,6 +87,7 @@
 .pglink { max-width: 100%; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; user-select: all; }
 
 /* All orgs and Sites (their cards: drive.css). */
+.pg .orgs { margin-top: 0; }
 .orgpname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .orgproj.more { color: var(--ink-3); padding-left: 34px; }
 .orgproj .snote { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -102,9 +103,15 @@
   .pgroom { margin-top: 6px; }
   .pgplace { grid-template-columns: 28px minmax(0, 1fr) auto; }
   .pgplace .pgmeter { grid-column: 2 / -1; grid-row: 2; }
-  .pgtiles.three .pgtile { gap: 10px; padding: 0 10px; }
-  .pgtiles.three .pgtile img { width: 28px; height: 28px; }
+  .pgline { flex-wrap: wrap; }
+  .pgline .pgplace { flex: 1 1 100%; }
+  .pgline > .primary { margin: 0 14px 12px 54px; }
+  .pgtiles.three .pgtile { padding: 0 11px; }
+  .pgtiles.three .pgtile img { display: none; }
   .pgtiles.three .pgsays b { font-size: 17px; }
+  .pgtiles.two { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+  .pgtiles.two .pgtile { gap: 10px; padding: 0 12px; }
+  .pgtiles.two .pgtile img { width: 28px; height: 28px; }
 }
 @media (max-width: 599px) {
   .pg { padding: 14px 14px 110px; }
@@ -114,18 +121,17 @@
   .pghead:not(.keep) > :not(h1) { margin-bottom: 12px; }
   .pgtiles, .pgtiles.three { grid-template-columns: minmax(0, 1fr); }
   .pgtiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pgtiles.two .pgtile { padding: 0 12px; height: 62px; }
+  .pgtiles.three .pgtile img { display: block; }
+  .pgtiles.two .pgtile { height: 62px; }
   .pgtiles.two .pgtile img { display: none; }
   .pgtiles.two .pgsays b { font-size: 15px; }
   .pgtiles.two .pgunder { font-size: 12px; }
   .pgrow { flex-wrap: wrap; }
   .pgrow .pgsays { flex: 1 1 180px; }
   .pgfolders { grid-column: 1 / -1; }
-  .pgline { flex-wrap: wrap; }
-  .pgline .pgplace { flex: 1 1 100%; }
-  .pgline > .primary { margin: 0 14px 12px 54px; }
 }
 @media (max-width: 599px), (pointer: coarse) {
-  .pg .primary, .pgchip, .pgway input, .orgproj, .siteacts .chip, .siteissues summary { min-height: 44px; }
+  .pg .primary, .pgchip, .pgway input, .sitenew input, .orgproj, .siteacts .chip, .siteissues summary { min-height: 44px; }
+  .siterow .sitelink, .siteissues summary { padding: 12px 0; }
   .sitehead .open { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }
 }
