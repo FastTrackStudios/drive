@@ -21,6 +21,15 @@ half: anything on the disk, now, read-only, while the device is on.
   thumbnails and waveforms, and Download. Folders of more than 500 entries
   show a page at a time ("Show 500 more"). Dot files and system folders
   are hidden unless "Hidden" is ticked.
+- **Picking many** works in every list of files: Shift-press reaches from
+  the one picked before, Cmd/Ctrl-press adds or takes one (a folder too:
+  the middle button and the menu open a new tab), Cmd/Ctrl+A picks all,
+  Shift with an arrow reaches on, Escape lets go, and a rectangle can be
+  drawn from the empty background. A finger held on a thing, or "Select"
+  in the sort menu, brings out ticks. A bar then says how many and how
+  big, and offers what works for all of them: Tag, Add to project
+  (folders and documents), Move to Trash (in the Drive tree).
+  `apps/drive/src/select.rs` picks, `together.rs` acts.
 - **Index this folder** (the folder's header, or the inspector for a
   picked folder) asks the device to add the folder as a location, as
   `drive location add` does, and index it; "Open location" goes to

@@ -11,20 +11,22 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::rc::Rc;
 
-use app_shell::ui::FormFactor;
+use app_shell::ui::{IconView, Shell, icons, use_shell};
 use dioxus::html::geometry::PixelsVector2D;
+use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
 use drive_files::{files_doc, tree};
 
 use crate::browser::{
-    Item, KindIcon, Sort, Src, View, copies_label, date, folder_place, human, icon, sidecar_url,
-    use_nav,
+    Item, KindIcon, Nav, Sort, Src, View, copies_label, date, folder_place, human, icon,
+    sidecar_url, use_nav,
 };
 use crate::common::{Nothing, Waiting};
 use crate::folder::inside;
 use crate::item_menu::use_hands;
 use crate::look;
+use crate::select::{self, BandBox, Hold, Tiles};
 
 /// Drawn beyond each edge of what is seen, so a quick scroll finds rows
 /// already there and the page's head can be of any height up to this.
@@ -64,6 +66,32 @@ impl PageBox {
     /// How far it is scrolled now.
     pub fn top(&self) -> f64 {
         *self.top.peek()
+    }
+
+    /// [`Self::top`], for drawing (subscribes).
+    pub fn scrolled(&self) -> f64 {
+        *self.top.read()
+    }
+
+    /// How high the box is.
+    pub fn height(&self) -> f64 {
+        self.size.peek().1
+    }
+
+    /// The box's top left corner in the window.
+    pub async fn corner(self) -> Option<(f64, f64)> {
+        let el = self.el.peek().clone()?;
+        let rect = el.get_client_rect().await.ok()?;
+        Some((rect.origin.x, rect.origin.y))
+    }
+
+    /// Scroll on by so many pixels.
+    pub async fn scroll_by(self, by: f64) {
+        let el = self.el.peek().clone();
+        if let Some(el) = el {
+            let to = PixelsVector2D::new(0.0, (self.top() + by).max(0.0));
+            let _ = el.scroll(to, ScrollBehavior::Instant).await;
+        }
     }
 
     /// Another page is shown: at its top, or where it was left.
@@ -234,6 +262,9 @@ pub fn Items(
         nav.visible.set(list.clone());
         list
     });
+    // What is picked follows the list, and the one item selected.
+    use_effect(move || select::keep_listed(nav, &sorted.read()));
+    use_effect(move || select::follow_selected(nav));
     let list = sorted.read().clone();
     if list.is_empty() {
         return rsx! {
@@ -281,7 +312,13 @@ fn Rows(
     let org = use_drive().org.clone();
     let space = (nav.within)().unwrap_or_else(|| org.clone());
     let hands = use_hands(&space);
-    let on_menu = use_callback(move |(item, at): (Item, (f64, f64))| hands.item_menu(&item, at));
+    let shell = use_shell();
+    let on_menu = {
+        let space = space.clone();
+        use_callback(move |(item, at): (Item, (f64, f64))| {
+            select::menu(shell, nav, &hands, &item, &space, at);
+        })
+    };
     // How much is in the Drive's folders is known without asking anyone.
     let drive = use_doc(files_doc(&org));
     let files = nav.within.read().is_none().then(|| drive.loro());
@@ -289,6 +326,31 @@ fn Rows(
     // first row is: measured once drawn, close to it before that.
     let mut pitch = use_signal(|| if grid { 171.0 } else { 40.0 });
     let mut before = use_signal(|| 60.0);
+    // Its left edge and width on the page (0: not measured yet), and its
+    // head's height, 0 where it has none (a phone).
+    let mut beside = use_signal(|| (0.0, 0.0));
+    let mut head = use_signal(|| 0.0);
+    let mut own = use_signal(|| None::<Rc<MountedData>>);
+    let measure = move || async move {
+        let (own, el) = (own.peek().clone(), page.el.peek().clone());
+        let (Some(own), Some(el)) = (own, el) else {
+            return;
+        };
+        let (Ok(own), Ok(outer)) = (own.get_client_rect().await, el.get_client_rect().await) else {
+            return;
+        };
+        let scrolled = el.get_scroll_offset().await.map_or(0.0, |o| o.y);
+        let top = (own.origin.y - outer.origin.y + scrolled).max(0.0);
+        if (*before.peek() - top).abs() > 0.5 {
+            before.set(top);
+        }
+        let across = (own.origin.x - outer.origin.x, own.size.width);
+        if *beside.peek() != across {
+            beside.set(across);
+        }
+    };
+    let hold = select::use_hold_provider();
+    let band = select::use_band();
     let list = list.0;
     let len = list.len();
     let across = use_memo(move || {
@@ -318,34 +380,67 @@ fn Rows(
     let above = shown.start as f64 * pitch();
     let below = rows.saturating_sub(shown.end) as f64 * pitch();
     let gap = if grid { GAP } else { 0.0 };
-    let picked = (nav.selected)().map(|i| i.key());
+    let picked = select::marks(nav);
+    let choosing = picked.choosing();
     let from = (shown.start * across).min(len);
     let to = (shown.end * across).min(len);
+    // Where they all are, for a rectangle drawn over them (the paddings of
+    // `.grid` and `.list` in drive.css); it can begin anywhere down to the
+    // window's foot, however short the list.
+    let (page_width, height) = (page.size)();
+    let rest = (height - before()).floor().max(0.0);
+    let (left, width) = beside();
+    let width = if width > 0.0 { width } else { page_width };
+    let (pad, side) = match (grid, page_width < 600.0) {
+        (true, true) => (8.0, 8.0),
+        (true, false) => (10.0, 14.0),
+        (false, _) => (6.0, 0.0),
+    };
+    let top = before() + pad + head();
+    let tiles = Tiles {
+        top,
+        left: left + side,
+        width: (width - 2.0 * side - gap * (across as f64 - 1.0)) / across as f64,
+        pitch: pitch(),
+        gap,
+        across,
+        len,
+        right: left + width,
+        bottom: (top + rows as f64 * pitch() + 24.0).max(before() + rest),
+    };
     let style = if grid && !unmeasured {
-        format!("grid-template-columns: repeat({across}, minmax(0, 1fr))")
+        format!("--rest: {rest}px; grid-template-columns: repeat({across}, minmax(0, 1fr))")
     } else {
-        String::new()
+        format!("--rest: {rest}px")
     };
     rsx! {
         div {
-            class: format!("{}{}", if grid { "grid" } else { "list" }, if with_at { " wheres" } else { "" }),
+            class: format!(
+                "{}{}{}",
+                if grid { "grid" } else { "list" },
+                if with_at { " wheres" } else { "" },
+                if choosing { " choosing" } else { "" },
+            ),
             style: "{style}",
             role: "listbox",
+            "aria-multiselectable": "true",
+            onpointerdown: move |e: PointerEvent| {
+                spawn(measure());
+                band.down(nav, hold, &e);
+            },
+            onpointermove: move |e: PointerEvent| band.moved(nav, tiles, &e),
+            onpointerup: move |_| band.up(nav),
             // How far down the page the rows begin (its head can be of any
             // height), and, back on a page, where it was left.
             onmounted: move |e: MountedEvent| async move {
-                let el = page.el.peek().clone();
-                let (Ok(own), Some(el)) = (e.data().get_client_rect().await, el) else { return };
-                if let Ok(outer) = el.get_client_rect().await {
-                    let scrolled = el.get_scroll_offset().await.map_or(0.0, |o| o.y);
-                    before.set((own.origin.y - outer.origin.y + scrolled).max(0.0));
-                }
+                own.set(Some(e.data()));
+                measure().await;
                 page.settle().await;
                 let mut want = page.want;
                 want.set(None);
             },
             if !grid {
-                ListHead {}
+                ListHead { on_height: move |height| head.set(height) }
             }
             if above > 0.0 {
                 div { class: "unseen", style: "height: {above - gap}px" }
@@ -353,7 +448,9 @@ fn Rows(
             for i in list[from..to].iter().cloned() {
                 ItemCell {
                     key: "{i.key()}",
-                    on: picked.as_deref() == Some(i.key().as_str()),
+                    on: picked.has(&i.key()),
+                    lead: picked.leads(&i.key()),
+                    choosing,
                     holds: holds(files.as_ref(), &i),
                     item: i,
                     space: space.clone(),
@@ -370,6 +467,7 @@ fn Rows(
             if below > 0.0 {
                 div { class: "unseen", style: "height: {below - gap}px" }
             }
+            BandBox { band, tiles, corner: (left, before()) }
         }
     }
 }
@@ -387,8 +485,9 @@ fn holds(files: Option<&loro::LoroDoc>, i: &Item) -> Option<usize> {
 
 /// The list's columns: a press sorts by one, another turns it round.
 #[component]
-fn ListHead() -> Element {
+fn ListHead(on_height: EventHandler<f64>) -> Element {
     let nav = use_nav();
+    let hold = use_context::<Hold>();
     let (sort, desc) = (nav.sort)();
     let column = |label: &'static str, class: &'static str, by: Sort, first: bool| {
         let on = sort == by;
@@ -405,7 +504,14 @@ fn ListHead() -> Element {
         }
     };
     rsx! {
-        div { class: "lhead",
+        div {
+            class: "lhead",
+            onmounted: move |e: MountedEvent| async move {
+                if let Ok(rect) = e.data().get_client_rect().await {
+                    on_height.call(rect.size.height);
+                }
+            },
+            onpointerdown: move |_| hold.take(),
             {column("Name", "lname", Sort::Name, false)}
             {column("Kind", "lkind", Sort::Kind, false)}
             {column("Size", "lsize", Sort::Size, true)}
@@ -463,14 +569,27 @@ fn Name(class: String, name: String) -> Element {
     }
 }
 
+/// A folder in a new tab (the middle button, or its menu).
+fn open_in_tab(nav: Nav, shell: Shell, item: &Item) {
+    if let Some(place) = folder_place(item) {
+        let within = nav.within.peek().clone();
+        crate::shell::open_tab(shell, crate::nav::At { place, within }, &item.name);
+    }
+}
+
 /// One item: a cell of the grid or a row of the list. A press opens a
 /// folder and picks a file, a second one opens the file; on a phone the
-/// first does ([`look::press`]).
+/// first does ([`look::press`]). With Shift or ⌘/Ctrl, or while the ticks
+/// are out, a press picks any of them.
 #[component]
 fn ItemCell(
     item: Item,
     space: String,
     on: bool,
+    /// The one of many the details are of.
+    lead: bool,
+    /// Ticks are out.
+    choosing: bool,
     grid: bool,
     show_at: bool,
     /// How many things are in it, when that is known.
@@ -482,27 +601,22 @@ fn ItemCell(
 ) -> Element {
     let mut nav = use_nav();
     let shell = app_shell::ui::use_shell();
+    let hold = use_context::<Hold>();
     let i = item;
     let away = !i.online && i.available.is_none() && !i.dir && !matches!(i.src, Src::Doc { .. });
     let class = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         if grid { "cell" } else { "row" },
         if on { " on" } else { "" },
+        if lead { " lead" } else { "" },
         if away { " away" } else { "" }
     );
     let at = (show_at || tells_where(&i)).then(|| crate::results::place_line(&i));
-    // A folder in a new tab (⌘/Ctrl-click; its menu has it too).
-    let in_tab = move |i: &Item| {
-        if let Some(place) = folder_place(i) {
-            let within = nav.within.peek().clone();
-            crate::shell::open_tab(shell, crate::nav::At { place, within }, &i.name);
-        }
-    };
-    let open = move |i: Item| match folder_place(&i) {
+    let open = move |i: &Item| match folder_place(i) {
         Some(p) => nav.go(p),
-        None => look::press(nav, shell, i),
+        None => look::press(nav, shell, i.clone()),
     };
-    let (press, twice, menu) = (i.clone(), i.clone(), i.clone());
+    let (down, press, tab, twice, menu) = (i.clone(), i.clone(), i.clone(), i.clone(), i.clone());
     let size = match holds {
         Some(n) => inside(n),
         None if i.dir => String::new(),
@@ -523,24 +637,48 @@ fn ItemCell(
                     on_height.call(rect.size.height);
                 }
             },
+            onpointerdown: move |e: PointerEvent| hold.down(nav, &down, &e),
+            onpointermove: move |e: PointerEvent| hold.moved(&e),
+            onpointerup: move |_| hold.up(),
+            onpointercancel: move |_| hold.up(),
             onclick: move |e: MouseEvent| {
-                let m = e.modifiers();
-                if press.dir && (m.meta() || m.ctrl()) {
-                    in_tab(&press);
-                } else {
-                    open(press.clone());
+                if !hold.was_long() && !select::press(nav, &press, e.modifiers()) {
+                    open(&press);
                 }
             },
-            ondoubleclick: move |_| look::open(nav, twice.clone()),
+            onmousedown: move |e: MouseEvent| {
+                // The middle button: no autoscroll, a tab on release.
+                if e.trigger_button() == Some(MouseButton::Auxiliary) {
+                    e.prevent_default();
+                }
+            },
+            onauxclick: move |e: PointerEvent| {
+                if e.trigger_button() == Some(MouseButton::Auxiliary) {
+                    e.prevent_default();
+                    open_in_tab(nav, shell, &tab);
+                }
+            },
+            ondoubleclick: move |e: MouseEvent| {
+                let m = e.modifiers();
+                if !(choosing || m.shift() || m.meta() || m.ctrl()) {
+                    look::open(nav, twice.clone());
+                }
+            },
             oncontextmenu: move |e: MouseEvent| {
                 e.prevent_default();
-                let p = e.client_coordinates();
-                // On a phone its details would come up over the menu.
-                if shell.form() != FormFactor::Phone {
-                    nav.selected.set(Some(menu.clone()));
+                // A finger held on it picks it (`hold`).
+                if !hold.by_finger() {
+                    let p = e.client_coordinates();
+                    on_menu.call((menu.clone(), (p.x, p.y)));
                 }
-                on_menu.call((menu.clone(), (p.x, p.y)));
             },
+            if choosing {
+                span { class: if on { "tick on" } else { "tick" },
+                    if on {
+                        IconView { icon: icons::CHECK, size: 14.0 }
+                    }
+                }
+            }
             KindIcon { icon: icon(&i.kind.icon), thumb, class: if sound { "sound" } else { "" } }
             if grid {
                 Name { class: "cname", name: i.name.clone() }
