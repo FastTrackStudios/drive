@@ -21,9 +21,25 @@ struct Shown {
 
 impl Linked {
     /// What the links that work at `now` (ms since the epoch) show.
+    #[cfg(test)]
     pub(crate) fn at(now: i64, space: &LoroDoc, kinds: &Kinds) -> Linked {
-        let mut links = projects::all_shares(space);
-        links.retain(|x| !x.expired(now));
+        Self::with_links(now, space, &LoroDoc::new(), kinds)
+    }
+    pub(crate) fn with_links(now: i64, space: &LoroDoc, doc: &LoroDoc, kinds: &Kinds) -> Linked {
+        use drive_files::links::{self, Link, Scope, State};
+        let mut links: Vec<Link> = projects::all_shares(space)
+            .into_iter()
+            .filter(|x| !x.expired(now))
+            .map(Link::from)
+            .collect();
+        links.extend(links::links(doc).into_iter().filter(|l| {
+            let used = if l.limit > 0 {
+                links::activity(doc, &l.token).downloads
+            } else {
+                0
+            };
+            l.scope == Scope::Project && l.state(now, used) == State::Works
+        }));
         let mut shown = Vec::new();
         if links.is_empty() {
             return Linked(shown);

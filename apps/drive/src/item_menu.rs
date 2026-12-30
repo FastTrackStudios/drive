@@ -14,7 +14,7 @@ use drive_spine::tags::Target;
 use loro::{LoroDoc, TreeID};
 
 use crate::browser::{
-    Item, Nav, Place, Src, app_label, app_links, enc, file_url, folder_place, use_nav,
+    Item, Nav, Place, Src, app_label, app_links, file_url, folder_place, use_nav,
 };
 use crate::common::undoable;
 use crate::folder::{
@@ -27,10 +27,6 @@ const DOWNLOAD: Icon = Icon(&[
     "M12 15V3",
     "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
     "m7 10 5 5 5-5",
-]);
-const LINK: Icon = Icon(&[
-    "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",
-    "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
 ]);
 const COPY: Icon = Icon(&[
     "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2Z",
@@ -72,6 +68,7 @@ pub struct Hands {
     nav: Nav,
     /// The space of the items on screen.
     space: String,
+    sender: crate::send::Sender,
     files: Doc,
     reg: Doc,
 }
@@ -83,6 +80,7 @@ pub fn use_hands(space: &str) -> Hands {
         shell: use_shell(),
         nav: use_nav(),
         space: space.to_string(),
+        sender: crate::send::use_sender(space),
         files: use_doc(files_doc(&own)),
         reg: use_doc(space_doc(space)),
     }
@@ -127,7 +125,11 @@ impl Hands {
 
     /// The menu of the Drive folder on screen.
     pub fn drive_folder_menu(&self, folder: &Item, at: (f64, f64)) {
-        let rows = grouped([self.sorting(folder), self.changing(folder)]);
+        let rows = grouped([
+            self.sender.menu_row(folder).into_iter().collect(),
+            self.sorting(folder),
+            self.changing(folder),
+        ]);
         open_menu_of(self.shell, &folder.name, at, rows);
     }
 
@@ -135,6 +137,8 @@ impl Hands {
     pub fn location_menu(&self, loc: &str, path: &str, name: &str, at: (f64, f64)) {
         let mut rows = Vec::new();
         if self.ours() {
+            let offer = crate::send::Offer::folder(&self.space, loc, path, name);
+            rows.push(self.sender.offer_row(offer));
             if path.trim_matches('/').is_empty() {
                 let (shell, space) = (self.shell, self.space.clone());
                 let loc = loc.to_string();
@@ -187,19 +191,13 @@ impl Hands {
             let name = item.name.clone();
             let shell = self.shell;
             let what = if cfg!(feature = "mobile") {
-                "Share"
+                "Send a copy"
             } else {
                 "Download"
             };
             rows.push(row(what, DOWNLOAD, move || download(shell, &url, &name)));
         }
-        if let Some(hash) = &item.available {
-            let shell = self.shell;
-            let link = absolute(&format!("/blobs/{hash}?name={}", enc(&item.name)));
-            rows.push(row("Copy link", LINK, move || {
-                copy(shell, &link, "Link copied");
-            }));
-        }
+        rows.extend(self.sender.menu_row(item));
         match &item.src {
             Src::Index { location, path, .. } => {
                 rows.push(self.copy_path(on_disk(&self.reg.peek(), location, path)));

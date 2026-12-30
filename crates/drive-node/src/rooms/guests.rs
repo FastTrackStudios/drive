@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use drive_files::links::State;
 use drive_files::projects::{self, Level};
 use drive_files::tree;
 use drive_proto::{DocId, GuestLevel, GuestSays, ToClient, ToNode};
@@ -47,7 +48,7 @@ const AT_ONCE: Duration = Duration::from_secs(16);
 pub(super) const WAITING: u64 = 32 * 1024 * 1024;
 pub(super) const WRITE: Duration = Duration::from_secs(30);
 
-/// A share link, as its holder says it ([`drive_proto::link_token`]).
+/// A link, as its holder says it ([`drive_proto::link_token`]).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct GuestLink {
     org: String,
@@ -138,18 +139,19 @@ fn cost(msg: &ToNode) -> Duration {
 }
 
 impl Rooms {
-    /// What `link` lets its holder do, while it's there and unexpired, and
-    /// whether its project offers each of `docs`.
+    /// What `link` lets its holder do, while it works, and whether its
+    /// project offers each of `docs`.
     async fn guest_may(&self, link: &GuestLink, docs: &[&str]) -> Option<(GuestLevel, Vec<bool>)> {
+        let (sent, used) = crate::share::link_of(self, &link.org, &link.token).await?;
+        // A link of some files, or of only some kinds, is for having those, not for working on
+        // a song.
+        if !crate::share::meets(&sent) || sent.state(drive_files::now_ms(), used) != State::Works {
+            return None;
+        }
         self.peek(&drive_files::space_doc(&link.org), |d| {
-            let share = projects::share(d, &link.token)?;
-            // A link of only some kinds of files is for having those, not for working on a song.
-            if share.expired(drive_files::now_ms()) || !share.kinds.is_empty() {
-                return None;
-            }
             let project = projects::projects(d)
                 .into_iter()
-                .find(|p| p.id == share.project)?;
+                .find(|p| p.id == sent.project)?;
             let offers = |doc: &&str| {
                 met_over(&link.org, doc).is_some_and(|path| {
                     project.parts.iter().any(|part| {
@@ -159,7 +161,7 @@ impl Rooms {
                     })
                 })
             };
-            Some((as_guest(share.level), docs.iter().map(offers).collect()))
+            Some((as_guest(sent.level()), docs.iter().map(offers).collect()))
         })
         .await
     }

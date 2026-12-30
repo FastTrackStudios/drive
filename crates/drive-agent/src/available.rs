@@ -52,7 +52,7 @@ impl Agent {
         Wishes {
             projects: projects::projects(&self.space),
             rules: self.rule_wishes().await,
-            links: Linked::at(drive_files::now_ms(), &self.space, &kinds),
+            links: Linked::with_links(drive_files::now_ms(), &self.space, &self.outgoing, &kinds),
             kinds,
         }
     }

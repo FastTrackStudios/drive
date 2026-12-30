@@ -478,13 +478,13 @@ pub async fn http_bytes(
     } else {
         url.to_string()
     };
-    let path = full.split('?').next().unwrap_or(&full).to_string();
+    let path = drive_proto::route_of(&full);
     let span = tracing::info_span!(
         "drive.http",
-        otel.name = %format!("{method} {}", crate::env::route_of(&path)),
+        otel.name = %format!("{method} {path}"),
         otel.kind = "client",
         http.request.method = %method,
-        url.full = %path,
+        url.path = %path,
         http.response.status_code = tracing::field::Empty,
     );
     let method = reqwest::Method::from_bytes(method.as_bytes()).ok()?;
@@ -715,5 +715,26 @@ mod share_tests {
         super::reload_without_query();
         assert_eq!(RESTARTS.load(Ordering::SeqCst), 2);
         *super::RESTART.lock().expect("not poisoned") = None;
+    }
+}
+
+/// A link copied when the node answers.
+pub fn prepare_copy() -> impl FnOnce(Option<String>) -> std::future::Ready<bool> {
+    |text| std::future::ready(text.as_deref().is_some_and(copy_text))
+}
+
+pub fn can_share_url() -> bool {
+    cfg!(target_os = "ios")
+}
+
+pub fn share_url(url: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::share_url(url).is_ok()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = url;
+        false
     }
 }
