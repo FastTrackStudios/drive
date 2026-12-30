@@ -669,7 +669,7 @@ impl Apps {
         Ok(LocalFile::at(path, ans.size, Some(hash), How::Fetched))
     }
 
-    fn fetcher(&self) -> Result<Arc<drive_transfer::Fetcher>, String> {
+    pub(super) fn fetcher(&self) -> Result<Arc<drive_transfer::Fetcher>, String> {
         if let Some(f) = self.fetcher.get() {
             return Ok(f.clone());
         }

@@ -91,6 +91,18 @@ pub async fn request(
     env::http_bytes(method, url, &headers, body).await
 }
 
+/// A link to another page of the node's, one that works where it is shown:
+/// in a page the path is enough, in a phone's web view (the app's own
+/// page, which follows no link to the node) it is the node's full address,
+/// which the phone opens in its browser.
+pub fn linked(href: String) -> String {
+    if cfg!(feature = "mobile") && href.starts_with('/') {
+        format!("{}{href}", origin())
+    } else {
+        href
+    }
+}
+
 /// The bytes of a file the node serves: the copy this phone kept of it when
 /// the file is one by its content (`/blobs/<hash>`) and was opened before,
 /// else the node's, which is then kept. So a file opened once opens again
@@ -179,6 +191,17 @@ mod tests {
         assert_eq!(blob_hash("/fetch/space/loc?path=%2Fa"), None);
         assert_eq!(blob_hash("/blobs/"), None);
         assert_eq!(blob_hash("/blobs/../etc"), None);
+    }
+
+    #[test]
+    fn a_page_keeps_its_links_and_a_phone_makes_them_whole() {
+        let page = linked("/studio/set/a".to_string());
+        if cfg!(feature = "mobile") {
+            assert!(page.ends_with("/studio/set/a") && page.contains("://"));
+        } else {
+            assert_eq!(page, "/studio/set/a");
+        }
+        assert_eq!(linked("https://x.test/a".to_string()), "https://x.test/a");
     }
 
     #[test]

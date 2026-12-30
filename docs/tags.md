@@ -118,6 +118,12 @@ every computer (the results say so).
   a name that matches nothing offers "Create", Enter on an empty field
   (or Escape) closes it. Fields below, edited in place; **+ Field** adds a
   template or any name.
+- **Many at once:** with more than one thing picked, the inspector shows
+  the tags they all have and the ones some have ("Drums 3 of 12"; a press
+  gives it to the rest); × removes a tag from all of them. **Tag** in the
+  bar under the list opens the same as a sheet. However many they are, it
+  is one edit of the document (`tags::tag_all`, `untag_all`), with an Undo
+  that leaves the ones that had the tag before as they were.
 - **Sidebar:** Tags, nested by parent, with how many things carry each
   (counting a thing under every tag above its own). A tag opens its
   things, with links up to its parents and down to its children.

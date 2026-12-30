@@ -1,23 +1,20 @@
 //! Tags in the browser: a thing's tags and fields in the inspector (the
 //! panel every app embeds, [`drive_dioxus::tags`]), the Tags place in the
-//! sidebar (every tag, nested, with counts), a tag's things, the tag
-//! manager, and the search box's tag language. The model is
+//! sidebar (every tag, nested, with counts) and the tag manager. What a tag
+//! or a search finds is [`crate::results`]; the model is
 //! [`drive_spine::tags`].
 
-use std::collections::HashSet;
-
+use app_shell::gestures::Detent;
+use app_shell::ui::{Sheet, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::tags::{TagsPanel, Thing};
-use drive_dioxus::{DocInfo, doc_name, use_doc, use_docs, use_drive};
-use drive_files::{files_doc, space_doc, tree};
-use drive_spine as spine;
-use drive_spine::kinds::Kinds;
-use drive_spine::tags::query::{self, Search, Subject};
+use drive_dioxus::{use_doc, use_drive};
 use drive_spine::tags::{self, Color, Library, NewTag, Tag, Target};
 
-use crate::browser::{
-    Item, Items, Place, Src, app_label, enc, get, hit_item, icon, online, tree_item, use_nav,
-};
+use crate::browser::{Item, Place, Src, use_nav};
+use crate::common::{Nothing, Waiting, counted, undoable};
+pub use crate::results::{SearchView, TagView};
+use crate::results::{arrived, use_offline, use_tag_counts};
 
 /// Tags' sheet, loaded once by the app (a sheet a component loads goes with it).
 pub const STYLE: Asset = asset!("/assets/tags.css");
@@ -27,7 +24,7 @@ fn now() -> i64 {
 }
 
 /// Who an edit is by: the signed-in person, or this browser's name.
-fn me() -> String {
+pub fn me() -> String {
     let ctx = use_drive();
     if ctx.who.is_empty() {
         ctx.me.peek().name.clone()
@@ -55,29 +52,12 @@ fn chip_style(t: &Tag) -> String {
 
 // ── a thing's tags and fields ───────────────────────────────────────────
 
-/// The inspector's Tags section for an item.
+/// The inspector's Tags section for an item that can have tags.
 #[component]
 pub fn ItemTags(space: String, item: Item) -> Element {
     let nav = use_nav();
     let Some(target) = target_of(&item) else {
-        return rsx! {
-            section { class: "isec",
-                h4 { "Tags" }
-                p { class: "hint",
-                    if item.dir { "Folders on computers are not tagged yet: tag the files in them." } else { "This file has not been read yet; it can be tagged once its computer indexes it." }
-                }
-            }
-        };
-    };
-    let note = match &target {
-        Target::Content(_) if item.copies > 1 => Some(format!(
-            "Tagged by content: the same tags show on all {} copies.",
-            item.copies
-        )),
-        Target::Content(_) => {
-            Some("Tagged by content: copies, moves and renames keep the tags.".to_string())
-        }
-        _ => None,
+        return rsx! {};
     };
     rsx! {
         section { class: "isec",
@@ -86,7 +66,6 @@ pub fn ItemTags(space: String, item: Item) -> Element {
                 key: "{target.key()}",
                 target: Thing::in_org(space, target),
                 on_open: move |id: String| nav.go(Place::Tag(id)),
-                note,
                 fields: true,
             }
         }
@@ -101,7 +80,7 @@ pub fn ItemTags(space: String, item: Item) -> Element {
 pub fn SidebarTags(space: String) -> Element {
     let doc = use_doc(tags::tags_doc(&space));
     let lib = Library::load(&doc.loro());
-    let counts = lib.counts();
+    let counts = use_tag_counts(&space, &lib);
     let mut rows: Vec<(usize, Tag)> = Vec::new();
     fn walk(
         lib: &Library,
@@ -138,7 +117,7 @@ pub fn SidebarTags(space: String) -> Element {
                             at: at(Place::Tag(t.id.clone())),
                             label: t.name.clone(),
                             color: t.color.hex(),
-                            note: if count > 0 { count.to_string() } else { String::new() },
+                            note: if count > 0 { crate::common::number(count) } else { String::new() },
                             depth,
                         }
                     }
@@ -149,367 +128,205 @@ pub fn SidebarTags(space: String) -> Element {
     }
 }
 
-// ── results: a search or a tag ──────────────────────────────────────────
-
-/// What the results are of.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Wanted {
-    /// The search box's text.
-    Text(String),
-    /// A tag and everything under it.
-    Tag(String),
-}
-
-/// The search box: plain words search names as always; a search that
-/// names a tag or uses the language (AND/OR/NOT, brackets, path:, kind:,
-/// special:, a field) runs as a tag search.
-#[component]
-pub fn SearchView(space: String, q: String) -> Element {
-    rsx! {
-        Results { space, wanted: Wanted::Text(q) }
-    }
-}
-
-/// Everything tagged with a tag, or a tag under it.
-#[component]
-pub fn TagView(space: String, id: String) -> Element {
-    rsx! {
-        Results { space, wanted: Wanted::Tag(id) }
-    }
-}
-
-#[component]
-fn Results(space: String, wanted: Wanted) -> Element {
-    let nav = use_nav();
-    let doc = use_doc(tags::tags_doc(&space));
-    let spine_doc = use_doc(spine::SPINE);
-    let files = use_doc(files_doc(&space));
-    let reg = use_doc(space_doc(&space));
-    let docs = use_docs("");
-    let lib = Library::load(&doc.loro());
-    let kinds = Kinds::load(&spine_doc.loro());
-    let parsed: Result<Option<Search>, String> = match &wanted {
-        Wanted::Text(q) => Search::new(q, &lib).map_err(|e| e.message),
-        Wanted::Tag(id) => Ok(Some(Search::for_tag(id, &lib))),
-    };
-    let search = parsed.clone().ok().flatten();
-    // What to ask the node for: one name search for plain words (as the
-    // box always did); otherwise the tagged files, and what names, path
-    // pieces and kinds find.
-    let mut asks: Vec<String> = Vec::new();
-    let mut hashes: Vec<String> = Vec::new();
-    if let Some(s) = &search {
-        if let (true, Wanted::Text(q)) = (s.is_plain(), &wanted) {
-            asks.push(format!("q={}&limit=200", enc(q.trim())));
-        } else {
-            let h = s.hints();
-            if h.tagged {
-                let targets = match &wanted {
-                    Wanted::Tag(id) => lib.tagged(id),
-                    Wanted::Text(_) => lib.targets().map(|(target, _)| target).collect(),
-                };
-                hashes = targets
-                    .into_iter()
-                    .filter_map(|target| match target {
-                        Target::Content(hash)
-                            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                        {
-                            Some(hash)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                hashes.sort_unstable();
-                hashes.dedup();
-            }
-            for w in h.words {
-                asks.push(format!("q={}&limit=300", enc(&w)));
-            }
-            for k in h.kinds {
-                let exts = query::kind_extensions(&kinds, &k).join(",");
-                if !exts.is_empty() {
-                    asks.push(format!("exts={}&limit=500", enc(&exts)));
-                }
-            }
-        }
-    }
-    let key = asks.join("|");
-    let sp = space.clone();
-    let rows = use_resource(use_reactive!(|(sp, key, hashes)| async move {
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        // The tagged contents go in the body: a tag can be on more files
-        // than a URL can name.
-        if !hashes.is_empty()
-            && let Some(v) = post_search(&sp, &hashes).await
-            && let Some(r) = v["results"].as_array()
-        {
-            out.extend(r.iter().cloned());
-        }
-        for ask in key.split('|').filter(|a| !a.is_empty()) {
-            if let Some(v) = get(format!("/search?space={}&{ask}", enc(&sp))).await
-                && let Some(r) = v["results"].as_array()
-            {
-                out.extend(r.iter().cloned());
-            }
-        }
-        out
-    }));
-    let f = files.loro();
-    let r = reg.loro();
-    let up = online(&reg);
-    let mut items: Vec<Item> = Vec::new();
-    let mut projects: Vec<(String, String)> = Vec::new();
-    if let Some(s) = &search {
-        let hit = |item: &Item, path: &str| {
-            let on = target_of(item).map(|t| lib.on(&t)).unwrap_or_default();
-            let words = query::kind_words(&kinds, &item.kind);
-            s.matches(&Subject {
-                name: &item.name,
-                path,
-                kinds: &words,
-                on: &on,
-            })
-        };
-        for (p, e) in tree::files(&f) {
-            if tree::in_trash(&f, e.id) {
-                continue;
-            }
-            let it = tree_item(&e, &p, &r, &up, &kinds);
-            if hit(&it, &p) {
-                items.push(it);
-            }
-        }
-        let mut seen = HashSet::new();
-        for h in rows().unwrap_or_default() {
-            let it = hit_item(&h, &kinds);
-            let Src::Index { location, path, .. } = &it.src else {
-                continue;
-            };
-            if !seen.insert(format!("{location}/{path}")) {
-                continue;
-            }
-            let path = path.clone();
-            if hit(&it, &path) {
-                items.push(it);
-            }
-        }
-        let regp = drive_files::projects::projects(&r);
-        let all_docs = docs();
-        for (t, _) in lib.targets() {
-            match t {
-                Target::Doc(id) => {
-                    let kind = kinds.of_doc(&id).clone();
-                    let listed = all_docs.iter().find(|d| d.id == id).cloned();
-                    let info = listed.unwrap_or_else(|| DocInfo {
-                        id: id.clone(),
-                        ..DocInfo::default()
-                    });
-                    let it = Item {
-                        name: doc_name(Some(&kind), &info),
-                        dir: false,
-                        size: info.bytes,
-                        mtime: 0,
-                        at: app_label(&kind.app),
-                        online: true,
-                        copies: 1,
-                        kept: None,
-                        available: None,
-                        src: Src::Doc {
-                            id: id.clone(),
-                            peers: info.peers,
-                        },
-                        kind,
-                    };
-                    if hit(&it, &id) {
-                        items.push(it);
-                    }
-                }
-                Target::Project(id) => {
-                    if let Some(p) = regp.iter().find(|p| p.id == id) {
-                        let on = lib.on(&Target::Project(id.clone()));
-                        if s.matches(&Subject {
-                            name: &p.name,
-                            path: &p.name,
-                            kinds: &[],
-                            on: &on,
-                        }) {
-                            projects.push((p.id.clone(), p.name.clone()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let n = items.len() + projects.len();
-    let tag_mode = search.as_ref().is_some_and(|s| !s.is_plain());
-    let (title, ic) = match &wanted {
-        Wanted::Text(q) => (format!("“{}”", q.trim()), "Search"),
-        Wanted::Tag(id) => (lib.label(id), "Collection"),
-    };
-    let tag = match &wanted {
-        Wanted::Tag(id) => lib.get(id).cloned(),
-        _ => None,
-    };
-    let open = search.as_ref().is_some_and(|s| s.hints().open);
-    rsx! {
-        div { class: "viewhead",
-            div { class: "kindtitle",
-                if let Some(t) = &tag {
-                    span { class: "tagdot big", style: chip_style(t) }
-                } else {
-                    img { src: icon(ic), alt: "" }
-                }
-                h1 { "{title}" }
-                span { class: "count", "{n} found" }
-                if tag_mode && matches!(wanted, Wanted::Text(_)) {
-                    span { class: "chip tagmode", title: "Searching tags (see docs/tags.md)", "tag search" }
-                }
-            }
-            if let Err(e) = &parsed {
-                p { class: "searcherr", "{e}" }
-            }
-            if let Some(t) = &tag {
-                if !t.parents.is_empty() || !lib.children(&t.id).is_empty() {
-                    p { class: "hint taghier",
-                        for p in t.parents.iter() {
-                            {
-                                let p = p.clone();
-                                let label = lib.label(&p);
-                                rsx! {
-                                    button { key: "{p}", class: "taglink", onclick: move |_| nav.go(Place::Tag(p.clone())), "↑ {label}" }
-                                }
-                            }
-                        }
-                        for c in lib.children(&t.id) {
-                            {
-                                let c = c.id.clone();
-                                let label = lib.label(&c);
-                                rsx! {
-                                    button { key: "{c}", class: "taglink", onclick: move |_| nav.go(Place::Tag(c.clone())), "↓ {label}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if open {
-                p { class: "hint", "NOT and special: look at the Drive and at tagged files; files on computers are otherwise found by their names, paths and kinds." }
-            }
-            if !projects.is_empty() {
-                div { class: "tagprojects",
-                    for (id , name) in projects {
-                        button {
-                            key: "{id}",
-                            class: "chip",
-                            onclick: move |_| nav.go(Place::Project(id.clone())),
-                            "Project · {name}"
-                        }
-                    }
-                }
-            }
-        }
-        Items {
-            items,
-            show_at: true,
-            empty: match &wanted {
-                Wanted::Text(_) if parsed.is_err() => "Finish the search to see what it finds.".to_string(),
-                Wanted::Text(_) => "Nothing found in the Drive or on any computer.".to_string(),
-                Wanted::Tag(_) => "Nothing carries this tag yet. Pick a file and add it in the inspector.".to_string(),
-            },
-            loading: rows().is_none(),
-        }
-    }
-}
-
 // ── the tag manager ─────────────────────────────────────────────────────
 
-/// Every tag: rename it, colour it, give it a shorthand, aliases, parents;
-/// make it a category or hidden; delete it (after a confirmation).
+/// The window's width from which a tag is edited beside the list.
+const BESIDE: f64 = 1024.0;
+/// More tags than this get a field to find one.
+const FEW: usize = 8;
+
+/// Every tag: open its files, make a new one, change or delete one.
 #[component]
 pub fn TagManager(space: String) -> Element {
+    let shell = use_shell();
+    let nav = use_nav();
     let doc = use_doc(tags::tags_doc(&space));
+    let ready = arrived(&doc, use_offline());
     let lib = Library::load(&doc.loro());
-    let counts = lib.counts();
+    let counts = use_tag_counts(&space, &lib);
     let mut picked = use_signal(|| None::<String>);
-    let mut draft = use_signal(String::new);
+    let mut adding = use_signal(|| false);
     let mut filter = use_signal(String::new);
-    let by = me();
-    let q = filter().to_lowercase();
+    let q = filter().trim().to_lowercase();
     let list: Vec<Tag> = lib
         .all()
         .into_iter()
         .filter(|t| q.is_empty() || t.names().any(|n| n.to_lowercase().contains(&q)))
         .cloned()
         .collect();
-    let cur = picked().and_then(|id| lib.get(&id).cloned());
-    let editing = cur.is_some();
+    let total = lib.all().len();
+    let cur = picked().filter(|id| lib.get(id).is_some());
+    // Beside the list where there is room for both, else a sheet over it.
+    let beside = shell.viewport().0 >= BESIDE;
+    let split = beside && cur.is_some();
     rsx! {
         div { class: "pane wide tagmanager",
             div { class: "panehead",
                 h1 { "Tags" }
-                span { class: "count", "{lib.all().len()} tags" }
-            }
-            div { class: "capture",
-                input {
-                    placeholder: "New tag",
-                    value: "{draft}",
-                    oninput: move |e| draft.set(e.value()),
-                    onkeydown: {
-                        let (doc, by) = (doc.clone(), by.clone());
-                        move |e: KeyboardEvent| {
-                            let name = draft().trim().to_string();
-                            if e.key().to_string() == "Enter" && !name.is_empty() {
-                                let id = doc.edit(|d| tags::create(d, NewTag { name: &name, ..NewTag::default() }, &by, now()).ok());
-                                draft.set(String::new());
-                                picked.set(id);
-                            }
-                        }
-                    },
+                if ready {
+                    span { class: "count", {counted(total, "tag")} }
                 }
+                button { class: "primary", onclick: move |_| adding.set(true), "New tag" }
+            }
+            if ready && total > FEW {
                 input {
-                    placeholder: "Filter",
+                    class: "tagfind",
+                    r#type: "search",
+                    placeholder: "Find a tag",
+                    "aria-label": "Find a tag",
                     value: "{filter}",
                     oninput: move |e| filter.set(e.value()),
                 }
             }
-            if !lib.broken().is_empty() {
+            if ready && !lib.broken().is_empty() {
                 p { class: "searcherr",
-                    "Two people put tags under each other at once; Drive ignores: "
-                    {lib.broken().iter().map(|(c, p)| format!("{} under {}", lib.label(c), lib.label(p))).collect::<Vec<_>>().join(", ")}
+                    {lib.broken().iter().map(|(c, p)| format!("{} and {} are each in the other; Drive leaves {} out of {}.", lib.label(c), lib.label(p), lib.label(c), lib.label(p))).collect::<Vec<_>>().join(" ")}
                 }
             }
-            div { class: if editing { "tagmgr editing" } else { "tagmgr" },
-                div { class: "taglist",
-                    for t in list {
-                        {
-                            let id = t.id.clone();
-                            let on = picked().as_deref() == Some(t.id.as_str());
-                            let count = counts.get(&t.id).copied().unwrap_or(0);
-                            let parents = t.parents.iter().map(|p| lib.label(p)).collect::<Vec<_>>().join(", ");
-                            rsx! {
-                                button {
-                                    key: "{t.id}",
-                                    class: if on { "tagrow on" } else { "tagrow" },
-                                    onclick: move |_| picked.set(Some(id.clone())),
-                                    span { class: "tagchip solo", style: chip_style(&t), span { class: "tagname", "{lib.label(&t.id)}" } }
-                                    if !parents.is_empty() {
-                                        span { class: "tagmeta", "under {parents}" }
+            if !ready {
+                Waiting {}
+            } else if list.is_empty() {
+                Nothing { icon: "Search", words: "No tag named “{filter().trim()}”",
+                    button { class: "primary ghost", onclick: move |_| filter.set(String::new()), "Clear" }
+                }
+            } else {
+                div { class: if split { "tagmgr editing" } else { "tagmgr" },
+                    div { class: "taglist",
+                        for t in list {
+                            {
+                                let (open, edit) = (t.id.clone(), t.id.clone());
+                                let on = split && cur.as_deref() == Some(t.id.as_str());
+                                let count = counts.get(&t.id).copied().unwrap_or(0);
+                                let label = lib.label(&t.id);
+                                let mut about: Vec<String> = t.parents.iter().map(|p| format!("in {}", lib.label(p))).collect();
+                                if t.hidden {
+                                    about.push("hidden".to_string());
+                                }
+                                let about = about.join(", ");
+                                rsx! {
+                                    div { key: "{t.id}", class: if on { "tagrow on" } else { "tagrow" },
+                                        button { class: "tagopen", onclick: move |_| nav.go(Place::Tag(open.clone())),
+                                            span { class: "tagchip solo", style: chip_style(&t), span { class: "tagname", "{label}" } }
+                                            span { class: "tagmeta", "{about}" }
+                                            if count > 0 {
+                                                span { class: "tagcount", {crate::common::number(count)} }
+                                            }
+                                        }
+                                        button {
+                                            class: "tagedit",
+                                            "aria-label": "Edit {label}",
+                                            onclick: move |_| picked.set(Some(edit.clone())),
+                                            "Edit"
+                                        }
                                     }
-                                    if t.category {
-                                        span { class: "chip", "category" }
-                                    }
-                                    if t.hidden {
-                                        span { class: "chip", "hidden" }
-                                    }
-                                    span { class: "tagcount", "{count}" }
                                 }
                             }
                         }
                     }
+                    if let Some(id) = cur.clone().filter(|_| beside) {
+                        TagEditor { key: "{id}", space: space.clone(), id: id.clone(), insheet: false, on_done: move |()| picked.set(None) }
+                    }
                 }
-                if let Some(t) = cur {
-                    TagEditor { key: "{t.id}", space: space.clone(), id: t.id.clone(), on_done: move |_| picked.set(None) }
+            }
+        }
+        Sheet {
+            open: adding(),
+            title: "New tag",
+            detent: Detent::Fit,
+            detents: vec![Detent::Fit],
+            render: {
+                let space = space.clone();
+                Callback::new(move |()| rsx! {
+                    NewTagForm { space: space.clone(), on_done: move |()| adding.set(false) }
+                })
+            },
+            on_close: move |()| adding.set(false),
+        }
+        Sheet {
+            open: cur.is_some() && !beside,
+            title: "Edit tag",
+            detent: Detent::Large,
+            detents: vec![Detent::Large],
+            render: {
+                let (space, id) = (space.clone(), cur.clone().unwrap_or_default());
+                Callback::new(move |()| rsx! {
+                    TagEditor { space: space.clone(), id: id.clone(), insheet: true, on_done: move |()| picked.set(None) }
+                })
+            },
+            on_close: move |()| picked.set(None),
+        }
+    }
+}
+
+/// A new tag: its name and its color.
+#[component]
+fn NewTagForm(space: String, on_done: EventHandler<()>) -> Element {
+    let doc = use_doc(tags::tags_doc(&space));
+    let lib = Library::load(&doc.loro());
+    let by = me();
+    let mut name = use_signal(String::new);
+    // A color of its own to start with: the next of the palette.
+    let mut color = use_signal(|| Color::ALL[1 + lib.all().len() % (Color::ALL.len() - 1)]);
+    let typed = name().trim().to_string();
+    let same = typed.to_lowercase();
+    let taken = !typed.is_empty() && lib.all().into_iter().any(|t| t.name.to_lowercase() == same);
+    let add = move || {
+        let name = name.peek().trim().to_string();
+        if name.is_empty() || taken {
+            return;
+        }
+        let new = NewTag {
+            name: &name,
+            color: *color.peek(),
+            ..NewTag::default()
+        };
+        if doc.edit(|d| tags::create(d, new, &by, now()).is_ok()) {
+            on_done.call(());
+        }
+    };
+    let enter = add.clone();
+    rsx! {
+        div { class: "tagnew",
+            input {
+                class: "tagnewname",
+                placeholder: "Name",
+                "aria-label": "Name",
+                value: "{name}",
+                onmounted: move |e| async move {
+                    let _ = e.set_focus(true).await;
+                },
+                oninput: move |e| name.set(e.value()),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key().to_string() == "Enter" {
+                        e.prevent_default();
+                        enter();
+                    }
+                },
+            }
+            Swatches { color: color(), on_pick: move |c: Color| color.set(c) }
+            if taken {
+                p { class: "searcherr", "There is already a tag named “{typed}”" }
+            }
+            button { class: "primary", disabled: typed.is_empty() || taken, onclick: move |_| add(), "Add tag" }
+        }
+    }
+}
+
+/// The palette, with the color it is now.
+#[component]
+fn Swatches(color: Color, on_pick: EventHandler<Color>) -> Element {
+    rsx! {
+        div { class: "swatches", role: "radiogroup", "aria-label": "Color",
+            for c in Color::ALL {
+                button {
+                    key: "{c.id()}",
+                    class: if c == color { "swatch on" } else { "swatch" },
+                    style: "--tag: {c.hex()}",
+                    role: "radio",
+                    "aria-checked": if c == color { "true" } else { "false" },
+                    "aria-label": c.label(),
+                    title: c.label(),
+                    onclick: move |_| on_pick.call(c),
                 }
             }
         }
@@ -519,19 +336,33 @@ pub fn TagManager(space: String) -> Element {
 /// One edit of a tag, run when the person asks for it.
 type TagEdit = Box<dyn FnOnce(&loro::LoroDoc) -> tags::Result<()>>;
 
+/// A tag's name, color, other names and where it belongs; each change is
+/// kept at once.
 #[component]
-fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
+fn TagEditor(
+    space: String,
+    id: String,
+    /// Drawn in a sheet, which has a head of its own.
+    insheet: bool,
+    on_done: EventHandler<()>,
+) -> Element {
     let nav = use_nav();
+    let shell = use_shell();
     let doc = use_doc(tags::tags_doc(&space));
     let lib = Library::load(&doc.loro());
     let mut alias = use_signal(String::new);
     let mut parent = use_signal(String::new);
     let mut problem = use_signal(String::new);
-    let mut confirm = use_signal(|| false);
+    let counts = use_tag_counts(&space, &lib);
     let Some(t) = lib.get(&id).cloned() else {
         return rsx! {};
     };
-    let count = lib.counts().get(&id).copied().unwrap_or(0);
+    let count = counts.get(&id).copied().unwrap_or(0);
+    let files = lib
+        .tagged(&id)
+        .iter()
+        .all(|t| matches!(t, Target::File(_) | Target::Content(_)));
+    let things = counted(count, if files { "file" } else { "item" });
     let edit = {
         let doc = doc.clone();
         move |f: TagEdit| match doc.edit(f) {
@@ -548,13 +379,36 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
         .take(5)
         .map(|p| (p.id.clone(), lib.label(&p.id)))
         .collect();
+    // What is on a tag under it stays tagged so: not counted as its own.
+    let alone = lib.children(&id).is_empty();
+    // Gone at once, with everything it was on; Undo puts it all back.
+    let remove = {
+        let (doc, id, label, things) = (doc.clone(), id.clone(), lib.label(&id), things.clone());
+        move |_| match doc.edit(|d| tags::take_away(d, &id)) {
+            Ok(gone) => {
+                on_done.call(());
+                let said = if count > 0 && alone {
+                    format!("Deleted “{label}”, it was on {things}")
+                } else {
+                    format!("Deleted “{label}”")
+                };
+                let doc = doc.clone();
+                undoable(shell, said, move |()| {
+                    doc.edit(|d| gone.put_back(d).ok());
+                });
+            }
+            Err(e) => problem.set(e.to_string()),
+        }
+    };
     let first_parent = parent_choices.first().map(|p| p.0.clone());
     let id2 = id.clone();
     rsx! {
-        div { class: "tageditor",
+        div { class: if insheet { "tageditor insheet" } else { "tageditor" },
             div { class: "tagedhead",
                 span { class: "tagchip solo", style: chip_style(&t), span { class: "tagname", "{lib.label(&id)}" } }
-                button { class: "tagx", title: "Close", onclick: move |_| on_done.call(()), "✕" }
+                if !insheet {
+                    button { class: "tagx", title: "Close", "aria-label": "Close", onclick: move |_| on_done.call(()), "✕" }
+                }
             }
             label { class: "tagfield",
                 span { "Name" }
@@ -572,10 +426,9 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                 }
             }
             label { class: "tagfield",
-                span { "Shorthand" }
+                span { "Short name" }
                 input {
                     value: "{t.shorthand}",
-                    placeholder: "dr",
                     onchange: {
                         let mut edit = edit.clone();
                         let id = id.clone();
@@ -588,30 +441,21 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                 }
             }
             div { class: "tagfield",
-                span { "Colour" }
-                div { class: "swatches",
-                    for c in Color::ALL {
-                        {
-                            let mut edit = edit.clone();
+                span { "Color" }
+                Swatches {
+                    color: t.color,
+                    on_pick: {
+                        let mut edit = edit.clone();
+                        let id = id.clone();
+                        move |c: Color| {
                             let id = id.clone();
-                            rsx! {
-                                button {
-                                    key: "{c.id()}",
-                                    class: if c == t.color { "swatch on" } else { "swatch" },
-                                    style: "--tag: {c.hex()}",
-                                    title: "{c.label()}",
-                                    onclick: move |_| {
-                                        let id = id.clone();
-                                        edit(Box::new(move |d| tags::set_color(d, &id, c)));
-                                    },
-                                }
-                            }
+                            edit(Box::new(move |d| tags::set_color(d, &id, c)));
                         }
-                    }
+                    },
                 }
             }
             div { class: "tagfield",
-                span { "Aliases" }
+                span { "Other names" }
                 div { class: "tagchips",
                     for a in t.aliases.iter() {
                         {
@@ -622,6 +466,7 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                                     span { class: "tagname", "{a}" }
                                     button {
                                         class: "tagx",
+                                        "aria-label": "Remove {a}",
                                         onclick: move |_| {
                                             let (id, a2) = (id.clone(), a2.clone());
                                             edit(Box::new(move |d| tags::remove_alias(d, &id, &a2)));
@@ -634,7 +479,8 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                     }
                     input {
                         class: "taginput small",
-                        placeholder: "+ alias",
+                        placeholder: "Add a name",
+                        "aria-label": "Add a name",
                         value: "{alias}",
                         oninput: move |e| alias.set(e.value()),
                         onkeydown: {
@@ -652,7 +498,7 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                 }
             }
             div { class: "tagfield",
-                span { "Parents" }
+                span { "In" }
                 div { class: "tagchips",
                     for p in t.parents.iter() {
                         if let Some(pt) = lib.get(p) {
@@ -664,6 +510,7 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                                         span { class: "tagname", "{lib.label(p)}" }
                                         button {
                                             class: "tagx",
+                                            "aria-label": "Remove {lib.label(p)}",
                                             onclick: move |_| {
                                                 let (id, p2) = (id.clone(), p2.clone());
                                                 edit(Box::new(move |d| tags::remove_parent(d, &id, &p2)));
@@ -677,7 +524,8 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                     }
                     input {
                         class: "taginput small",
-                        placeholder: "+ parent",
+                        placeholder: "Add a tag",
+                        "aria-label": "Put it in a tag",
                         value: "{parent}",
                         oninput: move |e| parent.set(e.value()),
                         onkeydown: {
@@ -738,7 +586,7 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                         }
                     },
                 }
-                span { "Category: group the tags under it in the inspector" }
+                span { "A heading for the tags in it" }
             }
             label { class: "tagcheck",
                 input {
@@ -753,59 +601,31 @@ fn TagEditor(space: String, id: String, on_done: EventHandler<()>) -> Element {
                         }
                     },
                 }
-                span { "Hidden: things with it stay out of searches that do not name it" }
+                span { "Keep its files out of other searches" }
             }
             if !problem().is_empty() {
                 p { class: "searcherr", "{problem}" }
             }
             div { class: "tagedacts",
-                button { class: "primary ghost", onclick: move |_| nav.go(Place::Tag(id2.clone())), "Show {count} tagged" }
+                if count > 0 {
+                    button { class: "primary ghost", onclick: move |_| nav.go(Place::Tag(id2.clone())), "Show {things}" }
+                }
                 if !t.builtin {
-                    if confirm() {
-                        button {
-                            class: "primary tagdanger",
-                            onclick: {
-                                let mut edit = edit.clone();
-                                let id = id.clone();
-                                move |_| {
-                                    let id = id.clone();
-                                    edit(Box::new(move |d| tags::delete(d, &id)));
-                                    confirm.set(false);
-                                    on_done.call(());
-                                }
-                            },
-                            if count > 0 { "Delete, and take it off {count}" } else { "Delete it" }
-                        }
-                        button { class: "primary ghost", onclick: move |_| confirm.set(false), "Keep it" }
-                    } else {
-                        button { class: "primary ghost tagdanger", onclick: move |_| confirm.set(true), "Delete…" }
-                    }
+                    button { class: "primary ghost tagdanger", onclick: remove, "Delete" }
+                }
+                if insheet {
+                    button { class: "primary", onclick: move |_| on_done.call(()), "Done" }
                 }
             }
         }
     }
 }
 
-/// Every indexed copy of these contents: one POST `/search`.
-async fn post_search(space: &str, sampled: &[String]) -> Option<serde_json::Value> {
-    let body = serde_json::json!({ "sampled": sampled, "limit": 1000 }).to_string();
-    let (status, bytes) = crate::host::request(
-        "POST",
-        &format!("/search?space={}", enc(space)),
-        Some("application/json"),
-        Some(body.into_bytes()),
-    )
-    .await?;
-    if !(200..300).contains(&status) {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use drive_dioxus::tags::of_doc_id;
+    use drive_spine::kinds::Kinds;
 
     /// The inspector and the panel inside a document's own app read and
     /// write one key (drive#24).
