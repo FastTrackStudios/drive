@@ -163,7 +163,7 @@ fn place(tmp: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
 /// otherwise. A plain rename replaces an empty folder (or, for a file, any
 /// file) that appeared at `to` after it was checked (drive#63). Where the
 /// system cannot refuse atomically, it checks first.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::ffi::CString;
