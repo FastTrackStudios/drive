@@ -360,6 +360,39 @@ impl Filesystem for OneFs {
         }
     }
 
+    fn fsync(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match side(ino) {
+            Side::Drive => self.drive.fsync(req, ino, fh, datasync, reply),
+            // Only read there.
+            Side::Devices => reply.ok(),
+        }
+    }
+
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match side(ino) {
+            Side::Drive => self.drive.fsyncdir(req, ino, fh, datasync, reply),
+            Side::Devices => reply.ok(),
+        }
+    }
+
+    fn destroy(&mut self) {
+        self.drive.destroy();
+    }
+
     fn release(
         &self,
         req: &Request,

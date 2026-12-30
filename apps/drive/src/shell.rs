@@ -20,8 +20,8 @@ use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
 use crate::browser::{
-    Content, Inspector, Preview, app_label, device_icon, get, online, plural, project_icon, s,
-    use_quick_look,
+    Content, Inspector, NotSaved, Preview, any_not_saved, app_label, device_icon, get, online,
+    plural, project_icon, s, use_edits_provider, use_quick_look,
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
@@ -133,14 +133,19 @@ pub fn Browser() -> Element {
     let naming = use_signal(|| None::<Naming>);
     let destination = mobile::destination_of(&(navs.active().place)());
     let projects_space = space.clone();
-    let offline = mobile::use_no_connection();
-    let accessory = if mobile::uploads_showing(uploads) {
-        Some(rsx! { mobile::UploadAccessory {} })
-    } else if offline && cfg!(feature = "mobile") {
-        Some(rsx! { mobile::NoConnection {} })
-    } else {
-        None
-    };
+    let edits = use_edits_provider();
+    let offline = mobile::use_no_connection() && cfg!(feature = "mobile");
+    let uploading = mobile::uploads_showing(uploads);
+    let accessory = (uploading || offline || any_not_saved(edits)).then(|| {
+        rsx! {
+            if uploading {
+                mobile::UploadAccessory {}
+            } else if offline {
+                mobile::NoConnection {}
+            }
+            NotSaved {}
+        }
+    });
     let kinds = use_hook(|| {
         TabKinds::new().with(
             TabKind::new(TAB_KIND, "Place", |ctx: TabCtx| {

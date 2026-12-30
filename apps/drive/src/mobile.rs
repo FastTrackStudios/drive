@@ -11,6 +11,7 @@ use app_shell::ui::{
 use dioxus::html::FileData;
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_drive};
+use drive_files::conflicts::Content;
 use drive_files::{files_doc, space, space_doc, tree};
 use loro::TreeID;
 
@@ -117,16 +118,11 @@ async fn send(files: &Doc, reg: &Doc, cur: Option<TreeID>, name: &str, bytes: &[
     match sent {
         Some((status, _)) if (200..300).contains(&status) => {
             files.edit(|d| {
-                // A file of that name gets the new bytes; a folder of that
-                // name keeps its own, and the file goes beside it (listed
-                // as `name (2)`) rather than nowhere (drive#64).
-                let id = match tree::lookup(d, cur, name) {
-                    Some(x) if !x.dir => Some(x.id),
-                    _ => tree::create_file(d, cur, name).ok(),
+                let new = Content {
+                    hash: &hash,
+                    size: bytes.len() as u64,
                 };
-                if let Some(id) = id {
-                    let _ = tree::set_content(d, id, bytes.len() as u64, &hash);
-                }
+                let _ = crate::saves::upload(d, cur, name, new);
             });
             reg.edit(|d| {
                 let _ = space::set_held(d, "node", &hash, Some("stored"));

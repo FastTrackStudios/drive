@@ -5,7 +5,7 @@
 //! `page`, its id. Moves and renames from several devices merge; two files
 //! given the same name at once both survive, and listings tell them apart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use loro::{LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 
@@ -86,15 +86,33 @@ pub fn children(doc: &LoroDoc, parent: Option<TreeID>) -> Vec<Entry> {
             b.id.to_string(),
         ))
     });
-    let mut seen: HashMap<String, u32> = HashMap::new();
-    for e in &mut out {
-        let c = seen.entry(e.name.clone()).or_insert(0);
-        *c += 1;
-        if *c > 1 {
-            e.name = numbered(&e.name, *c);
-        }
-    }
+    tell_apart(&mut out);
     out
+}
+
+/// Number the later of the entries sharing a name, past any that already has
+/// that number in its own name: every listed name is one entry's alone.
+fn tell_apart(entries: &mut [Entry]) {
+    let mut count: HashMap<String, u32> = HashMap::new();
+    for e in entries.iter() {
+        *count.entry(e.name.clone()).or_insert(0) += 1;
+    }
+    if count.len() == entries.len() {
+        return;
+    }
+    let mut taken: HashSet<String> = count.into_keys().collect();
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for e in entries.iter_mut() {
+        let k = seen.entry(e.name.clone()).or_insert(0);
+        *k += 1;
+        if *k == 1 {
+            continue;
+        }
+        while !taken.insert(numbered(&e.name, *k)) {
+            *k += 1;
+        }
+        e.name = numbered(&e.name, *k);
+    }
 }
 
 fn numbered(name: &str, k: u32) -> String {
@@ -204,12 +222,52 @@ pub fn create_page(
 }
 
 /// A file's new content: its size and hash (the commit point of an upload).
+/// Over a version somebody else may have replaced meanwhile it is saved with
+/// [`crate::conflicts::save`], which loses neither.
 pub fn set_content(doc: &LoroDoc, id: TreeID, size: u64, hash: &str) -> loro::LoroResult<()> {
+    set_content_at(doc, id, size, hash, crate::now_ms())
+}
+
+/// [`set_content`], modified at `mtime` (ms).
+pub(crate) fn set_content_at(
+    doc: &LoroDoc,
+    id: TreeID,
+    size: u64,
+    hash: &str,
+    mtime: i64,
+) -> loro::LoroResult<()> {
     let m = tree(doc).get_meta(id)?;
-    m.insert("size", size as i64)?;
+    // Written even when it is the same (the document skips a value that is
+    // there already): of two saves made apart, one wins both its size and
+    // its hash, never one of each.
+    let size = size as i64;
+    if m.get("size").is_some() && n(&m, "size") == size {
+        m.delete("size")?;
+    }
+    m.insert("size", size)?;
     m.insert("hash", hash)?;
-    m.insert("mtime", crate::now_ms())?;
+    m.insert("mtime", mtime)?;
     Ok(())
+}
+
+/// An entry's metadata.
+pub(crate) fn meta(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<LoroMap> {
+    tree(doc).get_meta(id)
+}
+
+/// `name.ext`, else `name (2).ext`, …: the first that is not `taken`.
+pub fn unused_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut free = name.to_string();
+    let mut n = 2;
+    while taken(&free) {
+        free = format!("{stem} ({n}){ext}");
+        n += 1;
+    }
+    free
 }
 
 /// Move and/or rename.
@@ -252,6 +310,7 @@ pub fn trash(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<bool> {
         put = format!("{name} ({n})");
         n += 1;
     }
+    crate::rescue::note(doc, id, &name)?;
     rename(doc, id, Some(bin), &put)?;
     tree(doc).get_meta(id)?.insert("trashed", crate::now_ms())?;
     Ok(true)
@@ -434,6 +493,13 @@ mod tests {
             .unwrap();
         let names: Vec<String> = children(&a, None).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["Stems", "notes.txt", "notes (2).txt"]);
+
+        // One already called that keeps its name, and nobody else gets it.
+        let two = create_file(&a, None, "notes (2).txt").unwrap();
+        let names: HashSet<String> = children(&a, None).into_iter().map(|e| e.name).collect();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert_eq!(lookup(&a, None, "notes (2).txt").unwrap().id, two);
+        assert!(names.contains("notes (3).txt"), "{names:?}");
 
         // Rename and move.
         rename(&a, kick, None, "Kick In.wav").unwrap();

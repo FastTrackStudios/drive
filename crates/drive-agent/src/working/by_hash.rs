@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use super::disk_now;
 use super::plan::Synced;
-use super::{disk_now, load_state};
+use super::state::load_files;
 use crate::pending::InPlace;
 
 /// The index, per working copy (by its record file).
@@ -85,7 +86,7 @@ fn loaded<'a>(map: &'a mut HashMap<PathBuf, Loaded>, c: &Copy) -> &'a Loaded {
     let stamp = stamp_of(&c.state);
     let read = || Loaded {
         stamp,
-        files: index(&c.folder, &load_state(&c.state)),
+        files: index(&c.folder, &load_files(&c.state)),
     };
     let l = map.entry(c.state.clone()).or_insert_with(read);
     if l.stamp != stamp {

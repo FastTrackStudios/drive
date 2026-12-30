@@ -17,6 +17,15 @@ use crate::agent::Agent;
 const WALK_STALL: Duration = Duration::from_secs(600);
 use crate::index_db::IndexDb;
 
+/// What a walk of a location found.
+struct Walked {
+    stats: WalkStats,
+    /// What it could not look at (paths in the location; `""`: all of it).
+    unread: Vec<String>,
+    /// When it finished.
+    built: i64,
+}
+
 /// Pseudo and system file systems: never volumes worth showing.
 const SKIP_FS: &[&str] = &[
     "tmpfs",
@@ -210,6 +219,35 @@ impl Agent {
             .collect()
     }
 
+    /// Whether what a location (a folder of this device) is known to hold
+    /// is really there. An unplugged disk can leave its mount point behind:
+    /// an empty folder on another disk, which takes whatever is written
+    /// into it and is hidden once the disk is back.
+    pub(crate) async fn still_there(&self, loc: &Location) -> Result<(), String> {
+        let root = Path::new(&loc.path);
+        unreadable_root(root)?;
+        let known = self
+            .index_db
+            .page_under(&loc.id, "", "", KNOWN)
+            .await
+            .unwrap_or_default();
+        if known.is_empty() {
+            return on_a_mounted_volume(loc);
+        }
+        // Files, when there are any: a folder may have been made again.
+        let only_folders = known.iter().all(|e| e.dir);
+        let found = known
+            .iter()
+            .filter(|e| only_folders || !e.dir)
+            .any(|e| std::fs::symlink_metadata(root.join(&e.path)).is_ok());
+        found.then_some(()).ok_or_else(|| {
+            format!(
+                "{} holds nothing of what it held: is its disk mounted?",
+                loc.path
+            )
+        })
+    }
+
     /// A location's index file here; refused for an id that is not a
     /// plain name.
     pub(crate) fn index_cache(&self, location: &str) -> Result<PathBuf, String> {
@@ -335,7 +373,11 @@ impl Agent {
             location: loc.id.clone(),
             rt: tokio::runtime::Handle::current(),
         });
-        let (stats, built) = if loc.storage.is_empty() {
+        let Walked {
+            stats,
+            mut unread,
+            built,
+        } = if loc.storage.is_empty() {
             self.walk_folder(db, loc, walk, last).await?
         } else {
             self.walk_storage(db, loc, walk, last.as_ref()).await?
@@ -360,6 +402,16 @@ impl Agent {
         if !self.has_location(&loc.id) {
             return Err(format!("{} is no longer a location", loc.name));
         }
+        // What could not be looked at is not gone: published as deleted,
+        // its files would be lost to every other computer, and the ones
+        // kept available to their share links.
+        unread.extend(self.unplugged_in(loc));
+        let kept = keep_known(db, walk, &unread)
+            .await
+            .map_err(|e| format!("the index database: {e}"))?;
+        if let Some(first) = kept.first() {
+            tracing::warn!(location.name = %loc.name, index.unread = kept.len(), folder.path = %first, "could not be read: what the last index says of it is kept");
+        }
         // Tagged or linked folders that moved: their tags and links go with
         // them (this device walks the location, so it alone decides).
         let moved = self.carry_folder_keys(db, walk).await;
@@ -367,7 +419,7 @@ impl Agent {
             tracing::Span::current().record("folders.moved", moved);
         }
         // Into the location's rows: only those that changed are written.
-        let (written, _) = db
+        let (written, held) = db
             .commit_walk(walk, &loc.path, built)
             .await
             .map_err(|e| format!("the index database: {e}"))?;
@@ -433,8 +485,8 @@ impl Agent {
             &self.space,
             &loc.id,
             hash,
-            stats.files as i64,
-            stats.bytes as i64,
+            held.files as i64,
+            held.bytes as i64,
         )
         .map_err(|e| e.to_string())?;
         self.commit_space();
@@ -453,14 +505,14 @@ impl Agent {
     /// Walk a folder on this device into `walk` as it is found: the
     /// walking threads hand their batches over a short queue, so a walk
     /// waits for the database rather than piling up in memory. Returns
-    /// what it found and when it finished.
+    /// what it found.
     async fn walk_folder(
         &self,
         db: &IndexDb,
         loc: &Location,
         walk: &crate::index_db::Walk,
         last: Option<crate::index_db::Previous>,
-    ) -> Result<(WalkStats, i64), String> {
+    ) -> Result<Walked, String> {
         // Its last walk is still stuck in the filesystem (given up on
         // below): one stuck thread per location, not one per pass.
         let Some(running) = self.walking.start(&loc.id) else {
@@ -498,7 +550,8 @@ impl Agent {
         // kernel (an NFS server that stopped answering): given up, so the
         // indexing lock it holds goes to the other passes. Nothing of it
         // is published; the location keeps its last index.
-        let Some((filled, stats)) = crate::stall::unless_stalled(work, &progress, WALK_STALL).await
+        let Some((filled, walked)) =
+            crate::stall::unless_stalled(work, &progress, WALK_STALL).await
         else {
             tracing::warn!(
                 location.name = %loc.name,
@@ -512,9 +565,13 @@ impl Agent {
                 WALK_STALL.as_secs()
             ));
         };
-        let stats = stats.map_err(|e| e.to_string())?;
+        let (stats, unread) = walked.map_err(|e| e.to_string())?;
         filled.map_err(|e| format!("the index database: {e}"))?;
-        Ok((stats, drive_files::now_ms()))
+        Ok(Walked {
+            stats,
+            unread,
+            built: drive_files::now_ms(),
+        })
     }
 
     /// Walk a location in one of this device's storages into `walk`.
@@ -524,7 +581,7 @@ impl Agent {
         loc: &Location,
         walk: &crate::index_db::Walk,
         last: Option<&crate::index_db::Previous>,
-    ) -> Result<(WalkStats, i64), String> {
+    ) -> Result<Walked, String> {
         let own = self
             .cfg
             .lock()
@@ -542,7 +599,42 @@ impl Agent {
         db.walk_put(walk, &idx.entries)
             .await
             .map_err(|e| format!("the index database: {e}"))?;
-        Ok((stats, idx.built))
+        Ok(Walked {
+            stats,
+            unread: Vec::new(),
+            built: idx.built,
+        })
+    }
+
+    /// The disks of this device whose place is in the location `loc` and
+    /// that are not mounted now, as paths in it: an empty folder (or none)
+    /// where their files were. A folder with something in it is taken for
+    /// what it is, and an ignored one is left out like any other.
+    fn unplugged_in(&self, loc: &Location) -> Vec<String> {
+        if !loc.storage.is_empty() {
+            return Vec::new();
+        }
+        let me = self.device_id();
+        let mut inside: Vec<(PathBuf, String)> = space::volumes(&self.space)
+            .into_iter()
+            .filter(|v| v.device == me)
+            .filter_map(|v| {
+                let mount = PathBuf::from(v.mount);
+                let rel = mount.strip_prefix(&loc.path).ok()?.to_str()?.to_string();
+                (!rel.is_empty()).then_some((mount, rel))
+            })
+            .collect();
+        if inside.is_empty() {
+            return Vec::new();
+        }
+        let mounted = crate::disks::list();
+        let ignores = index::Ignores::new(&space::ignores(&self.space, &loc.id));
+        inside.retain(|(mount, rel)| {
+            !mounted.iter().any(|d| d.mount == *mount)
+                && !ignores.ignored(rel, true)
+                && std::fs::read_dir(mount).map_or(true, |mut inside| inside.next().is_none())
+        });
+        inside.into_iter().map(|(_, rel)| rel).collect()
     }
 
     /// A location's entries (under `dir`; `""`: all), a page at a time.
@@ -587,12 +679,16 @@ impl Agent {
             if loc.device == self.device_id() || loc.index.is_empty() {
                 continue;
             }
-            // Stale when the registry says it was published well after the
-            // copy here was built.
+            // Stale when the registry says it was built at another time,
+            // well away from the copy here. Not only well after: a computer
+            // whose clock was ahead once has published an index of a time
+            // to come, and every one after it is older.
             let have = self.index_db.meta(&loc.id).await.ok().flatten();
             let got = self.fetched.lock().expect("fetched").get(&loc.id).copied();
-            let stale = got.is_none_or(|g| g < loc.built)
-                && have.as_ref().is_none_or(|h| h.built + 60_000 < loc.built);
+            let stale = got != Some(loc.built)
+                && have
+                    .as_ref()
+                    .is_none_or(|h| h.built.abs_diff(loc.built) > 60_000);
             if !stale {
                 continue;
             }
@@ -729,6 +825,59 @@ fn ignored_away(root: &Path, ignores: &index::Ignores) -> bool {
     })
 }
 
+/// What the last index says at and under each of `unread` (paths in the
+/// walk's location; `""`: all of it), put into the walk. What the walk
+/// found itself stays as it found it. Returns those that hold something by
+/// the last index.
+async fn keep_known(
+    db: &IndexDb,
+    walk: &crate::index_db::Walk,
+    unread: &[String],
+) -> turso::Result<Vec<String>> {
+    let location = walk.location();
+    let mut kept = Vec::new();
+    for path in unread {
+        if !path.is_empty() {
+            let Some(known) = db.get(location, path).await? else {
+                continue;
+            };
+            let dir = known.dir;
+            db.walk_put(walk, &[known]).await?;
+            if !dir {
+                kept.push(path.clone());
+                continue;
+            }
+        }
+        let mut after = String::new();
+        loop {
+            let known = db.page_under(location, path, &after, index::EMIT).await?;
+            let Some(last) = known.last() else { break };
+            if after.is_empty() {
+                kept.push(path.clone());
+            }
+            after = last.path.clone();
+            db.walk_put(walk, &known).await?;
+        }
+    }
+    Ok(kept)
+}
+
+/// How many of a location's entries are looked for to say it is there.
+const KNOWN: usize = 256;
+
+/// Whether a location that is not known to hold anything is on a disk that
+/// is mounted: the one it was added on.
+fn on_a_mounted_volume(loc: &Location) -> Result<(), String> {
+    let mounted = loc.volume.is_empty()
+        || loc.volume == volume_of(Path::new(&loc.path))
+        || crate::disks::list()
+            .iter()
+            .any(|d| d.mount == Path::new(&loc.volume));
+    mounted
+        .then_some(())
+        .ok_or_else(|| format!("{}: its disk ({}) is not mounted", loc.path, loc.volume))
+}
+
 fn unreadable_root(root: &Path) -> Result<(), String> {
     match std::fs::read_dir(root) {
         Ok(_) => Ok(()),
@@ -822,7 +971,7 @@ mod unpublished_tests {
 mod reindex_tests {
     use drive_files::space;
 
-    use crate::adopt::tests::{device, node, songs};
+    use crate::adopt::tests::{device, node, songs, wait_until};
 
     fn built(a: &crate::agent::Agent, id: &str) -> (String, i64) {
         let l = space::locations(&a.space)
@@ -957,5 +1106,124 @@ mod reindex_tests {
         let err = a.index_location(&loc).await.unwrap_err();
         assert!(err.contains("kept the last index"), "{err}");
         assert!(a.index_entry(&loc.id, "backups/2026/a.tar").await.is_some());
+    }
+
+    /// A folder this process may not read is not gone: the other computers
+    /// keep seeing its files, and what is kept available of it stays so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_cannot_be_read_keeps_its_place_in_the_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let (url, _node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        let root = disk.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Media/Takes")).unwrap();
+        std::fs::write(root.join("Media/Takes/a.wav"), b"take one").unwrap();
+        std::fs::write(root.join("b.txt"), b"b").unwrap();
+        let loc = a.add_location("Home", &root).unwrap();
+        a.index_location(&loc).await.unwrap();
+
+        let mode = |mode| {
+            let to = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join("Media"), to).unwrap();
+        };
+        mode(0o000);
+        // Root reads everything: there is nothing to see here as root.
+        let denied = std::fs::read_dir(root.join("Media")).is_err();
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        let walked = a.index_location(&loc).await;
+        mode(0o755);
+        walked.unwrap();
+        if !denied {
+            return;
+        }
+        assert!(a.index_entry(&loc.id, "Media/Takes/a.wav").await.is_some());
+        assert!(a.index_entry(&loc.id, "b.txt").await.is_none(), "gone is");
+        let now = space::locations(&a.space)
+            .into_iter()
+            .find(|l| l.id == loc.id)
+            .unwrap();
+        assert_eq!((now.files, now.bytes), (1, 8), "as the others see it");
+    }
+
+    /// A disk mounted in a location and unplugged: its files stay in the
+    /// index, until something else is put in its place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unplugged_disk_in_a_location_keeps_its_place_in_the_index() {
+        let (url, _node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        let root = disk.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Samples")).unwrap();
+        std::fs::write(root.join("Samples/kick.wav"), b"kick").unwrap();
+        std::fs::write(root.join("b.txt"), b"b").unwrap();
+        let mounted = space::Volume {
+            device: "studio".into(),
+            name: "/dev/sdz1".into(),
+            mount: root.join("Samples").to_string_lossy().into_owned(),
+            fs: "ext4".into(),
+            total: 1,
+            free: 1,
+            removable: true,
+            seen: 1,
+        };
+        space::report_volumes(&a.space, "studio", &[mounted]).unwrap();
+        a.commit_space();
+        let loc = a.add_location("Home", &root).unwrap();
+        a.index_location(&loc).await.unwrap();
+
+        // Unplugged: only the empty mount point is left, then not even it.
+        std::fs::remove_file(root.join("Samples/kick.wav")).unwrap();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "Samples/kick.wav").await.is_some());
+        std::fs::remove_dir(root.join("Samples")).unwrap();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "Samples/kick.wav").await.is_some());
+
+        // A folder of its own now.
+        std::fs::create_dir(root.join("Samples")).unwrap();
+        std::fs::write(root.join("Samples/snare.wav"), b"snare").unwrap();
+        a.index_location(&loc).await.unwrap();
+        assert!(a.index_entry(&loc.id, "Samples/kick.wav").await.is_none());
+        assert!(a.index_entry(&loc.id, "Samples/snare.wav").await.is_some());
+    }
+
+    /// The other computers follow an index again once the clock of its
+    /// computer, ahead by a year when it was last published, is right.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_index_of_a_time_to_come_is_replaced_by_the_next_one() {
+        const YEAR_MS: i64 = 365 * 24 * 3600 * 1000;
+        let (url, _node_dir) = node().await;
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let disk = tempfile::tempdir().unwrap();
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        let b = device(&url, other.path(), "laptop", "Laptop").await;
+        let songs = songs(disk.path());
+        let loc = a.add_location("Songs", &songs).unwrap();
+        a.index_location(&loc).await.unwrap();
+        let first = built(&a, &loc.id);
+        let at_b = |index: &str| {
+            space::locations(&b.space)
+                .iter()
+                .any(|l| l.id == loc.id && l.index == index)
+        };
+        wait_until("the laptop sees the index", || at_b(&first.0)).await;
+        b.sync_indexes().await;
+        // As it would be had it been built and published a year from now.
+        let db = b.index_db.db().await.unwrap();
+        let mut index = db.load(&loc.id).await.unwrap().unwrap();
+        index.built += YEAR_MS;
+        db.put(&index).await.unwrap();
+        b.fetched
+            .lock()
+            .unwrap()
+            .insert(loc.id.clone(), first.1 + YEAR_MS);
+
+        std::fs::write(songs.join("new take.wav"), b"new").unwrap();
+        a.index_location(&loc).await.unwrap();
+        let next = built(&a, &loc.id);
+        wait_until("the laptop sees the next index", || at_b(&next.0)).await;
+        b.sync_indexes().await;
+        assert!(b.index_entry(&loc.id, "new take.wav").await.is_some());
     }
 }

@@ -25,12 +25,14 @@
 pub mod adopt;
 #[cfg(feature = "storage")]
 pub mod blob;
+pub mod conflicts;
 pub mod hash;
 #[cfg(feature = "storage")]
 pub mod index;
 pub mod placement;
 pub mod projects;
 pub mod protect;
+pub mod rescue;
 #[cfg(feature = "storage")]
 pub mod room;
 pub mod search;
