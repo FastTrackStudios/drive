@@ -6,6 +6,7 @@
 //! who wins.
 
 mod guests;
+mod outside;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -103,6 +104,8 @@ pub struct Rooms {
     /// Where bytes the node does not hold can be had from the devices that
     /// keep them, once something runs beside the node that can.
     pub blob_source: BlobSourceCell,
+    /// The registries as those outside their orgs have them.
+    outside: outside::Outside,
     /// The share links whose holders are connected.
     guests: guests::Guests,
 }
@@ -158,6 +161,7 @@ impl Rooms {
             sandbox,
             store,
             agents: Mutex::new(HashMap::new()),
+            outside: outside::Outside::default(),
             guests: guests::Guests::default(),
             pending: Mutex::new(HashMap::new()),
             browsing: Mutex::new(HashMap::new()),
@@ -321,7 +325,24 @@ impl Rooms {
         author: &str,
         f: impl FnOnce(&LoroDoc) -> T,
     ) -> Result<T, drive_sync::Unreadable> {
-        self.sync.edit(id, author, f).await
+        let out = self.sync.edit(id, author, f).await?;
+        self.follow(id).await;
+        Ok(out)
+    }
+
+    /// Whether `id` is the registry of an org `p` is not in: they have it
+    /// as [`outside`] gives it.
+    fn is_outside(p: &crate::auth::Principal, id: &str) -> bool {
+        drive_proto::org_of(id)
+            .is_some_and(|org| id == drive_files::space_doc(org) && !p.member_of(org))
+    }
+
+    /// Pass a registry's changes on to those outside its org who have it
+    /// open.
+    async fn follow(&self, id: &str) {
+        if id.ends_with("/drive:space") {
+            self.outside.follow(id, self).await;
+        }
     }
 
     /// Read a document as the node holds it (loading it if needed).
@@ -546,6 +567,10 @@ impl Rooms {
             self.sync.flush_now().await;
             self.sync.evict_idle(IDLE).await;
             self.sync.rejoin(drive_sync::REJOIN).await;
+            // What changed without this node's hand in it (a peer's).
+            for id in self.outside.open().await {
+                self.outside.follow(&id, &self).await;
+            }
         }
     }
 
@@ -639,14 +664,30 @@ impl Rooms {
                 doc: id,
                 version_vector,
             } => {
-                self.sync.join(peer, out, &id, &version_vector).await;
+                if Self::is_outside(who, &id) {
+                    self.outside.join(&id, self, peer, who, out).await;
+                } else {
+                    // An outside vector describes a different document.
+                    // Answer with the complete member copy, even on a restored node.
+                    let reset = id.ends_with("/drive:space") && outside::marked(&version_vector);
+                    self.sync
+                        .join(peer, out, &id, if reset { &[] } else { &version_vector })
+                        .await;
+                }
                 joined.insert(id);
             }
             ToNode::Update { doc: id, bytes } => {
+                if id.ends_with("/drive:space") && outside::marked_update(&bytes) {
+                    Self::refuse(out, who, &id);
+                    return None;
+                }
                 self.sync.update(peer, Some(out), &id, &bytes).await;
+                self.follow(&id).await;
             }
             ToNode::Presence { doc: id, json } => {
-                self.sync.presence(peer, peer, name, &id, Some(json)).await;
+                if !Self::is_outside(who, &id) {
+                    self.sync.presence(peer, peer, name, &id, Some(json)).await;
+                }
             }
             ToNode::Agent { space, device } => {
                 tracing::info!(agent.space = %space, agent.device = %device, peer, "an agent connected");
@@ -839,6 +880,7 @@ impl Rooms {
 
     async fn leave(&self, peer: Peer, name: &str, id: &str) {
         self.sync.leave(peer, name, id).await;
+        self.outside.leave(id, peer).await;
     }
 }
 
@@ -1168,7 +1210,7 @@ async fn session_for(
     let mut agent: Option<(String, String)> = None;
     let mut heard: Option<Arc<AtomicI64>> = None;
     let mut messages_in = 0u64;
-    let mut joined = HashSet::new();
+    let mut joined: HashSet<DocId> = HashSet::new();
     let mut listings = drive_sync::Listings::default();
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + recheck, recheck);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1208,12 +1250,23 @@ async fn session_for(
                 if old.is_sandbox_guest() {
                     continue;
                 }
+                let mut withdrawn = false;
+                for id in &joined {
+                    if drive_proto::org_of(id).is_some_and(|o| !old.member_of(o)) && !rooms.may(old, id).await {
+                        withdrawn = true;
+                        break;
+                    }
+                }
+                if withdrawn {
+                    let _ = out.send(ToClient::Error { message: "access changed: reconnect".into() });
+                    break Ended::AccessNarrowed;
+                }
                 match rooms.auth.recheck(token.as_deref(), local).await {
                     crate::auth::Recheck::Still(p) => {
                         // Gaining an org is fine; losing one (or everything)
                         // ends the connection, which may hold its documents.
                         let kept = p.all || (!old.all && old.orgs.iter().all(|o| p.member_of(o)));
-                        if !kept {
+                        if !kept || joined.iter().any(|id| Rooms::is_outside(old, id) && p != *old) {
                             let _ = out.send(ToClient::Error {
                                 message: "access changed: reconnect".into(),
                             });

@@ -298,14 +298,10 @@ pub async fn guard(
     next: axum::middleware::Next,
 ) -> Response {
     let local = crate::auth::is_local(crate::peer_addr(&peer), req.headers());
-    let space = req
-        .uri()
-        .path()
-        .trim_start_matches('/')
-        .split('/')
-        .nth(1)
-        .map(crate::percent_decode)
-        .unwrap_or_default();
+    let space = match crate::org_of_request(req.uri()) {
+        Ok(s) => s.unwrap_or_default(),
+        Err(status) => return (status, "invalid org parameter").into_response(),
+    };
     let Some(who) = rooms
         .auth
         .principal(crate::auth::bearer(req.headers()).as_deref(), local)
@@ -339,7 +335,9 @@ async fn shared_file(
     if what != "file" && what != "sidecar" {
         return false;
     }
-    let device = crate::percent_decode(device);
+    let Ok(device) = crate::path_segment(device) else {
+        return false;
+    };
     let q = crate::query_map(&uri);
     let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
     let Some(full) = joined(get("root"), get("path")) else {
