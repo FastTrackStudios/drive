@@ -220,7 +220,7 @@ fn Act(icon: Icon, word: &'static str, on_press: EventHandler<()>) -> Element {
 // ── the Trash ───────────────────────────────────────────────────────────
 
 /// Their entries in the Drive tree, when they are all of it.
-fn tree_ids(items: &[Item]) -> Option<Vec<TreeID>> {
+pub fn tree_ids(items: &[Item]) -> Option<Vec<TreeID>> {
     let ids: Option<Vec<TreeID>> = items
         .iter()
         .map(|i| match &i.src {

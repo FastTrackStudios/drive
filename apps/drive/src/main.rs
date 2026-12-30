@@ -6,6 +6,7 @@
 mod browse;
 mod browser;
 mod calendar;
+mod carry;
 mod catalog;
 mod columns;
 mod common;

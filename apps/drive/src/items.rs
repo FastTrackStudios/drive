@@ -19,9 +19,10 @@ use drive_dioxus::{use_doc, use_drive};
 use drive_files::{adopt, files_doc, space_doc, tree};
 
 use crate::browser::{
-    Item, KindIcon, Nav, Sort, Src, copies_label, date, folder_place, human, icon, sidecar_url,
-    use_nav,
+    Item, KindIcon, Nav, Place, Sort, Src, copies_label, date, folder_place, human, icon,
+    sidecar_url, use_nav,
 };
+use crate::carry::Carry;
 use crate::common::{Nothing, Waiting};
 use crate::folder::inside;
 use crate::item_menu::use_hands;
@@ -158,7 +159,17 @@ impl PageBox {
 /// The box a tab's page scrolls in.
 #[component]
 pub fn Scroller(children: Element) -> Element {
-    let page = use_nav().page;
+    let nav = use_nav();
+    let page = nav.page;
+    // The folder it shows takes what is let go on it, empty or not.
+    let carry = use_context::<Carry>();
+    let org = use_drive().org.clone();
+    let shows = use_memo(move || {
+        let folder = matches!(*nav.place.read(), Place::Drive(_));
+        let own = nav.within.read().is_none() && nav.query.read().is_empty();
+        (folder && own).then(|| nav.place.read().clone())
+    });
+    let lit = shows().is_some_and(|place| carry.lit(&org, &place));
     // A page arrived at: its top (or where it was left), once it is drawn.
     use_effect(move || {
         if (page.want)().is_some() {
@@ -167,7 +178,13 @@ pub fn Scroller(children: Element) -> Element {
     });
     rsx! {
         div {
-            class: "content",
+            class: if lit { "content into" } else { "content" },
+            onpointermove: move |_| {
+                carry.over_page(page);
+                if let Some(place) = shows.peek().as_ref() {
+                    carry.over(&org, place);
+                }
+            },
             onmounted: move |e: MountedEvent| {
                 let mut page = page;
                 page.el.set(Some(e.data()));
@@ -367,6 +384,7 @@ fn Rows(
     let space = (nav.within)().unwrap_or_else(|| org.clone());
     let hands = use_hands(&space);
     let shell = use_shell();
+    let carry = use_context::<Carry>();
     let on_menu = {
         let space = space.clone();
         use_callback(move |(item, at): (Item, (f64, f64))| {
@@ -375,6 +393,12 @@ fn Rows(
     };
     // How much is in the Drive's folders is known without asking anyone.
     let (drive, reg) = (use_doc(files_doc(&org)), use_doc(space_doc(&org)));
+    let on_down = {
+        let (space, drive, reg) = (space.clone(), drive.clone(), reg.clone());
+        use_callback(move |(item, e): (Item, PointerEvent)| {
+            carry.down(shell, nav, &item, &space, (&drive, &reg), &e);
+        })
+    };
     let kept = use_memo(move || adopt::adoptions(&reg.loro()));
     let files = nav.within.read().is_none().then(|| (drive.loro(), kept()));
     // One row's height with the gap after it, and how far down the page the
@@ -525,6 +549,7 @@ fn Rows(
                     photo: photos,
                     show_at,
                     on_menu,
+                    on_down,
                     on_height: move |height: f64| {
                         if height > 8.0 && (*pitch.peek() - height - gap).abs() > 0.5 {
                             pitch.set(height + gap);
@@ -720,20 +745,30 @@ fn ItemCell(
     holds: Option<usize>,
     /// Its menu, asked for at a point of the window.
     on_menu: EventHandler<(Item, (f64, f64))>,
+    /// It is pressed: it may be carried off.
+    on_down: EventHandler<(Item, PointerEvent)>,
     /// Its height as drawn.
     on_height: EventHandler<f64>,
 ) -> Element {
     let nav = use_nav();
     let shell = app_shell::ui::use_shell();
     let hold = use_context::<Hold>();
+    let carry = use_context::<Carry>();
     let i = item;
+    let own = nav.within.read().is_none();
+    let to = folder_place(&i).filter(|_| own);
+    let over = space.clone();
+    let lit = use_memo(use_reactive((&over, &to), move |(space, to)| {
+        to.is_some_and(|p| carry.lit(&space, &p))
+    }));
     let away = !i.online && i.available.is_none() && !i.dir && !matches!(i.src, Src::Doc { .. });
     let class = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         if grid { "cell" } else { "row" },
         if on { " on" } else { "" },
         if lead { " lead" } else { "" },
-        if away { " away" } else { "" }
+        if away { " away" } else { "" },
+        if lit() { " into" } else { "" }
     );
     let at = (show_at || tells_where(&i)).then(|| crate::results::place_line(&i));
     let open = move |i: &Item, e: &MouseEvent| match folder_place(i) {
@@ -766,12 +801,20 @@ fn ItemCell(
                     on_height.call(rect.size.height);
                 }
             },
-            onpointerdown: move |e: PointerEvent| hold.down(nav, &down, &e),
-            onpointermove: move |e: PointerEvent| hold.moved(&e),
+            onpointerdown: move |e: PointerEvent| {
+                hold.down(nav, &down, &e);
+                on_down.call((down.clone(), e));
+            },
+            onpointermove: move |e: PointerEvent| {
+                hold.moved(&e);
+                if let Some(to) = &to {
+                    carry.over(&over, to);
+                }
+            },
             onpointerup: move |_| hold.up(),
             onpointercancel: move |_| hold.up(),
             onclick: move |e: MouseEvent| {
-                if hold.was_long() || select::is_second(nav, &e) {
+                if carry.was_carried() || hold.was_long() || select::is_second(nav, &e) {
                     return;
                 }
                 if !select::press(nav, &press, e.modifiers()) {
