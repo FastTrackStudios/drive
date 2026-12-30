@@ -19,8 +19,8 @@ use drive_dioxus::{use_doc, use_drive};
 use drive_files::{adopt, files_doc, space_doc, tree};
 
 use crate::browser::{
-    Item, KindIcon, Nav, Sort, Src, View, copies_label, date, folder_place, human, icon,
-    sidecar_url, use_nav,
+    Item, KindIcon, Nav, Sort, Src, copies_label, date, folder_place, human, icon, sidecar_url,
+    use_nav,
 };
 use crate::common::{Nothing, Waiting};
 use crate::folder::inside;
@@ -305,9 +305,10 @@ pub fn Items(
             }
         };
     }
-    let grid = (nav.view)() == View::Grid;
     let phone = shell.form() == FormFactor::Phone;
-    let photos = phone && grid && mostly_pictures(&list);
+    let pictures = mostly_pictures(&list);
+    let grid = (nav.view)().is_grid(phone, || pictures);
+    let photos = phone && grid && pictures;
     rsx! {
         // Another view is another box: its rows are measured afresh.
         Rows {
@@ -323,7 +324,7 @@ pub fn Items(
 }
 
 /// Whether a folder is one of photos: they are looked at, not read.
-fn mostly_pictures(list: &[Item]) -> bool {
+pub fn mostly_pictures(list: &[Item]) -> bool {
     let pictures = list.iter().filter(|i| is_picture(i)).count();
     pictures >= 3 && pictures * 4 >= list.len() * 3
 }
@@ -647,17 +648,14 @@ fn Name(class: String, name: String) -> Element {
 /// The line under a name on a phone: where it is when that is what tells it
 /// apart, else how much it is and when it was changed.
 fn under_name(i: &Item, size: &str, at: Option<String>) -> String {
-    let said = at.map_or_else(
-        || {
-            let when = short_date(i.mtime);
-            let said: Vec<&str> = [size, &when]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-            said.join(" · ")
-        },
-        |at| at,
-    );
+    let said = at.unwrap_or_else(|| {
+        let when = short_date(i.mtime);
+        let said: Vec<&str> = [size, when.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        said.join(" · ")
+    });
     if said.is_empty() {
         i.kind.name.clone()
     } else {

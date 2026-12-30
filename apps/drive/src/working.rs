@@ -3,6 +3,7 @@
 //! and how it stands, live: whether everything changed in it is anywhere
 //! else yet.
 
+use app_shell::ui::{FormFactor, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::projects::Part;
@@ -337,6 +338,7 @@ pub fn PartState(
         let line = copy_stands(&reg, &d.copy, &two.read())?;
         Some((format!("{} · {}", d.device, line.text), line.class("s1")))
     });
+    let phone = use_shell().form() == FormFactor::Phone;
     let live = match &on_disk {
         Some(d) => Some(online(&reg).contains(&d.copy.device)),
         None => live,
@@ -350,7 +352,8 @@ pub fn PartState(
                 span { class: "s1", "{at}" }
             }
         }
-        if let Some(live) = live {
+        // On a phone, that it is on is said over them all.
+        if let Some(live) = live.filter(|on| !phone || !on) {
             span { class: "reach",
                 span { class: if live { "dot on" } else { "dot" } }
                 if live { "On" } else { "Off" }
