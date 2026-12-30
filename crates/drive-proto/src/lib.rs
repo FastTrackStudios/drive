@@ -126,6 +126,10 @@ pub mod cap {
     /// It takes a browsed folder into the Drive where it is
     /// ([`crate::Browse::Keep`]).
     pub const KEEP: &str = "keep";
+    /// This end understands locations whose originals stay on their device.
+    pub const STAY_HOME: &str = "stay-home";
+    /// This agent serves only such locations. Never infer this from support alone.
+    pub const STAY_HOME_ONLY: &str = "stay-home-only";
 }
 
 /// What an agent of this build can do: it says so in [`ToNode::Speaks`].
@@ -135,6 +139,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::REHASH,
     cap::DEVICE_STATEMENT,
     cap::KEEP,
+    cap::STAY_HOME,
 ];
 
 /// An agent's version and capabilities as the node knows them: one that
@@ -546,6 +551,9 @@ pub enum Browsed {
     /// A content key, a new location's id, or a path in the Drive.
     Key(String),
     Provided(Provided),
+    /// Only stream this source. A reader predating this variant cannot
+    /// accidentally interpret the answer as a cacheable provision.
+    StreamOnly(Provided),
 }
 
 /// A file a device serves over iroh: fetch it from `endpoint` by `hash`.

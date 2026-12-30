@@ -684,6 +684,21 @@ pub fn add_location(doc: &LoroDoc, l: &Location) -> loro::LoroResult<()> {
     Ok(())
 }
 
+/// Mark a location before publishing it. Index updates and renames
+/// preserve this flag. There is deliberately no remote unset operation.
+pub fn set_stay_home(doc: &LoroDoc, location: &str) -> loro::LoroResult<()> {
+    let m = doc.get_map("locations").ensure_mergeable_map(location)?;
+    m.insert("stay_home", true)
+}
+
+/// Original bytes from this location may only be streamed.
+pub fn stays_home(doc: &LoroDoc, location: &str) -> bool {
+    location_map(doc, location)
+        .and_then(|m| m.get("stay_home"))
+        .and_then(|v| v.into_value().ok())
+        .is_some_and(|v| matches!(v, loro::LoroValue::Bool(true)))
+}
+
 /// Record a location's new index. A location no longer in the registry
 /// (removed while it was indexed) is left out, not brought back empty.
 pub fn set_index(
@@ -1047,6 +1062,16 @@ pub fn held_by(doc: &LoroDoc, holder: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_policy_survives_index_updates() {
+        let doc = loro::LoroDoc::new();
+        assert!(!super::stays_home(&doc, "old"));
+        super::set_stay_home(&doc, "mix").unwrap();
+        super::set_index(&doc, "mix", "index", 1, 32).unwrap();
+        assert!(super::stays_home(&doc, "mix"));
+        assert!(!super::stays_home(&doc, "old"));
+    }
+
     use super::*;
 
     fn dev(id: &str) -> Device {
