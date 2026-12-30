@@ -60,6 +60,8 @@ pub enum Place {
     Inbox,
     Calendar,
     Notes,
+    /// One note, open: its document.
+    Note(String),
     Everything,
     /// Everything carrying a tag (or a tag under it).
     Tag(String),
@@ -90,7 +92,7 @@ pub enum Sort {
 
 impl Place {
     /// Whether the sidebar's row for this place is the one for being at
-    /// `now`: the place itself, or a folder somewhere in it.
+    /// `now`: the place itself, or a folder, a note or a rule in it.
     pub fn holds(&self, now: &Place) -> bool {
         match (self, now) {
             (Place::Location { loc, .. }, Place::Location { loc: at, .. }) => loc == at,
@@ -104,6 +106,7 @@ impl Place {
             ) => device == at && root == on,
             (Place::Drive(None), Place::Drive(_) | Place::Adopted(_))
             | (Place::Rules, Place::Rule(_))
+            | (Place::Notes, Place::Note(_))
             | (Place::Protection, Place::AtRisk(_)) => true,
             _ => self == now,
         }
@@ -504,6 +507,8 @@ mod tests {
         assert!(Place::Drive(None).holds(&Place::Drive(Some("1@2".into()))));
         assert!(!Place::Computer("d1".into()).holds(&at("l1", "")));
         assert!(!Place::Drive(None).holds(&Place::Overview));
+        let note = Place::Note("drive:note:1".into());
+        assert!(Place::Notes.holds(&note) && !Place::Inbox.holds(&note));
     }
 
     #[test]
