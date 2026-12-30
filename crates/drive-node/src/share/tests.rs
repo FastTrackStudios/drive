@@ -982,6 +982,7 @@ async fn home(
     dir: &Path,
     host: &Path,
     bytes: &[u8],
+    protected: bool,
 ) -> (
     drive_transfer::Provider,
     tokio::task::JoinHandle<()>,
@@ -1011,7 +1012,9 @@ async fn home(
     let endpoint = drive_transfer::addr_to_string(&peer.addr());
     w.rooms
         .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
-            space::set_stay_home(d, "desk").unwrap();
+            if protected {
+                space::set_stay_home(d, "desk").unwrap();
+            }
             space::set_endpoint(d, "sams-tower", &peer.id().to_string(), &endpoint).unwrap()
         })
         .await
@@ -1132,7 +1135,7 @@ async fn home_serves_ranges_until_the_link_ends() {
     let bytes = tone();
     let token = w.link_to(BASS, json!({})).await;
     assert_eq!(w.shown(&token).await["files"][0]["ok"], false);
-    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
     let url = at(&token, &mix(BASS));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1458,7 +1461,7 @@ async fn review_from_home() {
     let device = tempfile::tempdir().unwrap();
     let w = world(host.path()).await;
     let bytes = tone();
-    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes, true).await;
     let base = format!("/reviews/{SPACE}");
     let version = |id: &str| {
         json!({"id":id,"label":id,"rate":48000,"length":8000000,"start":0,
@@ -1725,7 +1728,7 @@ async fn review_from_home() {
     assert_eq!(offline["songs"][0]["versions"][0]["online"], false);
     assert_eq!(offline["threads"][0]["body"], "Here");
     assert_eq!(w.get_with(&audio, &h).await.status, 503);
-    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
     let mut body = open().await.into_body();
     body.frame().await.unwrap().unwrap();
     // Hold the actual database writer. Access stops before the owner
@@ -2001,7 +2004,7 @@ async fn originals_stream_to_members_and_guests() {
         )
         .await
         .unwrap();
-    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
     let protected = w
         .app(
             "sam",
@@ -2149,14 +2152,16 @@ async fn end_finishes_after_the_phone_disconnects() {
     .await
     .unwrap();
     assert_eq!(w.get(&at(&token, "")).await.status, 410);
-    assert!(
-        w.rooms
-            .store
-            .load(&links_doc(SPACE))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let snapshot = w
+        .rooms
+        .store
+        .load(&links_doc(SPACE))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = loro::LoroDoc::new();
+    stored.import(&snapshot).unwrap();
+    assert!(links::link(&stored, &token).unwrap().revoked > 0);
 }
 
 #[tokio::test]
@@ -2165,15 +2170,14 @@ async fn an_ordinary_orphan_mirror_does_not_change_member_caching() {
     let device = tempfile::tempdir().unwrap();
     let w = world(host.path()).await;
     let bytes = sound(BASS);
-    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes, false).await;
     w.rooms
         .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
             let mut loc = space::locations(d)
                 .into_iter()
                 .find(|l| l.id == "desk")
                 .unwrap();
-            space::remove_location(d, "desk").unwrap();
-            space::add_location(d, &loc).unwrap();
+            assert!(!space::stays_home(d, "desk"));
             loc.id = "left".into();
             loc.mirror_of = "removed".into();
             space::add_location(d, &loc).unwrap();
