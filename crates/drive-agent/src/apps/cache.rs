@@ -339,26 +339,7 @@ impl AppCache {
             return Vec::new();
         }
         let target = (budget / 10 * 9).saturating_sub(need);
-        let mut by_use: Vec<(u64, String, u64)> = inner
-            .map
-            .iter()
-            .filter(|(h, _)| Some(h.as_str()) != keep && !pinned(h))
-            .map(|(h, o)| (o.used, h.clone(), o.size))
-            .collect();
-        by_use.sort();
-        let mut gone = Vec::new();
-        for (_, h, size) in by_use {
-            if inner.total <= target {
-                break;
-            }
-            inner.map.remove(&h);
-            inner.total -= size;
-            self.append(&mut inner, &h, None, None);
-            let path = self.object_path(&h);
-            // A commit for the same hash must wait until this unlink finishes.
-            self.remove_owned(&path);
-            gone.push(path);
-        }
+        let gone = self.let_go(&mut inner, target, keep, pinned);
         let over = !fits_budget(inner.total, need, budget);
         drop(inner);
         if !gone.is_empty() {
@@ -374,6 +355,61 @@ impl AppCache {
                 apps.need = need,
                 "the app cache is over its budget: what is left is held by apps"
             );
+        }
+        gone
+    }
+
+    /// Give `bytes` back to the disk, the least recently used entries no
+    /// app holds first. When there is not that much to give, nothing goes.
+    pub(super) fn free_up(&self, bytes: u64, pinned: &dyn Fn(&str) -> bool) -> bool {
+        let mut inner = self.inner.lock().expect("cache");
+        let can: u64 = inner
+            .map
+            .iter()
+            .filter(|(h, _)| !pinned(h))
+            .map(|(_, o)| o.size)
+            .sum();
+        if can < bytes {
+            return false;
+        }
+        let target = inner.total - bytes;
+        let gone = self.let_go(&mut inner, target, None, pinned);
+        tracing::info!(
+            apps.evicted = gone.len(),
+            apps.bytes = bytes,
+            "app cache files let go: the disk is nearly full"
+        );
+        true
+    }
+
+    /// Let go of the least recently used entries, but `keep` and `pinned`,
+    /// until `target` bytes are left.
+    fn let_go(
+        &self,
+        inner: &mut Inner,
+        target: u64,
+        keep: Option<&str>,
+        pinned: &dyn Fn(&str) -> bool,
+    ) -> Vec<PathBuf> {
+        let mut by_use: Vec<(u64, String, u64)> = inner
+            .map
+            .iter()
+            .filter(|(h, _)| Some(h.as_str()) != keep && !pinned(h))
+            .map(|(h, o)| (o.used, h.clone(), o.size))
+            .collect();
+        by_use.sort();
+        let mut gone = Vec::new();
+        for (_, h, size) in by_use {
+            if inner.total <= target {
+                break;
+            }
+            inner.map.remove(&h);
+            inner.total -= size;
+            self.append(inner, &h, None, None);
+            let path = self.object_path(&h);
+            // A commit for the same hash must wait until this unlink finishes.
+            self.remove_owned(&path);
+            gone.push(path);
         }
         gone
     }

@@ -1938,12 +1938,18 @@ pub fn Preview(space: String) -> Element {
         None => String::new(),
     };
     // What is downloaded is the file as it is now, with what was saved here.
-    let newest = file
+    let now = file
         .as_deref()
         .and_then(tree::parse_id)
-        .and_then(|id| tree::entry(&files.loro(), id))
+        .and_then(|id| tree::entry(&files.loro(), id));
+    let newest = now
+        .as_ref()
         .map(|e| format!("/blobs/{}?name={}", e.hash, enc(&item.name)))
         .or_else(|| url.clone());
+    let item = Item {
+        size: now.map_or(item.size, |e| e.size),
+        ..item
+    };
     let phone = shell.form() == app_shell::ui::FormFactor::Phone;
     let kind = look::view_kind(&item);
     let shown = url.clone().filter(|_| kind.is_some());
