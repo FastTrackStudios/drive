@@ -1559,14 +1559,13 @@ pub fn Preview(space: String) -> Element {
     let item = (nav.selected)();
     let name = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let opening = name.clone();
-    // Once, as it opens.
-    use_hook(move || {
+    let open = use_callback(move |()| {
+        let (item, space, opening) = (item.clone(), space.clone(), opening.clone());
+        why.set(None);
         spawn(async move {
             let opened = match item.as_ref().and_then(|i| file_url(i, &space)) {
                 Some(url) => crate::host::preview_file(&url, &opening).await,
-                None => {
-                    Err("This file is not here to open: no computer with it is online.".to_string())
-                }
+                None => Err("No computer that has this file is online.".to_string()),
             };
             match opened {
                 Ok(()) => nav.preview.set(false),
@@ -1574,20 +1573,19 @@ pub fn Preview(space: String) -> Element {
             }
         });
     });
+    // Once, as it opens.
+    use_hook(move || open.call(()));
     rsx! {
         div { class: "fullview phone",
-            header { class: "fvhead",
-                div { class: "fvname",
-                    b { "{name}" }
-                    span { class: "ikind",
-                        if let Some(e) = why() {
-                            "{e}"
-                        } else {
-                            "Opening…"
-                        }
-                    }
+            button { class: "x", title: "Close", onclick: move |_| nav.preview.set(false), "✕" }
+            div { class: "fvsay",
+                b { "{name}" }
+                if let Some(e) = why() {
+                    span { "{e}" }
+                    button { class: "primary", onclick: move |_| open.call(()), "Try again" }
+                } else {
+                    span { "Opening…" }
                 }
-                button { class: "x", title: "Close", onclick: move |_| nav.preview.set(false), "✕" }
             }
         }
     }

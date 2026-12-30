@@ -113,15 +113,15 @@ async fn fetch_file(url: &str) -> Result<Vec<u8>, String> {
     {
         return Ok(bytes);
     }
-    let bytes =
-        match request("GET", url, None, None).await {
-            Some((status, bytes)) if (200..300).contains(&status) => bytes,
-            Some((status, _)) => return Err(format!("The node answered {status}.")),
-            None => return Err(
-                "Drive could not reach the node, and this file has not been opened here before."
-                    .to_string(),
-            ),
-        };
+    let bytes = match request("GET", url, None, None).await {
+        Some((status, bytes)) if (200..300).contains(&status) => bytes,
+        Some((status, _)) => return Err(format!("The server could not send it ({status}).")),
+        None => {
+            return Err(
+                "No connection, and this file was not opened on this phone before.".to_string(),
+            );
+        }
+    };
     if let Some((path, hash)) = kept
         && drive_files::hash::of_bytes(&bytes) == hash
         && let Some(dir) = path.parent()

@@ -170,6 +170,41 @@ pub fn uploads_showing(u: Uploads) -> bool {
     u.0.read().busy()
 }
 
+/// How long the connection may be gone before it is said: an iPhone cuts it
+/// whenever the app is put away, and it is back in a moment.
+const GONE_AFTER_MS: u32 = 4_000;
+
+/// Whether the app has been without its connection for a while.
+pub fn use_no_connection() -> bool {
+    let status = use_drive().status;
+    let online = use_memo(move || status() == drive_dioxus::Status::Online);
+    let mut gone = use_signal(|| false);
+    let _ = use_resource(move || {
+        let online = online();
+        async move {
+            if !online {
+                drive_dioxus::sleep(GONE_AFTER_MS).await;
+            }
+            if *gone.peek() == online {
+                gone.set(!online);
+            }
+        }
+    });
+    gone()
+}
+
+/// Said over the pill while there is no connection: what was seen before is
+/// there, and changes wait.
+#[component]
+pub fn NoConnection() -> Element {
+    rsx! {
+        div { class: "noconn", role: "status",
+            i {}
+            "Offline. Changes are sent later."
+        }
+    }
+}
+
 /// The hidden file field the round button opens (a phone has no folder
 /// toolbar to put an Upload button in).
 #[component]

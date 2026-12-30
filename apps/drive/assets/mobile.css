@@ -10,8 +10,15 @@
 
 /* Quick Look full screen on a phone, over the pill and the bar. */
 .fullview.phone { position: fixed; inset: 0; z-index: 80; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
-.fullview.phone .fvhead { flex: 1; min-width: 0; }
-.fullview.phone .fvbody { padding: 8px; }
+.fullview.phone .x { align-self: flex-end; margin: 6px 10px 0; border-radius: 22px; background: var(--surface); font-size: 15px; }
+.fvsay { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 0 28px 88px; text-align: center; overflow-wrap: anywhere; }
+.fvsay b { font-size: 17px; }
+.fvsay span { color: var(--ink-2); font-size: 15px; line-height: 1.4; }
+.fvsay .primary { margin-top: 8px; }
+
+/* No connection, said over the pill. */
+.noconn { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; }
+.noconn i { width: 8px; height: 8px; border-radius: 4px; background: var(--ink-3); flex: none; }
 
 /* The uploads' accessory. */
 .uploads { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
