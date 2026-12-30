@@ -550,6 +550,8 @@ pub struct Status {
 }
 
 /// What the agent sends: an answer or an event.
+// (One at a time, read and handed on: its size is no matter.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum Message {
