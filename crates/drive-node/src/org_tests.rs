@@ -175,6 +175,12 @@ fn asks() -> Vec<Ask> {
         ),
         ask(
             Method::POST,
+            "/browse/{space}/{device}/keep",
+            "/browse/a/pc/keep".into(),
+            json(serde_json::json!({ "root": "/", "path": "x", "at": "x" })),
+        ),
+        ask(
+            Method::POST,
             "/browse/{space}/{device}/index",
             "/browse/a/pc/index".into(),
             json(serde_json::json!({ "root": "/", "path": "x", "name": "x" })),
