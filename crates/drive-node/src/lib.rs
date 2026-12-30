@@ -32,6 +32,9 @@ mod sync_tests;
 #[cfg(test)]
 mod members_tests;
 
+#[cfg(test)]
+mod org_tests;
+
 pub mod telemetry;
 
 use std::path::{Path, PathBuf};
@@ -232,29 +235,39 @@ async fn every_org(rooms: &Rooms) -> Vec<String> {
         .collect()
 }
 
-/// The org an HTTP request is about: `?space=` / `?org=`, or the first
-/// path segment after `/index/` or `/fetch/`. Rejects duplicate or
-/// conflicting `space`/`org` query parameters so middleware and handlers
-/// can never disagree on which org a request targets.
+/// The org an HTTP request is about: the one its path names (`/fetch/`,
+/// `/index/` and `/browse/` handlers read that one), else `?space=` /
+/// `?org=`. Every guard asks here. Duplicate or conflicting `space`/`org`,
+/// in the query or between it and the path, are refused, so middleware and
+/// handlers can never disagree on which org a request targets.
 pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, StatusCode> {
-    // The query is read as the handlers read it (`Query<HashMap>`: keys and
-    // values percent-decoded, `+` a space), and `space` or `org` may be named
-    // once, in any spelling: a second one, or one that only looks like it
-    // (`sp%61ce`, `Space`), is refused, so no two readers can differ on which
-    // org a request is about.
+    // The query is read by the handlers' own reader, every pair of it, and
+    // `space` or `org` may be named once, in any spelling: a second one, or
+    // one that only looks like it (`sp%61ce`, `Space`), is refused.
+    let axum::extract::Query(pairs) =
+        axum::extract::Query::<Vec<(String, String)>>::try_from_uri(uri)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut found: Option<(String, String)> = None;
-    for kv in uri.query().unwrap_or("").split('&') {
-        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-        let key = percent_decode(k);
+    for (key, value) in pairs {
         let lower = key.to_ascii_lowercase();
         if lower == "space" || lower == "org" {
             if found.is_some() || key != lower {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            found = Some((lower, percent_decode(v)));
+            found = Some((lower, value));
         }
     }
     let path = uri.path();
+    // Named in the path, as its handler reads it (`Path`: a `+` is a plus):
+    // the query may say the same, and nothing else.
+    let mut parts = path.trim_start_matches('/').split('/');
+    if matches!(parts.next(), Some("index" | "fetch" | "browse")) {
+        let named = parts.next().map(path_segment).transpose()?;
+        return match (&named, found) {
+            (Some(a), Some((_, b))) if *a != b => Err(StatusCode::BAD_REQUEST),
+            _ => Ok(named),
+        };
+    }
     let expected = if path == "/shared" {
         Some("org")
     } else if matches!(
@@ -285,31 +298,28 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
         }
         return Ok(Some(v));
     }
-    let mut parts = path.trim_start_matches('/').split('/');
-    match parts.next() {
-        Some("index") | Some("fetch") => Ok(parts.next().map(percent_decode)),
-        _ => Ok(None),
-    }
+    Ok(None)
 }
 
-fn percent_decode(s: &str) -> String {
+/// A segment of a request's path as the handlers' `Path` reads it: percent
+/// signs decoded, a `+` left alone, and nothing that is not UTF-8.
+pub(crate) fn path_segment(s: &str) -> Result<String, StatusCode> {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hex, 16)
+        if let [b'%', hi, lo, ..] = b[i..]
+            && let (Some(hi), Some(lo)) = (hex(hi), hex(lo))
         {
-            out.push(v);
+            out.push(hi << 4 | lo);
             i += 3;
-            continue;
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 /// Every catalog request: signed in, and about an org (or a project
@@ -380,7 +390,7 @@ async fn shared_file_read(
     } else if let Some(rest) = path.strip_prefix("/fetch/") {
         rest.split('/')
             .nth(1)
-            .map(percent_decode)
+            .and_then(|s| path_segment(s).ok())
             .unwrap_or_default()
     } else {
         return false;
@@ -388,15 +398,12 @@ async fn shared_file_read(
     rooms.may_read_file(who, org, &location, get("path")).await
 }
 
+/// A request's query, by the parser the handlers read it with: a check on
+/// anything else could be about another request than the one answered.
 fn query_map(uri: &axum::http::Uri) -> std::collections::HashMap<String, String> {
-    uri.query()
-        .unwrap_or("")
-        .split('&')
-        .filter_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            Some((percent_decode(k), percent_decode(v)))
-        })
-        .collect()
+    axum::extract::Query::try_from_uri(uri)
+        .map(|axum::extract::Query(q)| q)
+        .unwrap_or_default()
 }
 
 async fn guard_writes(
@@ -1752,6 +1759,28 @@ mod query_tests {
         assert_eq!(of("/shared?org=a"), Ok(Some("a".into())));
         assert_eq!(of("/fetch/a/loc?path=x"), Ok(Some("a".into())));
         assert_eq!(of("/health"), Ok(None));
+    }
+
+    #[test]
+    fn an_org_in_the_path_is_the_one_asked_about() {
+        assert_eq!(of("/index/a/loc"), Ok(Some("a".into())));
+        assert_eq!(of("/fetch/a/loc?path=x&space=a"), Ok(Some("a".into())));
+        // Its handler reads a plus as a plus.
+        assert_eq!(of("/fetch/a+b/loc"), Ok(Some("a+b".into())));
+        assert_eq!(of("/fetch/a%20b/loc"), Ok(Some("a b".into())));
+        assert_eq!(of("/fetch/%6bit%2/loc"), Ok(Some("kit%2".into())));
+        assert_eq!(of("/browse/a/pc/list?root=/"), Ok(Some("a".into())));
+        for uri in [
+            "/fetch/a/loc?path=x&space=b",
+            "/fetch/a/loc?path=x&org=b",
+            "/index/a/loc?space=b",
+            "/browse/a/pc/list?space=b",
+            "/fetch/a/loc?path=x&space",
+            "/fetch/a/loc?space=",
+            "/fetch/%ff/loc",
+        ] {
+            assert_eq!(of(uri), Err(StatusCode::BAD_REQUEST), "{uri}");
+        }
     }
 
     #[test]
