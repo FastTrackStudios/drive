@@ -588,6 +588,7 @@ pub async fn fetch(
         &space_id,
         &location,
         path,
+        None,
         &name,
         inline,
         &headers,
@@ -611,6 +612,7 @@ pub async fn fetch(
         &space_id,
         &original,
         path,
+        None,
         &name,
         inline,
         &headers,
@@ -653,13 +655,15 @@ fn fetch_why(e: &FetchError) -> String {
 /// files that way (docs/transfer.md), the ranges asked for streamed as they
 /// come; else through the node's blobs. A file is kept in the node's blobs
 /// as it streams only up to `keep_up_to` bytes (`u64::MAX`: always); a
-/// bigger one is passed through and not kept.
+/// bigger one is passed through and not kept. `want`: the hash of the only
+/// version to answer with (`None`: the file as it is there now).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_one(
     c: &Catalog,
     space_id: &str,
     location: &str,
     path: &str,
+    want: Option<&str>,
     name: &str,
     inline: bool,
     headers: &axum::http::HeaderMap,
@@ -673,6 +677,9 @@ pub(crate) async fn fetch_one(
         }
         query
     };
+    // A device with another version is as good as off: the wanted one is
+    // somewhere else (a save still on its way to this device, or from it).
+    let another = |hash: &str| want.is_some_and(|w| w != hash);
     if let Some(device) = crate::transfer::location_device(&c.rooms, space_id, location).await {
         let ask = drive_proto::Browse::ProvideLocation {
             location: location.to_string(),
@@ -680,7 +687,10 @@ pub(crate) async fn fetch_one(
         };
         if let Some((got, src)) = crate::transfer::provide(&c.rooms, space_id, &device, ask).await?
         {
-            if c.blobs.has(&got.hash).await.unwrap_or(false) {
+            if another(&got.hash) {
+                return Err(FetchError::Offline(device));
+            }
+            if matches!(c.blobs.size(&got.hash).await, Ok(Some(n)) if n == got.size) {
                 return Ok(
                     match crate::get_blob_ranged(
                         UrlPath(got.hash),
@@ -707,6 +717,9 @@ pub(crate) async fn fetch_one(
         }
     }
     let hash = c.rooms.fetch(space_id, location, path).await?;
+    if another(&hash) {
+        return Err(FetchError::Offline(location.to_string()));
+    }
     Ok(
         match crate::get_blob_ranged(
             UrlPath(hash),
@@ -866,7 +879,8 @@ mod tests {
                 drive_files::projects::set_available(d, "a", "Setlists/x.setlist", Some(&kept_one))
                     .unwrap();
             })
-            .await;
+            .await
+            .unwrap();
         let key = |l: &str, p: &str| (l.to_string(), p.to_string());
         let got = kept(
             &c,
@@ -906,7 +920,8 @@ mod tests {
             .edit(&doc, "t", |d| {
                 space::add_location(d, &location("work", "/")).unwrap()
             })
-            .await;
+            .await
+            .unwrap();
         // A file kept on the node, which no index has to do with.
         let file = c.blobs.put(b"a take".to_vec()).await.unwrap();
         let publish = |built: i64| {
@@ -926,7 +941,8 @@ mod tests {
             .edit(&doc, "t", |d| {
                 space::set_index(d, "work", &first, 1, 1).unwrap()
             })
-            .await;
+            .await
+            .unwrap();
         // Sent again and again, the publisher never hearing back (so the
         // registry still names the first): the newest two and that one stay.
         let mut sent = Vec::new();
@@ -947,7 +963,8 @@ mod tests {
         let at = UrlPath(("home".to_string(), "work".to_string()));
         rooms
             .edit(&doc, "t", |d| space::remove_location(d, "work").unwrap())
-            .await;
+            .await
+            .unwrap();
         drop_index(at, State(c.clone())).await.unwrap();
         assert_eq!(kept().await, vec![file]);
     }
@@ -1038,7 +1055,8 @@ mod tests {
                 )
                 .unwrap();
             })
-            .await;
+            .await
+            .unwrap();
         rooms
             .store
             .put_index("home", &index("work", &[("a.wav", "A"), ("b.wav", "B")]))
@@ -1075,7 +1093,8 @@ mod tests {
                 )
                 .unwrap();
             })
-            .await;
+            .await
+            .unwrap();
         assert_reports_match(&c, "home").await;
         assert_eq!(reports(&c, "home", 50).await.unwrap()[0].ok, 2);
 

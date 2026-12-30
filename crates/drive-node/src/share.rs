@@ -717,8 +717,11 @@ pub async fn comment(
                 },
                 now,
             )
+            .map_err(|e| e.to_string())
         })
-        .await;
+        .await
+        .map_err(|e| e.to_string())
+        .flatten();
     match added {
         Ok(cid) => {
             tracing::info!(share.space = %space_id, comment.id = %cid, "a guest commented on a shared file");
