@@ -72,6 +72,17 @@ pub fn too_big(doc: &LoroDoc, location: &Location, trash: Trash) -> bool {
     disk(doc, location).is_some_and(|v| trash.bytes > v.free / 4)
 }
 
+/// The bytes in those trashes of a computer that are worth emptying
+/// ([`too_big`]); 0 when none is.
+pub fn to_empty(doc: &LoroDoc, device: &str) -> i64 {
+    space::locations(doc)
+        .iter()
+        .filter(|l| l.device == device)
+        .filter_map(|l| of(doc, &l.id).filter(|t| t.files > 0 && too_big(doc, l, *t)))
+        .map(|t| t.bytes)
+        .sum()
+}
+
 /// Whether `path` is `mount` or under it.
 fn on(path: &str, mount: &str) -> bool {
     let mount = mount.trim_end_matches('/');
@@ -156,5 +167,21 @@ mod tests {
         assert!(too_big(&doc, &location("/mnt/media/Samples"), held(26)));
         assert!(!too_big(&doc, &location("/mnt/media/Samples"), held(25)));
         assert!(!too_big(&doc, &location("/mnt/mediathek"), held(26)));
+
+        // A computer says the sum of those that are.
+        for (id, path, bytes) in [
+            ("a", "/mnt/media/Samples", 26),
+            ("b", "/mnt/media/Video", 40),
+            ("c", "/home/sam/Songs", 90),
+        ] {
+            let l = Location {
+                id: id.into(),
+                ..location(path)
+            };
+            space::add_location(&doc, &l).expect("added");
+            set(&doc, id, held(bytes)).expect("written");
+        }
+        assert_eq!(to_empty(&doc, "d"), 66);
+        assert_eq!(to_empty(&doc, "another"), 0);
     }
 }
