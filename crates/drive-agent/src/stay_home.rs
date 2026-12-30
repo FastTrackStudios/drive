@@ -275,7 +275,7 @@ impl Agent {
         let cfg = self.cfg.lock().expect("cfg").clone();
         let connection = home.connection();
         match ask_node(&cfg).await {
-            Ok(endpoint) if home.trust(connection, endpoint) => Ok(()),
+            Ok(endpoint) if home.trust(connection, endpoint.clone()) => Ok(()),
             Ok(_) => Err("the connection changed meanwhile".into()),
             Err(e) => {
                 home.doubt();

@@ -207,7 +207,7 @@ impl Agent {
         };
         if let Some(home) = &self.home {
             if !home.shows(&p) {
-                return Err(format!("{path}: not a folder this computer shows"));
+                return Err(format!("{}: not a folder this computer shows", loc.path));
             }
             // First, so that nobody ever sees it without.
             space::set_stay_home(&self.space, &loc.id).map_err(|e| e.to_string())?;
