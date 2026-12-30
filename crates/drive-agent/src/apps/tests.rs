@@ -15,6 +15,10 @@ use super::resolve::Source;
 use super::*;
 use crate::agent::{Agent, Config};
 
+mod opening;
+mod saving;
+mod state;
+
 #[cfg(unix)]
 fn mode_of(p: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;

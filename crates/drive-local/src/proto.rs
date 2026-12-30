@@ -24,7 +24,11 @@
 //! (whose id is the watch request's id). A job's answer always comes
 //! before its first event.
 
+mod saving;
+
 use serde::{Deserialize, Serialize};
+
+pub use saving::{Kept, SaveAs, SaveState, SaveStatus, Saved};
 
 /// A request: the app's id for it and what it asks.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -136,6 +140,22 @@ pub enum Op {
     /// beside the agent asks it, so that only the running agent opens its
     /// index database.
     Index(IndexOp),
+    /// Save a file the app has written ([`Saved`]). Saves on one connection
+    /// go one after another, in the order they came.
+    Save(SaveAs),
+    /// Make a folder of this computer's disk part of the Drive, at `at`,
+    /// without moving it ([`Kept`]).
+    Keep {
+        folder: std::path::PathBuf,
+        at: String,
+    },
+    /// Where a file is saved ([`SaveStatus`]); with `watch`, also
+    /// [`Event::State`] each time that changes, until `unwatch`.
+    State {
+        target: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        watch: bool,
+    },
 }
 
 /// A question to (or a change of) the running agent's location indexes.
@@ -283,7 +303,8 @@ fn is_false(b: &bool) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     /// The file itself, on this computer: one of its locations or disks.
-    /// Read it; never write to it (it is the owner's file, not a copy).
+    /// Read it; never write to it (it is the owner's file, not a copy): a
+    /// new version goes through [`Op::Save`].
     Local,
     /// A copy already in this device's cache.
     Cached,
@@ -291,7 +312,7 @@ pub enum How {
     Fetched,
 }
 
-/// A Drive file as a real local path.
+/// A Drive file as a real local path, and what Drive knows it as.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalFile {
     pub path: std::path::PathBuf,
@@ -302,7 +323,70 @@ pub struct LocalFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     pub how: How,
+    /// Its name as a person knows it (`Kick In.wav`). The path of a cached
+    /// copy is named by its hash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Its id in the Drive tree: stays through renames and moves. A file of
+    /// a computer's own folder that is not in the tree has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What its tags, fields and comments are kept under: `file:<id>` for a
+    /// file of the Drive tree, `content:<hash>` for a file of a computer's
+    /// folder (every copy of it, anywhere, has the same).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Where it is in the Drive tree now, from the top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_path: Option<String>,
 }
+
+impl LocalFile {
+    /// A file with no identity yet.
+    pub fn at(path: std::path::PathBuf, size: u64, hash: Option<String>, how: How) -> LocalFile {
+        LocalFile {
+            path,
+            size,
+            hash,
+            how,
+            name: String::new(),
+            id: None,
+            key: None,
+            drive_path: None,
+        }
+    }
+}
+
+/// The agent an app is connected to (its answer to `hello`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentInfo {
+    /// Its version.
+    #[serde(default, rename = "agent")]
+    pub version: String,
+    /// This computer's id in the space, and its name.
+    #[serde(default)]
+    pub device: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The requests it answers beyond the first ones ([`can`]). An agent
+    /// from before this list has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can: Vec<String>,
+}
+
+/// What an agent may say it can do ([`AgentInfo::can`]).
+pub mod can {
+    /// It answers every request that carries an id, also one it does not
+    /// know (with an error).
+    pub const ANSWERS_ALL: &str = "answers_all";
+    /// `save` and `keep`.
+    pub const SAVE: &str = "save";
+    /// `state`.
+    pub const STATE: &str = "state";
+}
+
+/// What the agent says to a request it does not know (a newer app's).
+pub const UNKNOWN_REQUEST: &str = "this Drive does not know that request";
 
 /// One entry of a `resolve_many` answer.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -404,6 +488,9 @@ pub struct FileProgress {
     pub state: FileState,
     pub size: u64,
     pub bytes: u64,
+    /// The computer it is on, by name (none: the Drive's node, or here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<LocalFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +553,8 @@ pub struct Status {
 }
 
 /// What the agent sends: an answer or an event.
+// (One at a time, read and handed on: its size is no matter.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum Message {
@@ -497,6 +586,25 @@ pub enum Event {
     Gone {
         watch: u64,
         target: String,
+    },
+    /// The computer a watched file is on cannot be reached: no news of it
+    /// until [`Event::Reachable`]. Sent once.
+    Unreachable {
+        watch: u64,
+        target: String,
+        /// That computer's name.
+        device: String,
+    },
+    /// It can be reached again.
+    Reachable {
+        watch: u64,
+        target: String,
+        device: String,
+    },
+    /// Where a file is saved changed ([`Op::State`] with `watch`).
+    State {
+        watch: u64,
+        now: SaveStatus,
     },
 }
 
