@@ -1,6 +1,15 @@
 //! In a browser: the page's own.
 
-use wasm_bindgen::JsCast;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+
+use dioxus::html::FileData;
+use wasm_bindgen::prelude::Closure;
+use wasm_bindgen::{JsCast, JsValue};
+
+use super::Dragged;
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
@@ -236,6 +245,281 @@ pub fn blob_cache() -> Option<std::path::PathBuf> {
     None
 }
 
+// ── files on their way up ───────────────────────────────────────────────
+
+/// What the page's events tell a future: they put, it takes. An event runs
+/// outside Dioxus; the future it wakes runs inside, where signals are.
+struct Post<T>(Rc<RefCell<(VecDeque<T>, Option<Waker>)>>);
+
+impl<T> Clone for Post<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Post<T> {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new((VecDeque::new(), None))))
+    }
+
+    fn put(&self, told: T) {
+        let waker = {
+            let mut held = self.0.borrow_mut();
+            held.0.push_back(told);
+            held.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    async fn next(&self) -> T {
+        std::future::poll_fn(|cx| {
+            let mut held = self.0.borrow_mut();
+            match held.0.pop_front() {
+                Some(told) => Poll::Ready(told),
+                None => {
+                    held.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+}
+
+/// A file a person picked or dropped, read from where it is: a piece at a
+/// time, so a big one is never in memory whole.
+#[derive(Clone)]
+pub struct LocalFile(web_sys::File);
+
+impl LocalFile {
+    pub fn of(file: &FileData) -> Option<Self> {
+        file.inner()
+            .downcast_ref::<web_sys::File>()
+            .cloned()
+            .map(Self)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.size() as u64
+    }
+
+    /// Its bytes `from..to` (`None`: it could not be read).
+    pub async fn piece(&self, from: u64, to: u64) -> Option<Vec<u8>> {
+        let part = self.0.slice_with_f64_and_f64(from as f64, to as f64).ok()?;
+        let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer())
+            .await
+            .ok()?;
+        Some(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+}
+
+/// A PUT on its way: dropped, it stops (nothing happens to one that is
+/// through). Its handlers live as long as it does.
+struct Sending {
+    xhr: web_sys::XmlHttpRequest,
+    _sent: Closure<dyn FnMut(web_sys::ProgressEvent)>,
+    _over: Closure<dyn FnMut()>,
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if let Ok(upload) = self.xhr.upload() {
+            upload.set_onprogress(None);
+        }
+        self.xhr.set_onloadend(None);
+        let _ = self.xhr.abort();
+    }
+}
+
+/// PUT `file` at `url`, telling `on_sent` how many of its bytes have gone
+/// (`fetch` cannot say): the answer's status, `None` when none came. The
+/// browser reads the file itself as it sends it. Dropping the future stops
+/// the request. A root path is the node's, reached under the app's mount.
+pub async fn put_file(
+    url: &str,
+    headers: &[(&str, &str)],
+    file: &LocalFile,
+    mut on_sent: impl FnMut(u64),
+) -> Option<u16> {
+    enum Told {
+        Sent(u64),
+        Over,
+    }
+    let xhr = web_sys::XmlHttpRequest::new().ok()?;
+    xhr.open("PUT", &crate::mount::api(url)).ok()?;
+    for (k, v) in headers {
+        xhr.set_request_header(k, v).ok()?;
+    }
+    let post = Post::new();
+    let sent = {
+        let post = post.clone();
+        Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
+            post.put(Told::Sent(e.loaded() as u64));
+        })
+    };
+    let over = {
+        let post = post.clone();
+        Closure::<dyn FnMut()>::new(move || post.put(Told::Over))
+    };
+    xhr.upload()
+        .ok()?
+        .set_onprogress(Some(sent.as_ref().unchecked_ref()));
+    xhr.set_onloadend(Some(over.as_ref().unchecked_ref()));
+    let sending = Sending {
+        xhr,
+        _sent: sent,
+        _over: over,
+    };
+    let blob: &web_sys::Blob = &file.0;
+    sending.xhr.send_with_opt_blob(Some(blob)).ok()?;
+    while let Told::Sent(n) = post.next().await {
+        on_sent(n);
+    }
+    let status = sending.xhr.status().ok()?;
+    (status != 0).then_some(status)
+}
+
+/// While `on`, the browser asks before the page goes (closed, reloaded,
+/// another address).
+pub fn hold_page(on: bool) {
+    eval(if on {
+        "window.onbeforeunload = function (e) { e.preventDefault(); return 'Files are still uploading.'; }"
+    } else {
+        "window.onbeforeunload = null"
+    });
+}
+
+/// Listens for files dragged in from the computer, calling `tell` with
+/// `true` or `false` as they come over the page and leave it, with `null`
+/// when they are dropped, and then with their `[file, path]` pairs (a
+/// folder's files with their folders; no file: it could not be read), for
+/// every drop in turn. What the page itself drags, and what an element of
+/// it has already taken, is left alone. Gives what stops it.
+const DRAGS: &str = r#"(function (tell) {
+  let own = false, over = false, last = 0, line = Promise.resolve();
+  const say = (on) => { if (on !== over) { over = on; tell(on); } };
+  const files = (e) => !own && !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+  const walk = async (entry, at, out) => {
+    if (entry.isFile) {
+      const file = await new Promise((ok) => entry.file(ok, () => ok(null)));
+      out.push([file, at + entry.name]);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const some = await new Promise((ok) => reader.readEntries(ok, () => ok(null)));
+        if (!some) out.push([null, at + entry.name]);
+        if (!some || !some.length) break;
+        for (const e of some) await walk(e, at + entry.name + '/', out);
+      }
+    }
+  };
+  const take = async (data) => {
+    // Read before the first wait: the list is emptied once the event ends.
+    const tops = Array.from(data.items || [])
+      .filter((i) => i.kind === 'file')
+      .map((i) => [i.webkitGetAsEntry ? i.webkitGetAsEntry() : null, i.getAsFile()]);
+    const out = [];
+    for (const [entry, file] of tops) {
+      if (entry) await walk(entry, '', out);
+      else if (file) out.push([file, file.name]);
+    }
+    return out;
+  };
+  const on = {
+    dragstart: () => { own = true; },
+    dragend: () => { own = false; },
+    dragover: (e) => {
+      if (!files(e)) return;
+      last = Date.now();
+      if (e.defaultPrevented) { say(false); return; }
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      say(true);
+    },
+    // Out of the window, or (some browsers say no more) onto an element of
+    // it: then they go on being dragged over it.
+    dragleave: (e) => {
+      if (!e.relatedTarget) setTimeout(() => { if (Date.now() - last > 200) say(false); }, 250);
+    },
+    drop: (e) => {
+      const given = files(e);
+      // A row dropped into a folder is gone before it could tell its end.
+      own = false;
+      say(false);
+      if (e.defaultPrevented || !given) return;
+      e.preventDefault();
+      tell(null);
+      const taken = take(e.dataTransfer).catch(() => [[null, '']]);
+      line = line.then(() => taken).then(tell);
+    },
+  };
+  for (const k in on) window.addEventListener(k, on[k]);
+  return () => { for (const k in on) window.removeEventListener(k, on[k]); };
+})"#;
+
+/// The files dragged over the page, as long as it is kept.
+pub struct Drags {
+    post: Post<Dragged>,
+    stop: Option<js_sys::Function>,
+    _tell: Closure<dyn FnMut(JsValue)>,
+}
+
+impl Drags {
+    pub fn listen() -> Self {
+        let post = Post::new();
+        let tell = {
+            let post = post.clone();
+            Closure::<dyn FnMut(JsValue)>::new(move |v: JsValue| post.put(dragged(&v)))
+        };
+        let told: &JsValue = tell.as_ref();
+        let stop = js_sys::eval(DRAGS)
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call1(&JsValue::NULL, told).ok())
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+        Self {
+            post,
+            stop,
+            _tell: tell,
+        }
+    }
+
+    /// What happens next.
+    pub async fn next(&self) -> Dragged {
+        self.post.next().await
+    }
+}
+
+impl Drop for Drags {
+    fn drop(&mut self) {
+        if let Some(f) = &self.stop {
+            let _ = f.call0(&JsValue::NULL);
+        }
+    }
+}
+
+/// What [`DRAGS`] told.
+fn dragged(v: &JsValue) -> Dragged {
+    if let Some(on) = v.as_bool() {
+        return Dragged::Over(on);
+    }
+    if v.is_null() {
+        return Dragged::LetGo;
+    }
+    let pairs = js_sys::Array::from(v);
+    let files: Vec<(LocalFile, String)> = pairs
+        .iter()
+        .filter_map(|pair| {
+            let pair = js_sys::Array::from(&pair);
+            let file = pair.get(0).dyn_into::<web_sys::File>().ok()?;
+            Some((LocalFile(file), pair.get(1).as_string()?))
+        })
+        .collect();
+    let missed = (pairs.length() as usize).saturating_sub(files.len());
+    Dragged::Dropped { files, missed }
+}
 /// Ask from inside the click. Safari requires the clipboard request to
 /// start before the network round trip. A failed request never writes.
 pub fn prepare_copy()

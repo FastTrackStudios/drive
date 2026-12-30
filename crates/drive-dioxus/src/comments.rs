@@ -138,6 +138,7 @@ const CSS: &str = "
 .dcm-said.ok{color:#86efac}
 .dcm-compose{display:flex;flex-direction:column;gap:6px}
 .dcm-compose textarea{min-height:56px;resize:vertical;background:var(--surface,#141417);color:inherit;border:1px solid var(--rule,#2b2b31);border-radius:10px;padding:8px 10px;font:inherit;outline:none}
+@media (max-width:599px),(pointer:coarse){.dcm-compose textarea{font-size:16px}.dcm button{min-height:44px}.dcm-row label{min-height:44px}.dcm-row input{width:20px;height:20px}}
 .dcm-compose textarea:focus{border-color:var(--accent,#2dd4bf)}
 .dcm-row{display:flex;align-items:center;gap:8px}
 .dcm-row label{font-size:12.5px;color:var(--ink-3,#8b8b94);display:flex;align-items:center;gap:5px}
@@ -298,7 +299,7 @@ pub fn CommentsPanel(
         document::Style { {CSS} }
         div { class: "dcm",
             div { class: "dcm-head",
-                b { "Comments · {open}" }
+                b { if open > 0 { "Comments · {open}" } else { "Comments" } }
                 if resolved > 0 {
                     button {
                         class: "dcm-old",
@@ -383,7 +384,7 @@ fn Say(here: Here, mine: String) -> Element {
                 class: if changes { "on-no" } else { "" },
                 title: "Ask for changes to this version",
                 onclick: move |_| ask.say(if changes { "" } else { "changes" }),
-                "Changes"
+                "Ask for changes"
             }
         }
     }
@@ -569,15 +570,11 @@ fn Comment1(c: Comment, older: bool, on_seek: Option<EventHandler<i64>>) -> Elem
     rsx! {
         div { class: "dcm-c",
             div { class: "dcm-meta",
-                if let (Some(ms), Some(label)) = (at, where_.clone()) {
+                if let (Some(ms), Some(label), Some(seek)) = (at, where_.clone(), on_seek) {
                     button {
                         class: "dcm-at",
                         title: "Play from here",
-                        onclick: move |_| {
-                            if let Some(h) = on_seek {
-                                h.call(ms)
-                            }
-                        },
+                        onclick: move |_| seek.call(ms),
                         "{label}"
                     }
                 } else if let Some(label) = where_ {

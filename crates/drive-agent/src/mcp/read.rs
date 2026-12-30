@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::ctx::{Ctx, Thing, human, page};
 use super::summary::{DupCounter, Dups, Row, Summary};
 use super::tools::opt_str;
+use crate::trash;
 
 /// What a reader must know when this session is not connected to the node:
 /// `online` is unknown, and the registry is this computer's last copy.
@@ -76,8 +77,10 @@ pub async fn locations(ctx: &Ctx, args: &Value) -> Result<Value, String> {
         .into_iter()
         .filter(|l| only.as_ref().is_none_or(|d| *d == l.device))
         .map(|l| {
+            let held = drive_files::trash::of(&ctx.a.space, &l.id);
             json!({
                 "id": l.id, "name": l.name,
+                "trash": trash::line(held, human, drive_files::now_ms()),
                 "device": names.get(&l.device).cloned().unwrap_or_else(|| l.device.clone()),
                 "online": ctx.online_of(&on, &l.device),
                 "path": l.path,

@@ -2,13 +2,14 @@
 //! them (docs/browse.md): each computer's volumes under it in the
 //! sidebar, a volume's folders in the main area (the browser's own grid
 //! or list, Quick Look, the inspector, thumbnails made by the device), and
-//! "Index this folder" to make one a location ("Keep in Drive…" is
+//! "Make searchable" to make one a location ("Keep in Drive…" is
 //! `crate::keep_here`).
 //!
 //! The browser hooks it in at a few places only (`Place::Volume`,
 //! `Src::Browse`, the sidebar's device group and the inspector), so the
 //! shell around it can change freely.
 
+use app_shell::ui::{MenuItem, Shell, ToastSpec, icons, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::use_doc;
 use drive_files::{space, space_doc};
@@ -17,8 +18,12 @@ use drive_spine::kinds::Kinds;
 use serde_json::Value;
 
 use crate::browser::{
-    Crumbs, Item, Items, Place, Src, enc, human, needs_update, s, speaking, use_nav,
+    Item, Items, Nav, Place, Src, enc, human, needs_update, s, speaking, use_nav,
 };
+use crate::common::{Failed, counted, number};
+use crate::folder::{FolderHead, amount, as_window, open_menu};
+use crate::item_menu::joined;
+use crate::nav::{storage_get, storage_set};
 
 const STYLE: Asset = asset!("/assets/browse.css");
 
@@ -35,6 +40,22 @@ pub async fn get_any(url: String) -> Option<(u16, Value)> {
     let (status, bytes) = crate::host::request("GET", &url, None, None).await?;
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     Some((status, v))
+}
+
+/// The names of the folders in a folder on a computer's disk.
+pub async fn folders_of(space: &str, device: &str, root: &str, path: &str) -> Vec<String> {
+    let url = format!(
+        "{}/list?root={}&path={}&limit={PAGE}",
+        base(space, device),
+        enc(root),
+        enc(path)
+    );
+    let answer = get_any(url).await.map(|(_, v)| v).unwrap_or(Value::Null);
+    let entries = answer["entries"].as_array().into_iter().flatten();
+    entries
+        .filter(|e| e["dir"] == true)
+        .map(|e| s(e, "name"))
+        .collect()
 }
 
 /// Where a browsed file's bytes are read (its device online), as a
@@ -86,7 +107,10 @@ pub(crate) fn volume_crumbs(
     root_name: &str,
 ) -> Vec<(String, Option<Place>)> {
     let mut crumbs = vec![
-        (device_name.to_string(), None),
+        (
+            device_name.to_string(),
+            Some(Place::Computer(device.to_string())),
+        ),
         (
             root_name.to_string(),
             Some(Place::Volume {
@@ -116,7 +140,7 @@ fn last(path: &str) -> &str {
 }
 
 /// A root's icon: home, a plugged-in drive, the system disk, another disk.
-fn root_icon(r: &Value) -> &'static str {
+pub(crate) fn root_icon(r: &Value) -> &'static str {
     if r["home"].as_bool() == Some(true) {
         "Home"
     } else if r["removable"].as_bool() == Some(true) {
@@ -129,7 +153,10 @@ fn root_icon(r: &Value) -> &'static str {
 }
 
 /// The roots of a device: (online, roots, why).
-fn use_roots(space: String, device: String) -> Resource<Option<(bool, Vec<Value>, String)>> {
+pub(crate) fn use_roots(
+    space: String,
+    device: String,
+) -> Resource<Option<(bool, Vec<Value>, String)>> {
     use_resource(use_reactive!(|(space, device)| async move {
         let (_, v) = get_any(format!("{}/roots", base(&space, &device))).await?;
         Some((
@@ -151,13 +178,23 @@ pub fn DeviceVolumes(space: String, device: String, live: bool) -> Element {
         was.set(live);
         roots.clone().restart();
     }
-    let asking = roots().is_none();
-    let list = roots().flatten().map(|(_, r, _)| r).unwrap_or_default();
+    // Until it answers, the disks it had the last time (kept in the
+    // browser): the rows under them stay where they are.
+    let key = format!("drive.disks.{space}.{device}");
+    let list = match roots() {
+        Some(Some((_, list, _))) => {
+            let now = serde_json::to_string(&list).unwrap_or_default();
+            if storage_get(&key).as_deref() != Some(now.as_str()) {
+                storage_set(&key, &now);
+            }
+            list
+        }
+        _ => storage_get(&key)
+            .and_then(|kept| serde_json::from_str(&kept).ok())
+            .unwrap_or_default(),
+    };
     rsx! {
         document::Stylesheet { href: STYLE }
-        if asking {
-            div { class: "vol loading", "Asking…" }
-        }
         for r in list {
             {
                 let mount = s(&r, "mount");
@@ -189,6 +226,7 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
     let reg = use_doc(space_doc(&space));
     let spine_doc = use_doc(spine::SPINE);
     let kinds = Kinds::load(&spine_doc.loro());
+    let shell = use_shell();
     let mut hidden = use_signal(|| false);
     // Pages after the first ("Show more").
     let mut more = use_signal(Vec::<Value>::new);
@@ -197,11 +235,9 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
     // is dropped, not added to the new listing (drive#64).
     let mut listing = use_signal(|| 0u64);
     let mut loading_more = use_signal(|| false);
-    let mut status = use_signal(String::new);
-    let mut made = use_signal(|| None::<String>);
     let roots = use_roots(space.clone(), device.clone());
     let (sp, dv, rt, pt) = (space.clone(), device.clone(), root.clone(), path.clone());
-    let first = use_resource(use_reactive!(|(sp, dv, rt, pt)| {
+    let mut first = use_resource(use_reactive!(|(sp, dv, rt, pt)| {
         let h = hidden();
         async move {
             more.set(Vec::new());
@@ -230,8 +266,10 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
         .and_then(|(_, rs, _)| rs.into_iter().find(|r| s(r, "mount") == root))
         .map_or_else(|| root.clone(), |r| s(&r, "name"));
     let here = format!("{device}\0{root}\0{path}\0{}", hidden());
-    let answer = first().and_then(|(at, a)| (at == here).then_some(a).flatten());
-    let (code, v) = answer.clone().unwrap_or((0, Value::Null));
+    let told = first().filter(|(at, _)| *at == here);
+    let waiting = told.is_none();
+    let answer = told.and_then(|(_, a)| a);
+    let (code, v) = answer.unwrap_or((0, Value::Null));
     let ok = code == 200;
     let online = ok && v["online"].as_bool() == Some(true);
     let total = v["total"].as_u64().unwrap_or(0);
@@ -265,42 +303,41 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
         })
         .collect();
 
-    let crumbs = volume_crumbs(&device, &root, &path, &dname, &root_name);
-    let folder_name = if path.is_empty() {
-        root_name.clone()
-    } else {
-        last(&path).to_string()
-    };
-    let index = {
-        let (sp, dv, rt, pt, name, dn) = (
-            space.clone(),
-            device.clone(),
-            root.clone(),
-            path.clone(),
-            folder_name.clone(),
-            dname.clone(),
-        );
-        move |_| {
-            let (sp, dv, rt, pt, name, dn) = (
-                sp.clone(),
-                dv.clone(),
-                rt.clone(),
-                pt.clone(),
-                name.clone(),
-                dn.clone(),
-            );
-            async move {
-                status.set(format!("Indexing {name}…"));
-                match index_folder(&sp, &dv, &rt, &pt, &name).await {
-                    Ok(id) => {
-                        status.set(format!("{name} is a location now, indexed by {dn}."));
-                        made.set(Some(id));
-                    }
-                    Err(why) => status.set(why),
+    // Its menu: hidden files, making it searchable, where it is.
+    let hands = crate::item_menu::use_hands(&space);
+    let full = joined(&root, &path);
+    let searchable = searchable_at(&reg.loro(), &device, &full);
+    let on_menu = use_callback({
+        let folder = OnDisk {
+            space: space.clone(),
+            device: device.clone(),
+            root: root.clone(),
+            path: path.clone(),
+            name: if path.is_empty() {
+                root_name.clone()
+            } else {
+                last(&path).to_string()
+            },
+        };
+        move |at: (f64, f64)| {
+            // The folder can be left while its menu is up.
+            let toggle = move |()| {
+                if let Ok(mut on) = hidden.try_write() {
+                    *on = !*on;
                 }
+            };
+            let toggle = as_window(move || Callback::new(toggle));
+            let mut rows = vec![
+                MenuItem::call("Show hidden files", toggle).checked(hidden()),
+                hands.copy_path(full.clone()),
+            ];
+            if online && !searchable {
+                rows.push(MenuItem::separator());
+                rows.push(search_row(shell, nav, folder.clone()));
             }
+            open_menu(shell, at, rows);
         }
-    };
+    });
     let next_page = {
         let (sp, dv, rt, pt) = (space.clone(), device.clone(), root.clone(), path.clone());
         move |_| {
@@ -328,109 +365,140 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
             }
         }
     };
-    let why = if ok {
-        s(&v, "why")
-    } else {
-        match s(&v, "why") {
-            w if !w.is_empty() => w,
-            _ if code == 403 => "Not one of your orgs.".to_string(),
-            _ if code == 401 => "Sign in to browse this computer.".to_string(),
-            _ => String::new(),
-        }
-    };
-    let offline_state = !ok && s(&v, "state") == "offline";
+    let offline = !ok && s(&v, "state") == "offline";
     // Older than this space's other computers, or refused as too old to
-    // browse (`outdated`, docs/protocol.md): "update Drive on it".
-    let update = needs_update(&speaking(&reg), &device, Some("browse")).or_else(|| {
-        (!ok && s(&v, "state") == "outdated")
-            .then(|| "its Drive is older than browsing needs".to_string())
-    });
-    let why = match (&update, ok) {
-        (Some(u), false) if !why.contains("update Drive") => format!(
-            "{}{}Update Drive on {dname}: {u}.",
-            why,
-            if why.is_empty() { "" } else { " " }
-        ),
-        _ => why,
-    };
-    let empty = if !ok {
-        if offline_state {
-            format!("{dname} is offline. Folders seen before show here while it is off.")
-        } else if why.is_empty() {
-            "This folder cannot be read.".to_string()
-        } else {
-            why.clone()
-        }
-    } else if left_out > 0 && !hidden() {
-        format!(
-            "Nothing here but {left_out} hidden item{}.",
-            if left_out == 1 { "" } else { "s" }
-        )
+    // browse (`outdated`, docs/protocol.md).
+    let old = needs_update(&speaking(&reg), &device, Some("browse")).is_some()
+        || (!ok && s(&v, "state") == "outdated");
+    let held = if !ok {
+        String::new()
+    } else if shown < total {
+        format!("{} of {} items", number(shown), number(total))
     } else {
-        "Empty folder.".to_string()
+        amount(&items)
+    };
+    let empty = match left_out {
+        n if n > 0 && !hidden() => format!(
+            "Only {} here",
+            counted(usize::try_from(n).unwrap_or(0), "hidden item")
+        ),
+        _ => "This folder is empty".to_string(),
+    };
+    let failed = if offline {
+        format!("{dname} is off, and this folder was not opened before")
+    } else if old {
+        format!("Drive on {dname} needs an update to show this")
+    } else if code == 404 {
+        "This folder is gone".to_string()
+    } else if code == 401 {
+        "Sign in to see this computer".to_string()
+    } else {
+        "This folder could not be read".to_string()
     };
     rsx! {
-        document::Stylesheet { href: STYLE }
-        div { class: "viewhead",
-            Crumbs { parts: crumbs }
-            div { class: "actions",
-                if online {
-                    span { class: "badge on", "live" }
-                } else if answer.is_some() {
-                    span { class: "badge warn", title: "{why}",
-                        if ok { "{dname} is offline · last seen" } else if offline_state { "{dname} is offline" } else { "unreadable" }
+        FolderHead { amount: held, on_menu,
+            span { class: "fbadges",
+                if ok && !online {
+                    span { class: "fbadge", title: "What it held when {dname} was last on",
+                        i { class: "fdot" }
+                        span { "{dname} is off now" }
                     }
                 }
-                if let Some(u) = &update {
-                    span { class: "badge warn", title: "{u}", "update Drive on {dname}" }
-                }
-                if ok {
-                    span { class: "count",
-                        if shown < total { "{shown} of {total}" } else { "{total} items" }
+                if ok && old {
+                    span { class: "fbadge warn",
+                        span { "Drive on {dname} needs an update" }
                     }
                 }
-                label { class: "hidetoggle", title: "Dot files and system folders",
-                    input {
-                        r#type: "checkbox",
-                        checked: hidden(),
-                        onchange: move |e| hidden.set(e.checked()),
-                    }
-                    "Hidden"
-                }
-                if let Some(id) = made() {
-                    button {
-                        class: "primary ghost",
-                        onclick: move |_| nav.go_home(Place::Location { loc: id.clone(), path: String::new() }),
-                        "Open location"
-                    }
-                } else {
-                    button {
-                        class: "primary",
-                        disabled: !online,
-                        title: if online { "Index this folder: searchable, with its copies counted, while the computer is off" } else { "The computer is offline" },
-                        onclick: index,
-                        "Index this folder"
-                    }
-                }
-                crate::keep_here::KeepHere { space: space.clone(), device: device.clone(), root: root.clone(), path: path.clone() }
             }
+            crate::keep_here::KeepHere { space: space.clone(), device: device.clone(), root: root.clone(), path: path.clone() }
         }
-        if !status().is_empty() {
-            p { class: "status", "{status}" }
-        }
-        Items {
-            items,
-            show_at: false,
-            empty,
-            loading: answer.is_none(),
+        if ok || waiting {
+            Items { items, show_at: false, empty, loading: waiting }
+        } else {
+            Failed {
+                words: failed,
+                on_again: move |()| {
+                    first.clear();
+                    first.restart();
+                },
+            }
         }
         if ok && shown < total {
-            div { class: "more",
+            div { class: "fnext",
                 button { class: "primary ghost", disabled: loading_more(), onclick: next_page,
-                    if loading_more() { "Loading…" } else { "Show {(total - shown).min(PAGE as u64)} more" }
+                    if loading_more() { "Loading…" } else { "Show {(total - shown).min(u64::from(PAGE))} more" }
                 }
             }
         }
+    }
+}
+
+/// A folder on a computer's disk.
+#[derive(Clone, PartialEq)]
+struct OnDisk {
+    space: String,
+    device: String,
+    root: String,
+    path: String,
+    name: String,
+}
+
+/// Whether a folder on a computer is one search covers already: a location
+/// of it, or inside one.
+fn searchable_at(reg: &loro::LoroDoc, device: &str, full: &str) -> bool {
+    space::locations(reg)
+        .iter()
+        .filter(|l| l.device == device && l.storage.is_empty())
+        .any(|l| {
+            let at = l.path.trim_end_matches(['/', '\\']);
+            full.strip_prefix(at)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '\\']))
+        })
+}
+
+/// The row that makes a folder on a computer's disk searchable: a place of
+/// its own in the sidebar, found by name while the computer is off.
+fn search_row(shell: Shell, nav: Nav, folder: OnDisk) -> MenuItem {
+    let make = move |()| make_searchable(shell, nav, folder.clone());
+    let make = as_window(move || Callback::new(make));
+    MenuItem::call("Make searchable", make).icon(icons::SEARCH)
+}
+
+fn make_searchable(shell: Shell, nav: Nav, folder: OnDisk) {
+    // Not the page's: it goes on when the page is left.
+    dioxus::core::spawn_forever(async move {
+        let OnDisk {
+            space,
+            device,
+            root,
+            path,
+            name,
+        } = folder;
+        match index_folder(&space, &device, &root, &path, &name).await {
+            Ok(loc) => as_window(|| {
+                let open = move |()| {
+                    nav.go_home(Place::Location {
+                        loc: loc.clone(),
+                        path: String::new(),
+                    });
+                };
+                shell.show_toast(
+                    ToastSpec::new(format!("{name} is searchable now")).action("Open", open),
+                );
+            }),
+            Err(why) => shell.toast(why),
+        }
+    });
+}
+
+/// Why a folder could not be made searchable, by the node's answer.
+fn why_not(status: u16, state: &str) -> &'static str {
+    match (status, state) {
+        (409, _) => "This folder is searchable already",
+        (_, "offline") => "That computer is off now",
+        (_, "timeout") => "That computer did not answer",
+        (_, "outdated") => "Drive on that computer needs an update",
+        _ => "This folder could not be made searchable",
     }
 }
 
@@ -441,7 +509,7 @@ async fn index_folder(
     root: &str,
     path: &str,
     name: &str,
-) -> Result<String, String> {
+) -> Result<String, &'static str> {
     let body = serde_json::json!({ "root": root, "path": path, "name": name }).to_string();
     let (status, bytes) = crate::host::request(
         "POST",
@@ -450,15 +518,12 @@ async fn index_folder(
         Some(body.into_bytes()),
     )
     .await
-    .ok_or("the node did not answer")?;
+    .ok_or("Drive did not answer")?;
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if (200..300).contains(&status) {
         Ok(s(&v, "location"))
     } else {
-        Err(match s(&v, "why") {
-            w if !w.is_empty() => w,
-            _ => format!("The node refused ({status})"),
-        })
+        Err(why_not(status, &s(&v, "state")))
     }
 }
 
@@ -468,38 +533,72 @@ pub fn InspectorActions(space: String, item: Item) -> Element {
     let Src::Browse { device, root, path } = item.src.clone() else {
         return rsx! {};
     };
-    let mut status = use_signal(String::new);
+    let shell = use_shell();
+    let nav = use_nav();
+    let reg = use_doc(space_doc(&space));
+    let covered = searchable_at(&reg.loro(), &device, &joined(&root, &path));
     if !item.dir {
         return rsx! {};
     }
-    let name = item.name.clone();
-    let online = item.online;
+    let name = item.name;
+    let findable = item.online && !covered;
     let keep = rsx! {
         crate::keep_here::KeepHere { space: space.clone(), device: device.clone(), root: root.clone(), path: path.clone() }
     };
     rsx! {
         section { class: "isec",
-            h4 { "This folder" }
-            p { class: "ihint", "Indexed, it is searchable and its copies count while the computer is off." }
-            button {
-                class: "primary ghost",
-                disabled: !online,
-                onclick: move |_| {
-                    let (sp, dv, rt, pt, nm) = (space.clone(), device.clone(), root.clone(), path.clone(), name.clone());
-                    async move {
-                        status.set("Indexing…".into());
-                        match index_folder(&sp, &dv, &rt, &pt, &nm).await {
-                            Ok(_) => status.set(format!("{nm} is a location now.")),
-                            Err(why) => status.set(why),
-                        }
-                    }
-                },
-                "Index this folder"
+            if findable {
+                button {
+                    class: "primary ghost",
+                    onclick: move |_| {
+                        let (space, device, root) = (space.clone(), device.clone(), root.clone());
+                        let (path, name) = (path.clone(), name.clone());
+                        make_searchable(shell, nav, OnDisk { space, device, root, path, name });
+                    },
+                    "Make searchable"
+                }
             }
             {keep}
-            if !status().is_empty() {
-                p { class: "ihint", "{status}" }
-            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_did_not_work_is_said_in_plain_words() {
+        assert_eq!(why_not(409, "exists"), "This folder is searchable already");
+        assert_eq!(why_not(503, "offline"), "That computer is off now");
+        let other = "This folder could not be made searchable";
+        assert_eq!(why_not(404, "missing"), other);
+        assert_eq!(why_not(500, ""), other);
+    }
+
+    #[test]
+    fn a_folder_inside_a_searchable_one_is_searchable() {
+        let reg = loro::LoroDoc::new();
+        let l = space::Location {
+            id: "l1".into(),
+            name: "Songs".into(),
+            device: "d1".into(),
+            path: "/srv/songs".into(),
+            volume: "/".into(),
+            storage: String::new(),
+            mirror_of: String::new(),
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+        };
+        space::add_location(&reg, &l).unwrap();
+        let at =
+            |device: &str, root: &str, path: &str| searchable_at(&reg, device, &joined(root, path));
+        assert!(at("d1", "/srv", "songs"));
+        assert!(at("d1", "/", "srv/songs/2025"));
+        assert!(!at("d1", "/", "srv/songs-old"));
+        assert!(!at("d1", "/", "srv"));
+        assert!(!at("d2", "/srv", "songs"));
     }
 }

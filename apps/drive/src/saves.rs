@@ -68,12 +68,16 @@ impl Edits {
         }
     }
 
-    /// The first one of `file` did not go. When a later one was made from
+    /// The first one of `file` did not go. When the next one was made from
     /// it, that one is enough: it is as if it had been made from what the
-    /// first was made from. True when there is one to send instead.
+    /// first was made from. (One made from another version, the file opened
+    /// anew meanwhile, has none of the first's words: both stay.) True when
+    /// there is one to send instead.
     pub fn refused(&mut self, file: &str, why: String) -> bool {
         let mut own = self.waiting.iter_mut().filter(|e| e.file == file);
-        if let (Some(first), Some(second)) = (own.next(), own.next()) {
+        if let (Some(first), Some(second)) = (own.next(), own.next())
+            && second.base == drive_files::hash::of_bytes(&first.bytes)
+        {
             second.base = std::mem::take(&mut first.base);
             if let Some(at) = self.waiting.iter().position(|e| e.file == file) {
                 self.waiting.remove(at);
@@ -86,6 +90,7 @@ impl Edits {
     }
 
     /// What to say about `file`: nothing on its way, sending, or why not.
+    #[cfg_attr(feature = "mobile", allow(dead_code))] // (No editors on a phone.)
     pub fn state(&self, file: &str) -> Option<Result<(), String>> {
         if let Some(why) = self.failed.get(file) {
             return Some(Err(why.clone()));
@@ -237,13 +242,28 @@ mod tests {
         let left = ("home".into(), "f".into(), "words.txt".into());
         assert_eq!(e.not_saved(), [left]);
         // Typed on and saved again: the last text, from what the Drive has.
-        assert!(e.add(edit("two", "one")));
+        let one = drive_files::hash::of_bytes(b"one");
+        assert!(e.add(edit("two", &one)));
         assert!(e.refused("f", "no connection".into()), "the later one");
         assert_eq!(e.first("f").unwrap(), edit("two", "v0"));
         assert!(!e.refused("f", "no connection".into()));
         assert!(e.start("f"), "tried again");
         e.sent("f");
         assert_eq!(e, Edits::default());
+    }
+
+    #[test]
+    fn an_edit_that_did_not_go_outlasts_one_made_from_another_version() {
+        let mut e = Edits::default();
+        e.add(edit("one", "v0"));
+        assert!(!e.refused("f", "no connection".into()));
+        // The file closed, opened again as the Drive has it, and edited.
+        assert!(e.add(edit("two", "v0")));
+        assert!(!e.refused("f", "no connection".into()));
+        assert!(e.start("f"), "tried again");
+        assert_eq!(e.first("f").unwrap(), edit("one", "v0"));
+        e.sent("f");
+        assert_eq!(e.first("f").unwrap(), edit("two", "v0"));
     }
 
     #[test]

@@ -75,7 +75,7 @@ pub fn defs() -> Vec<Def> {
         Def {
             name: "locations",
             title: "Indexed folders",
-            description: "The indexed folders (locations) of every computer: device, path, files, bytes, whether its device is on, when it was last indexed. Location names are how you name a computer's files (LOCATION:path).",
+            description: "The indexed folders (locations) of every computer: device, path, files, bytes, whether its device is on, when it was last indexed, what its .drive-trash holds (Drive never empties it; a person does). Location names are how you name a computer's files (LOCATION:path).",
             write: false,
             schema: props(
                 json!({ "device": { "type": "string", "description": "Only this device's (name or id)." } }),

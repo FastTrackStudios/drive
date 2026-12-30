@@ -95,6 +95,7 @@ async fn world(dir: &std::path::Path) -> World {
         .merge(
             Router::new()
                 .route("/list", get(ok))
+                .route("/recent", get(ok))
                 .route("/search", get(ok).post(ok))
                 .route("/fetch/{space}/{location}", get(ok))
                 .layer(axum::middleware::from_fn_with_state(
@@ -234,6 +235,25 @@ async fn nothing_else_of_either_org() {
 }
 
 #[tokio::test]
+async fn the_newest_files_are_the_orgs_members_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let private = "/recent?space=cody&location=private&path=";
+    // The part the band may list, asked for its newest files.
+    let part = "/recent?space=cody&location=laptop-music&path=AG/Stems";
+    for url in [private, part] {
+        assert_eq!(status(&w.app, "tm", url).await, StatusCode::OK, "{url}");
+        for t in ["tb", "tc", "ts"] {
+            let got = status(&w.app, t, url).await;
+            assert_eq!(got, StatusCode::FORBIDDEN, "{t} {url}");
+        }
+        // Nobody: not signed in, or with a token the issuer does not know.
+        let got = status(&w.app, "nobody", url).await;
+        assert_eq!(got, StatusCode::UNAUTHORIZED, "{url}");
+    }
+}
+
+#[tokio::test]
 async fn a_part_without_its_lend_is_not_readable() {
     let dir = tempfile::tempdir().unwrap();
     let w = world(dir.path()).await;
@@ -351,6 +371,9 @@ async fn duplicate_or_mismatched_org_query_params_are_rejected() {
         ("tb", "/list?org=band&space=cody&location=private"),
         ("tb", "/search?org=band&q=a"),
         ("tb", "/list?location=private"),
+        ("tb", "/recent?location=private"),
+        ("tb", "/recent?space=band&space=cody&location=private"),
+        ("tb", "/recent?org=band&space=cody&location=private"),
         (
             "tb",
             "/sidecar/abc/waveform?org=band&location=private&path=diary.txt",

@@ -34,7 +34,7 @@ axum = { version = "0.8", features = ["ws"] }
 # A guest's request body, read only so far (sandbox::gate).
 http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.7", features = ["fs", "trace"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "fs", "trace"] }
 # Traces to an OTLP collector when OTEL_EXPORTER_OTLP_ENDPOINT (or
 # _TRACES_ENDPOINT) is set, joined to a caller's trace by its traceparent.
 opentelemetry = "0.30"

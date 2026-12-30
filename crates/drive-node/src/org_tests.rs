@@ -23,7 +23,6 @@ struct Ask {
 /// answer has nothing of an org without its token, hash or signature.
 const NO_ORG: &[&str] = &[
     "/s/{space}/{token}/unlock",
-    "/s/{space}/{token}/ready",
     "/s/{space}/{token}/data",
     "/s/{space}/{token}/comments/edit",
     "/s/{space}/{token}/comments/delete",
@@ -44,6 +43,7 @@ const NO_ORG: &[&str] = &[
     "/s/{space}/{token}",
     "/s/{space}/{token}/file",
     "/s/{space}/{token}/zip",
+    "/s/{space}/{token}/ready",
     "/s/{space}/{token}/grant",
     "/s/{space}/{token}/comments",
     "/sites/{space}/{id}",
@@ -122,6 +122,7 @@ fn asks() -> Vec<Ask> {
             json(serde_json::json!({ "q": SECRET })),
         ),
         in_query("/list", "&location=desk&path="),
+        in_query("/recent", "&location=desk&path="),
         in_query("/tree", ""),
         in_query("/tree/file", &format!("&path={SECRET}.txt")),
         in_query(
@@ -130,8 +131,8 @@ fn asks() -> Vec<Ask> {
         ),
         in_query("/protection", ""),
         in_query("/at-risk", ""),
+        in_query("/only-on", &format!("&project={SECRET}")),
         in_query("/stats", ""),
-        in_query("/only-on", "&project=none"),
         in_query("/status", ""),
         get("/shared", "/shared?org=a".into()),
         get(
@@ -388,7 +389,7 @@ async fn an_org_is_its_members_on_every_route() {
             ask.method,
             ask.url
         );
-        if ["/search", "/list", "/tree", "/tree/file"].contains(&ask.route) {
+        if ["/search", "/list", "/recent", "/tree", "/tree/file"].contains(&ask.route) {
             assert_eq!(status, StatusCode::OK, "{}", ask.url);
             assert!(says_it(&body), "{} answers with its own files", ask.url);
         }

@@ -184,7 +184,7 @@ pub fn ReviewList(space: String, project: String) -> Element {
         spawn(async move {
             if let Some(item) = shelves.item(&f).await {
                 nav.selected.set(Some(item));
-                nav.inspector.set(true);
+                nav.info.set(true);
             }
         });
     });

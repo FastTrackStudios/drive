@@ -229,9 +229,13 @@ impl Sender {
 
     /// "Share…" in an item's menu.
     pub fn menu_row(&self, item: &Item) -> Option<MenuItem> {
-        let (sending, offer) = (self.sending, self.offer(item)?);
+        Some(self.offer_row(self.offer(item)?))
+    }
+
+    pub fn offer_row(&self, offer: Offer) -> MenuItem {
+        let sending = self.sending;
         let open = Callback::new(move |()| sending.open(Ask::New(offer.clone())));
-        Some(MenuItem::call("Share…", open).icon(SEND))
+        MenuItem::call("Share…", open).icon(SEND)
     }
 }
 

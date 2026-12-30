@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::browser::Item;
 use crate::items::PageBox;
+use crate::select::Picked;
 
 /// Where the browser is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +32,9 @@ pub enum Place {
         loc: String,
         path: String,
     },
+    /// One computer, or one storage: its folders and its disks (its id in
+    /// the space).
+    Computer(String),
     /// A folder on a computer's disk, browsed live (`crate::browse`).
     Volume {
         device: String,
@@ -41,8 +45,11 @@ pub enum Place {
     Kind(String),
     /// An app's documents.
     App(String),
-    /// The files a policy finds short of copies.
+    /// The files short of copies: those a policy finds, those of a place
+    /// (by the one's or the other's id), or all of them (empty).
     AtRisk(String),
+    /// Every project, this org's and those shared with it.
+    Projects,
     /// A project: its parts, wherever they are, and its documents.
     Project(String),
     /// Every org you are in, at a glance.
@@ -56,6 +63,8 @@ pub enum Place {
     Inbox,
     Calendar,
     Notes,
+    /// One note, open: its document.
+    Note(String),
     Everything,
     /// Everything carrying a tag (or a tag under it).
     Tag(String),
@@ -69,8 +78,26 @@ pub enum Place {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum View {
+    /// Nobody chose: what suits the screen and what is listed
+    /// ([`View::is_grid`]).
+    Auto,
     Grid,
     List,
+    /// A list with the folders above beside it ([`crate::columns`]); where
+    /// there is no room or no folder above, a list.
+    Columns,
+}
+
+impl View {
+    /// Whether files show as a grid. Unless somebody chose, a phone has room
+    /// for names in a list, and photos are looked at, not read.
+    pub fn is_grid(self, phone: bool, photos: impl FnOnce() -> bool) -> bool {
+        match self {
+            View::Auto => !phone || photos(),
+            View::Grid => true,
+            View::List | View::Columns => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +106,29 @@ pub enum Sort {
     Kind,
     Size,
     Modified,
+}
+
+impl Place {
+    /// Whether the sidebar's row for this place is the one for being at
+    /// `now`: the place itself, or a folder, a note or a rule in it.
+    pub fn holds(&self, now: &Place) -> bool {
+        match (self, now) {
+            (Place::Location { loc, .. }, Place::Location { loc: at, .. }) => loc == at,
+            (
+                Place::Volume { device, root, .. },
+                Place::Volume {
+                    device: at,
+                    root: on,
+                    ..
+                },
+            ) => device == at && root == on,
+            (Place::Drive(None), Place::Drive(_) | Place::Adopted(_))
+            | (Place::Rules, Place::Rule(_))
+            | (Place::Notes, Place::Note(_))
+            | (Place::Protection, Place::AtRisk(_)) => true,
+            _ => self == now,
+        }
+    }
 }
 
 /// A place in an org: `within` names another org whose project (shared
@@ -104,7 +154,7 @@ impl Default for TabState {
                 place: Place::Drive(None),
                 within: None,
             },
-            view: View::Grid,
+            view: View::Auto,
             sort: (Sort::Name, false),
         }
     }
@@ -154,16 +204,24 @@ pub struct Nav {
     back: Signal<Vec<(At, f64)>>,
     fwd: Signal<Vec<(At, f64)>>,
     pub selected: Signal<Option<Item>>,
+    /// Everything picked, when it is more than that one (crate::select).
+    pub picked: Signal<Picked>,
     pub query: Signal<String>,
     pub view: Signal<View>,
     pub sort: Signal<(Sort, bool)>,
-    pub inspector: Signal<bool>,
+    /// The details column beside the files, in a wide window and in a
+    /// narrow one ([`Nav::inspecting`]); shared by every tab.
+    details: (Signal<bool>, Signal<bool>),
+    /// The place its own place is in, to go up to ([`crate::shell`] says).
+    pub up: Signal<Option<Place>>,
     /// The picked file, full screen.
     pub preview: Signal<bool>,
     /// The items on screen, in their order (what the arrow keys walk).
     pub visible: CopyValue<Rc<Vec<Item>>>,
     /// The box its page scrolls in.
     pub page: PageBox,
+    /// The picked item's details are asked for (a phone: they are a sheet).
+    pub info: Signal<bool>,
     /// Shared by every tab: the Raw documents place shows.
     pub debug: Signal<bool>,
     /// Another org whose project (shared with this one) is being viewed;
@@ -172,7 +230,8 @@ pub struct Nav {
 }
 
 impl Nav {
-    fn new(pane: &str, state: TabState, store: Store, debug: Signal<bool>, owner: ScopeId) -> Nav {
+    fn new(pane: &str, state: TabState, navs: &Navs) -> Nav {
+        let (store, debug, owner) = (navs.store, navs.debug, navs.owner);
         Nav {
             pane: CopyValue::new_in_scope(pane.to_string(), owner),
             store,
@@ -180,13 +239,16 @@ impl Nav {
             back: Signal::new_in_scope(Vec::new(), owner),
             fwd: Signal::new_in_scope(Vec::new(), owner),
             selected: Signal::new_in_scope(None, owner),
+            picked: Signal::new_in_scope(Picked::default(), owner),
             query: Signal::new_in_scope(String::new(), owner),
             view: Signal::new_in_scope(state.view, owner),
             sort: Signal::new_in_scope(state.sort, owner),
-            inspector: Signal::new_in_scope(true, owner),
+            details: navs.details,
+            up: Signal::new_in_scope(None, owner),
             preview: Signal::new_in_scope(false, owner),
             visible: CopyValue::new_in_scope(Rc::default(), owner),
             page: PageBox::new(owner),
+            info: Signal::new_in_scope(false, owner),
             debug,
             within: Signal::new_in_scope(state.at.within, owner),
         }
@@ -236,17 +298,21 @@ impl Nav {
                 self.within.set(to.within);
             }
         }
-        self.selected.set(None);
+        crate::select::clear(self);
         self.preview.set(false);
+        self.info.set(false);
         if !self.query.peek().is_empty() {
             self.query.set(String::new());
         }
         self.remember();
     }
 
-    /// Go somewhere in the org the tab is in.
+    /// Go somewhere in the org the tab is in. The list of projects is this
+    /// org's own, with what others share in it: there is none inside another
+    /// org's project.
     pub fn go(self, p: Place) {
         let within = self.within.peek().clone();
+        let within = within.filter(|_| p != Place::Projects);
         self.arrive(At { place: p, within });
     }
 
@@ -267,15 +333,39 @@ impl Nav {
         });
     }
 
+    /// Whether the details column shows: beside the files of a wide window
+    /// until it is closed, in a narrow one only once it is asked for.
+    pub fn inspecting(&self, narrow: bool) -> bool {
+        if narrow {
+            (self.details.1)()
+        } else {
+            (self.details.0)()
+        }
+    }
+
+    pub fn set_inspecting(mut self, narrow: bool, on: bool) {
+        if narrow {
+            self.details.1.set(on);
+        } else {
+            self.details.0.set(on);
+            storage_set(DETAILS_KEY, if on { "1" } else { "0" });
+        }
+    }
+
     pub fn can_step(&self, forward: bool) -> bool {
         if forward {
             !self.fwd.read().is_empty()
         } else {
-            !self.back.read().is_empty()
+            self.looking() || !self.back.read().is_empty()
         }
     }
 
     pub fn step(mut self, forward: bool) {
+        // Back from an open file is the page it was opened on.
+        if !forward && self.looking() {
+            crate::look::close(self);
+            return;
+        }
         let (mut from, mut to) = if forward {
             (self.fwd, self.back)
         } else {
@@ -288,9 +378,45 @@ impl Nav {
         self.page.arrive(top);
         self.place.set(next.place);
         self.within.set(next.within);
-        self.selected.set(None);
+        crate::select::clear(self);
         self.preview.set(false);
+        self.info.set(false);
         self.remember();
+    }
+
+    /// Back to `p` when it was there just before, else there like anywhere:
+    /// a way back that stepping back again does not undo.
+    pub fn back_to(self, p: Place) {
+        let came_from = self.back.peek().last().map(|(at, _)| at.place.clone());
+        if came_from.as_ref() == Some(&p) {
+            self.step(false);
+        } else {
+            self.go(p);
+        }
+    }
+
+    /// Where Back leads: where it was, or with nowhere it came from the
+    /// place its own is in.
+    pub fn behind(&self) -> Option<At> {
+        let was = self.back.read().last().map(|(at, _)| at.clone());
+        was.or_else(|| {
+            let within = (self.within)();
+            (self.up)().map(|place| At { place, within })
+        })
+    }
+
+    /// Back, to [`Self::behind`].
+    pub fn back_or_up(self) {
+        let up = self.up.peek().clone();
+        match up {
+            Some(up) if !self.can_step(false) => self.go(up),
+            _ => self.step(false),
+        }
+    }
+
+    /// Whether a file is open over the page.
+    pub fn looking(&self) -> bool {
+        (self.preview)() && self.selected.read().is_some()
     }
 
     pub fn set_view(mut self, v: View) {
@@ -312,7 +438,13 @@ pub struct Navs {
     map: CopyValue<HashMap<String, Nav>>,
     owner: ScopeId,
     debug: Signal<bool>,
+    /// [`Nav::inspecting`]: in a wide window (kept in the browser), in a
+    /// narrow one.
+    details: (Signal<bool>, Signal<bool>),
 }
+
+/// Whether the details column was closed in a wide window.
+const DETAILS_KEY: &str = "drive.details";
 
 impl Navs {
     pub fn new(store: Store) -> Navs {
@@ -321,6 +453,10 @@ impl Navs {
             map: CopyValue::new(HashMap::new()),
             owner: dioxus::core::current_scope_id(),
             debug: Signal::new(false),
+            details: (
+                Signal::new(storage_get(DETAILS_KEY).as_deref() != Some("0")),
+                Signal::new(false),
+            ),
         }
     }
 
@@ -336,7 +472,7 @@ impl Navs {
             .pane(&PaneId::new(pane))
             .map(|p| TabState::parse(&p.state))
             .unwrap_or_default();
-        let nav = Nav::new(pane, state, self.store, self.debug, self.owner);
+        let nav = Nav::new(pane, state, self);
         let mut map = self.map;
         map.write().insert(pane.to_string(), nav);
         nav
@@ -412,6 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_lights_the_row_it_is_under() {
+        let at = |loc: &str, path: &str| Place::Location {
+            loc: loc.into(),
+            path: path.into(),
+        };
+        assert!(at("l1", "").holds(&at("l1", "Drums/Kick")));
+        assert!(!at("l1", "").holds(&at("l2", "Drums")));
+        assert!(Place::Drive(None).holds(&Place::Drive(Some("1@2".into()))));
+        assert!(!Place::Computer("d1".into()).holds(&at("l1", "")));
+        assert!(!Place::Drive(None).holds(&Place::Overview));
+        let note = Place::Note("drive:note:1".into());
+        assert!(Place::Notes.holds(&note) && !Place::Inbox.holds(&note));
+    }
+
+    #[test]
     fn a_tab_state_reads_back_what_it_wrote() {
         let state = TabState {
             at: At {
@@ -428,11 +579,21 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_lists_files_and_shows_photos_until_somebody_chooses() {
+        let (phone, desk) = (true, false);
+        assert!(View::Auto.is_grid(desk, || false));
+        assert!(!View::Auto.is_grid(phone, || false));
+        assert!(View::Auto.is_grid(phone, || true));
+        assert!(View::Grid.is_grid(phone, || false));
+        assert!(!View::List.is_grid(desk, || true));
+    }
+
+    #[test]
     fn a_pane_with_no_state_opens_at_the_drives_root() {
         let state = TabState::parse("");
         assert_eq!(state.at.place, Place::Drive(None));
         assert_eq!(state.at.within, None);
-        assert_eq!(state.view, View::Grid);
+        assert_eq!(state.view, View::Auto);
         assert_eq!(TabState::parse("{not json"), TabState::default());
     }
 }
