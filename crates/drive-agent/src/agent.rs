@@ -787,7 +787,7 @@ impl Agent {
     /// memory), fsynced, then hashed there: the hash is of the bytes kept,
     /// even if `src` changes meanwhile. Recorded as held here and queued
     /// for the node (unless the node holds it already).
-    async fn keep_here(&self, src: &Path) -> Result<(String, u64), String> {
+    pub(crate) async fn keep_here(&self, src: &Path) -> Result<(String, u64), String> {
         let cache = self.dir.join("cache");
         let tmp = crate::stream::tmp_beside(&cache.join("upload"));
         let copied = async {

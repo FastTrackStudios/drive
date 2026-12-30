@@ -86,8 +86,21 @@ impl Agent {
     /// a peer can be served it in place (drive#263), also once it reached
     /// the node. Cheap: no folder is walked ([`by_hash`]).
     pub(crate) fn working_file_of(&self, hash: &str) -> Option<PathBuf> {
-        let copies: Vec<by_hash::Copy> = self
-            .my_working_copies()
+        self.working_files.find(&self.copies_here(), hash)
+    }
+
+    /// The blob a file of one of this device's working copies had at its
+    /// last sync, and whether it is unchanged on disk since (`None`: not
+    /// synced yet). As cheap as [`Agent::working_file_of`].
+    pub(crate) fn last_synced(&self, file: &Path) -> Option<(String, bool)> {
+        let (hash, then) = self.working_files.recorded(&self.copies_here(), file)?;
+        let same = disk_now(file).is_some_and(|d| d.size == then.size && d.mtime == then.mtime);
+        Some((hash, same))
+    }
+
+    /// This device's working copies: their records and folders.
+    fn copies_here(&self) -> Vec<by_hash::Copy> {
+        self.my_working_copies()
             .iter()
             .filter_map(|w| {
                 Some(by_hash::Copy {
@@ -95,8 +108,7 @@ impl Agent {
                     folder: self.working_folder(w).ok()?,
                 })
             })
-            .collect();
-        self.working_files.find(&copies, hash)
+            .collect()
     }
 
     /// Make the adopted folder at `at` (a logical path) the Drive tree's
@@ -105,6 +117,24 @@ impl Agent {
     /// every file in the tree. Nothing on disk is moved or changed. Run on
     /// the device whose disk has the folder.
     pub async fn own(&self, at: &str) -> Result<(WorkingCopy, Reconciled), String> {
+        let w = self.make_own(at)?;
+        // Owned from here on. The first sync may run in the agent instead
+        // (it took the lock first, or this copy of the tree is behind it).
+        let done = match self.reconcile(&w).await {
+            Ok(d) => d,
+            Err(e) => Reconciled {
+                errors: vec![format!(
+                    "the first sync did not run here ({e}); the agent does it"
+                )],
+                ..Default::default()
+            },
+        };
+        Ok((w, done))
+    }
+
+    /// [`Agent::own`] without its first reconcile, which the running agent
+    /// does (nudged by [`Agent::reconcile_soon`]).
+    pub(crate) fn make_own(&self, at: &str) -> Result<WorkingCopy, String> {
         let at = drive_files::adopt::logical_path(at)?;
         let ad = self
             .adoptions()
@@ -160,18 +190,7 @@ impl Agent {
         drive_files::adopt::unadopt(&self.space, &at).map_err(|e| e.to_string())?;
         self.commit_files();
         self.commit_space();
-        // Owned from here on. The first sync may run in the agent instead
-        // (it took the lock first, or this copy of the tree is behind it).
-        let done = match self.reconcile(&w).await {
-            Ok(d) => d,
-            Err(e) => Reconciled {
-                errors: vec![format!(
-                    "the first sync did not run here ({e}); the agent does it"
-                )],
-                ..Default::default()
-            },
-        };
-        Ok((w, done))
+        Ok(w)
     }
 
     /// Bring a working copy's folder and its tree folder level: what
@@ -818,7 +837,7 @@ fn split(rel: &str) -> (&str, &str) {
 }
 
 /// `YYYY-MM-DD` (UTC) of a time in ms.
-fn chrono_date(ms: i64) -> String {
+pub(crate) fn chrono_date(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;

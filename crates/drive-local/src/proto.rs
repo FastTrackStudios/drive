@@ -29,10 +29,12 @@
 //! (whose id is the watch request's id), and `{"event":"stream",…}` for a
 //! stream. A job's answer always comes before its first event.
 
+mod saving;
 mod stream;
 
 use serde::{Deserialize, Serialize};
 
+pub use saving::{Kept, SaveAs, SaveState, SaveStatus, Saved};
 pub use stream::{CHUNK, FileFailed, Part, StreamFile, StreamProgress, Streaming, Streams, chunks};
 
 /// A request: the app's id for it and what it asks.
@@ -167,6 +169,22 @@ pub enum Op {
     /// Done with it: what has not come does not.
     StreamEnd {
         stream: u64,
+    },
+    /// Save a file the app has written ([`Saved`]). Saves on one connection
+    /// go one after another, in the order they came.
+    Save(SaveAs),
+    /// Make a folder of this computer's disk part of the Drive, at `at`,
+    /// without moving it ([`Kept`]).
+    Keep {
+        folder: std::path::PathBuf,
+        at: String,
+    },
+    /// Where a file is saved ([`SaveStatus`]); with `watch`, also
+    /// [`Event::State`] each time that changes, until `unwatch`.
+    State {
+        target: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        watch: bool,
     },
 }
 
@@ -315,7 +333,8 @@ fn is_false(b: &bool) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     /// The file itself, on this computer: one of its locations or disks.
-    /// Read it; never write to it (it is the owner's file, not a copy).
+    /// Read it; never write to it (it is the owner's file, not a copy): a
+    /// new version goes through [`Op::Save`].
     Local,
     /// A copy already in this device's cache.
     Cached,
@@ -394,6 +413,10 @@ pub mod can {
     pub const ANSWERS_ALL: &str = "answers_all";
     /// Files can be read while they arrive (`Op::Stream`).
     pub const STREAM: &str = "stream";
+    /// `save` and `keep`.
+    pub const SAVE: &str = "save";
+    /// `state`.
+    pub const STATE: &str = "state";
 }
 
 /// What the agent says to a request it does not know (a newer app's).
@@ -612,6 +635,11 @@ pub enum Event {
     },
     /// How files read while they arrive are going.
     Stream(StreamProgress),
+    /// Where a file is saved changed ([`Op::State`] with `watch`).
+    State {
+        watch: u64,
+        now: SaveStatus,
+    },
 }
 
 /// The `app.port` file a loopback-port agent writes in its folder (mode

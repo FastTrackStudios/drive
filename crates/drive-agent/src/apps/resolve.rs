@@ -85,14 +85,14 @@ impl Apps {
             .find(|l| l.id == name || l.name.eq_ignore_ascii_case(name))
     }
 
-    fn device(&self, name: &str) -> Option<(String, String)> {
+    pub(super) fn device(&self, name: &str) -> Option<(String, String)> {
         space::devices(&self.a.space)
             .into_iter()
             .find(|d| d.id == name || d.name.eq_ignore_ascii_case(name))
             .map(|d| (d.id, d.name))
     }
 
-    fn device_name(&self, id: &str) -> String {
+    pub(super) fn device_name(&self, id: &str) -> String {
         self.device(id).map_or_else(|| id.to_string(), |(_, n)| n)
     }
 
