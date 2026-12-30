@@ -5,7 +5,7 @@
 
 /* A field under 16 pixels makes iOS zoom the whole page in, and stay there. */
 @media (pointer: coarse) {
-  input:not([type=checkbox]):not([type=radio]):not([type=color]):not([type=range]), select, textarea { font-size: max(16px, 1em) !important; }
+  :where(input:not([type=checkbox], [type=radio], [type=color], [type=range]), select, textarea) { font-size: max(16px, 1em) !important; }
 }
 
 @media (max-width: 599px) {
