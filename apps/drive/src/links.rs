@@ -593,9 +593,6 @@ pub fn ProjectLinks(space: String, project: String) -> Element {
     rsx! {
         div { class: "lnkbar", SendOffer { offer } }
         crate::share_keep::OnlyOnNotes { space:space.clone(),project:project.clone(),keeping_now:working.iter().any(|l|l.keep && l.kinds.is_empty()) }
-        for old in projects::shares(&r,&project).into_iter().filter(|s|working.iter().any(|l|l.token==s.token)) {
-            crate::share_keep::KeepLink { reg:reg.clone(),link:old }
-        }
         {rows(&space, &doc, &working, &names, &kinds)}
         {rows(&space, &doc, &ended, &names, &kinds)}
     }
@@ -703,7 +700,10 @@ fn LinkMore(space: String, link: Link, url: String, on: bool) -> Element {
     let mut asking = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut failed = use_signal(String::new);
-    // One of the registry's is only taken back; it has nothing to change.
+    let reg = use_doc(space_doc(&space));
+    let legacy = (on && link.old)
+        .then(|| projects::share(&reg.loro(), &link.token))
+        .flatten();
     let changes = !link.old && link.revoked == 0;
     let versions = on
         && changes
@@ -730,6 +730,9 @@ fn LinkMore(space: String, link: Link, url: String, on: bool) -> Element {
             if on {
                 span { class: "lnkurl", "{url}" }
                 a { class: "primary ghost phoneonly", href: "{url}", target: "_blank", rel: "noopener", "Open" }
+            }
+            if let Some(old) = legacy {
+                crate::share_keep::KeepLink { reg,link:old }
             }
             if changes {
                 button {

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use drive_files::projects::{self, Level, Part, Share};
+use drive_files::projects::{Level, Part, Share};
 use serde::Serialize;
 
 use super::{Resolved, resolve};

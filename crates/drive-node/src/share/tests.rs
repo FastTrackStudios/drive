@@ -439,6 +439,141 @@ async fn what_a_holder_reads_names_no_computer_no_address_and_no_secret() {
     }
 }
 
+#[tokio::test]
+async fn a_visit_uses_one_links_addresses() {
+    use super::preview::tests::{blank, song};
+    use drive_files::hash::{of_bytes, sampled_of};
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    let mut entries = Vec::new();
+    let mut keys = Vec::new();
+    let pdf = "Visit/Score.pdf";
+    let wav = "Visit/Mix.wav";
+    for (path, bytes) in [(wav, song()), (pdf, blank(&[(300, 400)]))] {
+        let size = bytes.len() as u64;
+        let sampled = sampled_of(size, &[&bytes]);
+        keys.extend([of_bytes(&bytes), sampled.clone()]);
+        let hash = blobs.put(bytes).await.unwrap();
+        entries.push(IndexEntry {
+            path: path.into(),
+            dir: false,
+            size,
+            mtime: 1,
+            sampled,
+        });
+        w.rooms
+            .edit(&drive_files::space_doc(SPACE), "t", |d| {
+                projects::set_available(
+                    d,
+                    "desk",
+                    path,
+                    Some(&Available {
+                        hash,
+                        size: size as i64,
+                        mtime: 1,
+                    }),
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
+    }
+    w.rooms
+        .store
+        .put_index(
+            SPACE,
+            &LocationIndex {
+                location: "desk".into(),
+                root: String::new(),
+                built: 2,
+                entries,
+            },
+        )
+        .await
+        .unwrap();
+    let token = w
+        .link_to("Visit", json!({"comments":true,"approve":true}))
+        .await;
+    let check = |data: &[u8]| {
+        let text = String::from_utf8_lossy(data).to_ascii_lowercase();
+        for key in &keys {
+            assert!(!text.contains(key));
+        }
+        for route in ["/blobs/", "/sidecar/", "/sidecars/", "/m/"] {
+            assert!(!text.contains(route), "{route}");
+        }
+    };
+    let inspect = |reply: &Said| {
+        assert!(!reply.headers.contains_key(header::LOCATION));
+        for value in reply.headers.values() {
+            check(value.as_bytes());
+        }
+        check(&reply.body);
+    };
+    for (route, path) in [
+        ("", wav),
+        ("/data", wav),
+        ("/grant", wav),
+        ("/ready", wav),
+        ("/file", wav),
+        ("/comments", wav),
+        ("/thumb", wav),
+        ("/peaks", wav),
+        ("/pages", pdf),
+        ("/page", pdf),
+        ("/zip", wav),
+    ] {
+        let url = at(&token, &format!("{route}?part=f&path={path}&n=0&w=256"));
+        let reply = w.get(&url).await;
+        assert_eq!(reply.status, StatusCode::OK, "{route}");
+        inspect(&reply);
+        if route == "/zip" {
+            let mut archive = zipped(&reply);
+            assert_eq!(archive.len(), 2);
+            for i in 0..archive.len() {
+                let mut file = archive.by_index(i).unwrap();
+                check(file.name_raw());
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                check(&bytes);
+            }
+        }
+        if !matches!(route, "" | "/data" | "/grant" | "/zip") {
+            let bad = w
+                .get(&at(&token, &format!("{route}?part=f&path=missing")))
+                .await;
+            assert!(bad.status.is_client_error(), "{route}");
+            inspect(&bad);
+        }
+    }
+    let url = at(&token, &mix(wav));
+    for (range, status) in [("bytes=0-3", 206), ("bytes=99999999-", 416)] {
+        let reply = w.get_with(&url, &[("range", range)]).await;
+        assert_eq!(reply.status, status);
+        assert!(reply.headers.contains_key(header::ETAG));
+        inspect(&reply);
+    }
+    for action in ["comments", "review"] {
+        let body = json!({"part":"f","path":wav,"name":"Dana","body":"Good","state":"approved"});
+        let req = Request::post(at(&token, &format!("/{action}")))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = whole(w.open(req).await).await;
+        assert!(reply.status.is_success(), "{action} {}", reply.text());
+        inspect(&reply);
+    }
+    inspect(
+        &w.get(&at(&token, &format!("/comments?part=f&path={wav}")))
+            .await,
+    );
+}
+
 // ── when it opens ───────────────────────────────────────────────────────
 
 #[tokio::test]

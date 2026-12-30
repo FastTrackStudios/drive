@@ -61,6 +61,7 @@ stands, then its password, then its files.
 | `POST /unlock` | the form field `password`. Right: back to the page (`303`), with a cookie that opens it. Wrong: the password page again (`401`) |
 | `GET /data` | what the page shows, as JSON (below) |
 | `GET /file?part=&path=[&inline=1]` | one file, `Range` honoured. `inline=1` plays or shows it in place, also with downloads off. A download limit disables inline originals. with `played=1` the page only says that its player was started (`204`) |
+| `GET /ready?part=PART&path=PATH` | prepares a file for download. Retry on 202 and open the file on 200 |
 | `GET /zip[?pick=PART:PATH]…` | everything that can be had now, or only what is picked (`pick` repeats, percent-encoded). What cannot be had is named in `MISSING.txt` |
 | `GET /peaks?part=&path=` | a sound's waveform: `{seconds, lo:[…], hi:[…], sections:[{at, name}]}`, at most 1200 columns |
 | `GET /thumb?part=&path=&w=256\|1024` | a picture of the file ([sidecars.md](sidecars.md)) |
@@ -219,8 +220,8 @@ For members of the org, signed in as for everything else
 | Route | Does |
 |---|---|
 | `GET /links/{space}` | every link, newest first: `{token, url, scope, title, to, note, by, created, expires, limit, locked, download, comments, approve, state, old, activity}`; `state` is `works`, `expired`, `used` or `taken back` |
-| `POST /links/{space}` | makes one: `{scope, project?, location?, path?, title, to, note, kinds, download, comments, approve, expires, password, limit, by}` → `201 {token, url, elsewhere}`; `elsewhere`: whether its address opens on other computers |
-| `POST /links/{space}/{token}` | changes any of `title, to, note, download, comments, approve, expires, password, limit`; what is not said stays, and `"password": ""` takes it off |
+| `POST /links/{space}` | makes one: `{scope, project?, location?, path?, title, to, note, kinds, keep, download, comments, approve, expires, password, limit, by}` → `201 {token, url, elsewhere}`; `elsewhere`: whether its address opens on other computers |
+| `POST /links/{space}/{token}` | changes any of `title, to, note, keep, download, comments, approve, expires, password, limit`; what is not said stays, and `"password": ""` takes it off |
 | `DELETE /links/{space}/{token}` | takes it back. The record stays, so its holder reads that it was |
 | `DELETE /links/{space}/{token}?forget=1` | forgets it, with all that came of it |
 | `POST /links/{space}/{token}/version` | `{location, path}`: a later version on it |
@@ -229,6 +230,8 @@ The node checks that what is sent is there: the project, the tree path, or
 a file or folder in the index of one of the org's locations. What it
 refuses it says why, as `{"error": "…"}`. In a new link, `download` is on
 unless it is said otherwise, and `comments` and `approve` are off.
+
+Project links have a **Keep on server** switch (`keep`) when created or changed.
 
 ### The app
 

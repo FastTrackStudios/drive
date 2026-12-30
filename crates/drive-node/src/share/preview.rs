@@ -664,7 +664,7 @@ fn draw(mut d: PdfDoc, n: usize, w: u32) -> Result<Option<Bytes>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
 
     use axum::Router;
@@ -874,7 +874,7 @@ mod tests {
     // ── a PDF's pages ───────────────────────────────────────────────────
 
     /// A PDF of empty pages of these sizes.
-    fn blank(pages: &[(u32, u32)]) -> Vec<u8> {
+    pub(in crate::share) fn blank(pages: &[(u32, u32)]) -> Vec<u8> {
         let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", i + 3)).collect();
         let mut objs = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -928,7 +928,7 @@ mod tests {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     /// Two seconds of a sound, its chorus halfway.
-    fn song() -> Vec<u8> {
+    pub(in crate::share) fn song() -> Vec<u8> {
         wav(&[
             fmt(8000),
             chunk(b"data", &[0x00u8, 0x40].repeat(16_000)),

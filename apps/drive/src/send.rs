@@ -763,6 +763,7 @@ fn ChangeLink(space: String, link: Link) -> Element {
     let draft = use_signal(|| before.clone());
     let mut busy = use_signal(|| false);
     let mut failed = use_signal(String::new);
+    let project = link.scope == Scope::Project;
     let locked = link.locked();
     let save = use_callback(move |()| {
         let (d, clock) = (draft.peek().clone(), Clock::here());
@@ -794,7 +795,7 @@ fn ChangeLink(space: String, link: Link) -> Element {
     });
     rsx! {
         div { class: "send",
-            Fields { draft, project: false, locked, on_go: save }
+            Fields { draft, project, locked, on_go: save }
             Foot { label: "Save", doing: "Saving…", busy: busy(), failed: failed(), on_go: save }
         }
     }
@@ -834,7 +835,7 @@ fn Fields(
         }
     };
     rsx! {
-        if project {
+        if project && compact {
             Choice {
                 label: "What",
                 options: vec![("All files".to_string(), !d.audio), ("Only the audio".to_string(), d.audio)],

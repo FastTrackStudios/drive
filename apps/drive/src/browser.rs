@@ -313,13 +313,19 @@ pub fn enc(s: &str) -> String {
 }
 
 pub fn human(n: u64) -> String {
-    match n {
-        0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
-        1_048_576..1_073_741_824 => format!("{:.1} MB", n as f64 / 1_048_576.0),
-        1_073_741_824..1_099_511_627_776 => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
-        _ => format!("{:.2} TB", n as f64 / 1_099_511_627_776.0),
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut size, mut unit) = (n as f64, 0);
+    while size >= 1000.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
     }
+    let places = match unit {
+        0 => 0,
+        4 => 2,
+        _ if size < 99.95 => 1,
+        _ => 0,
+    };
+    format!("{size:.places$} {}", UNITS[unit])
 }
 
 pub fn date(ms: i64) -> String {
