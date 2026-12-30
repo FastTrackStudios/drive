@@ -65,7 +65,8 @@ async fn an_idle_saved_room_nobody_has_open_is_let_go() {
         .edit("o/notes:a", "t", |d| {
             d.get_text("t").insert(0, "kept").unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms.read("o/notes:b", |_| ()).await;
 
     // Only read, nothing to save: gone. Not saved yet: kept, whatever its age.
@@ -140,17 +141,19 @@ async fn listing_documents_opens_no_room_for_other_orgs() {
             projects::link_doc(d, &p, "notes:shared", true).unwrap();
             projects::share_with_org(d, &p, "ours", true).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .edit(&drive_files::space_doc("else"), "t", |_| ())
-        .await;
+        .await
+        .unwrap();
     for id in [
         "ours/notes:a",
         "theirs/notes:shared",
         "theirs/notes:private",
         "else/notes:x",
     ] {
-        rooms.edit(id, "t", |_| ()).await;
+        rooms.edit(id, "t", |_| ()).await.unwrap();
     }
     rooms.flush_now().await;
     rooms.evict_idle(Duration::ZERO).await;

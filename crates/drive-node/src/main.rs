@@ -107,8 +107,15 @@ async fn main() {
                 .await
                 .expect("the document store opens");
             let bytes = std::fs::read(file).expect("the backup file reads");
-            match drive_node::backup::restore(&store, &bytes).await {
-                Ok(n) => tracing::info!(restore.docs = n, "documents merged back from the backup"),
+            let unreadable = args.data.join("unreadable");
+            match drive_node::backup::restore(&store, &bytes, &unreadable).await {
+                Ok((n, unreadable)) if unreadable.is_empty() => {
+                    tracing::info!(restore.docs = n, "documents merged back from the backup")
+                }
+                Ok((n, unreadable)) => {
+                    tracing::error!(restore.docs = n, restore.unreadable = ?unreadable, "documents merged back from the backup, except those that cannot be read in it: try an older one for them");
+                    std::process::exit(1);
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "the restore failed");
                     std::process::exit(1);

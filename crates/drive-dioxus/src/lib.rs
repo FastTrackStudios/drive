@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-pub use drive_client::{DocState, Drive, Event, Me, Status, loro};
+pub use drive_client::{DocState, Drive, Event, Me, Status, loro, sleep};
 pub use drive_proto::{DocInfo, OrgMember, Peer};
 pub use drive_spine::kinds::Kind;
 use futures_util::StreamExt;
@@ -44,6 +44,8 @@ pub mod comments;
 pub mod env;
 #[cfg(feature = "files")]
 pub mod files;
+#[cfg(target_os = "ios")]
+mod ios;
 mod keyed;
 mod kinds;
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
@@ -432,7 +434,7 @@ fn SignInScreen(issuer: auth::Issuer, on_signed_in: EventHandler<()>) -> Element
             div { style: PANEL,
                 b { style: "font-size:22px;letter-spacing:-0.02em;", "Sign in" }
                 span { style: "color:#a1a1aa;font-size:14px;",
-                    "This Drive is for its orgs' members. Sign in with your account at {host}."
+                    "Use your account at {host}."
                 }
                 if waiting() {
                     span { style: "color:#a1a1aa;font-size:14px;",

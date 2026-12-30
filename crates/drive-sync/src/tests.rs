@@ -2,13 +2,14 @@
 //! carries, without one.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use drive_proto::{ToClient, ToNode};
+use drive_proto::{DocId, ToClient, ToNode};
 use loro::{ExportMode, LoroDoc};
 use tokio::sync::mpsc;
 
-use crate::{Access, BoxFuture, Hello, MemStore, Rooms, Store, Titled, link, serve};
+use crate::{Access, BoxFuture, Hello, MemStore, Rooms, Store, Titled, Unreadable, link, serve};
 
 use crate::frames::Rx;
 
@@ -88,12 +89,46 @@ impl Window {
     }
 
     fn get(&self, key: &str) -> Option<String> {
-        self.doc
-            .get_map("m")
-            .get(key)
-            .and_then(|v| v.into_value().ok())
-            .and_then(|v| v.into_string().ok())
-            .map(|s| s.to_string())
+        value(&self.doc, key)
+    }
+}
+
+/// What `key` is in a document's map.
+fn value(doc: &LoroDoc, key: &str) -> Option<String> {
+    doc.get_map("m")
+        .get(key)
+        .and_then(|v| v.into_value().ok())
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.to_string())
+}
+
+/// A document with `key` set in its map.
+fn doc_with(key: &str, value: &str) -> LoroDoc {
+    let doc = LoroDoc::new();
+    doc.get_map("m").insert(key, value).unwrap();
+    doc.commit();
+    doc
+}
+
+/// A store that can be out of reach: its disk is busy, or gone.
+#[derive(Default)]
+struct Flaky {
+    docs: MemStore,
+    out: AtomicBool,
+}
+
+impl Store for Flaky {
+    fn load<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
+        if self.out.load(Ordering::Relaxed) {
+            return Box::pin(async { Err("out of reach".to_string()) });
+        }
+        self.docs.load(id)
+    }
+    fn save<'a>(&'a self, id: &'a str, snapshot: Vec<u8>) -> BoxFuture<'a, Result<(), String>> {
+        self.docs.save(id, snapshot)
+    }
+    fn list(&self) -> BoxFuture<'_, Result<Vec<(DocId, u64)>, String>> {
+        self.docs.list()
     }
 }
 
@@ -273,7 +308,8 @@ async fn a_peer_refused_a_document_gets_nothing_of_it() {
     a.edit("home/test:secret", "me", |d| {
         d.get_map("m").insert("k", "v").unwrap();
     })
-    .await;
+    .await
+    .unwrap();
     let (to, rx) = mpsc::unbounded_channel();
     let (out, mut from) = mpsc::unbounded_channel();
     let only_mine: Access = Arc::new(|id, _| id.starts_with("mine/"));
@@ -300,6 +336,92 @@ async fn a_peer_refused_a_document_gets_nothing_of_it() {
         "{got:?}"
     );
     assert_eq!(got.len(), 2);
+}
+
+/// A document the store could not read opened as an empty room, and the
+/// next flush wrote that over what is stored. Now the join is refused, what
+/// is stored stays, and the peer is in once it can be read.
+#[tokio::test]
+async fn a_document_that_cannot_be_read_is_refused_until_it_can() {
+    let id = "home/test:kept";
+    let store = Arc::new(Flaky::default());
+    let kept = doc_with("theirs", "kept")
+        .export(ExportMode::Snapshot)
+        .unwrap();
+    store.save(id, kept.clone()).await.unwrap();
+    store.out.store(true, Ordering::Relaxed);
+    let r = Rooms::new(store.clone());
+    let peer = r.new_peer(None);
+    let (out, mut got) = mpsc::unbounded_channel();
+    let mine = doc_with("mine", "made here");
+    let bytes = mine.export(ExportMode::all_updates()).unwrap();
+
+    r.join(peer, &out, id, &mine.oplog_vv().encode()).await;
+    assert!(!r.update(peer, Some(&out), id, &bytes).await);
+    for _ in 0..2 {
+        let m = got.try_recv().unwrap();
+        assert!(
+            matches!(&m, ToClient::Error { message } if message.contains(id)),
+            "{m:?}"
+        );
+    }
+    let edited = r.edit(id, "me", |d| d.get_map("m").insert("k", "v").unwrap());
+    assert_eq!(edited.await, Err(Unreadable(id.to_string())));
+    assert!(!r.knows(id, &mine.oplog_vv().encode()).await);
+    assert_eq!(r.loaded().await, 0);
+    r.flush_now().await;
+    store.out.store(false, Ordering::Relaxed);
+    assert_eq!(store.load(id).await.unwrap(), Some(kept));
+
+    r.rejoin(Duration::ZERO).await;
+    let m = got.try_recv().unwrap();
+    let ToClient::Synced { bytes: theirs, .. } = m else {
+        panic!("not joined: {m:?}");
+    };
+    mine.import(&theirs).unwrap();
+    assert_eq!(value(&mine, "theirs").as_deref(), Some("kept"));
+    assert!(r.update(peer, Some(&out), id, &bytes).await);
+    assert_eq!(r.peers_in(id).await, 1);
+}
+
+/// A peer that closed the document, or is gone, does not get in later.
+#[tokio::test]
+async fn a_refused_join_ends_with_its_peer() {
+    let id = "home/test:left";
+    let store = Arc::new(Flaky::default());
+    store.out.store(true, Ordering::Relaxed);
+    let r = Rooms::new(store.clone());
+    let (left, gone) = (r.new_peer(None), r.new_peer(None));
+    let (out, mut got) = mpsc::unbounded_channel();
+    r.join(left, &out, id, &[]).await;
+    r.leave(left, "w", id).await;
+    let (closed, _) = mpsc::unbounded_channel();
+    r.join(gone, &closed, id, &[]).await;
+    store.out.store(false, Ordering::Relaxed);
+    r.rejoin(Duration::ZERO).await;
+    assert!(matches!(got.try_recv(), Ok(ToClient::Error { .. })));
+    assert!(got.try_recv().is_err());
+    assert_eq!(r.peers_in(id).await, 0);
+}
+
+#[tokio::test]
+async fn a_snapshot_that_does_not_import_is_never_saved_over() {
+    let id = "home/test:broken";
+    let store = Arc::new(MemStore::default());
+    store.save(id, b"not a snapshot".to_vec()).await.unwrap();
+    let r = Rooms::new(store.clone());
+    let set = |d: &LoroDoc| d.get_map("m").insert("k", "v").unwrap();
+    assert!(r.edit(id, "me", set).await.is_err());
+    assert_eq!(r.read(id, |d| value(d, "k")).await, None);
+    assert_eq!(r.peek(id, |d| value(d, "k")).await, None);
+    assert_eq!(r.inspect(id, |d| value(d, "k")).await, None);
+    r.flush_now().await;
+    let stored = store.load(id).await.unwrap();
+    assert_eq!(stored.as_deref(), Some(b"not a snapshot".as_slice()));
+    // One with no bytes at all has nothing in it to lose.
+    store.save(id, Vec::new()).await.unwrap();
+    r.edit(id, "me", set).await.unwrap();
+    assert_eq!(r.read(id, |d| value(d, "k")).await.as_deref(), Some("v"));
 }
 
 /// The first milestone: two devices in one process, each with its own
@@ -372,7 +494,8 @@ async fn a_device_not_allowed_is_refused() {
     b.edit(id, "me", |d| {
         d.get_map("m").insert("k", "secret").unwrap();
     })
-    .await;
+    .await
+    .unwrap();
     let mut wa = Window::open(&a, id).await;
     let opts = |allow: crate::net::Allow| Options {
         key: SecretKey::generate(),
