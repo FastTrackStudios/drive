@@ -17,6 +17,8 @@ use super::{Apps, ConnCtx};
 
 /// Progress is sent at most this often while bytes move.
 const TICK: Duration = Duration::from_millis(250);
+/// Newer indexes are waited for this long; the ones here do after that.
+const INDEXES: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct State {
@@ -73,11 +75,44 @@ fn is_here(apps: &Apps, src: &Source) -> bool {
     }
 }
 
+impl Apps {
+    /// The computer a source's bytes come from, by name; `None` when they
+    /// are here, or come from the Drive's node.
+    pub(crate) fn comes_from(&self, src: &Source) -> Option<String> {
+        let hash = match src {
+            Source::Local { .. } => return None,
+            Source::Remote { device_name, .. } => return Some(device_name.clone()),
+            Source::Tree { hash, .. } | Source::Content { hash } => hash,
+        };
+        if self.a.is_cached(hash) || self.cache.has(hash) {
+            return None;
+        }
+        let me = self.a.device_id();
+        drive_files::space::holders(&self.a.space, hash)
+            .into_iter()
+            .find(|(who, how)| *who != me && (how == "local" || how == "pinned"))
+            .and_then(|(who, _)| {
+                drive_files::space::devices(&self.a.space)
+                    .into_iter()
+                    .find(|d| d.id == who)
+            })
+            .map(|d| d.name)
+    }
+}
+
 /// The files a warm asks for: (how it is named, where it is).
 pub async fn expand(apps: &Apps, w: &Warm) -> Result<Vec<(String, Source)>, String> {
     let mut out: Vec<(String, Source)> = Vec::new();
-    // Other computers' folders list from their indexes: fetch any newer.
-    apps.a.sync_indexes().await;
+    // Other computers' folders list from their indexes: fetch any newer
+    // (not for what the Drive tree or this disk answers by itself, and
+    // never waiting long on a node that does not answer).
+    let by_index = |t: &str| {
+        let t = t.trim();
+        !(t.starts_with("drive:") || t.starts_with("file:") || t.starts_with('/'))
+    };
+    if w.project.is_some() || w.targets.iter().chain(&w.folder).any(|t| by_index(t)) {
+        let _ = tokio::time::timeout(INDEXES, apps.a.sync_indexes()).await;
+    }
     let mut names: Vec<String> = w.targets.clone();
     names.extend(w.folder.clone());
     for t in &names {
@@ -277,10 +312,12 @@ async fn run(c: Arc<ConnCtx>, job: u64, w: Warm, items: Vec<(String, Source)>, s
         lease: w.lease,
         hash: false,
     };
+    // One file is an app opening it: read for its tag key if need be.
+    let only = items.len() == 1;
     let work = futures::stream::iter(items.into_iter().enumerate())
         .map(|(i, (label, src))| {
             let (apps, c, state, opts) = (apps.clone(), c.clone(), state.clone(), opts.clone());
-            async move { one(&apps, &c, job, &state, started, &opts, i, label, src).await }
+            async move { one(&apps, &c, job, &state, started, &opts, only, i, label, src).await }
         })
         .buffer_unordered(w.priority.parallel())
         .collect::<Vec<()>>();
@@ -320,12 +357,14 @@ async fn one(
     state: &Arc<Mutex<State>>,
     started: Instant,
     opts: &OpenOptions,
+    only: bool,
     i: usize,
     label: String,
     src: Source,
 ) {
     let hint = src.size_hint();
     let here = is_here(apps, &src);
+    let from = apps.comes_from(&src);
     if !here {
         let p = state.lock().expect("state").progress(
             job,
@@ -335,6 +374,7 @@ async fn one(
                 state: FileState::Fetching,
                 size: hint,
                 bytes: 0,
+                from: from.clone(),
                 file: None,
                 error: None,
             }),
@@ -347,12 +387,18 @@ async fn one(
         let begun = *f.get_or_insert(n);
         state.lock().expect("state").moving.insert(i, (n, begun));
     };
-    let r = apps.materialize(&src, opts, &on_bytes).await.and_then(|f| {
-        if opts.lease {
-            apps.hold_file(c.id, &label, &format!("warm #{job}"), &f)?;
+    let r = match apps.materialize(&src, opts, &on_bytes).await {
+        Ok(mut f) => {
+            apps.name_it(&label, &src, &mut f, only).await;
+            let held = if opts.lease {
+                apps.hold_file(c.id, &label, &format!("warm #{job}"), &f)
+            } else {
+                Ok(())
+            };
+            held.map(|()| f)
         }
-        Ok(f)
-    });
+        Err(e) => Err(e),
+    };
     let mut s = state.lock().expect("state");
     s.moving.remove(&i);
     let fp = match r {
@@ -373,6 +419,7 @@ async fn one(
                 state: FileState::Ready,
                 size: f.size,
                 bytes: f.size,
+                from,
                 file: Some(f),
                 error: None,
             }
@@ -385,6 +432,7 @@ async fn one(
                 state: FileState::Failed,
                 size: hint,
                 bytes: 0,
+                from,
                 file: None,
                 error: Some(e),
             }

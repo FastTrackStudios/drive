@@ -18,13 +18,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use drive_files::space::{self, Location};
-use drive_files::tree;
+use drive_files::{adopt, tree};
 use drive_local::{How, LocalFile, OpenOptions};
 use futures::StreamExt;
 
 use super::Apps;
 use super::cache::{Named, valid_hash};
 use super::peer::Ask;
+
+/// A fetch no byte of which comes for this long has failed (what came is
+/// kept, so the next one goes on from there): nobody waits on a line that
+/// went dead without closing.
+pub(crate) const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `f`, given up on after [`STALLED`].
+pub(crate) async fn unless_stalled<F: std::future::Future>(f: F) -> Result<F::Output, String> {
+    tokio::time::timeout(STALLED, f)
+        .await
+        .map_err(|_| format!("nothing came for {} s", STALLED.as_secs()))
+}
 
 /// Told how many bytes of the file have arrived so far.
 pub type OnBytes<'a> = &'a (dyn Fn(u64) + Send + Sync);
@@ -123,11 +135,36 @@ impl Apps {
         })
     }
 
+    /// A path of the Drive tree that is a folder on a disk: a working copy
+    /// of this device (its file, when it is there), or an adopted folder,
+    /// here or on another computer. `None`: a tree file like any other.
+    async fn in_place_source(&self, path: &str) -> Option<Result<Source, String>> {
+        let all = self.a.in_place();
+        let adopt::Place::Inside { adoption, rel } = adopt::place(&all, path) else {
+            return None;
+        };
+        let loc = self.location(&adoption.location)?;
+        let src = self
+            .location_source(&loc, &adopt::join(&adoption.sub, &rel))
+            .await;
+        // Not on this disk (still to come down, or let go here): the
+        // tree's own copy of it, if it has one.
+        if src.is_err() && tree::resolve(&self.a.files, path).flatten().is_some() {
+            return None;
+        }
+        Some(src)
+    }
+
     /// Read a target into where its bytes are. Moves nothing.
     pub async fn resolve(&self, target: &str) -> Result<Source, String> {
         let t = target.trim();
         if let Some(path) = t.strip_prefix("drive:") {
             let path = path.trim_matches('/');
+            // On this disk already (a working copy, an adopted folder):
+            // the real file, as the mount shows it.
+            if let Some(src) = self.in_place_source(path).await {
+                return src;
+            }
             let e = tree::resolve(&self.a.files, path)
                 .ok_or_else(|| format!("no {path} in the Drive"))?
                 .ok_or("the Drive's top folder is not a file")?;
@@ -136,6 +173,12 @@ impl Apps {
         if let Some(id) = t.strip_prefix("file:") {
             let tid = tree::parse_id(id).ok_or_else(|| format!("{id} is not a tree id"))?;
             let e = tree::entry(&self.a.files, tid).ok_or_else(|| format!("no file {id}"))?;
+            if let Some(src) = self
+                .in_place_source(&tree::path_of(&self.a.files, tid))
+                .await
+            {
+                return src;
+            }
             return tree_source(&e, id);
         }
         if let Some(h) = t.strip_prefix("content:") {
@@ -228,23 +271,13 @@ impl Apps {
                     None
                 };
                 on_bytes(*size);
-                Ok(LocalFile {
-                    path: path.clone(),
-                    size: *size,
-                    hash,
-                    how: How::Local,
-                })
+                Ok(LocalFile::at(path.clone(), *size, hash, How::Local))
             }
             Source::Tree { hash, size } => self.tree_file(hash, Some(*size), on_bytes).await,
             Source::Content { hash } => {
                 if let Some((path, size)) = self.cache.get(hash) {
                     on_bytes(size);
-                    return Ok(LocalFile {
-                        path,
-                        size,
-                        hash: Some(hash.clone()),
-                        how: How::Cached,
-                    });
+                    return Ok(LocalFile::at(path, size, Some(hash.clone()), How::Cached));
                 }
                 self.tree_file(hash, None, on_bytes).await
             }
@@ -285,23 +318,23 @@ impl Apps {
         let path = self.a.cache_path(hash)?;
         if let Ok(m) = std::fs::metadata(&path) {
             on_bytes(m.len());
-            return Ok(LocalFile {
+            return Ok(LocalFile::at(
                 path,
-                size: m.len(),
-                hash: Some(hash.to_string()),
-                how: How::Cached,
-            });
+                m.len(),
+                Some(hash.to_string()),
+                How::Cached,
+            ));
         }
         let lock = self.lock(hash);
         let _g = lock.lock().await;
         if let Ok(m) = std::fs::metadata(&path) {
             on_bytes(m.len());
-            return Ok(LocalFile {
+            return Ok(LocalFile::at(
                 path,
-                size: m.len(),
-                hash: Some(hash.to_string()),
-                how: How::Cached,
-            });
+                m.len(),
+                Some(hash.to_string()),
+                How::Cached,
+            ));
         }
         // The mount (or a pin, or placement) is fetching it already: that
         // download, not a second one.
@@ -309,12 +342,12 @@ impl Apps {
             let path = d.await?;
             let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
             on_bytes(size);
-            return Ok(LocalFile {
+            return Ok(LocalFile::at(
                 path,
                 size,
-                hash: Some(hash.to_string()),
-                how: How::Fetched,
-            });
+                Some(hash.to_string()),
+                How::Fetched,
+            ));
         }
         let started = std::time::Instant::now();
         let part = path.with_extension("part");
@@ -331,12 +364,12 @@ impl Apps {
             apps.ms = started.elapsed().as_millis() as u64,
             "a Drive file came into this device's cache for an app"
         );
-        Ok(LocalFile {
+        Ok(LocalFile::at(
             path,
             size,
-            hash: Some(hash.to_string()),
-            how: How::Fetched,
-        })
+            Some(hash.to_string()),
+            How::Fetched,
+        ))
     }
 
     /// Fetch a tree blob into `part`: from a device that keeps it (iroh),
@@ -437,7 +470,9 @@ impl Apps {
         if from > 0 {
             req = req.header("Range", format!("bytes={from}-"));
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = unless_stalled(req.send())
+            .await?
+            .map_err(|e| e.to_string())?;
         match resp.status().as_u16() {
             206 => {}
             200 if from > 0 => w.restart()?,
@@ -450,7 +485,10 @@ impl Apps {
         }
         let mut resp = resp;
         on_bytes(w.len);
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = unless_stalled(resp.chunk())
+            .await?
+            .map_err(|e| e.to_string())?
+        {
             w.push(&chunk)?;
             on_bytes(w.len);
         }
@@ -477,7 +515,7 @@ impl Apps {
         on_bytes(from);
         if from < size {
             let mut s = std::pin::pin!(fetcher.stream(src, from, size - 1));
-            while let Some(chunk) = s.next().await {
+            while let Some(chunk) = unless_stalled(s.next()).await? {
                 let chunk = chunk.map_err(|e| e.to_string())?;
                 w.push(&chunk)?;
                 on_bytes(w.len);
@@ -558,12 +596,7 @@ impl Apps {
                         "a file of a computer that is off opened from the cache"
                     );
                     on_bytes(size);
-                    return Ok(LocalFile {
-                        path,
-                        size,
-                        hash: Some(n.hash),
-                        how: How::Cached,
-                    });
+                    return Ok(LocalFile::at(path, size, Some(n.hash), How::Cached));
                 }
                 return Err(format!(
                     "{device_name} cannot be reached ({e}), and this file is not in this device's cache"
@@ -582,35 +615,20 @@ impl Apps {
         if let Some((path, size)) = self.cache.get(&hash) {
             self.cache.remember(name, named);
             on_bytes(size);
-            return Ok(LocalFile {
-                path,
-                size,
-                hash: Some(hash),
-                how: How::Cached,
-            });
+            return Ok(LocalFile::at(path, size, Some(hash), How::Cached));
         }
         // The same bytes already in the Drive tree's cache.
         let tree = self.a.cache_path(&hash)?;
         if tree.is_file() {
             on_bytes(ans.size);
-            return Ok(LocalFile {
-                path: tree,
-                size: ans.size,
-                hash: Some(hash),
-                how: How::Cached,
-            });
+            return Ok(LocalFile::at(tree, ans.size, Some(hash), How::Cached));
         }
         let lock = self.lock(&hash);
         let _g = lock.lock().await;
         if let Some((path, size)) = self.cache.get(&hash) {
             self.cache.remember(name, named);
             on_bytes(size);
-            return Ok(LocalFile {
-                path,
-                size,
-                hash: Some(hash),
-                how: How::Cached,
-            });
+            return Ok(LocalFile::at(path, size, Some(hash), How::Cached));
         }
         let leases = self.a.leases.clone();
         let pinned = move |h: &str| leases.holds_hash(h);
@@ -648,12 +666,7 @@ impl Apps {
             transfer.path = link,
             "a file of another computer came into the app cache"
         );
-        Ok(LocalFile {
-            path,
-            size: ans.size,
-            hash: Some(hash),
-            how: How::Fetched,
-        })
+        Ok(LocalFile::at(path, ans.size, Some(hash), How::Fetched))
     }
 
     fn fetcher(&self) -> Result<Arc<drive_transfer::Fetcher>, String> {
