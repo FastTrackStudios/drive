@@ -22,6 +22,11 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     super::date_parts_utc(ms)
 }
 
+/// (hour, minute): not known here (no time zone database).
+pub fn clock(_ms: f64) -> Option<(u32, u32)> {
+    None
+}
+
 pub fn random_hex32() -> String {
     let mut b = [0u8; 32];
     if getrandom::fill(&mut b).is_err() {

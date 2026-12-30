@@ -372,6 +372,28 @@ impl Rooms {
         out
     }
 
+    /// An agent's connection ended, last heard at `at`: the registry says
+    /// since when its device is away, unless it is back already.
+    async fn agent_left(&self, space: &str, device: &str, at: i64) {
+        if self.agent_online(space, device).await {
+            return;
+        }
+        let doc = drive_files::space_doc(space);
+        let is_news = |d: &LoroDoc| drive_files::space::is_seen_later(d, device, at);
+        if !self.read(&doc, is_news).await {
+            return;
+        }
+        let said = self
+            .edit(&doc, "node", |d| {
+                drive_files::space::set_seen(d, device, at)
+            })
+            .await;
+        if let Err(e) = said {
+            tracing::warn!(agent.device = %device, error = %e, "when an agent was last here could not be written");
+        }
+    }
+
+    /// The agents connected in `space`, as `GET /status` says them.
     pub(crate) async fn agent_status(&self, space: &str) -> Vec<serde_json::Value> {
         let agents = self.agents.lock().await;
         let mut out: Vec<_> = agents
@@ -382,19 +404,28 @@ impl Rooms {
                     device.clone(),
                     a.speaks.clone(),
                     a.heard_ms.load(Ordering::Relaxed),
+                    a.peer,
                 )
             })
             .collect();
         drop(agents);
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        out.into_iter()
-            .map(|(device, speaks, heard)| {
-                serde_json::json!({
-                    "device":device, "protocol":speaks.version, "capabilities":speaks.capabilities,
-                    "last_heard_ms":heard
-                })
-            })
-            .collect()
+        let mut said = Vec::new();
+        for (device, speaks, heard, peer) in out {
+            said.push(serde_json::json!({
+                "device":device, "protocol":speaks.version, "capabilities":speaks.capabilities,
+                "last_heard_ms":heard, "build":self.build_of(space, peer).await
+            }));
+        }
+        said
+    }
+
+    /// The build an agent says it is (`None`: it does not, or not yet).
+    async fn build_of(&self, space: &str, agent: Peer) -> Option<String> {
+        let registry = drive_files::space_doc(space);
+        let json = self.sync.presence_of(&registry, agent).await?;
+        let presence: serde_json::Value = serde_json::from_str(&json).ok()?;
+        presence["data"]["build"].as_str().map(str::to_string)
     }
 
     /// Whether `device`'s agent is connected in `space`.
@@ -1373,6 +1404,10 @@ async fn session_for(
     }
     rooms.agents.lock().await.retain(|_, a| a.peer != peer);
     rooms.sync.forget_peer(peer);
+    if let (Some((space, device)), Some(heard)) = (&agent, &heard) {
+        let at = heard.load(Ordering::Relaxed);
+        rooms.agent_left(space, device, at).await;
+    }
     ConnectionEnd {
         ended,
         peer,

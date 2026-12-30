@@ -14,9 +14,11 @@ mod notes;
 mod orgs;
 mod projects;
 mod rules;
+mod settle;
 mod shell;
 mod sites;
 mod tags;
+mod working;
 
 #[cfg(feature = "desktop")]
 mod desktop;

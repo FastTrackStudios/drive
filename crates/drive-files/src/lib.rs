@@ -10,6 +10,7 @@
 //!   (a blob's name, checked before anything is trusted).
 //! - [`index`]: a location's index (every file in a folder a device
 //!   keeps, where it is), built by walking it and published as one blob.
+//! - [`node`]: what the node says of itself, in words.
 //! - [`projects`]: projects whose parts are folders on any computer, and
 //!   what of them is kept on the node to be had from anywhere.
 //! - [`protect`]: copies across every index, and policies (3-2-1).
@@ -19,8 +20,11 @@
 //!   server and on each Drive (drive#215).
 //! - [`space`]: the space's registry (`drive:space:<space>`): its devices,
 //!   storages, pairing invites, and which device holds which blob.
+//! - [`standing`]: whether everything that changed on a device is anywhere
+//!   else yet, as that device says it.
 //! - [`storage`]: a storage's full configuration, credentials included, as
 //!   kept on the one device that runs it (never synced).
+//! - [`versions`]: files there are two versions of.
 
 pub mod adopt;
 #[cfg(feature = "storage")]
@@ -29,6 +33,7 @@ pub mod conflicts;
 pub mod hash;
 #[cfg(feature = "storage")]
 pub mod index;
+pub mod node;
 pub mod placement;
 pub mod projects;
 pub mod protect;
@@ -37,9 +42,11 @@ pub mod room;
 pub mod search;
 pub mod sites;
 pub mod space;
+pub mod standing;
 #[cfg(feature = "storage")]
 pub mod storage;
 pub mod tree;
+pub mod versions;
 pub mod working;
 
 /// The file tree's document id for a space (a space is an org: its

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bao_tree::io::BaoContentItem;
 use bytes::Bytes;
+use iroh::Watcher as _;
 use iroh::endpoint::Connection;
 use iroh_blobs::get::fsm;
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest};
@@ -98,6 +99,14 @@ impl Fetcher {
 
     pub fn id(&self) -> EndpointId {
         self.endpoint.id()
+    }
+
+    /// The relay devices reach this endpoint through, and whether it is
+    /// connected to it; `None`: it uses none, or has not chosen one yet.
+    pub fn relay(&self) -> Option<(String, bool)> {
+        let all = self.endpoint.home_relay_status().get();
+        let relay = all.iter().find(|r| r.is_connected()).or(all.first())?;
+        Some((relay.url().to_string(), relay.is_connected()))
     }
 
     async fn conn(&self, addr: &EndpointAddr) -> Result<Connection, String> {

@@ -460,6 +460,14 @@ pub struct Status {
     pub partial_bytes: u64,
     pub apps: Vec<String>,
     pub pins: Vec<Pin>,
+    /// The agent's build (empty: an agent that does not say), the protocol
+    /// it speaks with the node, and whether it is connected to it.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub online: bool,
 }
 
 /// What the agent sends: an answer or an event.

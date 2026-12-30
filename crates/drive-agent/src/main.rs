@@ -20,6 +20,8 @@
 //! drive [--dir DIR] storage add webdav NAME ENDPOINT [USER PASSWORD]
 //! drive [--dir DIR] put LOCAL_FILE_OR_FOLDER [FOLDER]
 //! drive [--dir DIR] ls [FOLDER] | status PATH | pin PATH | unpin PATH
+//! drive [--dir DIR] status                        # the node, this device's agent and working
+//!                                   # copies: whether every change reached the node
 //! drive [--dir DIR] mount MOUNTPOINT [--no-devices] [--computers PATH]
 //!                                   # the space as a folder, every device under
 //!                                   # MOUNTPOINT/Devices (its locations and disks;
@@ -64,6 +66,8 @@
 //! drive [--dir DIR] own LOGICAL/PATH | own --all  # an adopted folder becomes the
 //!                                   # Drive's own; its folder here, its working copy
 //! drive [--dir DIR] working                       # every working copy
+//! drive [--dir DIR] working --allow-deletes PATH  # many files gone at once, held back in the
+//!                                   # one at drive:PATH: they may go to the trash
 //!
 //! Tags and fields (docs/tags.md; THING: a file here, drive:PATH, LOCATION:PATH,
 //! project:NAME, doc:ID):
@@ -166,6 +170,7 @@ mod location_ignore;
 mod location_rm;
 mod mcp;
 mod mesh;
+mod node_status;
 #[cfg(feature = "mount")]
 mod one;
 mod placement;
@@ -773,7 +778,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 ));
             }
         }
-        "status" if args.len() < 2 => app_status(dir)?,
+        "status" if args.len() < 2 => app_status(dir).await?,
         "open" | "warm" | "pins" | "apps" => app_command(dir, args)?,
         "status" => {
             let a = start(dir).await?;
@@ -1278,6 +1283,25 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             if failed > 0 {
                 return Err(format!("{failed} not owned"));
             }
+        }
+        "working" if args.len() > 1 => {
+            let [flag, path] = &args[1..] else {
+                return Err("usage: drive working [--allow-deletes PATH]".into());
+            };
+            if flag != "--allow-deletes" {
+                return Err(format!("unknown: working {flag}"));
+            }
+            let a = start(dir).await?;
+            a.registry(joining::WAIT).await.map_err(|e| e.to_string())?;
+            let by = a.cfg.lock().expect("cfg").device_name.clone();
+            let n = working::allow_deletes(&a.space, &a.files, path, &by)?;
+            a.commit_space();
+            joining::node_holds(&a, joining::READBACK)
+                .await
+                .map_err(|e| format!("not confirmed: {e}"))?;
+            out(format!(
+                "{n} files may go to the trash on the next pass, if they are no more by then."
+            ));
         }
         "working" => {
             let a = start(dir).await?;
@@ -2113,16 +2137,24 @@ async fn kache_command(dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `drive status` with no file: the app cache and what apps hold.
-fn app_status(dir: &Path) -> Result<(), String> {
-    working::status::print(dir);
-    if let Ok(cfg) = Config::load(dir)
-        && session::ended(&cfg, (apps::now_ms() / 1000) as i64)
-    {
-        out("Session ended: run `drive sign-in` on this device.");
+/// `drive status` with no file: the node and the agent, the working copies,
+/// the app cache and what apps hold.
+async fn app_status(dir: &Path) -> Result<(), String> {
+    let agent =
+        apps::client(dir, "drive status").and_then(|c| c.status().map_err(|e| e.to_string()));
+    if let Ok(cfg) = Config::load(dir) {
+        let node = node_status::ask(&cfg).await;
+        out(node_status::node_line(&node));
+        out(node_status::agent_line(agent.as_ref().ok()));
+        // (An agent that does not say whether it is connected may well be.)
+        let is_cut_off = |st: &drive_local::Status| !st.version.is_empty() && !st.online;
+        let cut_off = node.is_err() || agent.as_ref().is_ok_and(is_cut_off);
+        working::status::print(dir, &cfg, cut_off);
+        if session::ended(&cfg, (apps::now_ms() / 1000) as i64) {
+            out("Session ended: run `drive sign-in` on this device.");
+        }
     }
-    let c = apps::client(dir, "drive status")?;
-    let st = c.status().map_err(|e| e.to_string())?;
+    let st = agent?;
     out(format!(
         "app cache: {} files, {} of {} ({})",
         st.cache_files,

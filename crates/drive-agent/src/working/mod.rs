@@ -11,6 +11,7 @@
 
 pub(crate) mod by_hash;
 mod folders;
+mod held;
 pub mod plan;
 mod state;
 pub(crate) mod status;
@@ -21,11 +22,13 @@ pub(crate) mod walk;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use drive_files::standing::HeldBack;
 use drive_files::working::{self, WorkingCopy};
 use drive_files::{hash, space, tree};
 use loro::{LoroDoc, TreeID};
 
 use crate::agent::Agent;
+pub(crate) use held::allow_deletes;
 use plan::{Action, InTree, OnDisk, Synced};
 use state::View;
 use walk::{Disk, Unseen, Why};
@@ -42,7 +45,7 @@ pub struct Reconciled {
     pub trashed: usize,
     pub conflicts: usize,
     conflict_paths: Vec<String>,
-    held_back: usize,
+    held_back: HeldBack,
     /// Pages changed on disk and in the Drive since the last sync, merged.
     pub merged: usize,
     pub errors: Vec<String>,
@@ -257,7 +260,8 @@ impl Agent {
         };
         pass.done.errors = disk.unseen.errors();
         self.make_folders(&disk, &in_tree, &mut pass);
-        self.run(actions, state_file, &mut pass).await;
+        let answer = held::take(self, w, state_file);
+        self.run(actions, answer, state_file, &mut pass).await;
         self.drop_empty_folders(&disk, &in_tree, &mut pass);
         self.queue_unsent(&mut pass).await;
         self.commit_files();
@@ -307,7 +311,13 @@ impl Agent {
     /// file has had the chance to claim them as moved; and nothing goes to a
     /// trash when that is more than a few files (a folder that went missing,
     /// a copy of the tree that is wrong).
-    async fn run(&self, actions: Vec<Action>, state_file: &Path, p: &mut Pass<'_>) {
+    async fn run(
+        &self,
+        actions: Vec<Action>,
+        answer: Option<working::Request>,
+        state_file: &Path,
+        p: &mut Pass<'_>,
+    ) {
         let (last, first): (Vec<Action>, Vec<Action>) = actions
             .into_iter()
             .partition(|a| a.is_trash() || a.gone_here(p.disk, &p.last.files).is_some());
@@ -330,14 +340,7 @@ impl Agent {
             self.act_or_say(a, p).await;
         }
         let limit = (p.disk.len().max(p.tree.len()) / 20).max(20);
-        if trash.len() > limit {
-            p.done.held_back = trash.len();
-            p.done.errors.push(format!(
-                "{} files would go to a trash in one pass (more than {limit}): left alone; check the folder and the Drive",
-                trash.len()
-            ));
-            return;
-        }
+        let trash = self.let_through(trash, limit, answer, state_file, p).await;
         for a in &trash {
             self.act_or_say(a, p).await;
         }

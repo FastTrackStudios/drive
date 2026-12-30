@@ -3,9 +3,11 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
-use drive_files::{space, space_doc};
+use drive_files::{files_doc, space, space_doc};
+use serde_json::Value;
 
-use crate::browser::{needs_update, online, speaking};
+use crate::browse::get_any;
+use crate::browser::{human, needs_update, online, speaking};
 
 /// Devices and storages, with the debug switch for raw documents.
 #[component]
@@ -55,6 +57,7 @@ pub fn DevicesPage(space: String) -> Element {
 #[component]
 fn Devices(space: String) -> Element {
     let reg = use_doc(space_doc(&space));
+    let files = use_doc(files_doc(&space));
     let ctx = use_drive();
     let mut code = use_signal(|| None::<String>);
     let r = reg.loro();
@@ -74,6 +77,10 @@ fn Devices(space: String) -> Element {
                         .and_then(|c| c.into_map().ok())
                         .map_or(0, |m| m.len());
                     let by = devices.iter().find(|x| x.id == d.approved_by).map_or(d.approved_by.clone(), |x| x.name.clone());
+                    let build = speaks
+                        .get(&d.id)
+                        .and_then(|s| s.build.as_ref())
+                        .map_or(String::new(), |b| format!(" · Drive {b}"));
                     let server = drive_files::placement::Role::of(&d.roles) == drive_files::placement::Role::StorageServer;
                     let active = space::active(&r, &d.id);
                     let keeps = if server {
@@ -88,7 +95,7 @@ fn Devices(space: String) -> Element {
                             span { class: if live { "dot on" } else { "dot" } }
                             div { class: "dmain",
                                 b { "{d.name}" }
-                                span { class: "s1", "{d.kind} · {d.os} · approved by {by}" }
+                                span { class: "s1", "{d.kind} · {d.os}{build} · approved by {by}" }
                                 span { class: if server { "s1 role server" } else { "s1 role" }, "{keeps}" }
                                 if let Some(why) = &update {
                                     span { class: "s1", "Update Drive on {d.name}: {why}." }
@@ -101,6 +108,7 @@ fn Devices(space: String) -> Element {
                             span { class: if live { "badge on" } else { "badge" },
                                 if live { "online" } else { "offline" }
                             }
+                            crate::working::DeviceState { files: files.clone(), reg: reg.clone(), device: d.id.clone() }
                         }
                     }
                 }
@@ -133,6 +141,46 @@ fn host() -> String {
     crate::host::host()
 }
 
+/// How the node is doing, from its answer to `GET /status`: a line, and a
+/// word for its badge when it is not well.
+fn node_state(answer: Option<&(u16, Value)>) -> (String, Option<&'static str>) {
+    match answer {
+        // (A proxy can answer for a node that is down.)
+        None | Some((500.., Value::Null)) => ("not reachable from here".into(), Some("offline")),
+        // An older one, or this person may not ask it.
+        Some((_, v)) if v["version"].is_null() => ("always on · this server's disk".into(), None),
+        Some((_, v)) => {
+            let node = drive_files::node::said(v, human);
+            (node.text, (!node.well).then_some("not well"))
+        }
+    }
+}
+
+/// The node's own row; what it says is asked again as the space changes.
+#[component]
+fn NodeRow(space: String, blobs: usize) -> Element {
+    let rev = use_doc(space_doc(&space)).rev();
+    let answer = use_resource(use_reactive!(|(space, rev)| async move {
+        let _ = rev;
+        get_any(format!("/status?space={}", crate::host::enc(&space))).await
+    }));
+    let state = answer().map(|a| node_state(a.as_ref()));
+    let (line, trouble) = state.unwrap_or_else(|| ("…".into(), None));
+    let well = trouble.is_none();
+    let word = trouble.unwrap_or("online");
+    rsx! {
+        div { class: "device",
+            span { class: if well { "dot on" } else { "dot" } }
+            div { class: "dmain",
+                b { "The node" }
+            }
+            span { class: "count", "{blobs} blobs" }
+            span { class: if well { "badge on" } else { "badge warn" }, "{word}" }
+            p { class: if well { "stands" } else { "stands warn" }, "{line}" }
+        }
+    }
+}
+
 #[component]
 fn Storage(space: String) -> Element {
     let reg = use_doc(space_doc(&space));
@@ -148,15 +196,7 @@ fn Storage(space: String) -> Element {
     };
     rsx! {
         div { class: "devices",
-            div { class: "device",
-                span { class: "dot on" }
-                div { class: "dmain",
-                    b { "The node" }
-                    span { class: "s1", "always on · this server's disk" }
-                }
-                span { class: "count", "{count(\"node\")} blobs" }
-                span { class: "badge on", "online" }
-            }
+            NodeRow { space: space.clone(), blobs: count("node") }
             for s in space::storages(&r) {
                 {
                     let by = devices.iter().find(|d| d.id == s.device).map_or("?".to_string(), |d| d.name.clone());
@@ -180,6 +220,31 @@ fn Storage(space: String) -> Element {
         p { class: "hint",
             "Add storage from the device that will run it (its credentials stay there): "
             code { "drive-agent storage add fs|s3|webdav NAME …" }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_node_says_how_it_is_when_it_can_be_asked() {
+        let sick = json!({ "version": "26.12.1", "store": { "reachable": false } });
+        let (line, trouble) = node_state(Some(&(503, sick)));
+        assert_eq!(line, "26.12.1 · its store does not open");
+        assert_eq!(trouble, Some("not well"));
+        let well = json!({ "version": "26.12.1", "store": { "reachable": true, "bytes": 2048 } });
+        let (line, trouble) = node_state(Some(&(200, well)));
+        assert_eq!(line, "26.12.1 · store 2.0 KB");
+        assert_eq!(trouble, None);
+        // It has no `/status`, or refuses this person: no trouble of its own.
+        for refused in [(404, Value::Null), (403, json!({ "error": "no" }))] {
+            assert_eq!(node_state(Some(&refused)).1, None);
+        }
+        for gone in [None, Some(&(502, Value::Null))] {
+            assert_eq!(node_state(gone).1, Some("offline"));
         }
     }
 }

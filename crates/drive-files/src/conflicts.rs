@@ -300,6 +300,15 @@ pub fn saved_since(doc: &LoroDoc, vv: &VersionVector) -> Vec<TreeID> {
     out
 }
 
+/// The device whose save a file's current version is; `None` where no record
+/// says so (its first version, or one an earlier Drive saved).
+pub fn saved_by(doc: &LoroDoc, id: TreeID) -> Option<String> {
+    let now = tree::entry(doc, id)?;
+    let saved = Records::of(&tree::meta(doc, id).ok()?).saved;
+    let mut by = saved.into_iter().filter(|(_, s)| s.hash == now.hash);
+    by.next().map(|(device, _)| device)
+}
+
 // ── Names ───────────────────────────────────────────────────────────────
 
 /// A conflict copy's name, taken apart.
