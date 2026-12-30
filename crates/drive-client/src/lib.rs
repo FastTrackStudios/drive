@@ -1453,8 +1453,9 @@ mod tests {
             drive.commit(id);
             drive.save_now();
             // The first save (a snapshot) is written before the next is
-            // asked, so the next can be a change after it.
-            for _ in 0..100 {
+            // asked, so the next can be a change after it. (A busy disk may
+            // take seconds; asked before, the next is whole and replaces it.)
+            for _ in 0..3000 {
                 if pieces() == i as usize + 1 {
                     break;
                 }
