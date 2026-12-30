@@ -12,6 +12,14 @@ drive working --allow-deletes PATH  # files held back in it may go to the trash
 drive status                    # whether every change here reached the node
 ```
 
+`drive own` says every ten seconds what is still to be sent. In the app,
+"Keep in Drive…" on a folder of any computer that is on
+([browse.md](browse.md)) does `drive adopt` and `drive own` there in one
+step (`crates/drive-agent/src/keep.rs`). The computer checks the folder
+before it answers, and refuses one inside or around a location, a working
+copy or a storage's folder, a whole disk, the home folder, a system
+folder, and a path the Drive has already.
+
 ## How it differs from adopting
 
 An adoption ([adopt.md](adopt.md)) only points: the files stay outside
@@ -119,6 +127,7 @@ the Devices page, `drive status` on the device itself:
   instead: turned off, it takes the node with it.
 - *Sending 3 files (1.2 GB) · don't shut down yet*
 - *Went offline with 2 files only on its disk · last seen 14:02*
+- *No room for 300 GB it is to keep*, of a computer that is full
 
 A device with an older Drive says nothing, and nothing is claimed for it.
 

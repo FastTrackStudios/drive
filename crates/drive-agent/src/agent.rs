@@ -315,6 +315,13 @@ pub struct Agent {
     /// changed before its upload, so the tree points at bytes nobody has
     /// until the next pass sends the new ones (the daemon listens).
     pub(crate) reconcile_soon: tokio::sync::Notify,
+    /// Folders asked to be kept in the Drive, not done yet.
+    pub(crate) keeping: crate::keep::Asked,
+    /// Woken when a share link is made or changed: what it shows is hashed
+    /// now, not at the next pass (the daemon listens).
+    pub(crate) hash_soon: tokio::sync::Notify,
+    /// Bytes the last placement pass had no room for.
+    pub(crate) no_room: std::sync::atomic::AtomicU64,
 }
 
 /// How long [`Agent::start`] waits for the node's copies before going on
@@ -424,6 +431,9 @@ impl Agent {
             looked: Default::default(),
             working: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
+            keeping: Default::default(),
+            hash_soon: tokio::sync::Notify::new(),
+            no_room: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

@@ -1261,6 +1261,7 @@ pub fn Inspector(space: String) -> Element {
                 },
                 _ => rsx! {},
             }
+            crate::folder_keep::FolderKeep { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::browse::InspectorActions { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::tags::ItemTags { key: "{item.key()}", space: space.clone(), item: item.clone() }
             if !item.dir {

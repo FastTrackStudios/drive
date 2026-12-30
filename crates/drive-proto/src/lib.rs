@@ -74,6 +74,9 @@ pub mod cap {
     /// sync with its peers over iroh (`drive/sync/1` on its endpoint,
     /// drive#215 phase 3): the others dial it.
     pub const PEER_SYNC: &str = "peer-sync";
+    /// It takes a browsed folder into the Drive where it is
+    /// ([`crate::Browse::Keep`]).
+    pub const KEEP: &str = "keep";
 }
 
 /// What an agent of this build can do: it says so in [`ToNode::Speaks`].
@@ -82,6 +85,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::PROVIDE,
     cap::REHASH,
     cap::DEVICE_STATEMENT,
+    cap::KEEP,
 ];
 
 /// An agent's version and capabilities as the node knows them: one that
@@ -417,6 +421,17 @@ pub enum Browse {
     ProvideFresh { root: String, path: String },
     /// Version 4: [`Browse::ProvideLocation`], hashing it again.
     ProvideLocationFresh { location: String, path: String },
+    /// Version 4: put this folder in the Drive at `at` (`Studio/Songs`)
+    /// with the folder on this disk as its working copy, as `drive adopt`
+    /// and `drive own` do. Nothing on disk is moved or changed. The answer
+    /// is the path in the Drive ([`Browsed::Key`]), given once everything is
+    /// checked; the work goes on after it. Sent only to an agent whose
+    /// capabilities name [`cap::KEEP`].
+    Keep {
+        root: String,
+        path: String,
+        at: String,
+    },
 }
 
 impl Browse {
@@ -426,6 +441,7 @@ impl Browse {
         match self {
             Browse::Provide { .. } | Browse::ProvideLocation { .. } => cap::PROVIDE,
             Browse::ProvideFresh { .. } | Browse::ProvideLocationFresh { .. } => cap::REHASH,
+            Browse::Keep { .. } => cap::KEEP,
             _ => cap::BROWSE,
         }
     }
@@ -434,7 +450,9 @@ impl Browse {
     #[must_use]
     pub fn since(&self) -> u32 {
         match self {
-            Browse::ProvideFresh { .. } | Browse::ProvideLocationFresh { .. } => 4,
+            Browse::ProvideFresh { .. }
+            | Browse::ProvideLocationFresh { .. }
+            | Browse::Keep { .. } => 4,
             _ => 3,
         }
     }
@@ -472,7 +490,7 @@ pub enum Browsed {
     Roots(Vec<Root>),
     Listing(Listing),
     Chunk(Chunk),
-    /// A content key, or a new location's id.
+    /// A content key, a new location's id, or a path in the Drive.
     Key(String),
     Provided(Provided),
 }
@@ -990,6 +1008,11 @@ mod tests {
                 location: "l".into(),
                 path: "a".into(),
             },
+            Browse::Keep {
+                root: "/".into(),
+                path: "a".into(),
+                at: "Studio/a".into(),
+            },
         ] {
             assert!(decode::<V3Browse>(&encode(&new)).is_err());
             assert_eq!(decode::<Browse>(&encode(&new)).unwrap(), new);
@@ -1010,6 +1033,12 @@ mod tests {
         let v3 = Speaking::default();
         assert!(v3.may_ask(&provide) && v3.may_ask(&Browse::Roots));
         assert!(!v3.may_ask(&fresh));
+        let keep = Browse::Keep {
+            root: "/".into(),
+            path: "a".into(),
+            at: "a".into(),
+        };
+        assert!(!v3.may_ask(&keep));
         assert!(v3.outdated());
         // Version 4 says what it can.
         let v4 = Speaking {
@@ -1017,6 +1046,13 @@ mod tests {
             capabilities: Some(CAPABILITIES.iter().map(|c| c.to_string()).collect()),
         };
         assert!(v4.may_ask(&fresh) && v4.may_ask(&provide) && !v4.outdated());
+        assert!(v4.may_ask(&keep));
+        // An earlier version 4, from before it could keep folders.
+        let before = Speaking {
+            version: VERSION,
+            capabilities: Some(vec![cap::BROWSE.into(), cap::REHASH.into()]),
+        };
+        assert!(before.may_ask(&fresh) && !before.may_ask(&keep));
         // One that said it does not browse is told so at once.
         let bare = Speaking {
             version: VERSION,

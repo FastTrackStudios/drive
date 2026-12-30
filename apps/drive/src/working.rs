@@ -135,8 +135,8 @@ fn stands(status: Option<Status>, around: &Around) -> Option<Stands> {
     }
     let status = status.unwrap_or_default();
     let waits = status.sending.failed > 0 || (around.gone.is_some() && status.sending.files > 0);
-    let warn =
-        waits || around.conflicts > 0 || status.held_back.count() > 0 || status.error.is_some();
+    let asks = around.conflicts > 0 || status.held_back.count() > 0;
+    let warn = waits || asks || status.no_room > 0 || status.error.is_some();
     Some(Stands {
         text: standing::line(&status, around, human),
         warn,
