@@ -51,6 +51,11 @@ async fn status(
     let (bytes, blobs, free) = disk.ok().and_then(Result::ok).unwrap_or_default();
     let reachable = bytes.is_some() && matches!(probe, Ok(Ok(())));
     let ok = reachable && blobs && free != Some(0);
+    // What a node that answers signed-in people alone would refuse.
+    let open_reads = match tokio::time::timeout(wait, rooms.store.open_reads(200)).await {
+        Ok(Ok(counts)) => counts,
+        _ => Vec::new(),
+    };
     let tick = rooms.rules_tick_ms.load(Ordering::Relaxed);
     let transfer = rooms.transfer.get();
     let relay = transfer.and_then(|t| t.fetcher.relay());
@@ -64,6 +69,7 @@ async fn status(
         "iroh_endpoint":transfer.map(|t|t.id()),
         "relay":relay.map(|(url,connected)|json!({"url":url,"connected":connected})),
         "agents":agents,
+        "open_reads":open_reads,
         "rules_tick_ms":(tick!=0).then_some(tick),
     });
     Ok((

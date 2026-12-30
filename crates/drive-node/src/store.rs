@@ -14,6 +14,8 @@ use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 use tracing::field::Empty;
 use turso::Value;
 
+use crate::reads::counted::{Count, Kind};
+
 /// How many connections serve reads. Writes have one of their own, so a
 /// big index coming in never holds up a read, and a slow read holds up
 /// only itself (until every read connection is busy).
@@ -305,6 +307,20 @@ impl Store {
             (),
         )
         .await?;
+        // Who put which bytes here (reads.rs).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS blob_puts (hash TEXT NOT NULL, org TEXT NOT NULL, \
+             at INTEGER NOT NULL, PRIMARY KEY (hash, org))",
+            (),
+        )
+        .await?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS open_reads (day INTEGER NOT NULL, route TEXT NOT NULL, \
+             app TEXT NOT NULL, stale INTEGER NOT NULL, reads INTEGER NOT NULL, \
+             PRIMARY KEY (day, route, app, stale))",
+            (),
+        )
+        .await?;
         // The blobs that are a location's published index: the node made
         // them, so it alone lets the replaced ones go (catalog.rs).
         conn.execute(
@@ -449,6 +465,98 @@ impl Store {
             )
             .await?;
         Ok(())
+    }
+
+    /// Add to the reads that came without a sign-in; those of over two
+    /// months ago go.
+    pub(crate) async fn add_open_reads(
+        &self,
+        new: &HashMap<Kind, i64>,
+        today: i64,
+    ) -> turso::Result<()> {
+        let writer = self.writer().await;
+        writer
+            .execute(
+                "DELETE FROM open_reads WHERE day < ?1",
+                vec![Value::Integer(today - 60)],
+            )
+            .await?;
+        for (kind, reads) in new {
+            writer
+                .execute(
+                    "INSERT INTO open_reads (day, route, app, stale, reads) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT (day, route, app, stale) DO UPDATE SET reads = reads + ?5",
+                    vec![
+                        Value::Integer(kind.day),
+                        Value::Text(kind.route.clone()),
+                        Value::Text(kind.app.clone()),
+                        Value::Integer(i64::from(kind.stale)),
+                        Value::Integer(*reads),
+                    ],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The reads that came without a sign-in, the newest day first, the most
+    /// first: `most` lines of them.
+    pub(crate) async fn open_reads(&self, most: i64) -> turso::Result<Vec<Count>> {
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT day, route, app, stale, reads FROM open_reads \
+                 ORDER BY day DESC, reads DESC, app, route, stale LIMIT ?1",
+                vec![Value::Integer(most)],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(Count {
+                kind: Kind {
+                    day: int(row.get_value(0)?),
+                    route: text(row.get_value(1)?),
+                    app: text(row.get_value(2)?),
+                    stale: int(row.get_value(3)?) != 0,
+                },
+                reads: int(row.get_value(4)?),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remember that a member of `org` put a blob here.
+    pub(crate) async fn note_blob_put(&self, hash: &str, org: &str, at: i64) -> turso::Result<()> {
+        self.writer()
+            .await
+            .execute(
+                "INSERT OR REPLACE INTO blob_puts (hash, org, at) VALUES (?1, ?2, ?3)",
+                vec![
+                    Value::Text(hash.into()),
+                    Value::Text(org.into()),
+                    Value::Integer(at),
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The orgs whose members put a blob here.
+    #[cfg(test)]
+    pub(crate) async fn blob_put_by(&self, hash: &str) -> turso::Result<Vec<String>> {
+        let conn = self.reader().await;
+        let mut rows = conn
+            .query(
+                "SELECT org FROM blob_puts WHERE hash = ?1 ORDER BY org",
+                vec![Value::Text(hash.into())],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(text(row.get_value(0)?));
+        }
+        Ok(out)
     }
 
     /// A document's last saved snapshot.
@@ -612,6 +720,20 @@ impl Store {
             out.push(text(row.get_value(0)?));
         }
         Ok(out)
+    }
+
+    /// Whether any document of `org` is kept here (`org/…`).
+    pub(crate) async fn keeps_org(&self, org: &str) -> turso::Result<bool> {
+        let conn = self.reader().await;
+        // `0` comes after `/`: a range the ids' index answers.
+        let ids = [format!("{org}/"), format!("{org}0")].map(Value::Text);
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM docs WHERE id >= ?1 AND id < ?2 LIMIT 1",
+                ids.to_vec(),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
     }
 
     /// Replace a location's rows with a new index.

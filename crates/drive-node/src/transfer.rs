@@ -139,6 +139,18 @@ pub async fn provide(
     device: &str,
     ask: Browse,
 ) -> Result<Option<(Provided, Source)>, FetchError> {
+    provide_with_wait(rooms, space, device, ask, PROVIDE).await
+}
+
+/// A player can retry on its next heartbeat. Let the room time out the
+/// request itself so it also removes the waiting reply from its table.
+pub(crate) async fn provide_with_wait(
+    rooms: &Rooms,
+    space: &str,
+    device: &str,
+    ask: Browse,
+    wait: Duration,
+) -> Result<Option<(Provided, Source)>, FetchError> {
     if rooms.transfer.get().is_none() {
         return Ok(None);
     }
@@ -150,7 +162,7 @@ pub async fn provide(
     if !known {
         return Ok(None);
     }
-    let answer = match rooms.browse(space, device, ask.clone(), PROVIDE).await {
+    let answer = match rooms.browse(space, device, ask.clone(), wait).await {
         // Its last fetch failed verification: once, ask it to hash the file
         // again, if it can (protocol 4's `rehash`; never sent otherwise).
         Ok(Browsed::Provided(p))
@@ -161,8 +173,8 @@ pub async fn provide(
                 && rooms.transfer.get().is_some_and(|t| t.rehash(&p.hash)) =>
         {
             let fresh = ask.fresh().expect("a provide");
-            tracing::info!(transfer.device = %device, transfer.hash = %p.hash, "a device asked to hash a file again (its fetch failed verification)");
-            rooms.browse(space, device, fresh, PROVIDE).await
+            tracing::info!("a device asked to hash a file again (its fetch failed verification)");
+            rooms.browse(space, device, fresh, wait).await
         }
         other => other,
     };

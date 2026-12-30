@@ -88,6 +88,30 @@ pub fn remove(key: &str) {
     }
 }
 
+/// While it is there, no other app with this store has the one of its name.
+pub struct Alone(#[allow(dead_code)] Option<std::fs::File>);
+
+/// Wait at most `wait_ms` to be the only app at `name`. (A phone's app is
+/// the only one with its store, and one that sleeps with a lock is ended.)
+pub async fn alone(name: &str, wait_ms: u32) -> Option<Alone> {
+    let file = drive_client::data_dir()
+        .filter(|_| !cfg!(target_os = "ios"))
+        .and_then(|dir| {
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::File::create(dir.join(format!("{name}.lock"))).ok()
+        });
+    let until = now_ms() + f64::from(wait_ms);
+    while let Some(Err(std::fs::TryLockError::WouldBlock)) =
+        file.as_ref().map(std::fs::File::try_lock)
+    {
+        if now_ms() > until {
+            return None;
+        }
+        drive_client::sleep(50).await;
+    }
+    Some(Alone(file))
+}
+
 /// The folder this app keeps the files it opened in, one per content hash
 /// (a phone opens them again with no connection).
 pub fn blob_cache() -> Option<PathBuf> {
@@ -328,7 +352,6 @@ fn keep_for_the_system(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, S
 /// `name` as one file name: no folders, nothing that starts a hidden file
 /// or climbs out of the folder, never empty, and no longer than a file system
 /// takes (255 bytes), its ending kept: the system picks the viewer by it.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 fn file_name(name: &str) -> String {
     let flat: String = name
         .chars()
@@ -504,7 +527,17 @@ pub async fn http_bytes(
     let recorded = span.clone();
     drive_client::on_runtime(async move {
         static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let client = CLIENT.get_or_init(reqwest::Client::new);
+        // Which build asks, so that a node can say who still uses what.
+        let client = CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(format!(
+                    "drive-app/{}",
+                    // An iPhone build is told its version (scripts/bundle/ios.sh).
+                    option_env!("DRIVE_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+                ))
+                .build()
+                .unwrap_or_default()
+        });
         let mut req = client.request(method, full);
         for (k, v) in headers {
             req = req.header(k, v);
@@ -520,6 +553,135 @@ pub async fn http_bytes(
     })
     .await
     .flatten()
+}
+
+/// GET `url` into the folder this person's downloads go to, as `name` (or
+/// `name (2)` beside another one): the answer's status, and where the file
+/// is. It has its name only once all of it is there.
+///
+/// # Errors
+///
+/// Why there is no file: no answer, or it could not be written.
+pub async fn download(
+    url: &str,
+    headers: &[(&str, &str)],
+    name: &str,
+) -> Result<(u16, Option<PathBuf>), String> {
+    let folder = downloads().ok_or("there is no folder for downloads")?;
+    download_into(folder, url, headers, name).await
+}
+
+async fn download_into(
+    folder: PathBuf,
+    url: &str,
+    headers: &[(&str, &str)],
+    name: &str,
+) -> Result<(u16, Option<PathBuf>), String> {
+    let full = if url.starts_with('/') {
+        format!("{}{}", origin(), crate::mount::api(url))
+    } else {
+        url.to_string()
+    };
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let name = file_name(name);
+    let done = drive_client::on_runtime(async move {
+        let gone = |_: reqwest::Error| "the connection was lost".to_string();
+        let mut req = reqwest::Client::new().get(full);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let mut resp = req.send().await.map_err(gone)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok((status.as_u16(), None));
+        }
+        let cannot = |e: std::io::Error| format!("it could not be written ({e})");
+        std::fs::create_dir_all(&folder).map_err(cannot)?;
+        let mut part = Part::new(&folder).map_err(cannot)?;
+        while let Some(bytes) = resp.chunk().await.map_err(gone)? {
+            std::io::Write::write_all(&mut part.file, &bytes).map_err(cannot)?;
+        }
+        let path = part.finish(&folder, &name).map_err(cannot)?;
+        Ok((status.as_u16(), Some(path)))
+    });
+    done.await
+        .unwrap_or_else(|| Err("the download stopped".into()))
+}
+
+/// A download on its way: removed again unless it is finished.
+struct Part {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Part {
+    fn new(folder: &std::path::Path) -> std::io::Result<Part> {
+        let path = folder.join(format!(".drive-{}.part", random_hex32()));
+        let file = std::fs::File::create_new(&path)?;
+        Ok(Part { path, file })
+    }
+
+    /// All of it is there: under its name, or the first number that is free.
+    fn finish(self, folder: &std::path::Path, name: &str) -> std::io::Result<PathBuf> {
+        self.file.sync_all()?;
+        let (stem, ending) = match name.rfind('.') {
+            Some(at) if at > 0 => name.split_at(at),
+            _ => (name, ""),
+        };
+        let mut n = 1;
+        loop {
+            let to = match n {
+                1 => folder.join(name),
+                n => folder.join(format!("{stem} ({n}){ending}")),
+            };
+            // Taken by an empty file first, so nothing is written over.
+            match std::fs::File::create_new(&to) {
+                Ok(_) => {
+                    std::fs::rename(&self.path, &to)?;
+                    return Ok(to);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // Gone already when it has its name.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The folder this person's downloads go to: the one their desktop is set
+/// to, else `Downloads` in their home.
+fn downloads() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let home = PathBuf::from(home);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("user-dirs.dirs");
+    let set = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|dirs| download_dir(&dirs, &home));
+    Some(set.unwrap_or_else(|| home.join("Downloads")))
+}
+
+/// `XDG_DOWNLOAD_DIR` in a `user-dirs.dirs`.
+fn download_dir(dirs: &str, home: &std::path::Path) -> Option<PathBuf> {
+    let said = dirs
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let said = said.trim().trim_matches('"');
+    let path = match said.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(said),
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// One HTTP request: its status and body. A root path is the node's
@@ -576,6 +738,9 @@ pub async fn put_file(
     on_sent(size);
     Some(status)
 }
+
+/// Where a person signs in meanwhile: [`crate::auth::sign_in`] does it here.
+pub fn open_beside(_url: &str) {}
 
 /// No page to hold: closing the window leaves the app running.
 pub fn hold_page(_on: bool) {}
@@ -736,5 +901,72 @@ pub fn share_url(url: &str) -> bool {
     {
         let _ = url;
         false
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use std::path::Path;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    /// Answers one request with `head` and `body`.
+    async fn once(head: &'static str, body: &'static str) -> String {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut to, _) = socket.accept().await.unwrap();
+            let _ = to.read(&mut [0; 4096]).await;
+            let _ = to
+                .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
+                .await;
+        });
+        format!("http://{at}/blobs/x")
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_download_is_there_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let get = async |head, name| {
+            let url = once(head, "words").await;
+            download_into(dir.path().to_path_buf(), &url, &[], name).await
+        };
+        let whole = "HTTP/1.1 200 OK\r\ncontent-length: 5";
+        for kept in ["a.txt", "a (2).txt"] {
+            let (status, path) = get(whole, "a.txt").await.unwrap();
+            assert_eq!((status, path), (200, Some(dir.path().join(kept))));
+        }
+        // Cut short, refused, and a name that climbs out.
+        let cut = get("HTTP/1.1 200 OK\r\ncontent-length: 50", "b.txt").await;
+        assert!(cut.is_err());
+        let refused = get("HTTP/1.1 401 No\r\ncontent-length: 5", "c.txt").await;
+        assert_eq!(refused, Ok((401, None)));
+        get(whole, "../d.txt").await.unwrap();
+        assert_eq!(names(dir.path()), ["_d.txt", "a (2).txt", "a.txt"]);
+        let bytes = std::fs::read(dir.path().join("a.txt")).unwrap();
+        assert_eq!(bytes, b"words");
+    }
+
+    #[test]
+    fn downloads_go_where_the_desktop_says() {
+        let home = Path::new("/home/sam");
+        let at = |said: &str| download_dir(said, home);
+        assert_eq!(
+            at("# mine\nXDG_DOWNLOAD_DIR=\"$HOME/In\"\n"),
+            Some("/home/sam/In".into())
+        );
+        assert_eq!(at("XDG_DOWNLOAD_DIR=\"/data/in\""), Some("/data/in".into()));
+        assert_eq!(at("XDG_MUSIC_DIR=\"$HOME/M\""), None);
     }
 }

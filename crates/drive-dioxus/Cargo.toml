@@ -23,6 +23,7 @@ dioxus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures-util = "0.3"
+futures-channel = "0.3"
 sha2 = "0.10"
 
 # In a browser: the page's storage, location, cookies and fetch.
@@ -43,8 +44,6 @@ tracing-opentelemetry = "0.31"
 getrandom = "0.3"
 # The loopback port a sign-in in the system's browser comes back to.
 tokio = { version = "1", features = ["net", "io-util", "time"] }
-# A phone's sign-in sheet tells its answer through one.
-futures-channel = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "time", "macros", "rt-multi-thread"] }
