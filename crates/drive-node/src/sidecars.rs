@@ -683,6 +683,12 @@ pub(crate) async fn have(
     kind: Kind,
     of: &Of<'_>,
 ) -> Result<Row, Without> {
+    if kind == Kind::Thumb1024
+        && let Some([org, location, _]) = of.at
+        && rooms.protected_source(org, "", Some(location)).await
+    {
+        return Err(("no-generator", "only small thumbnails".into()));
+    }
     let current = |r: &Row| r.version >= kind.version();
     if let Some(r) = sc.row(of.key, kind).await.filter(current) {
         return Ok(r);

@@ -623,7 +623,7 @@ pub async fn file(
     h.insert("accept-ranges", HeaderValue::from_static("bytes"));
     h.insert(
         "cache-control",
-        HeaderValue::from_static("private, max-age=60"),
+        HeaderValue::from_static("private, no-store"),
     );
     if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
         h.insert("content-length", v);
@@ -651,6 +651,13 @@ pub async fn sidecar(
     let Some(kind) = Kind::parse(&kind) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if kind == Kind::Thumb1024 && s.rooms.protected_source(&space, &device, None).await {
+        return sidecars::state(
+            StatusCode::NOT_FOUND,
+            "no-generator",
+            "only small thumbnails",
+        );
+    }
     let (root, path) = (q(&p, "root"), q(&p, "path"));
     let all = kinds_for(path_name(path));
     if !all.contains(&kind) {

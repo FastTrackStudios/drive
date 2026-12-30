@@ -486,12 +486,17 @@ impl Rooms {
 
     /// Check the registry as well as the connection. A provider can
     /// reconnect with an older build while its index is still published.
-    async fn protected_source(&self, space: &str, device: &str, location: Option<&str>) -> bool {
-        self.read(&drive_files::space_doc(space), |d| match location {
-            Some(id) => drive_files::space::stays_home(d, id),
-            None => drive_files::space::locations(d)
-                .iter()
-                .any(|l| l.device == device && drive_files::space::stays_home(d, &l.id)),
+    pub(crate) async fn protected_source(
+        &self,
+        space: &str,
+        device: &str,
+        location: Option<&str>,
+    ) -> bool {
+        self.read(&drive_files::space_doc(space), |d| {
+            location.is_some_and(|id| drive_files::space::stays_home(d, id))
+                || drive_files::space::locations(d)
+                    .iter()
+                    .any(|l| l.device == device && drive_files::space::stays_home(d, &l.id))
         })
         .await
     }

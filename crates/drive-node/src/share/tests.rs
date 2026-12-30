@@ -1057,7 +1057,7 @@ async fn home(
         while let Some(cmd) = commands.recv().await {
             if let ToClient::Browse { req, ask } = cmd {
                 assert!(
-                    matches!(&ask, Browse::ProvideLocation{location,path} if location=="desk" && path==BASS)
+                    matches!(&ask, Browse::ProvideLocation{location,path} if (location=="desk" || location=="mirror") && path==BASS)
                         || matches!(&ask, Browse::Provide{path,..} if path==BASS)
                 );
                 let result = if !path.exists() {
@@ -1984,10 +1984,46 @@ async fn originals_stream_to_members_and_guests() {
         .await
         .unwrap();
     let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let protected = w
+        .app(
+            "sam",
+            Method::GET,
+            &format!("/status?space={SPACE}&location=desk"),
+            Value::Null,
+        )
+        .await
+        .json();
+    assert_eq!(
+        protected["protected_location"],
+        json!({"id":"desk","device":"sams-tower"})
+    );
+    w.rooms
+        .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            let mut mirror = space::locations(d)
+                .into_iter()
+                .find(|l| l.id == "desk")
+                .unwrap();
+            mirror.mirror_of = "desk".into();
+            mirror.id = "mirror".into();
+            space::add_location(d, &mirror).unwrap();
+        })
+        .await
+        .unwrap();
+    let mirror = w
+        .app(
+            "sam",
+            Method::GET,
+            &format!("/status?space={SPACE}&location=mirror"),
+            Value::Null,
+        )
+        .await
+        .json();
+    assert!(mirror["protected_location"].is_null());
     // This fixture deliberately sends an ordinary Provided answer. The
     // registry alone must be enough to prevent a cache fill.
     let path = BASS.replace(' ', "%20");
     let fetch = format!("/fetch/{SPACE}/desk?path={path}");
+    let mirror_fetch = format!("/fetch/{SPACE}/mirror?path={path}");
     let browse = format!("/browse/{SPACE}/sams-tower/file?root=/&path={path}");
     let media = w
         .app(
@@ -2002,6 +2038,7 @@ async fn originals_stream_to_members_and_guests() {
     let public = at(&token, &mix(BASS));
     for url in [
         fetch.as_str(),
+        mirror_fetch.as_str(),
         browse.as_str(),
         media["url"].as_str().unwrap(),
         public.as_str(),
@@ -2055,6 +2092,7 @@ async fn originals_stream_to_members_and_guests() {
             .is_err()
     );
     w.rooms.sync.flush_now().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     task.abort();
     peer.shutdown().await;
     no_audio(host.path(), &bytes);

@@ -685,7 +685,7 @@ pub fn add_location(doc: &LoroDoc, l: &Location) -> loro::LoroResult<()> {
 }
 
 /// Mark a location before publishing it. Index updates and renames
-/// preserve this flag. There is deliberately no remote unset operation.
+/// preserve this flag. The provider also checks its own local policy.
 pub fn set_stay_home(doc: &LoroDoc, location: &str) -> loro::LoroResult<()> {
     let m = doc.get_map("locations").ensure_mergeable_map(location)?;
     m.insert("stay_home", true)
@@ -693,10 +693,24 @@ pub fn set_stay_home(doc: &LoroDoc, location: &str) -> loro::LoroResult<()> {
 
 /// Original bytes from this location may only be streamed.
 pub fn stays_home(doc: &LoroDoc, location: &str) -> bool {
-    location_map(doc, location)
-        .and_then(|m| m.get("stay_home"))
-        .and_then(|v| v.into_value().ok())
-        .is_some_and(|v| matches!(v, loro::LoroValue::Bool(true)))
+    let mut id = location.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while !id.is_empty() {
+        if !seen.insert(id.clone()) {
+            return true; // A cycle has no trustworthy origin.
+        }
+        let Some(m) = location_map(doc, &id) else {
+            return seen.len() > 1; // A mirror outlived its source.
+        };
+        if m.get("stay_home")
+            .and_then(|v| v.into_value().ok())
+            .is_some_and(|v| matches!(v, loro::LoroValue::Bool(true)))
+        {
+            return true;
+        }
+        id = s(&m, "mirror_of");
+    }
+    false
 }
 
 /// Record a location's new index. A location no longer in the registry
@@ -1062,6 +1076,26 @@ pub fn held_by(doc: &LoroDoc, holder: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirrors_follow_the_origin_and_stop_at_cycles() {
+        let d = loro::LoroDoc::new();
+        let mirror = |id: &str, parent: &str| {
+            d.get_map("locations")
+                .ensure_mergeable_map(id)
+                .unwrap()
+                .insert("mirror_of", parent)
+                .unwrap();
+        };
+        mirror("a", "b");
+        mirror("b", "c");
+        mirror("c", "");
+        assert!(!super::stays_home(&d, "a"));
+        super::set_stay_home(&d, "c").unwrap();
+        assert!(super::stays_home(&d, "a"));
+        mirror("b", "a");
+        assert!(super::stays_home(&d, "a"));
+    }
+
     #[test]
     fn stream_policy_survives_index_updates() {
         let doc = loro::LoroDoc::new();
