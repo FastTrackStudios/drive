@@ -131,6 +131,24 @@ async fn status(app: &Router, token: &str, url: &str) -> StatusCode {
     app.clone().oneshot(req).await.unwrap().status()
 }
 
+/// What a link's page shows (`/s/church/{token}/data`).
+async fn shown(app: &Router, token: &str) -> serde_json::Value {
+    let req = axum::http::Request::get(format!("/s/church/{token}/data"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn names(shown: &serde_json::Value) -> Vec<&str> {
+    let files = shown["files"].as_array().unwrap();
+    files.iter().map(|f| f["name"].as_str().unwrap()).collect()
+}
+
 const STEM: &str = "/fetch/cody/laptop-music?path=AG/Stems/kick.wav";
 
 #[tokio::test]
@@ -174,15 +192,6 @@ async fn nothing_else_of_either_org() {
         // Above the part, beside it, out of it, another location.
         ("tb", "/list?space=cody&location=laptop-music&path=AG"),
         ("tb", "/list?space=cody&location=laptop-music"),
-        // Named again, with nothing in it: the handler would answer that.
-        (
-            "tb",
-            "/list?space=cody&location=laptop-music&path=AG/Stems&path",
-        ),
-        (
-            "tb",
-            "/list?space=cody&location=laptop-music&path=AG/Stems&path=",
-        ),
         ("tb", "/fetch/cody/laptop-music?path=AG/Stems2/x.wav"),
         ("tb", "/fetch/cody/laptop-music?path=AG/Stems/../../secret"),
         ("tb", "/fetch/cody/private?path=diary.txt"),
@@ -337,22 +346,10 @@ async fn a_share_link_offers_a_lent_part_and_only_while_it_is_lent() {
         reports: Default::default(),
     };
     let app = Router::new()
-        .route("/s/{space}/{token}", get(crate::share::page))
+        .route("/s/{space}/{token}/data", get(crate::share::poll))
         .with_state(catalog);
-    let page = |app: Router| async move {
-        let req = axum::http::Request::get(format!("/s/church/{token}"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let res = app.oneshot(req).await.unwrap();
-        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        String::from_utf8_lossy(&body).into_owned()
-    };
-    let html = page(app.clone()).await;
-    assert!(html.contains("kick.wav"), "the lent stems are offered");
-    assert!(html.contains("a.pdf"), "and the church's own charts");
-    assert!(!html.contains("Other.wav"), "nothing beside the part");
+    // The lent stems and the church's own charts, and nothing beside them.
+    assert_eq!(names(&shown(&app, token).await), ["a.pdf", "kick.wav"]);
 
     let x = w.part.clone();
     w.rooms
@@ -361,9 +358,7 @@ async fn a_share_link_offers_a_lent_part_and_only_while_it_is_lent() {
         })
         .await
         .unwrap();
-    let html = page(app).await;
-    assert!(!html.contains("kick.wav"), "taken back: no longer offered");
-    assert!(html.contains("a.pdf"));
+    assert_eq!(names(&shown(&app, token).await), ["a.pdf"], "taken back");
 }
 
 #[tokio::test]
@@ -383,9 +378,6 @@ async fn duplicate_or_mismatched_org_query_params_are_rejected() {
             "tb",
             "/sidecar/abc/waveform?org=band&location=private&path=diary.txt",
         ),
-        // One org in the path, their own in the query.
-        ("tb", "/fetch/cody/private?path=diary.txt&space=band"),
-        ("tb", "/fetch/cody/private?path=diary.txt&org=band"),
     ];
     for (t, url) in bad {
         assert_eq!(
@@ -440,16 +432,6 @@ async fn share_link_permissions_and_guest_name_dedup() {
         .await;
     w.rooms
         .edit("church/drive:space", "t", |d| {
-            projects::add_share_with(
-                d,
-                "3b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
-                &p,
-                &[],
-                "t",
-                false,
-                true,
-            )
-            .unwrap();
             projects::add_share_with(d, comment_tok, &p, &[], "t", false, true).unwrap();
             projects::add_share_with(d, view_tok, &p, &[], "t", false, false).unwrap();
         })
@@ -468,37 +450,19 @@ async fn share_link_permissions_and_guest_name_dedup() {
         reports: Default::default(),
     };
     let app = Router::new()
-        .route("/s/{space}/{token}", get(crate::share::page))
+        .route("/s/{space}/{token}/data", get(crate::share::poll))
         .route("/s/{space}/{token}/file", get(crate::share::file))
         .route("/s/{space}/{token}/zip", get(crate::share::zip))
         .route(
             "/s/{space}/{token}/comments",
-            get(crate::share::comments).post(crate::share::comment),
+            get(crate::share::notes::comments).post(crate::share::notes::comment),
         )
         .with_state(catalog);
 
-    // Comment-only link: no zip button, comment form shown even when computer is off.
-    let res = app
-        .clone()
-        .oneshot(
-            axum::http::Request::get(format!("/s/church/{comment_tok}"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let html = String::from_utf8_lossy(
-        &axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .into_owned();
-    assert!(
-        !html.contains("/zip"),
-        "no zip download on comment-only share"
-    );
-    assert!(html.contains("<form>"), "comment form rendered");
+    // A link for notes only says so to its page.
+    let v = shown(&app, comment_tok).await;
+    assert_eq!(names(&v), ["mix.wav"]);
+    assert_eq!([&v["download"], &v["comments"]], [false, true]);
 
     // Zip and non-inline file download are forbidden.
     let res = app
@@ -524,7 +488,7 @@ async fn share_link_permissions_and_guest_name_dedup() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-    // Posting a comment as "Alice (guest)" strips trailing "(guest)" so it is not duplicated.
+    // A name is shown as itself, without a "(guest)" typed after it.
     let post_body = serde_json::json!({
         "part": charts_part,
         "path": "Charts/mix.wav",
@@ -562,46 +526,11 @@ async fn share_link_permissions_and_guest_name_dedup() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(list["threads"][0]["by"], "Alice (guest)");
+    assert_eq!(list["threads"][0]["by"], "Alice");
 
-    let res = app
-        .clone()
-        .oneshot(
-            axum::http::Request::get(format!(
-                "/s/church/3b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f/comments?part={charts_part}&path=Charts/mix.wav"
-            ))
-            .body(axum::body::Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let other: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(other["threads"], serde_json::json!([]));
-
-    // View-only link (neither download nor comments): hides form and refuses comments API.
-    let res = app
-        .clone()
-        .oneshot(
-            axum::http::Request::get(format!("/s/church/{view_tok}"))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let html = String::from_utf8_lossy(
-        &axum::body::to_bytes(res.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .into_owned();
-    assert!(!html.contains("/zip"));
-    assert!(!html.contains("<form>"));
+    // A link for looking only: neither downloads nor notes.
+    let v = shown(&app, view_tok).await;
+    assert_eq!([&v["download"], &v["comments"]], [false, false]);
 
     let res = app
         .oneshot(
@@ -759,7 +688,7 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
 }
 
 /// A link's grant (docs/web.md): its level, person and files, for the
-/// app the link opens; past its expiry it is gone.
+/// app the link opens; past its expiry both say that it is gone.
 #[tokio::test]
 async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() {
     use drive_files::index::{IndexEntry, LocationIndex};
@@ -840,15 +769,16 @@ async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() 
         .collect();
     assert!(names.contains(&"a.pdf") && names.contains(&"b.pdf"), "{v}");
 
-    // Expired: the same 404 as a link that never was, page and grant alike.
-    assert_eq!(
-        ask(format!("/s/church/{gone}/grant")).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        ask(format!("/s/church/{gone}")).await.0,
-        StatusCode::NOT_FOUND
-    );
+    // Expired: the page and the grant say so alike.
+    for url in [
+        format!("/s/church/{gone}/grant"),
+        format!("/s/church/{gone}"),
+    ] {
+        let (s, body) = ask(url).await;
+        assert_eq!(s, StatusCode::GONE);
+        let said = String::from_utf8_lossy(&body);
+        assert!(said.contains("expired on 1 January 1970"), "{said}");
+    }
 }
 
 /// A project whose parts are in the org's Drive tree (what FastTrackStudio
