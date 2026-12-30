@@ -156,6 +156,33 @@ async fn gaining_an_org_or_an_unreachable_issuer_keeps_it() {
     assert!(!c.done.is_finished());
 }
 
+/// The issuer takes its time over a sign-in: the connection goes on, and
+/// ends when the answer is no.
+#[tokio::test]
+async fn a_slow_issuer_holds_nothing_up() {
+    const SLOW: Duration = Duration::from_secs(2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|| async {
+        tokio::time::sleep(SLOW).await;
+        axum::http::StatusCode::UNAUTHORIZED
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), issuer).await;
+    rooms.auth.remember("t", person("alice", &["a"])).await;
+    let mut c = Client::connect(&rooms, "t", FAST).await;
+    rooms.auth.forget("t").await;
+    tokio::time::sleep(FAST * 4).await;
+    // It is being asked now.
+    let began = std::time::Instant::now();
+    c.join("a/notes").await;
+    c.join("a/more").await;
+    assert!(began.elapsed() < SLOW / 2, "{:?}", began.elapsed());
+    c.ended("sign in", super::Ended::SignInExpired).await;
+    assert_eq!(peers_of(&rooms, "a/notes").await, 0);
+}
+
 #[tokio::test]
 async fn another_org_cannot_register_as_an_orgs_agent() {
     let dir = tempfile::tempdir().unwrap();
