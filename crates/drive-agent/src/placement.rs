@@ -23,8 +23,9 @@ use drive_files::{space, tree};
 
 use crate::agent::Agent;
 
-/// Keep this much of the disk free (a tenth).
-const RESERVE: f64 = 0.10;
+/// A workstation leaves this much free on a big disk, where a tenth is far
+/// more than anybody needs.
+const FREE_ON_A_WORKSTATION: u64 = 20_000_000_000;
 /// An opened file stays three days after its last use.
 const GRACE_MS: i64 = 3 * 24 * 3600 * 1000;
 /// A mirror pass in which no file has come through for this long goes on
@@ -92,12 +93,17 @@ fn check_part(part: &Path, e: &IndexEntry) -> Result<(), String> {
     Err("what came is not what its index says (saved since?)".into())
 }
 
-/// Bytes this device may still fill on the disk holding `dir`.
-pub fn room(dir: &Path) -> u64 {
-    crate::disks::holding(dir).map_or(0, |d| {
-        d.available
-            .saturating_sub((d.total as f64 * RESERVE) as u64)
-    })
+/// Bytes a device of `role` may still fill on the disk holding `dir`.
+fn room(dir: &Path, role: Role) -> u64 {
+    crate::disks::holding(dir).map_or(0, |d| d.available.saturating_sub(to_leave(d.total, role)))
+}
+
+/// Bytes to leave free on a disk of `total`: a tenth.
+fn to_leave(total: u64, role: Role) -> u64 {
+    match role {
+        Role::StorageServer => total / 10,
+        Role::Workstation => (total / 10).min(FREE_ON_A_WORKSTATION),
+    }
 }
 
 impl Agent {
@@ -154,7 +160,7 @@ impl Agent {
             pinned: &pinned,
             cached: &cached,
             holders: &holders,
-            room: room(&self.dir),
+            room: room(&self.dir, role),
             now: drive_files::now_ms(),
             grace_ms: GRACE_MS,
         });
@@ -249,7 +255,8 @@ impl Agent {
     /// so its files count as copies. Adds what it copied, resumed, could
     /// not copy and had no room for to `done`.
     async fn mirror(&self, done: &mut Done) {
-        self.mirror_with(done, || room(&self.dir)).await;
+        self.mirror_with(done, || room(&self.dir, Role::StorageServer))
+            .await;
     }
 
     /// [`Agent::mirror`], with `room` saying how many bytes it may fill.
@@ -443,5 +450,18 @@ impl Agent {
             return Err(format!("stopped at {len} of {} bytes", e.size));
         }
         Ok(from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_big_disk_of_a_workstation_is_not_kept_a_tenth_empty() {
+        const GB: u64 = 1_000_000_000;
+        assert_eq!(to_leave(100 * GB, Role::Workstation), 10 * GB);
+        assert_eq!(to_leave(2000 * GB, Role::Workstation), 20 * GB);
+        assert_eq!(to_leave(2000 * GB, Role::StorageServer), 200 * GB);
     }
 }

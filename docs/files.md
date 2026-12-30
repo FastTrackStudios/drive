@@ -255,7 +255,8 @@ before any copy is used in place of another).
 
 - **Storage servers** (`drive role storage-server`: the NAS, an
   always-on box with big disks) keep as much as they can: every file's
-  bytes in the tree (smallest first, keeping a tenth of the disk free),
+  bytes in the tree (smallest first, keeping a tenth of the disk free, on a
+  workstation at most 20 GB),
   never letting any go, and a **mirror** of every other computer's
   locations, copied while that computer is on and registered as a
   location of its own (`Projects (mirror)`), so its files count as copies.
