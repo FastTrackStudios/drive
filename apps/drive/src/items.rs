@@ -11,14 +11,19 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::rc::Rc;
 
-use app_shell::ui::{MenuItem, icons};
+use app_shell::ui::FormFactor;
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::prelude::*;
+use drive_dioxus::{use_doc, use_drive};
+use drive_files::{files_doc, tree};
 
 use crate::browser::{
     Item, KindIcon, Sort, Src, View, copies_label, date, folder_place, human, icon, sidecar_url,
     use_nav, viewable,
 };
+use crate::common::{Nothing, Waiting};
+use crate::folder::inside;
+use crate::item_menu::use_hands;
 
 /// Drawn beyond each edge of what is seen, so a quick scroll finds rows
 /// already there and the page's head can be of any height up to this.
@@ -209,7 +214,16 @@ pub fn sort_items(items: &mut [Item], sort: Sort, desc: bool) {
 
 /// Items as a grid or a list, sorted, folders first.
 #[component]
-pub fn Items(items: ReadSignal<Vec<Item>>, show_at: bool, empty: String, loading: bool) -> Element {
+pub fn Items(
+    items: ReadSignal<Vec<Item>>,
+    show_at: bool,
+    /// Said when there are none (empty: nothing is drawn).
+    empty: String,
+    /// The picture over it.
+    #[props(default = "Folder".to_string())]
+    icon: String,
+    loading: bool,
+) -> Element {
     let mut nav = use_nav();
     let sorted = use_memo(move || {
         let (sort, desc) = (nav.sort)();
@@ -223,9 +237,9 @@ pub fn Items(items: ReadSignal<Vec<Item>>, show_at: bool, empty: String, loading
     if list.is_empty() {
         return rsx! {
             if loading {
-                p { class: "empty waiting", "Loading…" }
-            } else {
-                p { class: "empty", "{empty}" }
+                Waiting {}
+            } else if !empty.is_empty() {
+                Nothing { icon, words: empty }
             }
         };
     }
@@ -263,7 +277,13 @@ fn Rows(
     let nav = use_nav();
     let page = nav.page;
     // The space the items are in (a project another org shared: that org).
-    let space = (nav.within)().unwrap_or_else(|| drive_dioxus::use_drive().org.clone());
+    let org = use_drive().org.clone();
+    let space = (nav.within)().unwrap_or_else(|| org.clone());
+    let hands = use_hands(&space);
+    let on_menu = use_callback(move |(item, at): (Item, (f64, f64))| hands.item_menu(&item, at));
+    // How much is in the Drive's folders is known without asking anyone.
+    let drive = use_doc(files_doc(&org));
+    let files = nav.within.read().is_none().then(|| drive.loro());
     // One row's height with the gap after it, and how far down the page the
     // first row is: measured once drawn, close to it before that.
     let mut pitch = use_signal(|| if grid { 171.0 } else { 40.0 });
@@ -333,10 +353,12 @@ fn Rows(
                 ItemCell {
                     key: "{i.key()}",
                     on: picked.as_deref() == Some(i.key().as_str()),
+                    holds: holds(files.as_ref(), &i),
                     item: i,
                     space: space.clone(),
                     grid,
                     show_at,
+                    on_menu,
                     on_height: move |height: f64| {
                         if height > 8.0 && (*pitch.peek() - height - gap).abs() > 0.5 {
                             pitch.set(height + gap);
@@ -348,6 +370,17 @@ fn Rows(
                 div { class: "unseen", style: "height: {below - gap}px" }
             }
         }
+    }
+}
+
+/// How many things are in a folder of the Drive (`None`: not one of ours).
+fn holds(files: Option<&loro::LoroDoc>, i: &Item) -> Option<usize> {
+    match &i.src {
+        Src::Tree { id, .. } if i.dir => {
+            let id = tree::parse_id(id)?;
+            Some(tree::count(files?, Some(id)))
+        }
+        _ => None,
     }
 }
 
@@ -381,6 +414,49 @@ fn ListHead() -> Element {
     }
 }
 
+/// Names longer than this are cut in the middle when there is no room.
+const LONG_NAME: usize = 22;
+/// What is kept of a long name's end, at most.
+const NAME_END: usize = 12;
+
+/// A long name in two: a start that may be cut short, and an end that always
+/// shows, since it is the end that tells two takes apart (a number, the
+/// extension). The end begins at a word when one begins there.
+fn name_parts(name: &str) -> (&str, &str) {
+    if name.chars().count() <= LONG_NAME {
+        return (name, "");
+    }
+    let from = name
+        .char_indices()
+        .rev()
+        .nth(NAME_END - 1)
+        .map_or(0, |(at, _)| at);
+    let tail = &name[from..];
+    let word = tail
+        .char_indices()
+        .find(|(_, c)| matches!(c, ' ' | '_' | '-'))
+        .map(|(at, c)| at + if c == ' ' { 0 } else { c.len_utf8() })
+        .filter(|at| tail[*at..].chars().count() >= 5);
+    name.split_at(from + word.unwrap_or(0))
+}
+
+/// An item's name, its end always in sight.
+#[component]
+fn Name(class: String, name: String) -> Element {
+    let (start, end) = name_parts(&name);
+    if end.is_empty() {
+        return rsx! {
+            span { class: "{class}", title: "{name}", "{name}" }
+        };
+    }
+    rsx! {
+        span { class: "{class} cut", title: "{name}",
+            span { class: "nstart", "{start}" }
+            span { class: "nend", "{end}" }
+        }
+    }
+}
+
 /// One item: a cell of the grid or a row of the list. A press opens a
 /// folder and picks a file; a second one looks into the file.
 #[component]
@@ -390,6 +466,10 @@ fn ItemCell(
     on: bool,
     grid: bool,
     show_at: bool,
+    /// How many things are in it, when that is known.
+    holds: Option<usize>,
+    /// Its menu, asked for at a point of the window.
+    on_menu: EventHandler<(Item, (f64, f64))>,
     /// Its height as drawn.
     on_height: EventHandler<f64>,
 ) -> Element {
@@ -404,7 +484,7 @@ fn ItemCell(
         if away { " away" } else { "" }
     );
     let at = (show_at || tells_where(&i)).then(|| i.at.clone());
-    // A folder in a new tab (the context menu, or ⌘/Ctrl-click).
+    // A folder in a new tab (⌘/Ctrl-click; its menu has it too).
     let in_tab = move |i: &Item| {
         if let Some(place) = folder_place(i) {
             let within = nav.within.peek().clone();
@@ -416,6 +496,16 @@ fn ItemCell(
         None => nav.selected.set(Some(i)),
     };
     let (press, look, menu) = (i.clone(), i.clone(), i.clone());
+    let size = match holds {
+        Some(n) => inside(n),
+        None if i.dir => String::new(),
+        None => human(i.size),
+    };
+    // A sound's picture is its waveform: no more than a dash in a list.
+    let sound = i.kind.id == "audio" || i.kind.parent == "audio";
+    let thumb = (grid || !sound)
+        .then(|| sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256))
+        .flatten();
     rsx! {
         div {
             class: "{class}",
@@ -443,46 +533,35 @@ fn ItemCell(
             oncontextmenu: move |e: MouseEvent| {
                 e.prevent_default();
                 let p = e.client_coordinates();
-                let it = menu.clone();
-                nav.selected.set(Some(it.clone()));
-                let mut rows = Vec::new();
-                if it.dir {
-                    let (a, b) = (it.clone(), it.clone());
-                    let mut open = open;
-                    rows.push(MenuItem::call("Open", Callback::new(move |()| open(a.clone()))).icon(icons::FOLDER));
-                    rows.push(MenuItem::call("Open in new tab", Callback::new(move |()| in_tab(&b))).icon(icons::PLUS));
-                } else if viewable(&it) {
-                    rows.push(MenuItem::call("Quick Look", Callback::new(move |()| nav.preview.set(true))).icon(icons::MAXIMIZE));
+                // On a phone its details would come up over the menu.
+                if shell.form() != FormFactor::Phone {
+                    nav.selected.set(Some(menu.clone()));
                 }
-                if !rows.is_empty() {
-                    shell.menu(p.x, p.y, rows);
-                }
+                on_menu.call((menu.clone(), (p.x, p.y)));
             },
-            KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256) }
+            KindIcon { icon: icon(&i.kind.icon), thumb, class: if sound { "sound" } else { "" } }
             if grid {
-                span { class: "cname", title: "{i.name}", "{i.name}" }
-                span { class: "csub",
-                    if i.dir { "{i.kind.name}" } else { "{human(i.size)}" }
-                }
+                Name { class: "cname", name: i.name.clone() }
+                span { class: "csub", "{size}" }
                 if let Some(at) = at {
                     span { class: "cat", "{at}" }
                 }
             } else {
                 span { class: "lname",
-                    span { class: "nm", title: "{i.name}", "{i.name}" }
+                    Name { class: "nm", name: i.name.clone() }
                     if let Some(at) = at {
                         span { class: "cat", "{at}" }
                     }
                 }
                 span { class: "lkind", "{i.kind.name}" }
-                span { class: "lsize", if !i.dir { "{human(i.size)}" } }
+                span { class: "lsize", "{size}" }
                 span { class: "ldate", "{date(i.mtime)}" }
                 span { class: "lcopies",
                     if let Some((label, cls)) = copies_label(&i) {
                         span { class: "chip {cls}", "{label}" }
                     }
                     if i.available.is_some() && matches!(i.src, Src::Index { .. }) {
-                        span { class: "chip any", title: "Kept on the node: reachable while its computer is off", "anywhere" }
+                        span { class: "chip any", title: "Opens even while its computer is off", "anywhere" }
                     }
                 }
             }
@@ -533,6 +612,28 @@ mod tests {
     fn a_few_pixels_of_scroll_draw_nothing_anew() {
         let a = in_view(10_000, 40.0, 60.0, 9_010.0, 800.0);
         assert_eq!(a, in_view(10_000, 40.0, 60.0, 9_030.0, 800.0));
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_end_that_tells_it_apart() {
+        assert_eq!(name_parts("Paper Boats.wav"), ("Paper Boats.wav", ""));
+        assert_eq!(
+            name_parts("Paper Boats lead vocal take 12.wav"),
+            ("Paper Boats lead vocal", " take 12.wav")
+        );
+        assert_eq!(
+            name_parts("paper_boats_lead_vocal_double_07.wav"),
+            ("paper_boats_lead_vocal_double_", "07.wav")
+        );
+        // No word begins there: the last of it, whole letters only.
+        let (start, end) = name_parts("ååååååååååååååååååååååååååå.wav");
+        assert_eq!((start.chars().count(), end.chars().count()), (19, 12));
+        assert_eq!(name_parts("Session backup from Tuesday-1.wav").1, "1.wav");
+        // Not less than that: an extension alone tells nothing.
+        assert_eq!(
+            name_parts("Session backup from (Tuesday).wav").1,
+            "Tuesday).wav"
+        );
     }
 
     #[test]

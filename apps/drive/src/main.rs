@@ -10,8 +10,10 @@ mod columns;
 mod common;
 mod computer;
 mod files;
+mod folder;
 mod folder_keep;
 mod host;
+mod item_menu;
 mod items;
 mod keep_here;
 mod mobile;
@@ -99,6 +101,11 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
+        document::Stylesheet { href: folder::STYLE }
+        // The icons nearly every page draws, there before their rows are.
+        for name in ["Folder", "Document", "Image", "Audio", "Video"] {
+            document::Link { key: "{name}", rel: "preload", r#as: "image", href: browser::icon(name) }
+        }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }
