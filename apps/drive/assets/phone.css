@@ -2,6 +2,12 @@
    rows in place of boxes round them, white for what is active, and one
    bright thing on a page. Loaded last: it lays out what the other style
    sheets draw. */
+
+/* A field under 16 pixels makes iOS zoom the whole page in, and stay there. */
+@media (pointer: coarse) {
+  input:not([type=checkbox]):not([type=radio]):not([type=color]):not([type=range]), select, textarea { font-size: max(16px, 1em) !important; }
+}
+
 @media (max-width: 599px) {
   :root { --glass: rgba(255,255,255,.09); --hair: rgba(255,255,255,.08); --second: rgba(255,255,255,.56); --faint: rgba(255,255,255,.42); --edge: 20px; }
 
