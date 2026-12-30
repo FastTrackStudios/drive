@@ -69,10 +69,15 @@ impl Agent {
             None => Arc::new(crate::vouch::Gate { door: door.clone() }),
         };
         let p = Provider::start_door(&self.dir.join("transfer"), &settings, gate, extra).await?;
+        // A stop can cancel the wait for connectivity. Keep the provider
+        // reachable so the mount can still close its router and store.
+        let _ = self.door.set(door);
+        self.provider
+            .set(p)
+            .map_err(|_| "file provider already started")?;
+        let p = self.provider.get().expect("provider just set");
         p.online(std::time::Duration::from_secs(5)).await;
         tracing::info!(transfer.endpoint = %p.id().fmt_short(), transfer.statements = issuer.is_some(), "serving files over iroh");
-        let _ = self.door.set(door);
-        let _ = self.provider.set(p);
         self.publish_endpoint();
         Ok(())
     }

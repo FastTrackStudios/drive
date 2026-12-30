@@ -942,7 +942,12 @@ async fn apply(conn: &turso::Connection, loc: &str, ops: &[Op<'_>]) -> turso::Re
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .await?;
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
+        // Cached statements can complete synchronously for an entire
+        // transaction. Let shutdown and the mount's save task run too.
+        if i > 0 && i.is_multiple_of(128) {
+            tokio::task::yield_now().await;
+        }
         match op {
             Op::Gone(path) => {
                 conn.execute(

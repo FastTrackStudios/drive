@@ -911,6 +911,13 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             drop(main);
             drop(watchdog);
             tracing::info!(mount.at = %at.display(), "unmounted");
+            if let Some(provider) = a.provider.get()
+                && tokio::time::timeout(std::time::Duration::from_secs(5), provider.shutdown())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("the file provider did not stop within five seconds");
+            }
             let saved = a.drive.save_now().await;
             server::stop(server).await;
             saved?;

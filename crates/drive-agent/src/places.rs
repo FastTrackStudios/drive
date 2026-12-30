@@ -538,6 +538,7 @@ impl Agent {
         let moved = progress.clone();
         let walking = tokio::task::spawn_blocking(move || {
             let _running = running;
+            tracing::debug!("starting folder walk");
             // Dropping fill_walk on shutdown closes the channel and stops the scan.
             let emit = |batch| {
                 moved.bump();
