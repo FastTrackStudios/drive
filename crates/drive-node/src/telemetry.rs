@@ -122,6 +122,7 @@ pub async fn relay(
 /// Each request as a span, under the caller's trace when it sent one.
 pub async fn requests(req: Request, next: Next) -> Response {
     let path = drive_proto::route_of(req.uri().path());
+    let private = path.split('/').any(|p| matches!(p, "s" | "m" | "links"));
     let span = tracing::info_span!(
         "http.request",
         otel.name = %format!("{} {}", req.method(), path),
@@ -131,7 +132,13 @@ pub async fn requests(req: Request, next: Next) -> Response {
     );
     let parent = TraceContextPropagator::new().extract(&HeaderMap(req.headers()));
     span.set_parent(parent);
-    let res = next.run(req).instrument(span.clone()).await;
+    let mut res = next.run(req).instrument(span.clone()).await;
+    if private {
+        res.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("no-referrer"),
+        );
+    }
     span.record("http.response.status_code", res.status().as_u16());
     res
 }

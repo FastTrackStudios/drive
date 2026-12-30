@@ -1545,7 +1545,7 @@ pub async fn gate(
     }
     match class {
         Class::Deny => {
-            tracing::warn!(auth.outcome = "denied", sandbox.ip = %ip, sandbox.route = req.uri().path(), "a guest asked for a route the sandbox keeps closed");
+            tracing::warn!(auth.outcome = "denied", sandbox.ip = %ip, sandbox.route = %drive_proto::route_of(req.uri().path()), "a guest asked for a route the sandbox keeps closed");
             return refuse(StatusCode::FORBIDDEN, "the demo does not open this");
         }
         Class::Drop => return StatusCode::NO_CONTENT.into_response(),

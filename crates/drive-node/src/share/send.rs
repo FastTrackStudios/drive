@@ -200,7 +200,7 @@ pub async fn file(
     let place = if !inline && method == Method::GET {
         match visits::reserve(&c, &r, &headers).await {
             Ok(place) => place,
-            Err(res) => return res,
+            Err(res) => return *res,
         }
     } else {
         None
@@ -327,7 +327,7 @@ pub async fn zip(
         .sort_by(|(a, f), (b, g)| (&a.label, &f.path, &a.id).cmp(&(&b.label, &g.path, &b.id)));
     let place = match visits::reserve(&c, &r, &headers).await {
         Ok(place) => place,
-        Err(res) => return res,
+        Err(res) => return *res,
     };
     let plan = plan(&c, &r).await;
     let hashes = hashes(&c, &r, &plan).await;

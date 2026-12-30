@@ -265,7 +265,9 @@ impl Server {
             Err(e) => {
                 let refused = e.starts_with("refused");
                 span.record("mcp.outcome", if refused { "refused" } else { "error" });
-                if refused {
+                if matches!(name.as_str(), "share_link" | "links") {
+                    tracing::info!("link request declined");
+                } else if refused {
                     tracing::warn!(mcp.why = %e, "a tool call was refused");
                 } else {
                     tracing::info!(mcp.error = %e, "tool call");

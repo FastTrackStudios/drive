@@ -175,7 +175,7 @@ pub(super) async fn reserve(
     c: &Catalog,
     r: &super::Resolved,
     headers: &HeaderMap,
-) -> Result<Option<Place>, Response> {
+) -> Result<Option<Place>, Box<Response>> {
     if r.link.limit <= 0 {
         return Ok(None);
     }
@@ -188,13 +188,13 @@ pub(super) async fn reserve(
             .and_then(|s| s.strip_suffix('-'))
             .and_then(|s| s.parse::<u64>().ok());
         if resume.is_none() {
-            return Err(gate::quiet(
+            return Err(Box::new(gate::quiet(
                 (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     "Resume through the end of the file.",
                 )
                     .into_response(),
-            ));
+            )));
         }
     }
     let key = (r.space.clone(), links::id_of(&r.link.token));
@@ -211,7 +211,7 @@ pub(super) async fn reserve(
         let mut active = ACTIVE.lock().unwrap();
         let n = active.entry(key.clone()).or_default();
         if *n >= r.link.limit - r.used {
-            return Err(busy());
+            return Err(Box::new(busy()));
         }
         *n += 1;
         *n
@@ -219,15 +219,15 @@ pub(super) async fn reserve(
     let place = Place(key);
     // Another body may have finished since the link was opened.
     let Some((link, used)) = super::link_of(&c.rooms, &r.space, &r.link.token).await else {
-        return Err(gate::Shut::Missing.into_response());
+        return Err(Box::new(gate::Shut::Missing.into_response()));
     };
     gate::check(&link, used, drive_files::now_ms(), headers)
         .map_err(IntoResponse::into_response)?;
     if !link.download {
-        return Err(gate::Shut::NoDownloads.into_response());
+        return Err(Box::new(gate::Shut::NoDownloads.into_response()));
     }
     if link.limit > 0 && position > link.limit - used {
-        return Err(busy());
+        return Err(Box::new(busy()));
     }
     Ok(Some(place))
 }
