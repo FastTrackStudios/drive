@@ -754,21 +754,34 @@ impl Rooms {
     }
 
     async fn flush(&self) -> bool {
+        self.flush_selected(None).await
+    }
+
+    /// Wait for this document's current edits to reach the store, without
+    /// making the caller depend on unrelated pending documents.
+    pub async fn flush_document(&self, id: &str) -> bool {
+        self.flush_selected(Some(id)).await
+    }
+
+    async fn flush_selected(&self, only: Option<&str>) -> bool {
         let _guard = self.flushing.lock().await;
+        let mut all = true;
         let dirty: Vec<(DocId, u64, Vec<u8>)> = {
             let rooms = self.rooms.lock().await;
             rooms
                 .iter()
-                .filter(|(_, r)| r.dirty > r.saved)
-                .filter_map(|(id, r)| {
-                    r.doc
-                        .export(ExportMode::Snapshot)
-                        .ok()
-                        .map(|s| (id.clone(), r.dirty, s))
+                .filter(|(id, r)| {
+                    only.is_none_or(|wanted| wanted == id.as_str()) && r.dirty > r.saved
+                })
+                .filter_map(|(id, r)| match r.doc.export(ExportMode::Snapshot) {
+                    Ok(s) => Some((id.clone(), r.dirty, s)),
+                    Err(_) => {
+                        all = false;
+                        None
+                    }
                 })
                 .collect()
         };
-        let mut all = true;
         for (id, rev, snapshot) in dirty {
             let size = snapshot.len() as u64;
             match self.store.save(&id, snapshot).await {

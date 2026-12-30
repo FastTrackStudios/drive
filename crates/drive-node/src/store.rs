@@ -367,6 +367,11 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_writes(&self) -> tokio::sync::MutexGuard<'_, turso::Connection> {
+        self.write.lock().await
+    }
+
     /// The write connection (waited for: `store.wait_ms`).
     async fn writer(&self) -> Held<'_> {
         let asked = Instant::now();

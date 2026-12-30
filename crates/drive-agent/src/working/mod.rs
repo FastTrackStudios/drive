@@ -280,6 +280,7 @@ impl Agent {
     /// replaced on disk kept in `.drive-trash`; and no pass that would send
     /// more than a few files to a trash.
     pub async fn reconcile(&self, w: &WorkingCopy) -> Result<Reconciled, String> {
+        self.may_send()?;
         let _one = RECONCILING.lock().await;
         let root_id =
             tree::parse_id(&w.root).ok_or_else(|| format!("not a tree id: {}", w.root))?;

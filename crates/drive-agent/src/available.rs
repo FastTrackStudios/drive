@@ -60,6 +60,9 @@ impl Agent {
     /// Put what should be available on the node; returns how many files went up.
     #[tracing::instrument(name = "drive.available.make", skip_all, fields(process.rss_mb = tracing::field::Empty))]
     pub async fn make_available(&self) -> usize {
+        if self.may_send().is_err() {
+            return 0;
+        }
         let _rss = crate::telemetry::RssOnDrop;
         let wishes = self.wishes().await;
         let mut put = 0;

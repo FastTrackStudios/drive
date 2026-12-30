@@ -547,6 +547,7 @@ pub(crate) mod agent_tests {
             apps: Default::default(),
             server: Default::default(),
             search: Default::default(),
+            stay_home: None,
         }
     }
 

@@ -131,6 +131,7 @@ impl Agent {
 
     /// Upload a file to the node unless it is there.
     async fn node_put(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
+        self.may_send()?;
         let url = format!("{}/blobs/{hash}", self.cfg.lock().expect("cfg").node_http());
         if crate::stream::node_has(&self.http(), &url, bytes.len() as u64).await {
             return Ok(());

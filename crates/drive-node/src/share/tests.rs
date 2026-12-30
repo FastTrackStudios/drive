@@ -982,6 +982,7 @@ async fn home(
     dir: &Path,
     host: &Path,
     bytes: &[u8],
+    protected: bool,
 ) -> (
     drive_transfer::Provider,
     tokio::task::JoinHandle<()>,
@@ -1011,6 +1012,9 @@ async fn home(
     let endpoint = drive_transfer::addr_to_string(&peer.addr());
     w.rooms
         .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            if protected {
+                space::set_stay_home(d, "desk").unwrap();
+            }
             space::set_endpoint(d, "sams-tower", &peer.id().to_string(), &endpoint).unwrap()
         })
         .await
@@ -1056,7 +1060,8 @@ async fn home(
         while let Some(cmd) = commands.recv().await {
             if let ToClient::Browse { req, ask } = cmd {
                 assert!(
-                    matches!(ask,Browse::ProvideLocation{location,path} if location=="desk" && path==BASS)
+                    matches!(&ask, Browse::ProvideLocation{location,path} if (location=="desk" || location=="mirror") && path==BASS)
+                        || matches!(&ask, Browse::Provide{path,..} if path==BASS)
                 );
                 let result = if !path.exists() {
                     Err(drive_proto::BROWSE_ENTRY_MISSING.to_string())
@@ -1130,7 +1135,7 @@ async fn home_serves_ranges_until_the_link_ends() {
     let bytes = tone();
     let token = w.link_to(BASS, json!({})).await;
     assert_eq!(w.shown(&token).await["files"][0]["ok"], false);
-    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
     let url = at(&token, &mix(BASS));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1151,18 +1156,24 @@ async fn home_serves_ranges_until_the_link_ends() {
         .await
         .into_body();
     body.frame().await.unwrap().unwrap();
-    assert_eq!(
-        w.app(
-            "sam",
-            Method::DELETE,
-            &format!("/links/{SPACE}/{token}"),
-            json!({})
-        )
-        .await
-        .status,
-        204
+    // Hold the actual database writer. Access stops before the owner
+    // gets a success response, even while the snapshot cannot be saved.
+    let member = format!("/links/{SPACE}/{token}");
+    let busy = w.rooms.store.hold_writes().await;
+    let mut ending = std::pin::pin!(w.app("sam", Method::DELETE, &member, json!({})));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut ending)
+            .await
+            .is_err()
     );
-    assert!(body.frame().await.unwrap().is_err());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(w.get(&url).await.status, 410);
+    })
+    .await
+    .unwrap();
+    drop(busy);
+    assert_eq!(ending.await.status, 204);
     drop(body);
     assert_eq!(w.get(&url).await.status, 410);
     task.abort();
@@ -1450,7 +1461,7 @@ async fn review_from_home() {
     let device = tempfile::tempdir().unwrap();
     let w = world(host.path()).await;
     let bytes = tone();
-    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes, true).await;
     let base = format!("/reviews/{SPACE}");
     let version = |id: &str| {
         json!({"id":id,"label":id,"rate":48000,"length":8000000,"start":0,
@@ -1717,16 +1728,28 @@ async fn review_from_home() {
     assert_eq!(offline["songs"][0]["versions"][0]["online"], false);
     assert_eq!(offline["threads"][0]["body"], "Here");
     assert_eq!(w.get_with(&audio, &h).await.status, 503);
-    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
     let mut body = open().await.into_body();
     body.frame().await.unwrap().unwrap();
-    assert_eq!(
-        w.app("sam", Method::DELETE, &member, json!({}))
+    // Hold the actual database writer. Access stops before the owner
+    // gets a success response, even while the snapshot cannot be saved.
+
+    let busy = w.rooms.store.hold_writes().await;
+    let mut ending = std::pin::pin!(w.app("sam", Method::DELETE, &member, json!({})));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut ending)
             .await
-            .status,
-        204
+            .is_err()
     );
-    assert!(body.frame().await.unwrap().is_err());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(w.get_with(&audio, &h).await.status, 410);
+    })
+    .await
+    .unwrap();
+    drop(busy);
+    assert_eq!(ending.await.status, 204);
+    drop(body);
     assert_eq!(w.get_with(&audio, &h).await.status, 410);
     task.abort();
     peer.shutdown().await;
@@ -1953,4 +1976,230 @@ async fn review_orders_songs_and_keeps_the_conversation_with_its_selection() {
     assert_eq!(full.status, 429);
     assert_eq!(full.json(), json!({"error":"full"}));
     assert_eq!(w.app("sam", Method::POST, &notes, extra).await.status, 201);
+}
+
+#[tokio::test]
+async fn originals_stream_to_members_and_guests() {
+    let host = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let w = world(host.path()).await;
+    let mut bytes = tone();
+    bytes.truncate(128 * 1024);
+    w.rooms
+        .store
+        .put_index(
+            SPACE,
+            &LocationIndex {
+                location: "desk".into(),
+                root: String::new(),
+                built: 2,
+                entries: vec![IndexEntry {
+                    path: BASS.into(),
+                    dir: false,
+                    size: bytes.len() as u64,
+                    mtime: 2,
+                    sampled: String::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes, true).await;
+    let protected = w
+        .app(
+            "sam",
+            Method::GET,
+            &format!("/status?space={SPACE}&location=desk"),
+            Value::Null,
+        )
+        .await
+        .json();
+    assert_eq!(
+        protected["protected_location"],
+        json!({"id":"desk","device":"sams-tower"})
+    );
+    w.rooms
+        .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            let mut mirror = space::locations(d)
+                .into_iter()
+                .find(|l| l.id == "desk")
+                .unwrap();
+            mirror.mirror_of = "desk".into();
+            mirror.id = "mirror".into();
+            space::add_location(d, &mirror).unwrap();
+        })
+        .await
+        .unwrap();
+    let mirror = w
+        .app(
+            "sam",
+            Method::GET,
+            &format!("/status?space={SPACE}&location=mirror"),
+            Value::Null,
+        )
+        .await
+        .json();
+    assert!(mirror["protected_location"].is_null());
+    // This fixture deliberately sends an ordinary Provided answer. The
+    // registry alone must be enough to prevent a cache fill.
+    let path = BASS.replace(' ', "%20");
+    let fetch = format!("/fetch/{SPACE}/desk?path={path}");
+    let mirror_fetch = format!("/fetch/{SPACE}/mirror?path={path}");
+    let browse = format!("/browse/{SPACE}/sams-tower/file?root=/&path={path}");
+    let media = w
+        .app(
+            "sam",
+            Method::POST,
+            &format!("/media/sign?space={SPACE}"),
+            json!({"location":"desk","path":BASS}),
+        )
+        .await
+        .json();
+    let token = w.link_to(BASS, json!({})).await;
+    let public = at(&token, &mix(BASS));
+    for url in [
+        fetch.as_str(),
+        mirror_fetch.as_str(),
+        browse.as_str(),
+        media["url"].as_str().unwrap(),
+        public.as_str(),
+    ] {
+        let got = w
+            .get_with(
+                url,
+                &[
+                    ("authorization", "Bearer sam"),
+                    ("range", "bytes=4096-4223"),
+                ],
+            )
+            .await;
+        assert_eq!(got.status, 206, "{}", got.text());
+        assert_eq!(&got.body[..], &bytes[4096..4224]);
+        let got = w.get_with(url, &[("authorization", "Bearer sam")]).await;
+        assert_eq!(got.status, 200);
+        assert_eq!(&got.body[..], &bytes[..]);
+        assert!(
+            got.headers["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+    }
+    let mut archive = zipped(&w.get(&at(&token, "/zip")).await);
+    let mut original = Vec::new();
+    archive
+        .by_index(0)
+        .unwrap()
+        .read_to_end(&mut original)
+        .unwrap();
+    assert_eq!(original, bytes);
+    let base = format!("/browse/{SPACE}/sams-tower");
+    for action in ["keep", "index-home"] {
+        let denied = w
+            .app(
+                "sam",
+                Method::POST,
+                &format!("{base}/{action}"),
+                json!({"root":"/","path":"Music","at":"Music","name":"Music"}),
+            )
+            .await;
+        assert!(!denied.status.is_success());
+    }
+    assert!(w.rooms.fetch(SPACE, "desk", BASS).await.is_err());
+    assert!(
+        w.rooms
+            .make_sidecars(SPACE, "desk", BASS, vec!["text".into()], false)
+            .await
+            .is_err()
+    );
+    w.rooms.sync.flush_now().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    task.abort();
+    peer.shutdown().await;
+    no_audio(host.path(), &bytes);
+}
+
+#[tokio::test]
+async fn end_finishes_after_the_phone_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let token = w.link_to(MIXES, json!({})).await;
+    let url = format!("/links/{SPACE}/{token}");
+    let busy = w.rooms.store.hold_writes().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            w.app("sam", Method::DELETE, &url, Value::Null)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        w.rooms
+            .endings
+            .blocked(super::stream::Kind::File, SPACE, &token)
+    );
+    drop(busy);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w
+            .rooms
+            .endings
+            .blocked(super::stream::Kind::File, SPACE, &token)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(w.get(&at(&token, "")).await.status, 410);
+    let snapshot = w
+        .rooms
+        .store
+        .load(&links_doc(SPACE))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = loro::LoroDoc::new();
+    stored.import(&snapshot).unwrap();
+    assert!(links::link(&stored, &token).unwrap().revoked > 0);
+}
+
+#[tokio::test]
+async fn an_ordinary_orphan_mirror_does_not_change_member_caching() {
+    let host = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let w = world(host.path()).await;
+    let bytes = sound(BASS);
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes, false).await;
+    w.rooms
+        .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            let mut loc = space::locations(d)
+                .into_iter()
+                .find(|l| l.id == "desk")
+                .unwrap();
+            assert!(!space::stays_home(d, "desk"));
+            loc.id = "left".into();
+            loc.mirror_of = "removed".into();
+            space::add_location(d, &loc).unwrap();
+        })
+        .await
+        .unwrap();
+    let fetch = format!("/fetch/{SPACE}/desk?path={}", BASS.replace(' ', "%20"));
+    let got = w.get_with(&fetch, &[("authorization", "Bearer sam")]).await;
+    assert_eq!(got.status, 200);
+    assert_eq!(&got.body[..], &bytes[..]);
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: host.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !blobs.has(&hash).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    peer.shutdown().await;
 }

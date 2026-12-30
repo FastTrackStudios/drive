@@ -28,7 +28,7 @@ mod ready;
 mod send;
 pub use only_on::only_on;
 pub use ready::{Preparing, ready};
-mod stream;
+pub(crate) mod stream;
 #[cfg(test)]
 mod tests;
 mod visits;
@@ -106,6 +106,9 @@ struct SpaceView {
 /// and how many finished downloads it has had (counted only for one that is
 /// good for so many).
 pub(crate) async fn link_of(rooms: &Rooms, org: &str, token: &str) -> Option<(Link, i64)> {
+    if rooms.endings.blocked(stream::Kind::File, org, token) {
+        return None;
+    }
     let kept = rooms
         .peek(&links::links_doc(org), |d| {
             let l = links::link(d, token)?;
@@ -153,6 +156,9 @@ pub(crate) async fn enter(
     token: &str,
     headers: &HeaderMap,
 ) -> Result<Resolved, Shut> {
+    if c.rooms.endings.blocked(stream::Kind::File, space, token) {
+        return Err(Shut::TakenBack { by: String::new() });
+    }
     let Some((link, used)) = link_of(&c.rooms, space, token).await else {
         tracing::warn!(share.space = %space, "a link that does not exist was asked for");
         return Err(Shut::Missing);

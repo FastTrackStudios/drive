@@ -139,6 +139,9 @@ impl Agent {
     /// One pass of this device's role.
     #[tracing::instrument(name = "drive.place", skip_all, fields(process.rss_mb = tracing::field::Empty))]
     pub async fn place(self: &std::sync::Arc<Self>) -> Done {
+        if self.may_send().is_err() {
+            return Done::default();
+        }
         let _rss = crate::telemetry::RssOnDrop;
         let me = self.device_id();
         let role = self.role();
@@ -268,6 +271,8 @@ impl Agent {
         for src in all
             .iter()
             .filter(|l| l.device != me && l.mirror_of.is_empty() && online.contains(&l.device))
+            // What stays on its computer is copied by nobody.
+            .filter(|l| !space::stays_home(&self.space, &l.id))
         {
             if self.index_db.meta(&src.id).await.ok().flatten().is_none() {
                 continue;
@@ -368,13 +373,19 @@ impl Agent {
     /// resuming from what `part` already holds: straight from that computer
     /// over iroh-blobs (verified against the file's full BLAKE3) when it
     /// may be (`Agent::direct_to`), else from the node's `/fetch` by range.
-    /// Returns where it resumed from.
+    /// Returns where it resumed from. Refused for a location that stays on
+    /// its computer, also one marked so since the pass began.
     pub(crate) async fn mirror_copy(
         &self,
         src: &Location,
         e: &IndexEntry,
         part: &Path,
     ) -> Result<u64, String> {
+        let stays = || match space::stays_home(&self.space, &src.id) {
+            true => Err(crate::stay_home::STAYS.to_string()),
+            false => Ok(()),
+        };
+        stays()?;
         if let Some(apps) = self.direct_to(&src.device) {
             let ask = crate::apps::peer::Ask::ProvideLocation {
                 location: src.id.clone(),
@@ -392,6 +403,8 @@ impl Agent {
                 }
             }
         }
+        // The node would stream it, and this would keep the stream.
+        stays()?;
         self.mirror_from_node(src, e, part).await
     }
 

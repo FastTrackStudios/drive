@@ -59,7 +59,7 @@ pub(super) async fn bring(
                 path: path.clone(),
             };
             match crate::transfer::provide(&c.rooms, org, device, ask).await {
-                Ok(Some((got, src))) => {
+                Ok(Some((got, src, _))) => {
                     return Ok(Got::Device(got, src));
                 }
                 Ok(None) => {}

@@ -98,7 +98,7 @@ struct Inner {
     /// [`Drive::save_now`]'s asks, to the saver task.
     save_now: mpsc::UnboundedSender<Saved>,
     /// Set by [`Drive::register_agent`]; sent again on every reconnect.
-    agent: Mutex<Option<(String, String)>>,
+    agent: Mutex<Option<AgentOf>>,
     /// The issuer's token for the handshake (a device signed in as its
     /// person); none on the node's own computer.
     token: watch::Sender<Option<String>>,
@@ -518,12 +518,20 @@ impl Drive {
     /// Say this connection is `device`'s agent in `space`, so the node may
     /// ask it for files in its locations ([`Event::Fetch`]).
     pub fn register_agent(&self, space: &str, device: &str) {
-        *self.0.agent.lock().expect("agent") = Some((space.to_string(), device.to_string()));
-        self.send(ToNode::Agent {
+        self.register_agent_as(space, device, drive_proto::CAPABILITIES);
+    }
+
+    /// [`Drive::register_agent`] for one that can do these alone.
+    pub fn register_agent_as(&self, space: &str, device: &str, capabilities: &[&str]) {
+        let agent = AgentOf {
             space: space.to_string(),
             device: device.to_string(),
-        });
-        self.send(speaks());
+            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+        };
+        *self.0.agent.lock().expect("agent") = Some(agent.clone());
+        for said in agent.says() {
+            self.send(said);
+        }
     }
 
     /// Answer a [`Event::Fetch`]: the blob's hash on the node, or why not.
@@ -850,9 +858,8 @@ impl Drive {
                     self.send(j);
                 }
                 let agent = self.0.agent.lock().expect("agent").clone();
-                if let Some((space, device)) = agent {
-                    self.send(ToNode::Agent { space, device });
-                    self.send(speaks());
+                for said in agent.iter().flat_map(AgentOf::says) {
+                    self.send(said);
                 }
             }
             ToClient::Synced {
@@ -990,15 +997,29 @@ fn is_outside(pieces: &[Vec<u8>]) -> bool {
     })
 }
 
-/// What an agent says after [`ToNode::Agent`] (protocol 4): its version
-/// and capabilities. A node of version 3 skips it.
-fn speaks() -> ToNode {
-    ToNode::Speaks {
-        version: drive_proto::VERSION,
-        capabilities: drive_proto::CAPABILITIES
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
+/// Whose agent this connection is, and what it can do.
+#[derive(Clone)]
+struct AgentOf {
+    space: String,
+    device: String,
+    capabilities: Vec<String>,
+}
+
+impl AgentOf {
+    /// What it says of itself on every connection: who it is, then
+    /// (protocol 4; a node of version 3 skips it) its version and
+    /// capabilities.
+    fn says(&self) -> [ToNode; 2] {
+        [
+            ToNode::Agent {
+                space: self.space.clone(),
+                device: self.device.clone(),
+            },
+            ToNode::Speaks {
+                version: drive_proto::VERSION,
+                capabilities: self.capabilities.clone(),
+            },
+        ]
     }
 }
 

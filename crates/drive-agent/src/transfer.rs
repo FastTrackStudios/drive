@@ -61,8 +61,13 @@ impl Agent {
         });
         let name = self.cfg.lock().expect("cfg").space.clone();
         let door = crate::vouch::Door::new(&self.dir, self.space.clone(), &name, verifier);
-        let gate: Arc<dyn drive_transfer::Door> =
-            Arc::new(crate::vouch::Gate { door: door.clone() });
+        let gate: Arc<dyn drive_transfer::Door> = match &self.home {
+            Some(home) => Arc::new(crate::stay_home::Gate {
+                home: home.clone(),
+                door: door.clone(),
+            }),
+            None => Arc::new(crate::vouch::Gate { door: door.clone() }),
+        };
         let p = Provider::start_door(&self.dir.join("transfer"), &settings, gate, extra).await?;
         p.online(std::time::Duration::from_secs(5)).await;
         tracing::info!(transfer.endpoint = %p.id().fmt_short(), transfer.statements = issuer.is_some(), "serving files over iroh");
@@ -116,9 +121,9 @@ impl Agent {
     pub fn publish_capabilities(&self) {
         use std::sync::atomic::Ordering;
         let statement = self.holds_statement.load(Ordering::Relaxed);
-        let mut caps: Vec<&str> = drive_proto::CAPABILITIES
-            .iter()
-            .copied()
+        let mut caps: Vec<&str> = self
+            .capabilities()
+            .into_iter()
             .filter(|c| statement || *c != drive_proto::cap::DEVICE_STATEMENT)
             .collect();
         if self.peer_sync.load(Ordering::Relaxed) {
