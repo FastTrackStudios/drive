@@ -172,7 +172,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                 .unwrap_or_else(|| "a location that is gone".into())
                         };
                         let lname = l.map_or(String::new(), |l| l.name.clone());
-                        let live = l.is_some_and(|l| up.contains(&l.device));
+                        let live = l.is_some_and(|l| space::location_online(&r, l, &up));
                         let go = if part.in_tree() {
                             Place::Drive(
                                 drive_files::tree::resolve(&tree_doc.peek(), &part.path)

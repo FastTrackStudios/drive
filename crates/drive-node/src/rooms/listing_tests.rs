@@ -413,3 +413,486 @@ async fn a_version_2_client_still_lists_by_asking_and_is_sent_no_deltas() {
         Some(ToClient::Error { message }) if message == "protocol version mismatch"
     ));
 }
+
+/// Every change in what a client was sent of a document, as text.
+fn told(said: &[ToClient]) -> String {
+    let d = loro::LoroDoc::new();
+    for m in said {
+        if let ToClient::Synced { bytes, .. } | ToClient::Update { bytes, .. } = m {
+            assert!(d.import(bytes).unwrap().pending.is_none());
+        }
+    }
+    let all = d.export_json_updates(&Default::default(), &d.oplog_vv());
+    serde_json::to_string(&all.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_registry_reaches_another_orgs_people_without_the_orgs_own() {
+    use drive_files::projects;
+    const TOKEN: &str = "7b0c5b0e-6f0e-4c3a-9f5e-1d2c3b4a5968";
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path()).await;
+    let church = drive_files::space_doc("church");
+    let project = rooms
+        .edit(&church, "t", |d| {
+            let p = projects::add_project(d, "Sunday", "Event").unwrap();
+            projects::share_with_org(d, &p, "band", true).unwrap();
+            projects::add_share(d, TOKEN, &p, &[], "Pastor").unwrap();
+            p
+        })
+        .await
+        .unwrap();
+    let mut carol = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+    let mut pastor = Client::connect(&rooms, "pastor", &["church"], drive_proto::VERSION).await;
+    let join = |id: &str| ToNode::Join {
+        doc: id.into(),
+        version_vector: Vec::new(),
+    };
+    pastor.send(join(&church));
+    let whole = told(&[pastor.next().await.unwrap()]);
+    assert!(whole.contains(TOKEN) && whole.contains("Sunday"));
+    carol.send(join(&church));
+    let mut heard = vec![carol.next().await.unwrap()];
+    assert!(!told(&heard).contains(TOKEN) && told(&heard).contains("Sunday"));
+
+    // What changes later reaches them too: from the node, and from one of
+    // the org's own.
+    let second = TOKEN.replace('7', "8");
+    rooms
+        .edit(&church, "t", |d| {
+            projects::remove_share(d, TOKEN).unwrap();
+            projects::add_share(d, &second, &project, &[], "Pastor").unwrap();
+            projects::rename_project(d, &project, "Monday").unwrap();
+        })
+        .await
+        .unwrap();
+    heard.push(carol.next().await.unwrap());
+    let theirs = loro::LoroDoc::new();
+    let now = rooms
+        .read(&church, |d| d.export(loro::ExportMode::Snapshot).unwrap())
+        .await;
+    theirs.import(&now).unwrap();
+    projects::rename_project(&theirs, &project, "Tuesday").unwrap();
+    projects::add_share(&theirs, &TOKEN.replace('7', "9"), &project, &[], "Pastor").unwrap();
+    theirs.commit();
+    pastor.send(ToNode::Update {
+        doc: church.clone(),
+        bytes: theirs.export(loro::ExportMode::all_updates()).unwrap(),
+    });
+    heard.push(carol.next().await.unwrap());
+    let all = heard
+        .iter()
+        .map(|m| told(std::slice::from_ref(m)))
+        .collect::<String>();
+    assert!(all.contains("Monday") && all.contains("Tuesday"));
+    assert!(!all.contains("Pastor") && !all.contains(&TOKEN[1..]));
+
+    // They still change nothing in it.
+    carol.send(ToNode::Update {
+        doc: church.clone(),
+        bytes: theirs.export(loro::ExportMode::all_updates()).unwrap(),
+    });
+    assert!(matches!(carol.next().await, Some(ToClient::Error { .. })));
+}
+mod registry_views {
+    use super::*;
+    use drive_files::projects;
+    use loro::{ExportMode, LoroDoc};
+
+    const TOKEN: &str = "7b0c5b0e-6f0e-4c3a-9f5e-1d2c3b4a5968";
+
+    async fn lent(rooms: &Arc<Rooms>) -> (String, String) {
+        let church = drive_files::space_doc("church");
+        let p = rooms
+            .edit(&church, "t", |d| {
+                let p = projects::add_project(d, "Sunday", "Event").unwrap();
+                projects::share_with_org(d, &p, "band", true).unwrap();
+                projects::add_share(d, TOKEN, &p, &[], "Pastor").unwrap();
+                p
+            })
+            .await
+            .unwrap();
+        (church, p)
+    }
+
+    fn take(d: &LoroDoc, m: ToClient) {
+        if let ToClient::Synced { bytes, .. } | ToClient::Update { bytes, .. } = m {
+            d.import(&bytes).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn somebody_outside_who_becomes_a_member_gets_the_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = lent(&rooms).await;
+        let mine = LoroDoc::new();
+        let mut c = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+        c.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: Vec::new(),
+        });
+        take(&mine, c.next().await.unwrap());
+        assert_eq!(projects::shares(&mine, &p).len(), 0);
+        // Now of both orgs, on the same device, with the copy it kept.
+        let mut c =
+            Client::connect(&rooms, "carol2", &["band", "church"], drive_proto::VERSION).await;
+        c.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: mine.oplog_vv().encode(),
+        });
+        let mine = LoroDoc::new();
+        take(&mine, c.next().await.unwrap());
+        assert_eq!(
+            projects::shares(&mine, &p).len(),
+            1,
+            "the link is not on their device"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_from_outside_does_not_blank_an_older_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = lent(&rooms).await;
+        let mut c = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+        c.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: Vec::new(),
+        });
+        let outside = LoroDoc::new();
+        take(&outside, c.next().await.unwrap());
+        assert!(outside.oplog_vv().contains_key(&drive_proto::OUTSIDE));
+        let whole = rooms
+            .read(&church, |d| d.export(ExportMode::all_updates()).unwrap())
+            .await;
+        let backup = tempfile::tempdir().unwrap();
+        let restored = super::rooms(backup.path()).await;
+        restored
+            .edit(&church, "t", |d| {
+                projects::add_project(d, "Earlier", "Event").unwrap()
+            })
+            .await
+            .unwrap();
+        let mut member = Client::connect(&restored, "one", &["church"], drive_proto::VERSION).await;
+        member.join(&church).await;
+        member.send(ToNode::Update {
+            doc: church.clone(),
+            bytes: outside.export(ExportMode::all_updates()).unwrap(),
+        });
+        assert!(matches!(member.next().await, Some(ToClient::Error { .. })));
+        let mut second = Client::connect(&restored, "two", &["church"], drive_proto::VERSION).await;
+        second.join(&church).await;
+        second.send(ToNode::Update {
+            doc: church.clone(),
+            bytes: whole,
+        });
+        let result = LoroDoc::new();
+        take(&result, member.next().await.unwrap());
+        assert_eq!(projects::shares(&result, &p).len(), 1);
+        restored
+            .read(&church, |d| {
+                assert!(!d.oplog_vv().contains_key(&drive_proto::OUTSIDE));
+                assert_eq!(projects::projects(d).len(), 2);
+                assert_eq!(projects::shares(d, &p).len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn project_and_location_names_follow_the_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = lent(&rooms).await;
+        rooms
+            .edit(&church, "writer", |d| {
+                let other = projects::add_project(d, "Elsewhere", "Event").unwrap();
+                projects::share_with_org(d, &other, "other", true).unwrap();
+                projects::add_part(d, &p, "Clips", "one", "allowed").unwrap();
+                for id in ["one", "two"] {
+                    let m = d.get_map("locations").ensure_mergeable_map(id).unwrap();
+                    m.insert("id", id).unwrap();
+                    m.insert("name", if id == "one" { "Visible" } else { "Elsewhere" })
+                        .unwrap();
+                    m.insert("path", "LocalRoot").unwrap();
+                }
+                d.get_map("devices").insert("device", "Personal").unwrap();
+            })
+            .await
+            .unwrap();
+        for (org, yes, no) in [
+            ("band", "Visible", "Elsewhere"),
+            ("other", "Elsewhere", "Visible"),
+        ] {
+            let mut c = Client::connect(&rooms, org, &[org], drive_proto::VERSION).await;
+            c.send(ToNode::Join {
+                doc: church.clone(),
+                version_vector: vec![],
+            });
+            let body = told(&[c.next().await.unwrap()]);
+            assert!(body.contains(yes));
+            for word in [no, "LocalRoot", "Personal", TOKEN, "writer"] {
+                assert!(!body.contains(word));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_no_longer_shared_ends_what_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = lent(&rooms).await;
+        let p2 = Principal {
+            who: "carol".into(),
+            orgs: vec!["band".into()],
+            all: false,
+        };
+        rooms.auth.remember("tc", p2).await;
+        let (send, rx) = mpsc::unbounded_channel();
+        let (out, mut recv) = mpsc::unbounded_channel();
+        tokio::spawn(session(
+            rooms.clone(),
+            Incoming(rx),
+            out,
+            false,
+            Duration::from_millis(50),
+        ));
+        send.send(ToNode::Hello {
+            version: drive_proto::VERSION,
+            name: "c".into(),
+            token: Some("tc".into()),
+        })
+        .unwrap();
+        send.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: Vec::new(),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rooms
+            .edit(&church, "t", |d| {
+                projects::share_with_org(d, &p, "band", false).unwrap()
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rooms
+            .edit(&church, "t", |d| {
+                projects::rename_project(d, &p, "AfterTheEnd").unwrap()
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut ended = false;
+        while let Ok(m) = recv.try_recv() {
+            if let ToClient::Error { message } = &m {
+                ended |= message == "access changed: reconnect";
+            }
+            assert!(!told(&[m]).contains("AfterTheEnd"));
+        }
+        assert!(ended);
+    }
+
+    #[tokio::test]
+    async fn who_wrote_the_orgs_own_is_not_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = lent(&rooms).await;
+        rooms
+            .edit(&church, "Quiet Member", |d| {
+                projects::add_share(d, &TOKEN.replace('7', "8"), &p, &[], "Pastor").unwrap();
+            })
+            .await
+            .unwrap();
+        let mut c = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+        c.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: Vec::new(),
+        });
+        assert!(!told(&[c.next().await.unwrap()]).contains("Quiet Member"));
+    }
+
+    #[tokio::test]
+    async fn an_outsiders_presence_and_leaving_stay_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, _) = lent(&rooms).await;
+        let mut c = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
+        let mut m = Client::connect(&rooms, "pastor", &["church"], drive_proto::VERSION).await;
+        c.join(&church).await;
+        m.join(&church).await;
+        m.send(ToNode::Presence {
+            doc: church.clone(),
+            json: "{\"at\":\"private\"}".into(),
+        });
+        assert!(c.next().await.is_none(), "a member's presence reached them");
+        c.send(ToNode::Leave {
+            doc: church.clone(),
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rooms
+            .edit(&church, "t", |d| {
+                projects::add_project(d, "Later", "x").unwrap()
+            })
+            .await
+            .unwrap();
+        let m = c.next().await;
+        assert!(m.is_none(), "still told after leaving: {m:?}");
+    }
+}
+
+mod subscriptions {
+    use super::*;
+    use drive_files::projects;
+    use loro::LoroDoc;
+
+    fn synced(m: Option<ToClient>) -> Option<(Vec<u8>, Vec<u8>)> {
+        match m {
+            Some(ToClient::Synced {
+                bytes,
+                version_vector,
+                ..
+            }) => Some((bytes, version_vector)),
+            _ => None,
+        }
+    }
+
+    async fn many(rooms: &Arc<Rooms>) -> (String, Vec<String>) {
+        let church = drive_files::space_doc("church");
+        let ps = rooms
+            .edit(&church, "t", |d| {
+                (0..12)
+                    .map(|i| {
+                        let p = projects::add_project(d, &format!("P{i}"), "Event").unwrap();
+                        projects::share_with_org(d, &p, "band", true).unwrap();
+                        for j in 0..6 {
+                            projects::add_part(d, &p, "Same", &format!("l{j}"), &format!("x{j}"))
+                                .unwrap();
+                        }
+                        p
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap();
+        (church, ps)
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_view_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, _) = many(&rooms).await;
+        let mut c = Client::connect(&rooms, "c", &["band"], drive_proto::VERSION).await;
+        c.join(&church).await;
+        for _ in 0..20 {
+            rooms.follow(&church).await;
+        }
+        // Something of the org's own changes: not theirs to hear of.
+        rooms
+            .edit(&church, "t", |d| {
+                projects::add_project(d, "Own", "x").unwrap()
+            })
+            .await
+            .unwrap();
+        assert!(
+            c.next().await.is_none(),
+            "sent again though nothing changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_of_several_no_longer_shared_goes_and_the_rest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, ps) = many(&rooms).await;
+        let mut c = Client::connect(&rooms, "c", &["band"], drive_proto::VERSION).await;
+        c.join(&church).await;
+        rooms
+            .edit(&church, "t", |d| {
+                projects::share_with_org(d, &ps[3], "band", false).unwrap()
+            })
+            .await
+            .unwrap();
+        let (bytes, _) = synced(c.next().await).unwrap();
+        let v = LoroDoc::new();
+        v.import(&bytes).unwrap();
+        let ids: Vec<String> = projects::projects(&v).into_iter().map(|p| p.id).collect();
+        assert!(ids.len() == 11 && !ids.contains(&ps[3]));
+    }
+
+    /// What tells an app that a file can be had now: its computer is on.
+    #[tokio::test]
+    async fn a_shared_files_computer_is_known_to_be_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, p) = {
+            let (c, ps) = many(&rooms).await;
+            (c, ps[0].clone())
+        };
+        rooms
+            .edit(&church, "t", |d| {
+                let m = d.get_map("locations").ensure_mergeable_map("l0").unwrap();
+                m.insert("id", "l0").unwrap();
+                m.insert("name", "Files").unwrap();
+                m.insert("device", "pc").unwrap();
+            })
+            .await
+            .unwrap();
+        let _ = p;
+        let mut agent = Client::connect(&rooms, "pc", &["church"], drive_proto::VERSION).await;
+        agent.join(&church).await;
+        agent.send(ToNode::Agent {
+            space: "church".into(),
+            device: "pc".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut c = Client::connect(&rooms, "c", &["band"], drive_proto::VERSION).await;
+        c.send(ToNode::Join {
+            doc: church.clone(),
+            version_vector: vec![],
+        });
+        let v = LoroDoc::new();
+        v.import(&synced(c.next().await).unwrap().0).unwrap();
+        let l = &drive_files::space::locations(&v)[0];
+        assert!(l.device.is_empty());
+        assert!(drive_files::space::location_online(&v, l, &[]));
+        drop(agent);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rooms.agents_online("church").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        rooms.follow(&church).await;
+        let offline = LoroDoc::new();
+        offline.import(&synced(c.next().await).unwrap().0).unwrap();
+        assert!(!drive_files::space::location_online(&offline, l, &[]));
+    }
+
+    #[tokio::test]
+    async fn two_apps_of_one_person_and_a_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        let rooms = rooms(dir.path()).await;
+        let (church, ps) = many(&rooms).await;
+        let mut a = Client::connect(&rooms, "a", &["band"], drive_proto::VERSION).await;
+        let mut b = Client::connect(&rooms, "b", &["band"], drive_proto::VERSION).await;
+        a.join(&church).await;
+        b.join(&church).await;
+        // Asked again on the same connection (the app does): answered again.
+        a.join(&church).await;
+        a.send(ToNode::Leave {
+            doc: church.clone(),
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rooms
+            .edit(&church, "t", |d| {
+                projects::rename_project(d, &ps[0], "New").unwrap()
+            })
+            .await
+            .unwrap();
+        assert!(synced(b.next().await).is_some());
+        assert!(a.next().await.is_none());
+    }
+}

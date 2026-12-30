@@ -154,6 +154,9 @@ pub struct Me {
 }
 
 struct OpenDoc {
+    // A shared registry is transient. Never save it over this device's
+    // member copy or include it in the edits sent back on a later join.
+    view: Option<LoroDoc>,
     doc: LoroDoc,
     /// Updates made here, waiting to be sent.
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -411,7 +414,7 @@ impl Drive {
     /// Open a document: this device's copy now, the node's as it arrives.
     pub fn open(&self, id: &str) -> LoroDoc {
         if let Some(d) = lock(&self.0.docs).get(id) {
-            return d.doc.clone();
+            return d.view.as_ref().unwrap_or(&d.doc).clone();
         }
         let doc = LoroDoc::new();
         drive_spine::history::prepare(&doc, &self.author());
@@ -426,6 +429,7 @@ impl Drive {
         lock(&self.0.docs).insert(
             id.to_string(),
             OpenDoc {
+                view: None,
                 doc: doc.clone(),
                 outbox,
                 _sub: sub,
@@ -457,6 +461,15 @@ impl Drive {
                     d.restored = true;
                     // Its snapshot, then each change saved after it.
                     bytes.is_some_and(|pieces| {
+                        if id.ends_with("/drive:space")
+                            && pieces.iter().any(|b| {
+                                LoroDoc::decode_import_blob_meta(b, true).is_ok_and(|m| {
+                                    m.partial_end_vv.contains_key(&drive_proto::OUTSIDE)
+                                })
+                            })
+                        {
+                            return false;
+                        }
                         let mut pieces = pieces.iter();
                         let read = pieces.next().is_some_and(|s| d.doc.import(s).is_ok());
                         if read {
@@ -792,7 +805,7 @@ impl Drive {
             let mut docs = lock(&self.0.docs);
             let Some(d) = docs.get_mut(id) else { return };
             d.asked = Some(d.sent.clone());
-            d.doc.oplog_vv().encode()
+            d.view.as_ref().unwrap_or(&d.doc).oplog_vv().encode()
         };
         let sent = self.send(&ToNode::Join {
             doc: id.to_string(),
@@ -1034,6 +1047,21 @@ impl Drive {
                 version_vector,
             } => {
                 let theirs = VersionVector::decode(&version_vector).unwrap_or_default();
+                if id.ends_with("/drive:space") && theirs.contains_key(&drive_proto::OUTSIDE) {
+                    let view = LoroDoc::new();
+                    if view.import(&bytes).is_err() || view.oplog_vv() != theirs {
+                        return;
+                    }
+                    self.restate(&id, |d| {
+                        d.view = Some(view);
+                        d.synced = true;
+                        d.on_node = true;
+                        d.asked = None;
+                        d.refused = None;
+                    });
+                    self.emit(Event::Changed(id));
+                    return;
+                }
                 let refusal = lock(&self.0.refusal).clone();
                 let Some(answer) =
                     self.restate(&id, |d| Self::answered(d, &bytes, &theirs, refusal))
@@ -1139,7 +1167,7 @@ impl Drive {
         theirs: &VersionVector,
         refusal: Option<String>,
     ) -> Answer {
-        let first = !d.synced;
+        let first = d.view.take().is_some() || !d.synced;
         d.synced = true;
         let before = d.doc.oplog_vv();
         if !bytes.is_empty() {
@@ -1212,6 +1240,37 @@ fn guest_name() -> String {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn registry_view_is_replaced_when_accounts_change() {
+        copies();
+        let (drive, _events) = Drive::connect(Some("ws://127.0.0.1:0/sync".into()));
+        let id = "viewer/drive:space";
+        let member = drive.open(id);
+        member.get_map("private").insert("saved", true).unwrap();
+        member.commit();
+        let sync = |doc: &LoroDoc| {
+            drive.receive(ToClient::Synced {
+                doc: id.into(),
+                bytes: doc.export(ExportMode::all_updates()).unwrap(),
+                version_vector: doc.oplog_vv().encode(),
+            })
+        };
+        for name in ["a", "b"] {
+            let view = LoroDoc::new();
+            view.set_peer_id(drive_proto::OUTSIDE).unwrap();
+            view.get_map("projects").insert(name, true).unwrap();
+            view.commit();
+            sync(&view);
+            let visible = drive.open(id);
+            assert!(visible.get_map("private").is_empty());
+            assert!(visible.get_map("projects").get(name).is_some());
+            assert_eq!(visible.get_map("projects").len(), 1);
+        }
+        sync(&member);
+        let visible = drive.open(id);
+        assert!(visible.get_map("private").get("saved").is_some());
+        assert!(!visible.oplog_vv().contains_key(&drive_proto::OUTSIDE));
+    }
 
     /// The copies' folder, one for every test here (it is process-wide).
     pub(crate) fn copies() -> &'static std::path::Path {

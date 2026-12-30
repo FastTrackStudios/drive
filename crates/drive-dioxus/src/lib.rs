@@ -648,6 +648,7 @@ pub fn use_drive() -> DriveCtx {
 /// A live document.
 #[derive(Clone)]
 pub struct Doc {
+    wait_for_registry: bool,
     pub id: String,
     drive: Drive,
     doc: drive_client::loro::LoroDoc,
@@ -667,12 +668,20 @@ impl Doc {
     /// The Loro document; reading it subscribes the component to changes.
     pub fn loro(&self) -> drive_client::loro::LoroDoc {
         let _ = (self.rev)();
-        self.doc.clone()
+        self.peek()
     }
 
     /// The Loro document without subscribing (for event handlers).
     pub fn peek(&self) -> drive_client::loro::LoroDoc {
-        self.doc.clone()
+        // Another account may have been a member on this browser.
+        // Wait for the node before displaying any other org's registry.
+        if self.wait_for_registry && !self.drive.is_synced(&self.id) {
+            drive_client::loro::LoroDoc::new()
+        } else if self.id.ends_with("/drive:space") {
+            self.drive.open(&self.id)
+        } else {
+            self.doc.clone()
+        }
     }
 
     /// Edit, then commit and send. Editing another document inside `f`
@@ -680,7 +689,7 @@ impl Doc {
     /// Editing this same document inside `f` joins this edit: it commits
     /// once, when the outermost `edit` returns.
     pub fn edit<R>(&self, f: impl FnOnce(&drive_client::loro::LoroDoc) -> R) -> R {
-        let (r, outermost) = nesting::edit(&self.id, || f(&self.doc));
+        let (r, outermost) = nesting::edit(&self.id, || f(&self.peek()));
         if outermost {
             self.drive.commit(&self.id);
         }
@@ -783,6 +792,7 @@ fn open_doc(ctx: &DriveCtx, id: &str) -> Doc {
     let doc = ctx.drive.open(id);
     let s = ctx.signals(id);
     let d = Doc {
+        wait_for_registry: id.ends_with("/drive:space") && id != format!("{}/drive:space", ctx.org),
         id: id.to_string(),
         drive: ctx.drive.clone(),
         doc,

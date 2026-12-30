@@ -1120,3 +1120,6 @@ mod tests {
         assert_eq!(Browse::Roots.fresh(), None);
     }
 }
+
+/// Reserved author of replaceable, read-only registry views.
+pub const OUTSIDE: u64 = 0x4452_4956_4556_4945;
