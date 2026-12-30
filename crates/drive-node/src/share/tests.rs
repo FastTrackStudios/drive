@@ -1153,18 +1153,24 @@ async fn home_serves_ranges_until_the_link_ends() {
         .await
         .into_body();
     body.frame().await.unwrap().unwrap();
-    assert_eq!(
-        w.app(
-            "sam",
-            Method::DELETE,
-            &format!("/links/{SPACE}/{token}"),
-            json!({})
-        )
-        .await
-        .status,
-        204
+    // Hold the actual database writer. Access stops before the owner
+    // gets a success response, even while the snapshot cannot be saved.
+    let member = format!("/links/{SPACE}/{token}");
+    let busy = w.rooms.store.hold_writes().await;
+    let mut ending = std::pin::pin!(w.app("sam", Method::DELETE, &member, json!({})));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut ending)
+            .await
+            .is_err()
     );
-    assert!(body.frame().await.unwrap().is_err());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(w.get(&url).await.status, 410);
+    })
+    .await
+    .unwrap();
+    drop(busy);
+    assert_eq!(ending.await.status, 204);
     drop(body);
     assert_eq!(w.get(&url).await.status, 410);
     task.abort();
@@ -1722,13 +1728,25 @@ async fn review_from_home() {
     let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
     let mut body = open().await.into_body();
     body.frame().await.unwrap().unwrap();
-    assert_eq!(
-        w.app("sam", Method::DELETE, &member, json!({}))
+    // Hold the actual database writer. Access stops before the owner
+    // gets a success response, even while the snapshot cannot be saved.
+
+    let busy = w.rooms.store.hold_writes().await;
+    let mut ending = std::pin::pin!(w.app("sam", Method::DELETE, &member, json!({})));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut ending)
             .await
-            .status,
-        204
+            .is_err()
     );
-    assert!(body.frame().await.unwrap().is_err());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(body.frame().await.unwrap().is_err());
+        assert_eq!(w.get_with(&audio, &h).await.status, 410);
+    })
+    .await
+    .unwrap();
+    drop(busy);
+    assert_eq!(ending.await.status, 204);
+    drop(body);
     assert_eq!(w.get_with(&audio, &h).await.status, 410);
     task.abort();
     peer.shutdown().await;

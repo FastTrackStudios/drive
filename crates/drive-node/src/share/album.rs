@@ -303,6 +303,9 @@ fn grant(d: &LoroDoc, id: &str) -> Result<Grant> {
     read(d, GRANTS, id).ok_or(MISSING)
 }
 async fn load(c: &Catalog, space: &str, id: &str) -> Result<Grant> {
+    if c.rooms.endings.blocked(stream::Kind::Review, space, id) {
+        return Err(Error(Code::GONE, "ended"));
+    }
     c.rooms.peek(&links_doc(space), |d| grant(d, id)).await
 }
 type Pair = Path<(String, String)>;
@@ -408,15 +411,26 @@ async fn update(
     Ok(empty())
 }
 async fn end(State(c): State<Catalog>, Path((space, id)): Pair) -> Result<Response> {
-    c.rooms
-        .edit(&links_doc(&space), "review", |d| {
+    let doc = links_doc(&space);
+    let ends = &c.rooms.endings;
+    ends.begin(stream::Kind::Review, &space, &id);
+    let result = c
+        .rooms
+        .edit(&doc, "review", |d| {
             let mut g = grant(d, &id)?;
             g.ended = true;
             write(d, GRANTS, &id, &g)
         })
         .await
-        .map_err(|_| SAVE)??;
-    stream::changed();
+        .map_err(|_| SAVE)?;
+    if matches!(result, Err(Error(Code::NOT_FOUND, _))) {
+        ends.finish(stream::Kind::Review, &space, &id);
+    }
+    result?;
+    if !c.rooms.sync.flush_document(&doc).await {
+        return Err(SAVE);
+    }
+    ends.finish(stream::Kind::Review, &space, &id);
     Ok(empty())
 }
 
@@ -883,6 +897,9 @@ async fn post_note(
         .edit(&links_doc(space), "review", |d| {
             let g = grant(d, id)?;
             if let Some((store, headers)) = h {
+                if c.rooms.endings.blocked(stream::Kind::Review, space, id) {
+                    return Err(Error(Code::GONE, "ended"));
+                }
                 let key = authorized(store, space, id, &g, headers)?;
                 if !g.selection.comments {
                     return Err(DENIED);

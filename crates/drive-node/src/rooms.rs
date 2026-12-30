@@ -120,6 +120,7 @@ pub struct Rooms {
     pub(crate) open_reads: crate::reads::counted::Counts,
     /// The share links whose holders are connected.
     guests: guests::Guests,
+    pub(crate) endings: crate::share::stream::Endings,
     /// The share links' files being made ready to download.
     pub(crate) preparing: crate::share::Preparing,
 }
@@ -184,6 +185,7 @@ impl Rooms {
             rules_tick_ms: AtomicI64::new(0),
             transfer: std::sync::OnceLock::new(),
             blob_source: BlobSourceCell::default(),
+            endings: Default::default(),
             preparing: Default::default(),
         }
     }
