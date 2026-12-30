@@ -24,6 +24,16 @@ use crate::store::Store;
 
 pub use drive_sync::IDLE;
 
+fn restrict_previews(kinds: &mut Vec<String>) -> Result<(), FetchError> {
+    kinds.retain(|k| matches!(k.as_str(), "thumb-256" | "peaks"));
+    if kinds.is_empty() {
+        return Err(FetchError::Refused(
+            "no generator: only small thumbnails and waveforms".into(),
+        ));
+    }
+    Ok(())
+}
+
 type Outbox = mpsc::UnboundedSender<ToClient>;
 type PendingFetch = (Peer, oneshot::Sender<Result<String, String>>);
 /// A connected agent: its peer, outbox, and what it said it speaks.
@@ -474,6 +484,18 @@ impl Rooms {
             .contains_key(&(space.to_string(), device.to_string()))
     }
 
+    /// Check the registry as well as the connection. A provider can
+    /// reconnect with an older build while its index is still published.
+    async fn protected_source(&self, space: &str, device: &str, location: Option<&str>) -> bool {
+        self.read(&drive_files::space_doc(space), |d| match location {
+            Some(id) => drive_files::space::stays_home(d, id),
+            None => drive_files::space::locations(d)
+                .iter()
+                .any(|l| l.device == device && drive_files::space::stays_home(d, &l.id)),
+        })
+        .await
+    }
+
     /// Ask `device`'s agent to look at its disks (docs/browse.md), and wait
     /// up to `wait` for its answer.
     pub async fn browse(
@@ -483,6 +505,17 @@ impl Rooms {
         ask: drive_proto::Browse,
         wait: Duration,
     ) -> Result<drive_proto::Browsed, FetchError> {
+        self.browse_checked(space, device, ask, wait, false).await
+    }
+
+    pub(crate) async fn browse_checked(
+        &self,
+        space: &str,
+        device: &str,
+        mut ask: drive_proto::Browse,
+        wait: Duration,
+        require_home: bool,
+    ) -> Result<drive_proto::Browsed, FetchError> {
         let (agent_peer, outbox, speaking) = self
             .agents
             .lock()
@@ -490,6 +523,31 @@ impl Rooms {
             .get(&(space.to_string(), device.to_string()))
             .map(|a| (a.peer, a.out.clone(), a.speaks.clone()))
             .ok_or_else(|| FetchError::Offline(device.to_string()))?;
+        use drive_proto::{Browse, Browsed, cap};
+        if require_home && !speaking.can(cap::STAY_HOME_ONLY) {
+            return Err(FetchError::Outdated(
+                "a restricted provider is required".into(),
+            ));
+        }
+        let location = match &ask {
+            Browse::ProvideLocation { location, .. }
+            | Browse::ProvideLocationFresh { location, .. } => Some(location.as_str()),
+            _ => None,
+        };
+        let protected = speaking.can(cap::STAY_HOME_ONLY)
+            || self.protected_source(space, device, location).await;
+        if protected {
+            if !speaking.can(cap::STAY_HOME) {
+                return Err(FetchError::Outdated("update Drive on this computer".into()));
+            }
+            match &mut ask {
+                Browse::Keep { .. } => {
+                    return Err(FetchError::Refused("read-only location".into()));
+                }
+                Browse::Sidecars { kinds, .. } => restrict_previews(kinds)?,
+                _ => {}
+            }
+        }
         // Never a message it cannot decode (it would wait out `wait`).
         if !speaking.may_ask(&ask) {
             return Err(FetchError::Outdated(format!(
@@ -508,6 +566,7 @@ impl Rooms {
         let answer = tokio::time::timeout(wait, rx).await;
         self.browsing.lock().await.remove(&req);
         match answer {
+            Ok(Ok(Ok(Browsed::Provided(p)))) if protected => Ok(Browsed::StreamOnly(p)),
             Ok(Ok(Ok(b))) => Ok(b),
             Ok(Ok(Err(why))) => Err(FetchError::Refused(why)),
             Ok(Err(_)) => Err(FetchError::Offline(device.to_string())),
@@ -573,17 +632,32 @@ impl Rooms {
             })
             .await
             .ok_or(FetchError::NoLocation)?;
-        let (agent_peer, outbox) = self
+        let (agent_peer, outbox, speaking) = self
             .agents
             .lock()
             .await
             .get(&(space.to_string(), device.clone()))
-            .map(|a| (a.peer, a.out.clone()))
+            .map(|a| (a.peer, a.out.clone(), a.speaks.clone()))
             .ok_or_else(|| FetchError::Offline(device.clone()))?;
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
+        let mut message = msg(req);
+        if speaking.can(drive_proto::cap::STAY_HOME_ONLY)
+            || self.protected_source(space, &device, Some(location)).await
+        {
+            match &mut message {
+                ToClient::Sidecars { kinds, .. } if speaking.can(drive_proto::cap::STAY_HOME) => {
+                    restrict_previews(kinds)?
+                }
+                _ => {
+                    return Err(FetchError::Refused(
+                        "this file stays on its computer".into(),
+                    ));
+                }
+            }
+        }
         self.pending.lock().await.insert(req, (agent_peer, tx));
-        if outbox.send(msg(req)).is_err() {
+        if outbox.send(message).is_err() {
             self.pending.lock().await.remove(&req);
             return Err(FetchError::Offline(device));
         }

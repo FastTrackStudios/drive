@@ -1011,6 +1011,7 @@ async fn home(
     let endpoint = drive_transfer::addr_to_string(&peer.addr());
     w.rooms
         .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            space::set_stay_home(d, "desk").unwrap();
             space::set_endpoint(d, "sams-tower", &peer.id().to_string(), &endpoint).unwrap()
         })
         .await
@@ -1056,7 +1057,8 @@ async fn home(
         while let Some(cmd) = commands.recv().await {
             if let ToClient::Browse { req, ask } = cmd {
                 assert!(
-                    matches!(ask,Browse::ProvideLocation{location,path} if location=="desk" && path==BASS)
+                    matches!(&ask, Browse::ProvideLocation{location,path} if location=="desk" && path==BASS)
+                        || matches!(&ask, Browse::Provide{path,..} if path==BASS)
                 );
                 let result = if !path.exists() {
                     Err(drive_proto::BROWSE_ENTRY_MISSING.to_string())
@@ -1953,4 +1955,107 @@ async fn review_orders_songs_and_keeps_the_conversation_with_its_selection() {
     assert_eq!(full.status, 429);
     assert_eq!(full.json(), json!({"error":"full"}));
     assert_eq!(w.app("sam", Method::POST, &notes, extra).await.status, 201);
+}
+
+#[tokio::test]
+async fn originals_stream_to_members_and_guests() {
+    let host = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let w = world(host.path()).await;
+    let mut bytes = tone();
+    bytes.truncate(128 * 1024);
+    w.rooms
+        .store
+        .put_index(
+            SPACE,
+            &LocationIndex {
+                location: "desk".into(),
+                root: String::new(),
+                built: 2,
+                entries: vec![IndexEntry {
+                    path: BASS.into(),
+                    dir: false,
+                    size: bytes.len() as u64,
+                    mtime: 2,
+                    sampled: String::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    // This fixture deliberately sends an ordinary Provided answer. The
+    // registry alone must be enough to prevent a cache fill.
+    let path = BASS.replace(' ', "%20");
+    let fetch = format!("/fetch/{SPACE}/desk?path={path}");
+    let browse = format!("/browse/{SPACE}/sams-tower/file?root=/&path={path}");
+    let media = w
+        .app(
+            "sam",
+            Method::POST,
+            &format!("/media/sign?space={SPACE}"),
+            json!({"location":"desk","path":BASS}),
+        )
+        .await
+        .json();
+    let token = w.link_to(BASS, json!({})).await;
+    let public = at(&token, &mix(BASS));
+    for url in [
+        fetch.as_str(),
+        browse.as_str(),
+        media["url"].as_str().unwrap(),
+        public.as_str(),
+    ] {
+        let got = w
+            .get_with(
+                url,
+                &[
+                    ("authorization", "Bearer sam"),
+                    ("range", "bytes=4096-4223"),
+                ],
+            )
+            .await;
+        assert_eq!(got.status, 206, "{}", got.text());
+        assert_eq!(&got.body[..], &bytes[4096..4224]);
+        let got = w.get_with(url, &[("authorization", "Bearer sam")]).await;
+        assert_eq!(got.status, 200);
+        assert_eq!(&got.body[..], &bytes[..]);
+        assert!(
+            got.headers["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+    }
+    let mut archive = zipped(&w.get(&at(&token, "/zip")).await);
+    let mut original = Vec::new();
+    archive
+        .by_index(0)
+        .unwrap()
+        .read_to_end(&mut original)
+        .unwrap();
+    assert_eq!(original, bytes);
+    let base = format!("/browse/{SPACE}/sams-tower");
+    for action in ["keep", "index-home"] {
+        let denied = w
+            .app(
+                "sam",
+                Method::POST,
+                &format!("{base}/{action}"),
+                json!({"root":"/","path":"Music","at":"Music","name":"Music"}),
+            )
+            .await;
+        assert!(!denied.status.is_success());
+    }
+    assert!(w.rooms.fetch(SPACE, "desk", BASS).await.is_err());
+    assert!(
+        w.rooms
+            .make_sidecars(SPACE, "desk", BASS, vec!["text".into()], false)
+            .await
+            .is_err()
+    );
+    w.rooms.sync.flush_now().await;
+    task.abort();
+    peer.shutdown().await;
+    no_audio(host.path(), &bytes);
 }

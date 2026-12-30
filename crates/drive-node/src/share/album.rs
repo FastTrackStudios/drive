@@ -764,7 +764,7 @@ async fn audio(
         match transfer::provide_with_wait(&c.rooms, &space, &device, ask, Duration::from_secs(6))
             .await
         {
-            Ok(Some((p, source)))
+            Ok(Some((p, source, _)))
                 if p.size == src.size && p.hash.eq_ignore_ascii_case(&src.hash) =>
             {
                 Some((p, source))

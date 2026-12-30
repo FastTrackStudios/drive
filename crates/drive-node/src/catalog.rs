@@ -918,12 +918,14 @@ pub(crate) async fn fetch_one(
             location: location.to_string(),
             path: path.to_string(),
         };
-        if let Some((got, src)) = crate::transfer::provide(&c.rooms, space_id, &device, ask).await?
+        if let Some((got, src, retention)) =
+            crate::transfer::provide(&c.rooms, space_id, &device, ask).await?
         {
             if another(&got.hash) {
                 return Err(FetchError::Offline(device));
             }
-            if matches!(c.blobs.size(&got.hash).await, Ok(Some(n)) if n == got.size) {
+            let cacheable = retention == crate::transfer::Retention::Cacheable;
+            if cacheable && matches!(c.blobs.size(&got.hash).await, Ok(Some(n)) if n == got.size) {
                 return Ok(
                     match crate::get_blob_ranged(
                         UrlPath(got.hash),
@@ -943,7 +945,7 @@ pub(crate) async fn fetch_one(
             };
             let reply = crate::transfer::Reply {
                 name: name.to_string(),
-                cache: (got.size <= keep_up_to).then(|| c.blobs.clone()),
+                cache: (cacheable && got.size <= keep_up_to).then(|| c.blobs.clone()),
                 inline,
             };
             return Ok(crate::transfer::respond(t, &got, src, headers, reply));

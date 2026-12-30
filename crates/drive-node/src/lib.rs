@@ -732,6 +732,10 @@ pub(crate) async fn build(
                     axum::routing::post(browse::index),
                 )
                 .route(
+                    "/browse/{space}/{device}/index-home",
+                    axum::routing::post(browse::index_home),
+                )
+                .route(
                     "/browse/{space}/{device}/keep",
                     axum::routing::post(browse::keep),
                 )

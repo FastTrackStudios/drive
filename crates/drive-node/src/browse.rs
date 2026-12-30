@@ -522,7 +522,7 @@ pub async fn file(
         path: path.clone(),
     };
     match crate::transfer::provide(&s.rooms, &space, &device, ask).await {
-        Ok(Some((got, src))) => {
+        Ok(Some((got, src, _))) => {
             if let Some(t) = s.rooms.transfer.get() {
                 let name = match q(&p, "name") {
                     "" => path_name(&path).to_string(),
@@ -761,6 +761,20 @@ pub async fn index(
     State(s): State<Routes>,
     Json(r): Json<IndexReq>,
 ) -> Response {
+    register(s, space, device, r, false).await
+}
+
+/// A separate route so a node predating this policy cannot silently
+/// accept an ordinary location by ignoring a new JSON field.
+pub async fn index_home(
+    UrlPath((space, device)): UrlPath<(String, String)>,
+    State(s): State<Routes>,
+    Json(r): Json<IndexReq>,
+) -> Response {
+    register(s, space, device, r, true).await
+}
+
+async fn register(s: Routes, space: String, device: String, r: IndexReq, home: bool) -> Response {
     let Some(dname) = device_name(&s.rooms, &space, &device).await else {
         return answer(StatusCode::NOT_FOUND, "missing", "no such device");
     };
@@ -777,7 +791,14 @@ pub async fn index(
         path: r.path.trim_matches('/').to_string(),
         name: name.to_string(),
     };
-    match ask_device(&s, &space, &device, ask).await {
+    let result = if home {
+        s.rooms
+            .browse_checked(&space, &device, ask, QUICK, true)
+            .await
+    } else {
+        ask_device(&s, &space, &device, ask).await
+    };
+    match result {
         Ok(Browsed::Key(id)) => {
             tracing::info!(browse.space = %space, browse.device = %device, location.id = %id, "a browsed folder became a location");
             Json(serde_json::json!({ "location": id })).into_response()
