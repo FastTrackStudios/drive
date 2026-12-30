@@ -1420,9 +1420,11 @@ async fn a_page_whose_last_version_is_lost_goes_on_with_both_texts() {
     let (a, _b, folder, _keep) = owned().await;
     let (w, _) = a.own("Studio/Songs").await.unwrap();
     let at = "Studio/Songs/Song B/Ideas.md";
-    crate::pages::create(&a, at, "In the Drive.\n")
+    let page = crate::pages::create(&a, at, "In the Drive.\n")
         .await
         .unwrap();
+    // (Nothing is lost before the node has answered.)
+    a.drive.synced(&page.doc_id).await;
     a.reconcile(&w).await.unwrap();
     // The view names a version nobody has.
     let other = loro::LoroDoc::new();
