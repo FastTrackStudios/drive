@@ -1,4 +1,4 @@
-//! The tools for links out (docs/links.md): `send_link` makes one, `links`
+//! The tools for links out (docs/links.md): `share_link` makes one, `links`
 //! lists them. Taking one back stays a person's: the app, or `drive share
 //! rm TOKEN`.
 
@@ -103,7 +103,7 @@ fn wanted(args: &Value) -> Result<Wanted, String> {
     })
 }
 
-/// `send_link`: a link to one file, folder or project.
+/// `share_link`: a link to one file, folder or project.
 pub async fn send(ctx: &Ctx, args: &Value) -> Result<Value, String> {
     let dry = given(args, "dry_run", "true or false", Value::as_bool)?.unwrap_or(false);
     let body = shares::prepare(&ctx.a, &wanted(args)?).await?;

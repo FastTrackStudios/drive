@@ -278,7 +278,7 @@ fn tools_are_described_and_none_destroys() {
         "create_project",
         "index_folder",
         "ignore_folder",
-        "send_link",
+        "share_link",
         "propose_rule",
         "plan",
         "apply_plan",
@@ -1165,7 +1165,7 @@ async fn a_link_is_sent_when_it_is_meant() {
         "thing": "drive:Songs/lyrics.txt", "for": "Dana", "expires": "7d",
         "password": "blue notes", "dry_run": true
     });
-    let v = w.call("send_link", ask.clone()).await.unwrap();
+    let v = w.call("share_link", ask.clone()).await.unwrap();
     assert_eq!(v["would_send"]["title"], "lyrics.txt");
     assert_eq!(v["would_send"]["path"], "Songs/lyrics.txt");
     assert_eq!(v["would_send"]["password"], true);
@@ -1174,7 +1174,7 @@ async fn a_link_is_sent_when_it_is_meant() {
     assert_eq!(none["total"], 0);
 
     ask["dry_run"] = json!(false);
-    let v = w.call("send_link", ask).await.unwrap();
+    let v = w.call("share_link", ask).await.unwrap();
     let url = v["url"].as_str().unwrap();
     assert!(url.contains("/s/home/"), "{url}");
     assert_eq!(v["opens_elsewhere"], false);
@@ -1195,7 +1195,7 @@ async fn a_link_is_sent_when_it_is_meant() {
 
     let loc = w.ctx().location("Scratch").unwrap();
     let folder = json!({ "thing": "Scratch:Mixes", "dry_run": true });
-    let v = w.call("send_link", folder).await.unwrap();
+    let v = w.call("share_link", folder).await.unwrap();
     assert_eq!(v["would_send"]["location"], json!(loc.id));
     assert_eq!(v["would_send"]["path"], "Mixes");
     for bad in [
@@ -1208,7 +1208,7 @@ async fn a_link_is_sent_when_it_is_meant() {
         json!({ "thing": "Scratch:Mixes", "dry_run": "yes" }),
         json!({ "for": "Dana" }),
     ] {
-        assert!(w.call("send_link", bad.clone()).await.is_err(), "{bad}");
+        assert!(w.call("share_link", bad.clone()).await.is_err(), "{bad}");
     }
     assert_eq!(w.ctx().writes_used(), 1, "what is refused makes nothing");
 }

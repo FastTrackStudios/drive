@@ -18,7 +18,7 @@ pub const SAFETY: &str = "\
 - Moves inside the Drive tree only change where an entry is listed; every file stays.
 - A computer's files are moved and copied only by rules. A rule an agent proposes is created OFF and as a DRY RUN; its preview shows what it would do. No tool can switch a rule on or make it live: a person does that, in the Drive app (Rules) or with `drive rules on NAME` and `drive rules live NAME`.
 - Even a live rule moves a computer's files only on devices whose owner set `allow_rule_moves`, and a move is a verified copy with the original kept in the location's `.drive-trash`.
-- `send_link` lets whoever holds the link see that one file, folder or project: show the person what it offers and ask first. No tool takes a link back; a person does, in the Drive app or with `drive share rm TOKEN`.
+- `share_link` lets whoever holds the link see that one file, folder or project: show the person what it offers and ask first. No tool takes a link back; a person does, in the Drive app or with `drive share rm TOKEN`.
 - Every write tool takes `dry_run: true` to show what it would do without doing it.
 - A session has a cap on writes; listings are paged; calls time out.
 - Every change records `agent: <client> on <device>` as its author in the documents' history.
@@ -464,8 +464,8 @@ pub fn defs() -> Vec<Def> {
             ),
         },
         Def {
-            name: "send_link",
-            title: "Send a link",
+            name: "share_link",
+            title: "Share a link",
             description: "Make a link (docs/links.md) to one file, folder or project that opens in any browser with nothing installed, and return its address. Whoever holds it sees what it offers: ask the person first, with a dry run. Notes and approvals on it come back to Drive. Only a person takes it back, in the Drive app or with `drive share rm TOKEN`.",
             write: true,
             schema: props(
@@ -610,7 +610,7 @@ pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "create_project" => write::create_project(ctx, args).await,
         "index_folder" => write::index_folder(ctx, args).await,
         "ignore_folder" => write::ignore_folder(ctx, args).await,
-        "send_link" => links::send(ctx, args).await,
+        "share_link" => links::send(ctx, args).await,
         "propose_rule" => write::propose_rule(ctx, args).await,
         "plan" => plan::plan(ctx, args).await,
         "apply_plan" => plan::apply(ctx, args).await,

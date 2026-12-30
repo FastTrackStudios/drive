@@ -121,7 +121,7 @@ changes nothing (and costs no writes).
 | `create_project`, `add_to_project` | A project; a folder of a location as one of its parts, or an app document. |
 | `index_folder` | Make a folder of a computer a location (indexing only reads it). |
 | `ignore_folder` | Hide a folder of a location from the index (`location`, `path`): it goes into the location's ignore list ([files.md](files.md)) as `/path/`, and its device walks the location again, so the folder leaves the index, search, duplicates and what is kept available. Nothing on disk is touched; a person takes it back with `drive location unignore LOCATION /path/` or in the app. `locations` and `folder_summary` show each location's `ignores`. |
-| `send_link` | A link to one file, folder or project that opens in any browser ([links.md](links.md)); its address. Whoever holds it sees what it offers: ask the person first, with `dry_run`. Only a person takes one back. |
+| `share_link` | A link to one file, folder or project that opens in any browser ([links.md](links.md)); its address. Whoever holds it sees what it offers: ask the person first, with `dry_run`. Only a person takes one back. |
 | `propose_rule` | A file rule in [rules.md](rules.md)'s JSON, made **off and as a dry run** whatever the JSON says, with its dry run returned. |
 | `plan`, `apply_plan` | A one-off reorganisation: a batch of `tag`, `untag`, `set_field`, `add_to_project`, `copy`, `move` and `rename` operations, previewed first, then applied. |
 
