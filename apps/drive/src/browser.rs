@@ -33,7 +33,7 @@ use crate::common::{Failed, Nothing, Waiting};
 use crate::folder::{FolderHead, InProjects, KeptOn, NewFolder, amount, files_and_size};
 pub use crate::items::Items;
 use crate::look;
-pub use crate::nav::{Nav, Place, Sort, View, use_nav};
+pub use crate::nav::{Nav, Place, Sort, use_nav};
 use crate::projects::AsPart;
 use crate::shell::browsable;
 
@@ -1580,7 +1580,7 @@ fn quick_look_key(mut nav: Nav, key: &str, columns: usize) {
         }
         "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
             let items = nav.visible.read().clone();
-            let grid = *nav.view.peek() == View::Grid;
+            let grid = nav.view.peek().is_grid(false, || false);
             let step = match key {
                 "ArrowUp" | "ArrowDown" if grid => columns.max(1),
                 _ => 1,

@@ -736,7 +736,8 @@ fn DriveTopBar() -> Element {
     let lists = (lists_files(&place) || searching) && !(nav.preview)();
     let narrow = narrow(shell);
     let can_columns = columned(nav, narrow);
-    let grid = (nav.view)() == View::Grid;
+    let phone = shell.form() == FormFactor::Phone;
+    let grid = (nav.view)().is_grid(phone, || crate::items::mostly_pictures(&nav.visible.read()));
     let columns = can_columns && (nav.view)() == View::Columns;
     let inspecting = nav.inspecting(narrow);
     let (sort, desc) = (nav.sort)();

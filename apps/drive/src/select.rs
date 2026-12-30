@@ -18,7 +18,7 @@ use dioxus::prelude::*;
 
 use crate::browser::Item;
 use crate::item_menu::Hands;
-use crate::nav::{Nav, Navs, View, use_nav};
+use crate::nav::{Nav, Navs, use_nav};
 
 /// Picking's sheet: the ticks, the rectangle, the bar, the details of many.
 pub const STYLE: Asset = asset!("/assets/select.css");
@@ -416,7 +416,8 @@ fn pick_key(nav: Nav, key: &str, columns: usize) {
         "All" => pick_all(nav),
         _ => {
             let (was, list) = (now(nav), listed(nav));
-            let rows = matches!(key, "ArrowUp" | "ArrowDown") && *nav.view.peek() == View::Grid;
+            let rows =
+                matches!(key, "ArrowUp" | "ArrowDown") && nav.view.peek().is_grid(false, || false);
             let step = if rows { columns.max(1) } else { 1 };
             let forward = matches!(key, "ArrowDown" | "ArrowRight");
             if let Some(to) = stepped(&list, was.lead.as_deref(), step, forward) {

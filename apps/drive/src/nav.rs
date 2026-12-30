@@ -76,11 +76,26 @@ pub enum Place {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum View {
+    /// Nobody chose: what suits the screen and what is listed
+    /// ([`View::is_grid`]).
+    Auto,
     Grid,
     List,
     /// A list with the folders above beside it ([`crate::columns`]); where
     /// there is no room or no folder above, a list.
     Columns,
+}
+
+impl View {
+    /// Whether files show as a grid. Unless somebody chose, a phone has room
+    /// for names in a list, and photos are looked at, not read.
+    pub fn is_grid(self, phone: bool, photos: impl FnOnce() -> bool) -> bool {
+        match self {
+            View::Auto => !phone || photos(),
+            View::Grid => true,
+            View::List | View::Columns => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,7 +152,7 @@ impl Default for TabState {
                 place: Place::Drive(None),
                 within: None,
             },
-            view: View::Grid,
+            view: View::Auto,
             sort: (Sort::Name, false),
         }
     }
@@ -562,11 +577,21 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_lists_files_and_shows_photos_until_somebody_chooses() {
+        let (phone, desk) = (true, false);
+        assert!(View::Auto.is_grid(desk, || false));
+        assert!(!View::Auto.is_grid(phone, || false));
+        assert!(View::Auto.is_grid(phone, || true));
+        assert!(View::Grid.is_grid(phone, || false));
+        assert!(!View::List.is_grid(desk, || true));
+    }
+
+    #[test]
     fn a_pane_with_no_state_opens_at_the_drives_root() {
         let state = TabState::parse("");
         assert_eq!(state.at.place, Place::Drive(None));
         assert_eq!(state.at.within, None);
-        assert_eq!(state.view, View::Grid);
+        assert_eq!(state.view, View::Auto);
         assert_eq!(TabState::parse("{not json"), TabState::default());
     }
 }
