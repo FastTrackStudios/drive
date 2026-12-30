@@ -119,3 +119,50 @@ pub fn Region(
         }
     }
 }
+
+/// A layer over a waveform: a press on it, or a finger drawn along it, goes
+/// to that moment.
+#[component]
+pub fn Scrub(
+    /// How far along the press is, `0..1`.
+    on_seek: EventHandler<f32>,
+    children: Element,
+) -> Element {
+    let id = use_hook(super::fresh_id);
+    let mut held = use_signal(|| false);
+    let seek = {
+        let id = id.clone();
+        move |e: &PointerEvent| {
+            let Some(el) = super::element::<web_sys::Element>(&id) else {
+                return;
+            };
+            let r = el.get_bounding_client_rect();
+            if r.width() > 0.0 {
+                let along = (e.client_coordinates().x - r.left()) / r.width();
+                on_seek.call(along.clamp(0.0, 1.0) as f32);
+            }
+        }
+    };
+    let drawn = seek.clone();
+    rsx! {
+        div { class: "dv-region",
+            {children}
+            div {
+                id: "{id}",
+                class: "dv-pick dv-scrub",
+                onpointerdown: move |e: PointerEvent| {
+                    held.set(true);
+                    seek(&e);
+                },
+                onpointermove: move |e: PointerEvent| {
+                    if *held.peek() {
+                        drawn(&e);
+                    }
+                },
+                onpointerup: move |_| held.set(false),
+                onpointerleave: move |_| held.set(false),
+                onpointercancel: move |_| held.set(false),
+            }
+        }
+    }
+}
