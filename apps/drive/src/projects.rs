@@ -238,8 +238,11 @@ pub fn ProjectView(space: String, id: String) -> Element {
             }
             h2 { class: "sec", "Shared with orgs" }
             SharedWith { reg: reg.clone(), owner: space.clone(), project: pid.clone(), with: p.shared_with.clone() }
-            h2 { class: "sec", "Share" }
-            ShareLinks { reg: reg.clone(), space: space.clone(), project: pid.clone() }
+            if (nav.within)().is_none() {
+                crate::review::ReviewList { space: space.clone(), project: pid.clone() }
+                h2 { class: "sec", "Links" }
+                crate::links::ProjectLinks { space: space.clone(), project: pid.clone() }
+            }
             h2 { class: "sec", "Documents" }
             if doc_items.is_empty() {
                 p { class: "empty", "No documents yet. Pick a song in Apps › Studio and tick this project." }
@@ -349,100 +352,8 @@ pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
     }
 }
 
-/// A project's share links: anyone holding one sees its files and can
-/// download and/or comment on them, according to the link's permissions.
-#[component]
-fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
-    let ctx = drive_dioxus::use_drive();
-    let r = reg.loro();
-    let links = proj::shares(&r, &project);
-    let origin = crate::host::origin();
-    let mut allow_download = use_signal(|| true);
-    let mut allow_comments = use_signal(|| true);
-    let make = {
-        let (reg, project) = (reg.clone(), project.clone());
-        move |kinds: Vec<String>| {
-            let token = crate::host::uuid();
-            if token.len() < 16 {
-                return;
-            }
-            let by = ctx.me.peek().name.clone();
-            let dl = allow_download();
-            let cm = allow_comments();
-            reg.edit(|d| {
-                let _ = proj::add_share_with(d, &token, &project, &kinds, &by, dl, cm);
-            });
-        }
-    };
-    let (all, audio) = (make.clone(), make);
-    rsx! {
-        div { class: "actions sharebar",
-            label { class: "pin",
-                input {
-                    r#type: "checkbox",
-                    checked: allow_download(),
-                    onchange: move |e: FormEvent| allow_download.set(e.checked()),
-                }
-                span { "Downloads" }
-            }
-            label { class: "pin",
-                input {
-                    r#type: "checkbox",
-                    checked: allow_comments(),
-                    onchange: move |e: FormEvent| allow_comments.set(e.checked()),
-                }
-                span { "Comments" }
-            }
-            button { class: "primary ghost", onclick: move |_| all(Vec::new()), "Share all files" }
-            button { class: "primary ghost", onclick: move |_| audio(vec!["audio".to_string()]), "Share the audio" }
-        }
-        for l in links {
-            {
-                let url = format!("{origin}/s/{}/{}", space, l.token);
-                let scope = if l.kinds.is_empty() { "All files".to_string() } else { format!("Only {}", l.kinds.join(", ")) };
-                let perm = match (l.download, l.comments) {
-                    (true, true) => "download & comment",
-                    (true, false) => "download only",
-                    (false, true) => "comment only",
-                    (false, false) => "view only",
-                };
-                let what = format!("{scope} · {perm}");
-                let (reg, token, u) = (reg.clone(), l.token.clone(), url.clone());
-                rsx! {
-                    div { key: "{l.token}", class: "sharelink",
-                        div { class: "pmain",
-                            b { "{what}" }
-                            a { class: "s1", href: "{url}", target: "_blank", "{url}" }
-                        }
-                        button {
-                            class: "primary ghost",
-                            onclick: move |_| {
-                                crate::host::copy_text(&u);
-                            },
-                            "Copy"
-                        }
-                        button {
-                            class: "x",
-                            title: "Take this link back: it stops working at once",
-                            onclick: move |_| {
-                                reg.edit(|d| {
-                                    let _ = proj::remove_share(d, &token);
-                                });
-                            },
-                            "✕"
-                        }
-                    }
-                }
-            }
-        }
-        p { class: "hint",
-            "Files kept available come from the fast storage (R2) or this node; the rest come from the storage server or the computer that has them, when it is on. Nothing is uploaded ahead of time."
-        }
-    }
-}
-
 /// Which other orgs see this project. It stays this org's; their members
-/// see its parts, documents and share links.
+/// see its parts and documents.
 #[component]
 fn SharedWith(reg: Doc, owner: String, project: String, with: Vec<String>) -> Element {
     let nav = use_nav();

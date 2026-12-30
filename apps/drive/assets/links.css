@@ -1,0 +1,134 @@
+/* Links (crate::links), sending (crate::send) and review (crate::review). */
+
+/* The measures shared with the page a link opens and with Session: plain
+   rows and hairlines, one white button, glass for what stands beside it. */
+.lnk, .lnkaddress, .lnkbar, .send, .rev, .lnkmore, .lnkfind {
+  --l-ink: #f5f6f8; --l-2: rgba(255, 255, 255, .56); --l-3: rgba(255, 255, 255, .42);
+  --l-rule: rgba(255, 255, 255, .08); --l-glass: rgba(255, 255, 255, .09);
+}
+.lnk .primary, .lnkaddress .primary, .lnkbar .primary, .send .primary {
+  display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 16px; border: 0;
+  border-radius: 24px; background: var(--l-ink); color: #000; font-size: 14px; font-weight: 600; text-decoration: none; white-space: nowrap;
+}
+.lnk .primary.ghost, .lnkaddress .primary.ghost, .lnkbar .primary.ghost, .send .primary.ghost { background: var(--l-glass); color: var(--l-ink); }
+.lnk .primary.ghost:hover, .lnkaddress .primary.ghost:hover, .lnkbar .primary.ghost:hover, .send .primary.ghost:hover { background: rgba(255, 255, 255, .14); }
+.lnk .primary:disabled, .send .primary:disabled { opacity: .5; cursor: default; }
+.lnk .primary.ghost.bad, .send .primary.ghost.bad { color: #fca5a5; }
+
+/* ── the list of links ── */
+.lnks { display: flex; flex-direction: column; margin-bottom: 6px; }
+.lnk { position: relative; padding: 10px 0; min-width: 0; }
+.lnk::after, .rev::after { content: ""; position: absolute; left: 52px; right: 0; bottom: 0; height: 1px; background: var(--l-rule); }
+.lnkhead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; min-height: 48px; }
+.lnkmain { flex: 1 1 240px; min-width: 0; display: flex; align-items: center; gap: 12px; text-align: left; border-radius: 8px; }
+.lnkicon { width: 40px; height: 34px; flex: none; object-fit: contain; }
+.lnktext { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lnktitle { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.lnkname { min-width: 0; color: var(--l-ink); font-size: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lnklock { display: inline-flex; flex: none; color: var(--l-2); }
+.lnkabout, .lnkstate { color: var(--l-2); font-size: 13px; }
+.lnkabout { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lnkstate { display: flex; flex-wrap: wrap; gap: 0 14px; font-variant-numeric: tabular-nums; }
+.lnkacts { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.lnkdots { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; color: var(--l-2); }
+.lnkdots:hover { color: var(--l-ink); }
+.lnk.ended .lnkname, .lnk.ended .lnkabout { color: var(--l-3); }
+.lnk.ended .lnkicon { opacity: .45; filter: grayscale(.6); }
+
+/* One opened: what can be done with it, and what its holders did. */
+.lnkdo { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 0 52px; }
+.lnkurl { flex: 1 1 100%; min-width: 0; color: var(--l-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: all; }
+.lnkask { color: var(--l-ink); font-size: 14px; }
+.phoneonly { display: none !important; }
+.lnkdid { list-style: none; margin: 10px 0 0 52px; padding: 0; font-size: 13px; }
+.lnkdid li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; min-width: 0; }
+.lnkwho { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.lnkwhen { flex: none; color: var(--l-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.lnkrest { color: var(--l-2); font-size: 13px; }
+.lnkrest:hover { color: var(--l-ink); }
+
+/* Above the rows: searching them, and where links open. */
+.lnkfind { width: 100%; height: 40px; margin-bottom: 8px; border-radius: 20px; border: 0; background: var(--l-glass); padding: 0 16px; outline: none; }
+.lnkfind:focus, .lnkaddress input:focus { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .28); }
+.lnkaddress { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-bottom: 14px; }
+.lnkaddress label { color: var(--l-2); font-size: 14px; }
+.lnkaddress input { flex: 1 1 220px; min-width: 0; max-width: 420px; height: 36px; border-radius: 18px; border: 0; background: var(--l-glass); padding: 0 14px; outline: none; font-size: 14px; }
+.lnkaddress .senderr { flex-basis: 100%; }
+.linkspage .panehead { flex-wrap: wrap; }
+.lnkmore { display: block; margin: 8px auto 0; height: 38px; }
+.lnkbar { display: flex; margin-bottom: 10px; }
+
+/* A file's lines in the inspector. */
+.outs { display: flex; flex-direction: column; }
+.outline { min-height: 26px; text-align: left; color: var(--ink-2); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline:hover { color: var(--ink); }
+
+/* ── the send sheet ── */
+.send { display: flex; flex-direction: column; gap: 16px; padding: 4px 4px 14px; min-width: 0; }
+.sfield { display: flex; flex-direction: column; align-items: stretch; gap: 7px; min-width: 0; }
+.sfield > span, .sfield > label { color: var(--l-2); font-size: 13px; }
+.sfield .segmented { align-self: flex-start; max-width: 100%; }
+.send input, .send textarea {
+  width: 100%; min-width: 0; height: 44px; border-radius: 22px; border: 0; background: var(--l-glass);
+  color: var(--l-ink); color-scheme: dark; padding: 0 16px; font: inherit; outline: none;
+}
+.send textarea { height: auto; min-height: 66px; padding: 11px 16px; resize: vertical; }
+.send input::placeholder, .send textarea::placeholder { color: var(--l-3); }
+.send input:focus, .send textarea:focus { box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .28); }
+.sallow { display: flex; flex-wrap: wrap; gap: 8px; }
+.sallow .toggle { height: 34px; border-radius: 17px; padding: 0 14px 0 6px; }
+.sendmore { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; text-align: left; color: var(--l-2); font-size: 15px; font-weight: 500; }
+.sendmore:hover { color: var(--l-ink); }
+.sendrules { display: flex; flex-direction: column; gap: 16px; }
+.send .sdate { width: auto; align-self: flex-start; }
+.spass { display: flex; gap: 8px; }
+.spass input { flex: 1; }
+.spass .primary { flex: none; }
+.slimit { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
+.send .slimit input { width: 92px; }
+.sendfoot { display: flex; flex-wrap: wrap; gap: 10px; }
+.send .sendfoot .primary { height: 48px; padding: 0 20px; font-size: 16px; }
+.sendfoot .primary:first-child { flex: 1 1 180px; }
+.spass .primary { height: 44px; }
+.senderr { margin: 0; color: #f87171; font-size: 13.5px; }
+.send .madeurl { height: 48px; border-radius: 24px; padding: 0 20px; font-size: 16px; text-overflow: ellipsis; }
+.madehere { margin: -4px 0 0; color: var(--ink-2); font-size: 13.5px; }
+
+/* The files a link can go on with. */
+.nears { display: flex; flex-direction: column; }
+.near { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; border-bottom: 1px solid var(--l-rule); text-align: left; font-size: 16px; }
+.near:last-child { border-bottom: 0; }
+.near:disabled { opacity: .55; cursor: default; }
+
+/* ── review, on a project's page ── */
+.revs { display: flex; flex-direction: column; }
+.rev { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-height: 60px; padding: 9px 0; text-align: left; min-width: 0; }
+.revname { flex: 1 1 160px; min-width: 0; color: var(--l-ink); font-size: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.revsaid { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
+.rev .chip { height: auto; padding: 0; background: none; border: 0; font-size: 13px; }
+
+.lnkmain:focus-visible, .rev:focus-visible, .near:focus-visible, .sendmore:focus-visible, .outline:focus-visible, .lnkdots:focus-visible, .lnkrest:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+/* ── phones and fingers ── */
+@media (max-width: 599px) {
+  .lnkopen { display: none !important; }
+  .lnkdo .phoneonly { display: inline-flex !important; }
+  .lnkname, .revname { font-size: 17px; }
+  .lnkacts { flex: 1 1 100%; margin-left: 52px; }
+  .lnkacts .primary { flex: 1; }
+  .revsaid { flex-basis: 100%; padding-left: 52px; }
+  .send input, .send textarea, .lnkfind, .lnkaddress input { font-size: 16px; }
+  .sendfoot .primary { flex: 1 1 120px; }
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .lnk .primary, .lnkaddress .primary, .lnkbar .primary, .lnkaddress input, .lnkfind, .lnkmore { height: 44px; }
+  .lnkdots { width: 44px; height: 44px; }
+  .lnkrest, .outline { min-height: 44px; }
+  .sallow .toggle { height: 44px; border-radius: 22px; padding-left: 11px; }
+  .sendmore { min-height: 44px; }
+  .send .segmented .mode-button { height: 38px; }
+  .insheet .iacts .primary, .viewhead .actions .primary.sendbtn { height: 44px; }
+  .linkspage .seg button { height: 38px; }
+}

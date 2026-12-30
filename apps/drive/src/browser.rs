@@ -98,6 +98,10 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
+fn name_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 /// A hit from the node's catalog (search, a folder, at-risk files), as it
 /// is sent: read straight from the answer's bytes, since a folder can hold
 /// tens of thousands.
@@ -429,6 +433,9 @@ pub fn Content(space: String) -> Element {
         Place::Devices => rsx! {
             crate::files::DevicesPage { space }
         },
+        Place::Links => rsx! {
+            crate::links::LinksPage { space }
+        },
         Place::Sites => rsx! {
             crate::sites::SitesPage { space }
         },
@@ -618,6 +625,12 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
                         }
                     },
                 }
+                if cur.is_some_and(|c| !tree::in_trash(&f, c)) {
+                    crate::send::SendOffer {
+                        offer: crate::send::Offer::folder(&space, drive_files::projects::TREE, &base, name_of(&base)),
+                        quiet: true,
+                    }
+                }
                 label { class: "primary uploadbtn",
                     "Upload"
                     input { r#type: "file", multiple: true, onchange: upload }
@@ -760,6 +773,11 @@ fn AdoptedFolder(space: String, path: String) -> Element {
                     span { class: if up { "badge on" } else { "badge" },
                         if up { "online" } else { "offline · browsing its index" }
                     }
+                    crate::send::SendButton {
+                        space: space.clone(),
+                        item: logical_folder(name_of(&path).to_string(), path.clone(), String::new(), &kinds),
+                        quiet: true,
+                    }
                 }
             }
         }
@@ -879,6 +897,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     rsx! {
         div { class: "viewhead",
             div { class: "actions",
+                crate::send::SendOffer { offer: crate::send::Offer::folder(&space, &loc, &path, &folder_name), quiet: true }
                 crate::projects::AddToProject { reg: reg.clone(), location: loc.clone(), path: path.clone(), label: folder_name }
                 if !path.trim_matches('/').is_empty() {
                     DontIndex { reg: reg.clone(), loc: loc.clone(), path: path.clone() }
@@ -1184,10 +1203,12 @@ pub fn Inspector(space: String) -> Element {
                 if can_view {
                     button { class: "primary", onclick: move |_| nav.preview.set(true), "Preview" }
                 }
+                crate::send::SendButton { space: space.clone(), item: item.clone() }
                 if let Some(href) = download.clone() {
                     Download { href, name: item.name.clone() }
                 }
             }
+            crate::links::ItemLinks { space: space.clone(), item: item.clone() }
             section { class: "isec",
                 h4 { "Details" }
                 Row { k: "Kind", v: item.kind.name.clone() }
@@ -1198,9 +1219,8 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 Row { k: "Where", v: where_ }
-                if let Some(h) = &item.available {
+                if item.available.is_some() {
                     Row { k: "Reachable", v: "anywhere (kept on the node)".to_string() }
-                    ShareLink { hash: h.clone(), name: item.name.clone() }
                 }
                 if let Src::Doc { peers, .. } = &item.src {
                     Row { k: "Open now", v: format!("{peers}") }
@@ -1738,30 +1758,6 @@ pub fn Preview(space: String) -> Element {
     }
 }
 
-/// A link to a file kept on the node, to copy and send.
-#[component]
-fn ShareLink(hash: String, name: String) -> Element {
-    let origin = crate::host::origin();
-    let url = format!("{origin}/blobs/{hash}?name={}", enc(&name));
-    // The link copied, not just "something was": the same panel showing
-    // another file's link says "Copy link" again (drive#64).
-    let mut copied = use_signal(|| None::<String>);
-    let u = url.clone();
-    rsx! {
-        div { class: "share",
-            input { readonly: true, value: "{url}" }
-            button {
-                class: "primary ghost",
-                onclick: move |_| {
-                    crate::host::copy_text(&u);
-                    copied.set(Some(u.clone()));
-                },
-                if copied().as_deref() == Some(url.as_str()) { "Copied" } else { "Copy link" }
-            }
-        }
-    }
-}
-
 #[component]
 fn Row(k: String, v: String) -> Element {
     rsx! {
@@ -1886,32 +1882,6 @@ fn TreeCopies(
 /// be pinned to a moment (and a moment played back).
 #[component]
 fn ItemComments(space: String, item: Item, download: Option<String>) -> Element {
-    use drive_files::projects as proj;
-    let reg = use_doc(space_doc(&space));
-    let files = use_doc(files_doc(&space));
-    let place = match &item.src {
-        Src::Tree { id, .. } => {
-            tree::parse_id(id).map(|id| (proj::TREE, tree::path_of(&files.loro(), id)))
-        }
-        Src::Index { location, path, .. } => Some((location.as_str(), path.clone())),
-        _ => None,
-    };
-    let on_a_link = place.is_some_and(|(location, path)| {
-        let r = reg.loro();
-        proj::projects(&r).iter().any(|project| {
-            project
-                .parts
-                .iter()
-                .any(|p| p.space.is_empty() && p.location == location && p.contains(&path))
-                && proj::shares(&r, &project.id).iter().any(|l| {
-                    l.comments
-                        && (l.expires == 0 || l.expires > drive_files::now_ms())
-                        && (l.kinds.is_empty()
-                            || l.kinds.contains(&item.kind.id)
-                            || l.kinds.contains(&item.kind.parent))
-                })
-        })
-    });
     let (target, version) = match &item.src {
         Src::Tree { id, hash } => (
             drive_spine::comments::Target::File(id.clone()),
@@ -1955,7 +1925,7 @@ fn ItemComments(space: String, item: Item, download: Option<String>) -> Element 
                     audio { id: "{player_id}", class: "iplayer", controls: true, preload: "none", src: download.clone().unwrap_or_default() }
                 }
             }
-            drive_dioxus::comments::CommentsPanel { key: "{item.key()}", target, version, player, on_a_link }
+            crate::links::ItemNotes { key: "{item.key()}", space, item: item.clone(), target, version, player }
         }
     }
 }

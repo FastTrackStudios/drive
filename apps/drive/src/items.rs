@@ -264,6 +264,8 @@ fn Rows(
     let page = nav.page;
     // The space the items are in (a project another org shared: that org).
     let space = (nav.within)().unwrap_or_else(|| drive_dioxus::use_drive().org.clone());
+    let sender = crate::send::use_sender(&space);
+    let send = use_callback(move |i: Item| sender.menu_row(&i));
     // One row's height with the gap after it, and how far down the page the
     // first row is: measured once drawn, close to it before that.
     let mut pitch = use_signal(|| if grid { 171.0 } else { 40.0 });
@@ -337,6 +339,7 @@ fn Rows(
                     space: space.clone(),
                     grid,
                     show_at,
+                    send,
                     on_height: move |height: f64| {
                         if height > 8.0 && (*pitch.peek() - height - gap).abs() > 0.5 {
                             pitch.set(height + gap);
@@ -390,6 +393,8 @@ fn ItemCell(
     on: bool,
     grid: bool,
     show_at: bool,
+    /// "Send…" for its menu.
+    send: Callback<Item, Option<MenuItem>>,
     /// Its height as drawn.
     on_height: EventHandler<f64>,
 ) -> Element {
@@ -454,6 +459,7 @@ fn ItemCell(
                 } else if viewable(&it) {
                     rows.push(MenuItem::call("Quick Look", Callback::new(move |()| nav.preview.set(true))).icon(icons::MAXIMIZE));
                 }
+                rows.extend(send.call(it));
                 if !rows.is_empty() {
                     shell.menu(p.x, p.y, rows);
                 }

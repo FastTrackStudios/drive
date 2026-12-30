@@ -49,6 +49,8 @@ pub enum Place {
     AllOrgs,
     Protection,
     Devices,
+    /// Every link that is out (`crate::links`).
+    Links,
     /// Static sites built from folders.
     Sites,
     Inbox,

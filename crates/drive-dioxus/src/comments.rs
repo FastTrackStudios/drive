@@ -1,16 +1,22 @@
 //! The comments panel every app embeds: a thing's threads (who, when,
-//! where in it), replies, resolving, and approving or sending back a
-//! version. Live and offline like any document; the model is
-//! [`drive_spine::comments`].
+//! where in it), replies, resolving, and what each person said of a
+//! version (approved, or changes asked for). A file's threads written on a
+//! link are here too, and a member says which others links show. Live and
+//! offline like any document; the model is [`drive_spine::comments`].
 //!
 //! ```ignore
 //! CommentsPanel { target: Target::File(id), version: hash, now_ms: player_time, on_seek: move |ms| seek(ms) }
 //! ```
 
 use dioxus::prelude::*;
-use drive_spine::comments::{self, Anchor, New, Target, Thread};
+use drive_client::loro::{LoroDoc, LoroResult};
+use drive_spine::comments::{self, Anchor, Comment, New, Target, Thread, Verdict};
 
-use crate::{use_doc, use_drive};
+use crate::{Doc, use_doc, use_drive};
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 fn now() -> i64 {
     crate::env::now_ms() as i64
@@ -31,12 +37,55 @@ pub fn ago(ms: i64) -> String {
         86_400..172_800 => "yesterday".into(),
         _ => {
             let (month, day, year) = crate::env::date_parts(ms as f64);
-            const M: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            format!("{} {}, {}", M[month as usize % 12], day, year)
+            format!("{} {}, {}", MONTHS[month as usize % 12], day, year)
         }
     }
+}
+
+/// `2 Dec`.
+fn day(ms: i64) -> String {
+    let (month, day, _) = crate::env::date_parts(ms as f64);
+    format!("{day} {}", MONTHS[month as usize % 12])
+}
+
+/// Whether it was a link's holder who wrote or said it.
+fn is_guest(who: &str) -> bool {
+    who.starts_with("guest:")
+}
+
+/// How someone is named: a guest is told by a tag, so without the
+/// "(guest)" their name is kept with; an address by what is before its `@`.
+fn name_of(by: &str) -> &str {
+    let name = by.trim();
+    let name = name.strip_suffix("(guest)").unwrap_or(name).trim_end();
+    match name.split_once('@') {
+        Some((who, _)) if !who.is_empty() && !name.contains(' ') => who,
+        _ if name.is_empty() => "Someone",
+        _ => name,
+    }
+}
+
+/// `Approved by Dana · 2 Dec`.
+fn verdict_words(v: &Verdict) -> String {
+    let said = match v.state.as_str() {
+        "approved" => "Approved by",
+        _ => "Changes asked by",
+    };
+    format!("{said} {} · {}", name_of(&v.by), day(v.at))
+}
+
+/// What a reply's box says before anything is typed: who reads it on their
+/// link, when the thread is on one and a guest wrote in it (the last who
+/// did).
+fn reply_hint(t: &Thread) -> String {
+    let on_a_link = !t.root.link.is_empty() || t.root.shown;
+    std::iter::once(&t.root)
+        .chain(&t.replies)
+        .rev()
+        .find(|c| on_a_link && is_guest(&c.author) && !c.deleted)
+        .map_or("Reply".to_string(), |c| {
+            format!("Reply, {} sees it", name_of(&c.by))
+        })
 }
 
 /// Where a comment points, in words.
@@ -80,6 +129,13 @@ const CSS: &str = "
 .dcm-body{white-space:pre-wrap;overflow-wrap:anywhere}
 .dcm-reply{margin:6px 0 0 12px;padding-left:9px;border-left:2px solid var(--rule,#2b2b31)}
 .dcm-act{display:flex;gap:4px;margin-top:5px}
+.dcm-act button.quiet{background:none;font-weight:500;color:var(--ink-3,#8b8b94)}
+.dcm-act button.on{background:rgba(45,212,191,.14);color:var(--accent,#2dd4bf)}
+.dcm-reply .dcm-act{margin-top:0}
+.dcm-reply .dcm-act button{padding:0;font-size:12px}
+.dcm-tag{font-size:11px;line-height:1.5;padding:0 6px;border-radius:6px;border:1px solid var(--rule,#2b2b31);color:var(--ink-3,#8b8b94)}
+.dcm-said{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;color:#f5d68a}
+.dcm-said.ok{color:#86efac}
 .dcm-compose{display:flex;flex-direction:column;gap:6px}
 .dcm-compose textarea{min-height:56px;resize:vertical;background:var(--surface,#141417);color:inherit;border:1px solid var(--rule,#2b2b31);border-radius:10px;padding:8px 10px;font:inherit;outline:none}
 .dcm-compose textarea:focus{border-color:var(--accent,#2dd4bf)}
@@ -87,7 +143,109 @@ const CSS: &str = "
 .dcm-row label{font-size:12.5px;color:var(--ink-3,#8b8b94);display:flex;align-items:center;gap:5px}
 .dcm-row button.send{margin-left:auto;background:var(--ink,#f4f4f5);color:#000}
 .dcm-empty{color:var(--ink-3,#8b8b94);font-size:13px}
+.dcm-before{display:flex;align-items:center;gap:2px;flex-wrap:wrap;color:var(--ink-3,#8b8b94);font-size:13px}
+.dcm-before button{border:0;border-radius:8px;padding:4px 9px;font:inherit;font-weight:650;cursor:pointer;background:none;color:var(--accent,#2dd4bf)}
+.dcm-before button.quiet{font-weight:500;color:var(--ink-3,#8b8b94)}
 ";
+
+/// What every piece of the panel works with: the thing's comments, and who
+/// writes here.
+#[derive(Clone, PartialEq)]
+struct Here {
+    doc: Doc,
+    /// Their email, or their name where nobody signs in.
+    author: String,
+    /// How they are shown.
+    by: String,
+    /// The file version on show; "" for documents.
+    version: String,
+    /// It is a file: links can show its threads.
+    a_file: bool,
+}
+
+impl Here {
+    /// Change the comments; whether it was done.
+    fn edit<R>(&self, f: impl FnOnce(&LoroDoc) -> LoroResult<R>) -> bool {
+        let done = self.doc.edit(f);
+        if let Err(e) = &done {
+            tracing::warn!(doc.id = %self.doc.id, error = %e, "a comment was not kept");
+        }
+        done.is_ok()
+    }
+
+    /// Write a comment, or (`parent`) a reply.
+    fn add(&self, body: &str, anchor: Anchor, parent: Option<&str>) -> bool {
+        let new = New {
+            author: &self.author,
+            by: &self.by,
+            body,
+            anchor,
+            version: &self.version,
+            parent,
+        };
+        self.edit(|d| comments::add(d, new, now()))
+    }
+
+    /// Say what the one here thinks of the version ("" takes it back).
+    fn say(&self, state: &str) {
+        self.edit(|d| {
+            let (version, who, by) = (&self.version, &self.author, &self.by);
+            comments::say(d, version, who, by, "", state, now())
+        });
+    }
+
+    /// One's own, and any guest's.
+    fn may_delete(&self, c: &Comment) -> bool {
+        !c.deleted && (c.author == self.author || is_guest(&c.author))
+    }
+}
+
+fn use_here(target: &Target, version: String, space: &str) -> Here {
+    let ctx = use_drive();
+    let doc = use_doc(if space.is_empty() {
+        target.doc_id()
+    } else {
+        drive_proto::qualify(space, &target.doc_id())
+    });
+    let by = ctx.me.peek().name.clone();
+    Here {
+        doc,
+        author: if ctx.who.is_empty() {
+            by.clone()
+        } else {
+            ctx.who
+        },
+        by,
+        version,
+        a_file: matches!(target, Target::File(_) | Target::Indexed { .. }),
+    }
+}
+
+/// The player's time: the app's own (`now_ms`), else its element's.
+fn playing_at(now_ms: Option<i64>, player: Option<&str>) -> Option<i64> {
+    if now_ms.is_some() {
+        return now_ms;
+    }
+    let id = player?;
+    crate::env::eval_f64(&format!(
+        "(document.getElementById({id:?})||{{}}).currentTime"
+    ))
+    .map(|s| (s * 1000.0).round() as i64)
+}
+
+/// Jumps the player to a time: the app's own way, else its element's.
+fn seeker(on_seek: Option<EventHandler<i64>>, player: Option<String>) -> Option<EventHandler<i64>> {
+    if on_seek.is_some() {
+        return on_seek;
+    }
+    let id = player?;
+    Some(EventHandler::new(move |ms: i64| {
+        crate::env::eval(&format!(
+            "(()=>{{const p=document.getElementById({id:?});if(p){{p.currentTime={};p.play()}}}})()",
+            ms as f64 / 1000.0
+        ));
+    }))
+}
 
 /// A thing's comments. `version`: the file version on show (its content
 /// hash; "" for documents). `now_ms`: the player's time, when there is a
@@ -96,7 +254,6 @@ const CSS: &str = "
 #[component]
 pub fn CommentsPanel(
     target: Target,
-    #[props(default)] on_a_link: bool,
     #[props(default)] version: String,
     #[props(default)] now_ms: Option<i64>,
     #[props(default)] on_seek: Option<EventHandler<i64>>,
@@ -108,112 +265,35 @@ pub fn CommentsPanel(
     /// another org); empty defaults to the active org.
     #[props(default)]
     space: String,
+    /// It is out on a link that shows notes now.
+    #[props(default)]
+    on_a_link: bool,
 ) -> Element {
-    let has_clock = now_ms.is_some() || player.is_some();
-    let read_clock = {
-        let player = player.clone();
-        move || -> Option<i64> {
-            if let Some(ms) = now_ms {
-                return Some(ms);
-            }
-            let id = player.as_ref()?;
-            crate::env::eval_f64(&format!(
-                "(document.getElementById({id:?})||{{}}).currentTime"
-            ))
-            .map(|s| (s * 1000.0).round() as i64)
-        }
-    };
-    let seek: Option<EventHandler<i64>> = match (on_seek, player.clone()) {
-        (Some(h), _) => Some(h),
-        (None, Some(id)) => Some(EventHandler::new(move |ms: i64| {
-            crate::env::eval(&format!(
-                "(()=>{{const p=document.getElementById({id:?});if(p){{p.currentTime={};p.play()}}}})()",
-                ms as f64 / 1000.0
-            ));
-        })),
-        _ => None,
-    };
-    let ctx = use_drive();
-    let doc_id = if space.is_empty() {
-        target.doc_id()
-    } else {
-        drive_proto::qualify(&space, &target.doc_id())
-    };
-    let doc = use_doc(doc_id);
-    let mut draft = use_signal(String::new);
-    let mut pin = use_signal(|| true);
-    let mut replying = use_signal(|| None::<String>);
-    let mut reply = use_signal(String::new);
+    let seek = seeker(on_seek, player.clone());
+    let here = use_here(&target, version, &space);
     let mut show_resolved = use_signal(|| false);
-    let author = if ctx.who.is_empty() {
-        ctx.me.peek().name.clone()
-    } else {
-        ctx.who.clone()
-    };
-    let by = ctx.me.peek().name.clone();
-    let d = doc.loro();
-    let threads: Vec<Thread> = comments::threads(&d)
-        .into_iter()
-        .filter(|t| !t.root.deleted || !t.replies.is_empty())
-        .collect();
-    let open = threads.iter().filter(|t| !t.root.resolved).count();
-    let resolved = threads.len() - open;
-    let review = comments::reviews(&d)
-        .into_iter()
-        .find(|r| r.version == version);
-    let older: Vec<_> = comments::unsaid(&threads)
+    let d = here.doc.loro();
+    let mut threads = comments::threads(&d);
+    threads.retain(|t| !t.root.deleted || !t.replies.is_empty());
+    let unsaid: Vec<String> = comments::unsaid(&threads)
+        .filter(|_| on_a_link)
         .map(|t| t.root.id.clone())
         .collect();
-    let count = older.len();
-    let doc_old = doc.clone();
-    let shown: Vec<Thread> = threads
-        .into_iter()
-        .filter(|t| show_resolved() || !t.root.resolved)
-        .collect();
-
-    let send = {
-        let (doc, author, by, version) = (doc.clone(), author.clone(), by.clone(), version.clone());
-        move |_| {
-            let text = draft().trim().to_string();
-            if text.is_empty() {
-                return;
-            }
-            let anchor = match (pin().then(&read_clock).flatten(), has_clock) {
-                (Some(ms), true) => Anchor::Time {
-                    start_ms: ms,
-                    end_ms: ms,
-                },
-                _ => Anchor::Whole,
-            };
-            doc.edit(|d| {
-                let _ = comments::add(
-                    d,
-                    New {
-                        author: &author,
-                        by: &by,
-                        body: &text,
-                        anchor,
-                        version: &version,
-                        parent: None,
-                    },
-                    now(),
-                );
-            });
-            draft.set(String::new());
-        }
-    };
-    let rstate = review.as_ref().map(|r| r.state.clone()).unwrap_or_default();
-    let set_review = {
-        let (doc, author, version, current) =
-            (doc.clone(), author.clone(), version.clone(), rstate.clone());
-        move |state: &'static str| {
-            let next = if current == state { "" } else { state };
-            doc.edit(|d| {
-                let _ = comments::set_review(d, &version, next, &author, now());
-            });
-        }
-    };
-    let (approve, changes) = (set_review.clone(), set_review);
+    let resolved = threads.iter().filter(|t| t.root.resolved).count();
+    let open = threads.len() - resolved;
+    threads.retain(|t| show_resolved() || !t.root.resolved);
+    let verdicts = comments::verdicts(&d, &here.version);
+    // An earlier version was approved, and nobody spoke of this one yet.
+    let renewed = !here.version.is_empty()
+        && verdicts.is_empty()
+        && comments::reviews(&d)
+            .iter()
+            .any(|r| r.version != here.version && r.state == "approved");
+    let mine = verdicts
+        .iter()
+        .find(|v| v.who == here.author)
+        .map(|v| v.state.clone())
+        .unwrap_or_default();
     rsx! {
         document::Style { {CSS} }
         div { class: "dcm",
@@ -230,161 +310,262 @@ pub fn CommentsPanel(
                         if show_resolved() { "hide {resolved} resolved" } else { "show {resolved} resolved" }
                     }
                 }
-                if !version.is_empty() {
-                    div { class: "dcm-rev",
-                        button {
-                            class: if rstate == "approved" { "on-ok" } else { "" },
-                            title: "Approve this version",
-                            onclick: move |_| approve("approved"),
-                            "Approve"
-                        }
-                        button {
-                            class: if rstate == "changes" { "on-no" } else { "" },
-                            title: "Ask for changes to this version",
-                            onclick: move |_| changes("changes"),
-                            "Changes"
-                        }
+                if !here.version.is_empty() {
+                    Say { here: here.clone(), mine }
+                }
+            }
+            for v in verdicts {
+                div { key: "{v.who}", class: if v.state == "approved" { "dcm-said ok" } else { "dcm-said" },
+                    span { "{verdict_words(&v)}" }
+                    if is_guest(&v.who) {
+                        span { class: "dcm-tag", "guest" }
                     }
                 }
             }
-            if let Some(r) = &review {
-                span { class: "dcm-empty",
-                    if r.state == "approved" { "Approved by {r.by}, {ago(r.at)}" } else { "Changes asked by {r.by}, {ago(r.at)}" }
-                }
+            if renewed {
+                span { class: "dcm-empty", "New version, not yet approved" }
             }
-            if on_a_link && count > 0 {
-                div { class: "dcm-act",
-                    if count == 1 { "1 older note is not shown on links" }
-                    else { "{count} older notes are not shown on links" }
-                    button { title: "Show these threads on all links to this file", onclick: move |_| {
-                        doc_old.edit(|d| {
-                            for id in &older { let _ = comments::show(d,id,true); }
-                        });
-                    }, "Show on links" }
-                }
+            if !unsaid.is_empty() {
+                Before { here: here.clone(), ids: unsaid }
             }
-            if shown.is_empty() {
+            if threads.is_empty() {
                 span { class: "dcm-empty", "No comments yet." }
             }
-            for t in shown {
-                {
-                    let rid = t.root.id.clone();
-                    let (doc_r, doc_d) = (doc.clone(), doc.clone());
-                    let (rid_r, rid_d, rid_p) = (rid.clone(), rid.clone(), rid.clone());
-                    let doc_link = doc.clone();
-                    let thread_id = rid.clone();
-                    let public = t.root.shown;
-                    let mine = t.root.author == author;
-                    let res = t.root.resolved;
-                    let author_r = author.clone();
-                    let older = !version.is_empty() && !t.root.version.is_empty() && t.root.version != version;
-                    rsx! {
-                        div { key: "{rid}", class: if res { "dcm-t res" } else { "dcm-t" },
-                            Comment1 { c: t.root.clone(), older, on_seek: seek }
-                            for x in t.replies.iter() {
-                                div { key: "{x.id}", class: "dcm-reply",
-                                    Comment1 { c: x.clone(), older: false, on_seek: None }
-                                }
-                            }
-                            div { class: "dcm-act",
-                                button { onclick: move |_| replying.set(Some(rid_p.clone())), "Reply" }
-                                button {
-                                    onclick: move |_| {
-                                        doc_r.edit(|d| {
-                                            let _ = comments::resolve(d, &rid_r, !res, &author_r, now());
-                                        });
-                                    },
-                                    if res { "Reopen" } else { "Resolve" }
-                                }
-                                if on_a_link && t.root.link.is_empty() && !t.root.deleted {
-                                    button { onclick: move |_| {
-                                        doc_link.edit(|d| { let _ = comments::show(d,&thread_id,!public); });
-                                    }, if public { "Hide from links" } else { "Show on links" } }
-                                }
-                                if mine {
-                                    button {
-                                        onclick: move |_| {
-                                            doc_d.edit(|d| {
-                                                let _ = comments::delete(d, &rid_d);
-                                            });
-                                        },
-                                        "Delete"
-                                    }
-                                }
-                            }
-                            if replying() == Some(rid.clone()) {
-                                {
-                                    let (doc, author, by, version, parent) = (doc.clone(), author.clone(), by.clone(), version.clone(), rid.clone());
-                                    rsx! {
-                                        div { class: "dcm-compose", style: "margin-top:6px",
-                                            textarea {
-                                                placeholder: "Reply",
-                                                value: "{reply}",
-                                                oninput: move |e| reply.set(e.value()),
-                                            }
-                                            div { class: "dcm-row",
-                                                button { onclick: move |_| replying.set(None), "Cancel" }
-                                                button {
-                                                    class: "send",
-                                                    onclick: move |_| {
-                                                        let text = reply().trim().to_string();
-                                                        if !text.is_empty() {
-                                                            doc.edit(|d| {
-                                                                let _ = comments::add(
-                                                                    d,
-                                                                    New { author: &author, by: &by, body: &text, anchor: Anchor::Whole, version: &version, parent: Some(&parent) },
-                                                                    now(),
-                                                                );
-                                                            });
-                                                        }
-                                                        reply.set(String::new());
-                                                        replying.set(None);
-                                                    },
-                                                    "Reply"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for t in threads {
+                ThreadCard { key: "{t.root.id}", here: here.clone(), t: t.clone(), on_seek: seek }
+            }
+            Composer { here, now_ms, player }
+        }
+    }
+}
+
+/// `3 older notes are not shown on links`.
+fn before_words(n: usize) -> String {
+    match n {
+        1 => "1 older note is not shown on links".into(),
+        n => format!("{n} older notes are not shown on links"),
+    }
+}
+
+/// Said once, of the notes from before links kept to their own: show them,
+/// or let them be.
+#[component]
+fn Before(here: Here, ids: Vec<String>) -> Element {
+    let words = before_words(ids.len());
+    let decide = move |on: bool| {
+        here.edit(|d| ids.iter().try_for_each(|id| comments::show(d, id, on)));
+    };
+    let hide = decide.clone();
+    rsx! {
+        div { class: "dcm-before",
+            span { "{words}" }
+            button { onclick: move |_| decide(true), "Show" }
+            button { class: "quiet", onclick: move |_| hide(false), "Leave out" }
+        }
+    }
+}
+
+/// Approve the version on show, or ask for changes; again: take it back.
+/// `mine`: what the one here said of it.
+#[component]
+fn Say(here: Here, mine: String) -> Element {
+    let (approved, changes) = (mine == "approved", mine == "changes");
+    let (approve, ask) = (here.clone(), here);
+    rsx! {
+        div { class: "dcm-rev",
+            button {
+                class: if approved { "on-ok" } else { "" },
+                title: "Approve this version",
+                onclick: move |_| approve.say(if approved { "" } else { "approved" }),
+                "Approve"
+            }
+            button {
+                class: if changes { "on-no" } else { "" },
+                title: "Ask for changes to this version",
+                onclick: move |_| ask.say(if changes { "" } else { "changes" }),
+                "Changes"
+            }
+        }
+    }
+}
+
+/// A thread: its first comment, the replies, what can be done with it.
+#[component]
+fn ThreadCard(here: Here, t: Thread, on_seek: Option<EventHandler<i64>>) -> Element {
+    let seek = on_seek;
+    let mut replying = use_signal(|| false);
+    let resolved = t.root.resolved;
+    let of = &t.root.version;
+    let older = !here.version.is_empty() && !of.is_empty() && *of != here.version;
+    let hint = reply_hint(&t);
+    let parent = t.root.id.clone();
+    rsx! {
+        div { class: if resolved { "dcm-t res" } else { "dcm-t" },
+            Comment1 { c: t.root.clone(), older, on_seek: seek }
+            for x in t.replies {
+                Reply { key: "{x.id}", here: here.clone(), c: x.clone() }
+            }
+            Acts { here: here.clone(), root: t.root, on_reply: move |()| replying.set(true) }
+            if replying() {
+                ReplyBox { here, parent, hint, on_done: move |()| replying.set(false) }
+            }
+        }
+    }
+}
+
+/// What can be done with a thread. One written on a link is on it already;
+/// a member lets links show any other.
+#[component]
+fn Acts(here: Here, root: Comment, on_reply: EventHandler<()>) -> Element {
+    let (resolved, shown) = (root.resolved, root.shown);
+    let can_show = here.a_file && root.link.is_empty() && !root.deleted;
+    let can_delete = here.may_delete(&root);
+    let (on_resolve, on_show, on_delete) = (here.clone(), here.clone(), here);
+    let (id_resolve, id_show, id_delete) = (root.id.clone(), root.id.clone(), root.id);
+    rsx! {
+        div { class: "dcm-act",
+            button { onclick: move |_| on_reply.call(()), "Reply" }
+            button {
+                onclick: move |_| {
+                    on_resolve
+                        .edit(|d| {
+                            comments::resolve(d, &id_resolve, !resolved, &on_resolve.author, now())
+                        });
+                },
+                if resolved { "Reopen" } else { "Resolve" }
+            }
+            if can_show {
+                button {
+                    class: if shown { "on" } else { "quiet" },
+                    onclick: move |_| {
+                        on_show.edit(|d| comments::show(d, &id_show, !shown));
+                    },
+                    if shown { "On links" } else { "Show on links" }
                 }
             }
-            div { class: "dcm-compose",
-                textarea {
-                    placeholder: "Add a comment",
-                    value: "{draft}",
-                    oninput: move |e| draft.set(e.value()),
-                }
-                div { class: "dcm-row",
-                    if has_clock {
-                        label {
-                            input {
-                                r#type: "checkbox",
-                                checked: pin(),
-                                onchange: move |e: FormEvent| pin.set(e.checked()),
-                            }
-                            match now_ms {
-                                Some(ms) => rsx! { "at {clock(ms)}" },
-                                None => rsx! { "at the current time" },
-                            }
-                        }
-                    }
-                    button { class: "send", onclick: send, "Comment" }
+            if can_delete {
+                button {
+                    onclick: move |_| {
+                        on_delete.edit(|d| comments::delete(d, &id_delete));
+                    },
+                    "Delete"
                 }
             }
         }
     }
 }
 
+/// A reply in a thread.
 #[component]
-fn Comment1(c: comments::Comment, older: bool, on_seek: Option<EventHandler<i64>>) -> Element {
+fn Reply(here: Here, c: Comment) -> Element {
+    let can_delete = here.may_delete(&c);
+    let id = c.id.clone();
+    rsx! {
+        div { class: "dcm-reply",
+            Comment1 { c, older: false, on_seek: None }
+            if can_delete {
+                div { class: "dcm-act",
+                    button {
+                        class: "quiet",
+                        onclick: move |_| {
+                            here.edit(|d| comments::delete(d, &id));
+                        },
+                        "Delete"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where a reply is written; `hint`: what it says while it is empty.
+#[component]
+fn ReplyBox(here: Here, parent: String, hint: String, on_done: EventHandler<()>) -> Element {
+    let mut draft = use_signal(String::new);
+    rsx! {
+        div { class: "dcm-compose", style: "margin-top:6px",
+            textarea {
+                placeholder: "{hint}",
+                value: "{draft}",
+                oninput: move |e| draft.set(e.value()),
+            }
+            div { class: "dcm-row",
+                button { onclick: move |_| on_done.call(()), "Cancel" }
+                button {
+                    class: "send",
+                    onclick: move |_| {
+                        let text = draft().trim().to_string();
+                        if text.is_empty() || here.add(&text, Anchor::Whole, Some(&parent)) {
+                            on_done.call(());
+                        }
+                    },
+                    "Reply"
+                }
+            }
+        }
+    }
+}
+
+/// Where a new comment is written, at the player's time when there is a
+/// player.
+#[component]
+fn Composer(here: Here, now_ms: Option<i64>, player: Option<String>) -> Element {
+    let has_clock = now_ms.is_some() || player.is_some();
+    let mut draft = use_signal(String::new);
+    let mut pin = use_signal(|| true);
+    let send = move |_| {
+        let text = draft().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let at = pin()
+            .then(|| playing_at(now_ms, player.as_deref()))
+            .flatten();
+        let anchor = at.map_or(Anchor::Whole, |ms| Anchor::Time {
+            start_ms: ms,
+            end_ms: ms,
+        });
+        if here.add(&text, anchor, None) {
+            draft.set(String::new());
+        }
+    };
+    rsx! {
+        div { class: "dcm-compose",
+            textarea {
+                placeholder: "Add a comment",
+                value: "{draft}",
+                oninput: move |e| draft.set(e.value()),
+            }
+            div { class: "dcm-row",
+                if has_clock {
+                    label {
+                        input {
+                            r#type: "checkbox",
+                            checked: pin(),
+                            onchange: move |e: FormEvent| pin.set(e.checked()),
+                        }
+                        match now_ms {
+                            Some(ms) => rsx! { "at {clock(ms)}" },
+                            None => rsx! { "at the current time" },
+                        }
+                    }
+                }
+                button { class: "send", onclick: send, "Comment" }
+            }
+        }
+    }
+}
+
+/// A comment as it reads: where, who, when, and its words.
+#[component]
+fn Comment1(c: Comment, older: bool, on_seek: Option<EventHandler<i64>>) -> Element {
     let at = match c.anchor {
         Anchor::Time { start_ms, .. } => Some(start_ms),
         _ => None,
     };
     let where_ = place(&c.anchor);
+    // A thread is on a link as a whole: its first comment says so.
+    let on_a_link = c.parent.is_empty() && !c.link.is_empty();
     rsx! {
         div { class: "dcm-c",
             div { class: "dcm-meta",
@@ -402,7 +583,13 @@ fn Comment1(c: comments::Comment, older: bool, on_seek: Option<EventHandler<i64>
                 } else if let Some(label) = where_ {
                     span { class: "dcm-old", "{label}" }
                 }
-                b { "{c.by}" }
+                b { "{name_of(&c.by)}" }
+                if is_guest(&c.author) {
+                    span { class: "dcm-tag", "guest" }
+                }
+                if on_a_link {
+                    span { class: "dcm-tag", "link" }
+                }
                 span { "{ago(c.created)}" }
                 if c.edited > 0 {
                     span { "· edited" }
@@ -411,7 +598,7 @@ fn Comment1(c: comments::Comment, older: bool, on_seek: Option<EventHandler<i64>
                     span { class: "dcm-old", "earlier version" }
                 }
                 if c.resolved {
-                    span { class: "dcm-old", "resolved by {c.resolved_by}" }
+                    span { class: "dcm-old", "resolved by {name_of(&c.resolved_by)}" }
                 }
             }
             if c.deleted {
@@ -420,5 +607,82 @@ fn Comment1(c: comments::Comment, older: bool, on_seek: Option<EventHandler<i64>
                 div { class: "dcm-body", "{c.body}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(author: &str, by: &str) -> Comment {
+        Comment {
+            id: "1".into(),
+            parent: String::new(),
+            author: author.into(),
+            by: by.into(),
+            created: 1,
+            edited: 0,
+            body: "Louder".into(),
+            resolved: false,
+            resolved_by: String::new(),
+            resolved_at: 0,
+            deleted: false,
+            version: String::new(),
+            link: String::new(),
+            shown: false,
+            unsaid: false,
+            anchor: Anchor::Whole,
+        }
+    }
+
+    #[test]
+    fn people_go_by_their_names() {
+        for (by, name) in [
+            ("Dana", "Dana"),
+            ("Dana (guest)", "Dana"),
+            ("sam@example.com", "sam"),
+            ("DJ @ night", "DJ @ night"),
+            (" (guest)", "Someone"),
+            ("", "Someone"),
+        ] {
+            assert_eq!(name_of(by), name, "{by:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_shows_both_its_ends_and_a_moment_one() {
+        let at = |start_ms, end_ms| place(&Anchor::Time { start_ms, end_ms });
+        assert_eq!(at(45_000, 54_000).as_deref(), Some("0:45–0:54"));
+        assert_eq!(at(125_400, 125_400).as_deref(), Some("2:05"));
+    }
+
+    #[test]
+    fn a_verdict_says_who_and_when() {
+        let mut v = Verdict {
+            who: "guest:k1".into(),
+            state: "approved".into(),
+            by: "Dana (guest)".into(),
+            at: 1_796_212_800_000,
+            link: "l1".into(),
+        };
+        assert_eq!(verdict_words(&v), "Approved by Dana · 2 Dec");
+        v.state = "changes".into();
+        assert_eq!(verdict_words(&v), "Changes asked by Dana · 2 Dec");
+    }
+
+    #[test]
+    fn a_reply_says_which_guest_reads_it() {
+        let mut t = Thread {
+            root: note("sam@example.com", "Sam"),
+            replies: vec![note("guest:Dana#k1", "Dana")],
+        };
+        assert_eq!(reply_hint(&t), "Reply");
+        t.root.shown = true;
+        assert_eq!(reply_hint(&t), "Reply, Dana sees it");
+        t.replies[0].deleted = true;
+        assert_eq!(reply_hint(&t), "Reply");
+        t.root = note("guest:Kim#k2", "Kim (guest)");
+        t.root.link = "l1".into();
+        assert_eq!(reply_hint(&t), "Reply, Kim sees it");
     }
 }

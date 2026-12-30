@@ -9,12 +9,15 @@ mod catalog;
 mod files;
 mod host;
 mod items;
+mod links;
 mod mobile;
 mod nav;
 mod notes;
 mod orgs;
 mod projects;
+mod review;
 mod rules;
+mod send;
 mod shell;
 mod sites;
 mod tags;
@@ -89,6 +92,7 @@ fn App() -> Element {
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
         document::Stylesheet { href: mobile::STYLE }
+        document::Stylesheet { href: links::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }

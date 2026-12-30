@@ -129,6 +129,7 @@ pub fn Browser() -> Element {
     use_quick_look(navs);
     // A phone's pill, round button and uploads (crate::mobile).
     let uploads = mobile::use_uploads_provider();
+    crate::send::use_sending_provider();
     let shell_slot = use_hook(|| CopyValue::new(None::<Shell>));
     let naming = use_signal(|| None::<Naming>);
     let destination = mobile::destination_of(&(navs.active().place)());
@@ -184,6 +185,7 @@ pub fn Browser() -> Element {
                 top_bar: rsx! {
                     DriveTopBar {}
                     MobileHost { shell_slot, naming }
+                    crate::send::SendHost {}
                 },
                 destinations: mobile::destinations(),
                 destination,
@@ -275,6 +277,7 @@ pub fn title_of(p: &Place) -> &'static str {
         Place::AllOrgs => "All orgs",
         Place::Protection => "Protection",
         Place::Devices => "Devices & storage",
+        Place::Links => "Links",
         Place::Sites => "Sites",
         Place::Inbox => "Inbox",
         Place::Calendar => "Calendar",
@@ -937,6 +940,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
             SidebarSection { title: "Space",
                 PlaceRow { at: here(Place::Protection), label: "Protection", icon: "Lock" }
                 PlaceRow { at: here(Place::Devices), label: "Devices & storage", icon: "Devices" }
+                PlaceRow { at: here(Place::Links), label: "Links", icon: "Node" }
                 PlaceRow { at: here(Place::Sites), label: "Sites", icon: "Globe" }
                 crate::rules::SidebarRules {}
             }
