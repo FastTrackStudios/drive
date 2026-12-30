@@ -7,14 +7,14 @@
 //! The layout and the sidebar are kept in the browser, per org.
 
 use app_shell::ui::{
-    AppShell, Icon, MenuItem, SearchField, Shell, Sidebar, SidebarSection, SidebarState,
-    SidebarSwitcher, TabCtx, TabKind, TabKinds, Tabs, ToolbarButton, ToolbarGroup, TopBar, icons,
-    use_shell,
+    AppShell, FormFactor, Icon, IconView, MenuItem, SearchField, Shell, Sidebar, SidebarMode,
+    SidebarSection, SidebarState, SidebarSwitcher, TabCtx, TabKind, TabKinds, Tabs, ToolbarButton,
+    ToolbarGroup, TopBar, icons, use_shell, use_sidebar_mode,
 };
 use app_shell::{PaneId, Target, Theme, Workspace};
 use dioxus::prelude::*;
-use drive_dioxus::ui::{Avatars, ConnectionStatus};
-use drive_dioxus::{use_doc, use_docs, use_drive};
+use drive_dioxus::ui::Avatars;
+use drive_dioxus::{Status, use_doc, use_docs, use_drive};
 use drive_files::space::SignIn;
 use drive_files::{files_doc, space, space_doc, tree};
 use drive_spine as spine;
@@ -26,7 +26,7 @@ use crate::browser::{
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
-    At, InTab, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
+    At, InTab, Nav, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
     use_nav,
 };
 
@@ -59,6 +59,11 @@ fn theme() -> Theme {
 }
 
 const SORT: Icon = Icon(&["m3 16 4 4 4-4", "M7 20V4", "m21 8-4-4-4 4", "M17 4v16"]);
+const COLUMNS: Icon = Icon(&[
+    "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z",
+    "M9 3v18",
+    "M15 3v18",
+]);
 const CHECK: Icon = Icon(&["M20 6 9 17l-5-5"]);
 const SIDEBAR_KEY: &str = "drive.sidebar";
 
@@ -86,14 +91,37 @@ fn home() -> At {
 
 fn load_sidebar() -> SidebarState {
     let mut state = SidebarState::default();
-    if let Some((open, width)) = storage_get(SIDEBAR_KEY)
-        .as_deref()
-        .and_then(|v| v.split_once(':'))
-    {
-        state.open = open != "0";
-        state.width = width.parse().unwrap_or(state.width);
+    if let Some(kept) = storage_get(SIDEBAR_KEY) {
+        let mut parts = kept.split(':');
+        state.open = parts.next() != Some("0");
+        state.width = parts
+            .next()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(state.width);
+        state.rail = match parts.next() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
     }
     state
+}
+
+/// What [`load_sidebar`] reads: open, its width, and folded or not (`-`:
+/// by the window's width).
+fn save_sidebar(st: &SidebarState) {
+    let rail = st.rail.map_or("-", |on| if on { "1" } else { "0" });
+    let kept = format!("{}:{}:{rail}", u8::from(st.open), st.width.round());
+    storage_set(SIDEBAR_KEY, &kept);
+}
+
+/// A window too narrow for the sidebar, the files and their details side by
+/// side: a tablet, half a screen. (A phone has a layout of its own.)
+const NARROW: f64 = 1100.0;
+
+pub fn narrow(shell: Shell) -> bool {
+    let (width, _) = shell.viewport();
+    width > 0.0 && width < NARROW
 }
 
 /// Open `at` in a new tab beside the active one.
@@ -132,7 +160,12 @@ pub fn Browser() -> Element {
     let uploads = mobile::use_uploads_provider();
     let shell_slot = use_hook(|| CopyValue::new(None::<Shell>));
     let naming = use_signal(|| None::<Naming>);
-    let destination = mobile::destination_of(&(navs.active().place)());
+    let nav = navs.active();
+    let destination = if (nav.query)().is_empty() {
+        mobile::destination_of(&(nav.place)())
+    } else {
+        Some("search".to_string())
+    };
     let projects_space = space.clone();
     let edits = use_edits_provider();
     let offline = mobile::use_no_connection() && cfg!(feature = "mobile");
@@ -185,7 +218,7 @@ pub fn Browser() -> Element {
                 },
                 sidebar_state,
                 on_sidebar: move |st: SidebarState| {
-                    storage_set(SIDEBAR_KEY, &format!("{}:{}", u8::from(st.open), st.width.round()));
+                    save_sidebar(&st);
                 },
                 top_bar: rsx! {
                     DriveTopBar {}
@@ -207,6 +240,12 @@ pub fn Browser() -> Element {
 
 // ── a tab ───────────────────────────────────────────────────────────────
 
+/// Whether the tab can show the folders above beside its files: in one, with
+/// the room for them, and not over the results of a search.
+fn columned(nav: Nav, narrow: bool) -> bool {
+    !narrow && (nav.query)().is_empty() && crate::columns::has_columns(&(nav.place)())
+}
+
 /// One tab: its place, the inspector beside it, Quick Look over it.
 #[component]
 fn PlaceTab(pane: String, active: bool) -> Element {
@@ -217,14 +256,26 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     // A project another org shared is shown in its own org's registry.
     let view = (nav.within)().unwrap_or(org);
     let picked = (nav.selected)().is_some();
-    let phone = use_shell().form() == app_shell::ui::FormFactor::Phone;
+    let shell = use_shell();
+    let phone = shell.form() == FormFactor::Phone;
+    // The column beside a page with nothing to pick would stay empty.
+    let details = picked || lists_files(&(nav.place)()) || !(nav.query)().is_empty();
+    let columns = !phone && (nav.view)() == View::Columns && columned(nav, narrow(shell));
     let class = format!(
-        "tab{}{}",
-        if (nav.inspector)() { " inspecting" } else { "" },
+        "tab{}{}{}",
+        if columns { " columned" } else { "" },
+        if details && nav.inspecting(narrow(shell)) {
+            " inspecting"
+        } else {
+            ""
+        },
         if picked { " picked" } else { "" }
     );
     rsx! {
         div { class: "{class}", "data-active-tab": if active { "1" } else { "0" },
+            if columns {
+                crate::columns::Above { key: "{view}", space: view.clone() }
+            }
             crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
@@ -254,6 +305,13 @@ fn TabTitle(pane: String, space: String) -> Element {
     let store = use_context::<Navs>().store;
     let crumbs = use_crumbs(&space, &(nav.place)());
     let title = crumbs.last().map(|c| c.0.clone()).unwrap_or_default();
+    let up = crumbs.iter().rev().nth(1).and_then(|c| c.1.clone());
+    use_effect(use_reactive!(|up| {
+        let mut above = nav.up;
+        if *above.peek() != up {
+            above.set(up);
+        }
+    }));
     use_effect(use_reactive!(|(title, pane)| {
         let id = PaneId::new(pane.clone());
         let mut layout = store.layout;
@@ -273,7 +331,7 @@ pub fn title_of(p: &Place) -> &'static str {
     match p {
         Place::Overview => "Overview",
         Place::Drive(_) | Place::Adopted(_) => "Drive",
-        Place::Location { .. } | Place::Volume { .. } => "Computers",
+        Place::Location { .. } | Place::Volume { .. } | Place::Computer(_) => "Computers",
         Place::Kind(_) => "Kind",
         Place::App(_) => "App",
         Place::AtRisk(_) => "At risk",
@@ -318,7 +376,7 @@ fn volume_breadcrumbs_link_to_parents_on_the_same_device() {
     assert_eq!(
         crumbs,
         [
-            ("device".into(), None),
+            ("device".into(), Some(Place::Computer("device".into()))),
             (
                 "/mnt/media".into(),
                 Some(Place::Volume {
@@ -347,8 +405,20 @@ fn volume_breadcrumbs_link_to_parents_on_the_same_device() {
     );
 }
 
+/// A computer's or a storage's name, by its id in the space.
+fn machine_name(registry: &loro::LoroDoc, id: &str) -> String {
+    let device = space::devices(registry).into_iter().find(|d| d.id == id);
+    device.map_or_else(
+        || {
+            let storage = space::storages(registry).into_iter().find(|s| s.id == id);
+            storage.map_or_else(|| "Computer".to_string(), |s| s.name)
+        },
+        |d| d.name,
+    )
+}
+
 /// The path to a place, each step with where it goes (`None`: nowhere).
-fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
+pub fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
     let files = use_doc(files_doc(space));
     let reg = use_doc(space_doc(space));
     let tag_doc = use_doc(spine::tags::tags_doc(space));
@@ -365,8 +435,7 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
                 }
                 c = tree::parent_of(&f, id);
             }
-            let root = if space.is_empty() { "Drive" } else { space };
-            crumbs.push((root.to_string(), Some(Place::Drive(None))));
+            crumbs.push(("Drive".to_string(), Some(Place::Drive(None))));
             crumbs.reverse();
             crumbs
         }
@@ -375,8 +444,7 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
             // adopted (or on-the-way) folder by its path.
             let f = files.loro();
             let all = drive_files::adopt::adoptions(&reg.loro());
-            let root = if space.is_empty() { "Drive" } else { space };
-            let mut crumbs = vec![(root.to_string(), Some(Place::Drive(None)))];
+            let mut crumbs = vec![("Drive".to_string(), Some(Place::Drive(None)))];
             let mut acc = String::new();
             for p in path.split('/').filter(|p| !p.is_empty()) {
                 acc = drive_files::adopt::join(&acc, p);
@@ -398,18 +466,15 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
                 return vec![("Computers".into(), None)];
             };
             let owner = if l.storage.is_empty() {
-                space::devices(&r)
-                    .into_iter()
-                    .find(|d| d.id == l.device)
-                    .map_or(String::new(), |d| d.name)
+                &l.device
             } else {
-                space::storages(&r)
-                    .into_iter()
-                    .find(|st| st.id == l.storage)
-                    .map_or(String::new(), |st| st.name)
+                &l.storage
             };
             let mut crumbs = vec![
-                (owner, None),
+                (
+                    machine_name(&r, owner),
+                    Some(Place::Computer(owner.clone())),
+                ),
                 (
                     l.name.clone(),
                     Some(Place::Location {
@@ -436,6 +501,7 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
             crumbs
         }
         Place::Volume { device, root, path } => volume_crumbs(&reg.loro(), device, root, path),
+        Place::Computer(id) => vec![(machine_name(&reg.loro(), id), None)],
         Place::Project(id) => {
             let name = drive_files::projects::projects(&reg.loro())
                 .into_iter()
@@ -469,25 +535,63 @@ fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
 }
 
 /// The top bar's lead: where the active tab is, each step a way back up.
+/// Steps there is no room for are in a menu before the others; on a phone
+/// that menu is behind the name of where you are.
 #[component]
 fn PlaceCrumbs(space: String) -> Element {
     let nav = use_nav();
-    let crumbs = use_crumbs(&space, &(nav.place)());
-    let last = crumbs.len().saturating_sub(1);
+    let shell = use_shell();
+    let mut above = use_crumbs(&space, &(nav.place)());
+    if !(nav.query)().is_empty() {
+        above = vec![("Search".to_string(), None)];
+    }
+    let phone = shell.form() == FormFactor::Phone;
+    let room = if phone {
+        1
+    } else if narrow(shell) {
+        2
+    } else {
+        4
+    };
+    let shown = above.split_off(above.len().saturating_sub(room));
+    let last = shown.len().saturating_sub(1);
+    let behind = !above.is_empty();
+    let here = shown.last().map(|s| s.0.clone()).unwrap_or_default();
+    let path = move |e: MouseEvent| {
+        let p = e.client_coordinates();
+        // The nearest first, as in a path menu.
+        let steps = above.iter().rev().cloned().map(|(name, to)| match to {
+            Some(to) => MenuItem::call(name, Callback::new(move |()| nav.go(to.clone())))
+                .icon(icons::FOLDER),
+            None => MenuItem::note(name),
+        });
+        shell.menu(p.x.max(12.0) - 8.0, p.y + 16.0, steps.collect());
+    };
     rsx! {
         div { class: "crumbs",
-            for (i , (name , p)) in crumbs.into_iter().enumerate() {
-                Fragment { key: "{i}",
-                    if i > 0 {
-                        span { class: "sep", "›" }
-                    }
-                    match p {
-                        Some(p) if i < last => rsx! {
-                            button { onclick: move |_| nav.go(p.clone()), "{name}" }
-                        },
-                        _ => rsx! {
-                            span { class: if i == last { "crumbtext here" } else { "crumbtext" }, "{name}" }
-                        },
+            if phone && behind {
+                button { class: "crumbtext here path", "aria-haspopup": "menu", onclick: path,
+                    span { "{here}" }
+                    IconView { icon: icons::CHEVRON_DOWN, size: 14.0 }
+                }
+            } else {
+                if behind {
+                    button { class: "crumbmore", title: "Folders above", "aria-haspopup": "menu", onclick: path, "…" }
+                    span { class: "sep", "›" }
+                }
+                for (i , (name , p)) in shown.into_iter().enumerate() {
+                    Fragment { key: "{i}",
+                        if i > 0 {
+                            span { class: "sep", "›" }
+                        }
+                        match p {
+                            Some(p) if i < last => rsx! {
+                                button { class: "crumb", title: "{name}", onclick: move |_| nav.go(p.clone()), "{name}" }
+                            },
+                            _ => rsx! {
+                                span { class: if i == last { "crumbtext here" } else { "crumbtext" }, title: "{name}", "{name}" }
+                            },
+                        }
                     }
                 }
             }
@@ -511,61 +615,143 @@ pub fn browsable(p: &Place) -> bool {
     )
 }
 
+/// Whether the place shows its files as a grid or a list (the view, the
+/// order and the details column apply; a project's page is laid out by hand).
+fn lists_files(p: &Place) -> bool {
+    browsable(p) && !matches!(p, Place::Project(_))
+}
+
 // ── the top bar ─────────────────────────────────────────────────────────
 
+/// Whether the node has not been heard from for a moment. A connection
+/// that comes back at once (a page just opened, a node restarted) says
+/// nothing.
+fn use_away() -> bool {
+    let online = (use_drive().status)() == Status::Online;
+    let late = use_resource(use_reactive!(|online| async move {
+        if !online {
+            drive_dioxus::sleep(2_000).await;
+        }
+        !online
+    }));
+    !online && late().unwrap_or(false)
+}
+
+/// The connection: a quiet dot while there is one, said in a word when
+/// there is not.
 #[component]
-fn DriveTopBar() -> Element {
-    let mut nav = use_nav();
-    let shell = use_shell();
-    let org = use_drive().org.clone();
-    let spine_doc = use_doc(spine::SPINE);
-    let place = (nav.place)();
-    let space = (nav.within)().unwrap_or(org);
-    let files = browsable(&place) || place == Place::Overview || !(nav.query)().is_empty();
-    let grid = (nav.view)() == View::Grid;
-    let inspecting = (nav.inspector)();
-    // A phone's only way up: an app opened again in the folder it was left in
-    // has no way back yet, so the arrow leads to the folder above.
-    let phone = shell.form() == app_shell::ui::FormFactor::Phone;
-    let above = use_crumbs(&space, &place)
-        .into_iter()
-        .rev()
-        .nth(1)
-        .and_then(|(_, up)| up)
-        .filter(|_| phone);
-    let can_back = nav.can_step(false) || above.is_some();
-    let (sort, _) = (nav.sort)();
-    let sort_menu = move |x: f64, y: f64| {
-        let row = |label: &str, s: (Sort, bool)| {
-            let mut item = MenuItem::call(label, Callback::new(move |()| nav.set_sort(s)));
-            if s.0 == sort {
-                item = item.icon(CHECK);
+fn Connection() -> Element {
+    let away = use_away();
+    rsx! {
+        span {
+            class: if away { "conn away" } else { "conn" },
+            role: "status",
+            title: if away { "Offline. What you change is kept on this device." } else { "Connected" },
+            i {}
+            if away {
+                "Offline"
             }
-            item
-        };
-        shell.menu(
-            (x - 150.0).max(4.0),
-            y + 16.0,
-            vec![
-                row("Name", (Sort::Name, false)),
-                row("Kind", (Sort::Kind, false)),
-                row("Size", (Sort::Size, true)),
-                row("Modified", (Sort::Modified, true)),
-            ],
-        );
+        }
+    }
+}
+
+/// The search field, with a way to clear it once something is typed.
+#[component]
+fn SearchBox() -> Element {
+    let mut nav = use_nav();
+    let typed = (nav.query)();
+    let mut clear = move || {
+        nav.query.set(String::new());
+        nav.selected.set(None);
     };
-    let search = files.then(|| {
-        rsx! {
+    rsx! {
+        div {
+            class: "searchbox",
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key().to_string() == "Escape" && !nav.query.peek().is_empty() {
+                    e.stop_propagation();
+                    clear();
+                }
+            },
             SearchField {
-                value: (nav.query)(),
-                placeholder: "Search, or tags: drums NOT archived",
+                value: typed.clone(),
+                placeholder: "Search",
                 on_input: move |v: String| {
                     nav.query.set(v);
                     nav.selected.set(None);
                 },
             }
+            if !typed.is_empty() {
+                button {
+                    class: "clear",
+                    title: "Clear",
+                    "aria-label": "Clear search",
+                    onclick: move |_| clear(),
+                    IconView { icon: icons::X, size: 14.0 }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DriveTopBar() -> Element {
+    let nav = use_nav();
+    let shell = use_shell();
+    let org = use_drive().org.clone();
+    let spine_doc = use_doc(spine::SPINE);
+    let away = use_away();
+    let place = (nav.place)();
+    let space = (nav.within)().unwrap_or(org);
+    let searching = !(nav.query)().is_empty();
+    let searches = browsable(&place) || place == Place::Overview || searching;
+    // Over an open file these would change the list behind it.
+    let lists = (lists_files(&place) || searching) && !(nav.preview)();
+    let narrow = narrow(shell);
+    let can_columns = columned(nav, narrow);
+    let grid = (nav.view)() == View::Grid;
+    let columns = can_columns && (nav.view)() == View::Columns;
+    let inspecting = nav.inspecting(narrow);
+    let (sort, desc) = (nav.sort)();
+    let sort_menu = move |x: f64, y: f64| {
+        let row = |label: &str, by: Sort, largest_first: bool| {
+            // Picked again, it turns round.
+            let (next, label) = if by == sort {
+                let arrow = if desc { "↓" } else { "↑" };
+                ((by, !desc), format!("{label} {arrow}"))
+            } else {
+                ((by, largest_first), label.to_string())
+            };
+            MenuItem::call(label, Callback::new(move |()| nav.set_sort(next))).checked(by == sort)
+        };
+        shell.menu(
+            (x - 150.0).max(4.0),
+            y + 16.0,
+            vec![
+                row("Name", Sort::Name, false),
+                row("Kind", Sort::Kind, false),
+                row("Size", Sort::Size, true),
+                row("Modified", Sort::Modified, true),
+            ],
+        );
+    };
+    let up = (nav.up)().filter(|_| !searching);
+    let field = searches.then(|| {
+        rsx! {
+            SearchBox {}
         }
     });
+    // A phone's bar has no room for the connection: it says so under it.
+    let search = if away && shell.form() == FormFactor::Phone {
+        Some(rsx! {
+            div { class: "phonetop",
+                Connection {}
+                {field}
+            }
+        })
+    } else {
+        field
+    };
     rsx! {
         TopBar {
             lead: rsx! {
@@ -573,10 +759,13 @@ fn DriveTopBar() -> Element {
             },
             search,
             actions: rsx! {
-                if files {
+                if lists {
                     ToolbarGroup {
                         ToolbarButton { icon: icons::GRID, label: "Grid", active: grid, on_press: move |()| nav.set_view(View::Grid) }
-                        ToolbarButton { icon: icons::LIST, label: "List", active: !grid, on_press: move |()| nav.set_view(View::List) }
+                        ToolbarButton { icon: icons::LIST, label: "List", active: !grid && !columns, on_press: move |()| nav.set_view(View::List) }
+                        if can_columns {
+                            ToolbarButton { icon: COLUMNS, label: "Columns", active: columns, on_press: move |()| nav.set_view(View::Columns) }
+                        }
                     }
                     div {
                         class: "tbwrap",
@@ -586,22 +775,20 @@ fn DriveTopBar() -> Element {
                         },
                         ToolbarButton { icon: SORT, label: "Sort", on_press: move |()| {} }
                     }
-                    div { class: "tbwrap desk",
-                        ToolbarButton {
-                            icon: icons::PANEL_RIGHT,
-                            label: "Inspector",
-                            active: inspecting,
-                            on_press: move |()| nav.inspector.set(!inspecting),
-                        }
+                    ToolbarButton {
+                        icon: icons::PANEL_RIGHT,
+                        label: "Details",
+                        active: inspecting,
+                        on_press: move |()| nav.set_inspecting(narrow, !inspecting),
                     }
                 }
                 div { class: "who",
-                    ConnectionStatus {}
+                    Connection {}
                     Avatars { doc: spine_doc.clone() }
                 }
             },
             phone_actions: rsx! {
-                if files {
+                if lists {
                     ToolbarButton {
                         icon: if grid { icons::LIST } else { icons::GRID },
                         label: if grid { "List" } else { "Grid" },
@@ -617,12 +804,16 @@ fn DriveTopBar() -> Element {
                     }
                 }
             },
-            on_back: move |()| match &above {
-                Some(up) if !nav.can_step(false) => nav.go(up.clone()),
-                _ => nav.step(false),
+            // With nowhere it came from, back is the folder above.
+            on_back: {
+                let up = up.clone();
+                move |()| match &up {
+                    Some(up) if !nav.can_step(false) => nav.go(up.clone()),
+                    _ => nav.step(false),
+                }
             },
             on_forward: move |()| nav.step(true),
-            can_back,
+            can_back: nav.can_step(false) || up.is_some(),
             can_forward: nav.can_step(true),
         }
     }
@@ -651,6 +842,8 @@ pub fn PlaceRow(
     label: String,
     /// An icon of the set (`Folder`, `Laptop`, …).
     icon: Option<String>,
+    /// A drawn icon in place of one of the set.
+    glyph: Option<Icon>,
     /// A tag's colour (a dot instead of an icon).
     color: Option<String>,
     note: Option<String>,
@@ -661,7 +854,12 @@ pub fn PlaceRow(
 ) -> Element {
     let shell = use_shell();
     let nav = use_nav();
-    let on = *nav.place.read() == at.place && *nav.within.read() == at.within;
+    let rail = use_sidebar_mode() == SidebarMode::Rail;
+    let on = *nav.within.read() == at.within && {
+        let now = nav.place.read();
+        // The rail has one icon for every tag.
+        at.place.holds(&now) || (rail && at.place == Place::Tags && matches!(*now, Place::Tag(_)))
+    };
     let go = {
         let at = at.clone();
         move || match &at.within {
@@ -673,19 +871,43 @@ pub fn PlaceRow(
         let (at, label) = (at.clone(), label.clone());
         move || open_tab(shell, at.clone(), &label)
     };
-    let pad = 8 + depth * 14;
-    let (bg, fg) = if on {
-        ("var(--as-selected)", "var(--as-selected-text)")
+    // The rail is a column of icons: what is inside a computer, and the tags,
+    // have a page of their own to press through to.
+    if rail && (depth > 0 || color.is_some()) {
+        return rsx! {};
+    }
+    let pad = if rail { 0 } else { 8 + depth * 14 };
+    let class = format!(
+        "as-sidebar-item drive-row{}{}",
+        if on { " on" } else { " as-hov" },
+        if rail { " rail" } else { "" }
+    );
+    let title = if rail {
+        label.clone()
     } else {
-        ("transparent", "var(--as-text)")
+        title.unwrap_or_default()
     };
+    // Projects have the same few icons: on the rail their letters tell them apart.
+    let letters = (rail && matches!(at.place, Place::Project(_))).then(|| letters(&label));
     rsx! {
         div {
-            class: if on { "as-sidebar-item drive-row on" } else { "as-sidebar-item as-hov drive-row" },
+            class: "{class}",
             role: "button",
+            tabindex: "0",
+            "aria-label": "{label}",
             "aria-current": if on { "page" } else { "false" },
-            title: title.unwrap_or_default(),
-            style: "display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px 0 {pad}px; border-radius: var(--as-radius); background-color: {bg}; color: {fg}; white-space: nowrap; overflow: hidden; flex: none; cursor: default;",
+            title: "{title}",
+            style: "padding-left: {pad}px;",
+            onkeydown: {
+                let go = go.clone();
+                move |e: KeyboardEvent| {
+                    if matches!(e.key().to_string().as_str(), "Enter" | " ") {
+                        e.prevent_default();
+                        shell.set_drawer(false);
+                        go();
+                    }
+                }
+            },
             onclick: {
                 let (go, tab) = (go.clone(), tab.clone());
                 move |e: MouseEvent| {
@@ -746,17 +968,56 @@ pub fn PlaceRow(
             },
             if let Some(c) = color {
                 span { class: "tagdot", style: "--tag: {c}" }
+            } else if let Some(l) = letters {
+                span { class: "letters", "{l}" }
+            } else if let Some(icon) = glyph {
+                IconView { icon, size: 18.0 }
             } else if let Some(ic) = icon {
                 img { class: "sicon", src: crate::browser::icon(&ic), alt: "", draggable: false }
             }
-            span { class: "slabel", "{label}" }
-            if let Some(n) = note.filter(|n| !n.is_empty()) {
-                span { class: "snote", "{n}" }
+            if !rail {
+                span { class: "slabel", "{label}" }
+                if let Some(n) = note.filter(|n| !n.is_empty()) {
+                    span { class: "snote", "{n}" }
+                }
             }
             if let Some(live) = live {
                 span { class: if live { "dot on" } else { "dot" } }
             }
         }
+    }
+}
+
+/// The letters a project goes by where there is no room for its name: the
+/// first of its first two words, or two of its only one.
+fn letters(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let picked: String = match words.as_slice() {
+        [] => "?".to_string(),
+        [one] => one.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    picked.to_uppercase()
+}
+
+#[cfg(test)]
+#[test]
+fn a_projects_letters_come_from_its_words() {
+    assert_eq!(letters("Paper Boats (demos)"), "PB");
+    assert_eq!(letters("Lessons"), "LE");
+    assert_eq!(letters("  –  "), "?");
+    assert_eq!(letters("été 2026"), "É2");
+}
+
+/// The icon of a storage, by what it is.
+pub fn storage_icon(scheme: &str) -> &'static str {
+    match scheme {
+        "s3" => "Drive-AmazonS3",
+        "webdav" => "Drive-DAV",
+        _ => "HDD",
     }
 }
 
@@ -782,6 +1043,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
     let status = (use_drive().status)();
     let kinds = Kinds::load(&spine_doc.loro());
     let projects = drive_files::projects::projects(&r);
+    let rail = use_sidebar_mode() == SidebarMode::Rail;
     let mut new_project = use_signal(String::new);
     let mut apps: Vec<String> = docs()
         .iter()
@@ -839,34 +1101,38 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     SidebarSwitcher { title: org_name.clone(), detail, on_press: move |()| {} }
                 }
             },
-            SidebarSection { title: "Favourites",
+            SidebarSection { title: "Favorites",
                 PlaceRow { at: here(Place::Overview), label: "Overview", icon: "Globe" }
-                PlaceRow { at: here(Place::Drive(None)), label: org_name.clone(), icon: "Home" }
-                PlaceRow { at: here(Place::AllOrgs), label: "All orgs", icon: "Devices" }
+                PlaceRow { at: here(Place::Drive(None)), label: "Drive", icon: "Home" }
+                if spaces.len() > 1 {
+                    PlaceRow { at: here(Place::AllOrgs), label: "All orgs", icon: "Devices" }
+                }
             }
             SidebarSection { title: "Projects",
                 for p in projects.iter() {
                     PlaceRow { key: "{p.id}", at: here(Place::Project(p.id.clone())), label: p.name.clone(), icon: project_icon(&p.kind) }
                 }
                 SharedWithUs { org: space.clone() }
-                input {
-                    class: "sidenew",
-                    placeholder: "+ New project",
-                    value: "{new_project}",
-                    oninput: move |e| new_project.set(e.value()),
-                    onkeydown: {
-                        let reg = reg.clone();
-                        move |e: KeyboardEvent| {
-                            let name = new_project().trim().to_string();
-                            if e.key().to_string() == "Enter" && !name.is_empty() {
-                                let id = reg.edit(|d| drive_files::projects::add_project(d, &name, "Project").ok());
-                                new_project.set(String::new());
-                                if let Some(id) = id {
-                                    nav.go_home(Place::Project(id));
+                if !rail {
+                    input {
+                        class: "sidenew",
+                        placeholder: "+ New project",
+                        value: "{new_project}",
+                        oninput: move |e| new_project.set(e.value()),
+                        onkeydown: {
+                            let reg = reg.clone();
+                            move |e: KeyboardEvent| {
+                                let name = new_project().trim().to_string();
+                                if e.key().to_string() == "Enter" && !name.is_empty() {
+                                    let id = reg.edit(|d| drive_files::projects::add_project(d, &name, "Project").ok());
+                                    new_project.set(String::new());
+                                    if let Some(id) = id {
+                                        nav.go_home(Place::Project(id));
+                                    }
                                 }
                             }
-                        }
-                    },
+                        },
+                    }
                 }
             }
             if !devices.is_empty() {
@@ -874,12 +1140,11 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     for d in devices.iter() {
                         {
                             let locs: Vec<&space::Location> = locations.iter().filter(|l| l.device == d.id && l.storage.is_empty()).collect();
-                            let first = locs.first().map_or(Place::Devices, |l| Place::Location { loc: l.id.clone(), path: String::new() });
                             let out = sign_in(&reg, status, &up, &d.id).filter(|s| matches!(s, SignIn::Ended(_)));
                             rsx! {
                                 Fragment { key: "{d.id}",
                                     PlaceRow {
-                                        at: here(first),
+                                        at: here(Place::Computer(d.id.clone())),
                                         label: d.name.clone(),
                                         icon: device_icon(d),
                                         note: out.map(|_| "signed out".to_string()),
@@ -895,7 +1160,9 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                                             depth: 1,
                                         }
                                     }
-                                    crate::browse::DeviceVolumes { space: space.clone(), device: d.id.clone(), live: up.contains(&d.id) }
+                                    if !rail {
+                                        crate::browse::DeviceVolumes { space: space.clone(), device: d.id.clone(), live: up.contains(&d.id) }
+                                    }
                                 }
                             }
                         }
@@ -907,15 +1174,9 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     for st in storages.iter() {
                         {
                             let locs: Vec<&space::Location> = locations.iter().filter(|l| l.storage == st.id).collect();
-                            let ic = match st.scheme.as_str() {
-                                "s3" => "Drive-AmazonS3",
-                                "webdav" => "Drive-DAV",
-                                _ => "HDD",
-                            };
-                            let first = locs.first().map_or(Place::Devices, |l| Place::Location { loc: l.id.clone(), path: String::new() });
                             rsx! {
                                 Fragment { key: "{st.id}",
-                                    PlaceRow { at: here(first), label: st.name.clone(), icon: ic, live: up.contains(&st.device) }
+                                    PlaceRow { at: here(Place::Computer(st.id.clone())), label: st.name.clone(), icon: storage_icon(&st.scheme), live: up.contains(&st.device) }
                                     for l in locs {
                                         PlaceRow {
                                             key: "{l.id}",
@@ -941,7 +1202,11 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     }
                 }
             }
-            crate::tags::SidebarTags { space: space.clone() }
+            if rail {
+                PlaceRow { at: here(Place::Tags), label: "Tags", glyph: icons::TAG }
+            } else {
+                crate::tags::SidebarTags { space: space.clone() }
+            }
             if !apps.is_empty() {
                 SidebarSection { title: "Apps",
                     for a in apps {
@@ -949,16 +1214,16 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                     }
                 }
             }
-            SidebarSection { title: "Space",
+            SidebarSection { title: "Planner",
+                PlaceRow { at: here(Place::Inbox), label: "Inbox", icon: "Document" }
+                PlaceRow { at: here(Place::Calendar), label: "Calendar", icon: "Book" }
+                PlaceRow { at: here(Place::Notes), label: "Notes", icon: "Text_txt" }
+            }
+            SidebarSection { title: "Manage",
                 PlaceRow { at: here(Place::Protection), label: "Protection", icon: "Lock" }
                 PlaceRow { at: here(Place::Devices), label: "Devices & storage", icon: "Devices" }
                 PlaceRow { at: here(Place::Sites), label: "Sites", icon: "Globe" }
                 crate::rules::SidebarRules {}
-            }
-            SidebarSection { title: "Spine",
-                PlaceRow { at: here(Place::Inbox), label: "Inbox", icon: "Document" }
-                PlaceRow { at: here(Place::Calendar), label: "Calendar", icon: "Book" }
-                PlaceRow { at: here(Place::Notes), label: "Notes", icon: "Text_txt" }
                 if (nav.debug)() {
                     PlaceRow { at: here(Place::Everything), label: "Raw documents", icon: "Database" }
                 }
