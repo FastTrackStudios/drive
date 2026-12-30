@@ -300,7 +300,7 @@ pub fn DeviceState(files: Doc, reg: Doc, device: String) -> Element {
     let around = around_now(&reg, &device, &two.read());
     rsx! {
         if let Some(line) = stands(standing::of_device(&r, &device), &around) {
-            p { class: line.class("s1"), "{line.text}" }
+            span { class: line.class("pgunder"), "{line.text}" }
         }
     }
 }

@@ -5,9 +5,13 @@
 //! which that agent answers within a few seconds.
 
 use dioxus::prelude::*;
+use drive_dioxus::comments::ago;
 use drive_dioxus::{use_doc, use_drive};
 use drive_files::sites::{self, Site};
 use drive_files::{files_doc, space, space_doc, tree};
+
+use crate::common::{Nothing, Waiting, counted};
+use crate::page::Head;
 
 /// Where themes live, by convention (`drive-agent site theme-init`).
 const THEMES: &str = "Sites/Themes";
@@ -34,15 +38,9 @@ fn folders(doc: &loro::LoroDoc) -> Vec<String> {
     out
 }
 
-/// "3 min ago".
-fn ago(ms: i64) -> String {
-    let s = ((drive_files::now_ms() - ms) / 1000).max(0);
-    match s {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", s / 60),
-        3600..86400 => format!("{} h ago", s / 3600),
-        _ => format!("{} days ago", s / 86400),
-    }
+/// A folder's name without the folders it is in.
+fn last_part(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 #[component]
@@ -50,25 +48,37 @@ pub fn SitesPage(space: String) -> Element {
     let reg = use_doc(space_doc(&space));
     let listed = sites::listed(&reg.loro());
     let mut adding = use_signal(|| false);
+    let known = reg.synced() || !listed.is_empty();
+    let note = if listed.is_empty() {
+        String::new()
+    } else {
+        counted(listed.len(), "site")
+    };
     rsx! {
-        section { class: "pane",
-            div { class: "panehead",
-                h1 { "Sites" }
-                span { class: "count", "{listed.len()}" }
-                button { class: "primary", onclick: move |_| adding.set(!adding()), if adding() { "Close" } else { "New site" } }
-            }
-            p { class: "hint",
-                "A site is a folder of Markdown pages (an Obsidian wiki works as it is) with a theme. A computer's agent builds it with dodeca; the node serves it, and a public storage can carry a copy."
+        div { class: "pg",
+            Head { title: "Sites", note,
+                if known && (adding() || !listed.is_empty()) {
+                    button {
+                        class: if adding() { "primary ghost" } else { "primary" },
+                        "aria-expanded": adding(),
+                        onclick: move |_| adding.set(!adding()),
+                        if adding() { "Close" } else { "New site" }
+                    }
+                }
             }
             if adding() {
                 NewSite { space: space.clone(), on_done: move |_| adding.set(false) }
             }
-            if listed.is_empty() && !adding() {
-                p { class: "empty", "No sites yet." }
+            if !known {
+                Waiting { rows: 3 }
+            } else if listed.is_empty() && !adding() {
+                Nothing { icon: "Globe", words: "No sites yet",
+                    button { class: "primary", onclick: move |_| adding.set(true), "New site" }
+                }
             }
             div { class: "sites",
-                for (id , _title) in listed {
-                    SiteCard { key: "{id}", space: space.clone(), id: id.clone() }
+                for (id , title) in listed {
+                    SiteCard { key: "{id}", space: space.clone(), id: id.clone(), title }
                 }
             }
         }
@@ -131,7 +141,7 @@ fn NewSite(space: String, on_done: EventHandler<()>) -> Element {
             return;
         }
         if taken.contains_key(&id) {
-            error.set(format!("There is already a site {id}."));
+            error.set("There is already a site by that name.".into());
             return;
         }
         let site = Site {
@@ -173,16 +183,16 @@ fn NewSite(space: String, on_done: EventHandler<()>) -> Element {
             label { "Theme"
                 select { onchange: move |e| theme.set(e.value()),
                     if themes.is_empty() {
-                        option { value: "{THEMES}/Base", "The starter theme" }
+                        option { value: "{THEMES}/Base", "Base" }
                     }
                     for f in themes {
-                        option { key: "{f}", value: "{f}", selected: chosen == f, "{f.trim_start_matches(THEMES).trim_start_matches('/')}" }
+                        option { key: "{f}", value: "{f}", selected: chosen == f, "{last_part(&f)}" }
                     }
                 }
             }
             label { "Publish to"
                 select { onchange: move |e| storage.set(e.value()),
-                    option { value: "", "This node only (tailnet)" }
+                    option { value: "", "This server only" }
                     for (id , name) in storages {
                         option { key: "{id}", value: "{id}", selected: storage() == id, "{name} (public)" }
                     }
@@ -197,14 +207,17 @@ fn NewSite(space: String, on_done: EventHandler<()>) -> Element {
 }
 
 #[component]
-fn SiteCard(space: String, id: String) -> Element {
+fn SiteCard(space: String, id: String, title: String) -> Element {
     let doc = use_doc(sites::site_doc(&space, &id));
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
     let d = doc.loro();
     let Some(site) = sites::read(&d) else {
         return rsx! {
-            div { class: "site", p { class: "empty", "{id}: loading…" } }
+            div { class: "site",
+                div { class: "sitetitle", b { "{title}" } }
+                Waiting { rows: 1 }
+            }
         };
     };
     let build = sites::last_build(&d);
@@ -212,7 +225,7 @@ fn SiteCard(space: String, id: String) -> Element {
     let builder = space::devices(&r)
         .into_iter()
         .find(|x| x.id == site.builder)
-        .map_or("the first computer to see it".to_string(), |x| x.name);
+        .map_or("The first computer that is on".to_string(), |x| x.name);
     let all = folders(&files.loro());
     let themes: Vec<String> = all
         .iter()
@@ -236,10 +249,9 @@ fn SiteCard(space: String, id: String) -> Element {
         Some(b) if b.ok => (
             "sitestate ok",
             format!(
-                "Built {} · {} pages · {} ms",
+                "Built {} · {}",
                 ago(b.at),
-                b.pages,
-                b.duration_ms
+                counted(b.pages as usize, "page")
             ),
         ),
         Some(b) => ("sitestate bad", format!("Failed {}", ago(b.at))),
@@ -289,7 +301,7 @@ fn SiteCard(space: String, id: String) -> Element {
             div { class: "{state_class}",
                 span { "{state}" }
                 if waiting && build.is_some() {
-                    span { class: "sitewait", " · a build is asked for" }
+                    span { class: "sitewait", " · building again" }
                 }
             }
             if let Some(b) = &build {
@@ -298,13 +310,13 @@ fn SiteCard(space: String, id: String) -> Element {
                 }
                 if b.ok && (!b.broken_links.is_empty() || !b.unresolved.is_empty()) {
                     details { class: "siteissues",
-                        summary { "{b.broken_links.len()} broken links · {b.unresolved.len()} unresolved wikilinks" }
+                        summary { "{counted(b.broken_links.len() + b.unresolved.len(), \"broken link\")}" }
                         ul {
                             for l in b.broken_links.iter() {
-                                li { key: "b{l}", "Broken: {l}" }
+                                li { key: "b{l}", "{l}" }
                             }
                             for l in b.unresolved.iter() {
-                                li { key: "u{l}", "Unresolved: {l}" }
+                                li { key: "u{l}", "{l}" }
                             }
                         }
                     }
@@ -318,7 +330,7 @@ fn SiteCard(space: String, id: String) -> Element {
                             option { value: "{site.theme}", selected: true, "{site.theme}" }
                         }
                         for f in themes {
-                            option { key: "{f}", value: "{f}", selected: site.theme == f, "{f.trim_start_matches(THEMES).trim_start_matches('/')}" }
+                            option { key: "{f}", value: "{f}", selected: site.theme == f, "{last_part(&f)}" }
                         }
                     }
                 }
@@ -346,7 +358,7 @@ fn SiteCard(space: String, id: String) -> Element {
             div { class: "siteacts",
                 button { class: "primary", disabled: waiting && build.is_some(), onclick: request, "Build now" }
                 button { class: if site.auto { "chip on" } else { "chip" }, onclick: toggle_auto,
-                    if site.auto { "Rebuilds on change" } else { "Manual builds" }
+                    if site.auto { "Rebuilds when it changes" } else { "Rebuilds when asked" }
                 }
             }
         }

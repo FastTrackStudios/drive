@@ -24,6 +24,7 @@ mod nav;
 mod newest;
 mod notes;
 mod orgs;
+mod page;
 mod project_list;
 mod projects;
 mod rules;
@@ -112,6 +113,7 @@ fn App() -> Element {
         for name in ["Folder", "Document", "Image", "Audio", "Video"] {
             document::Link { key: "{name}", rel: "preload", r#as: "image", href: browser::icon(name) }
         }
+        document::Stylesheet { href: page::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }
