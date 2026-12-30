@@ -814,3 +814,23 @@ async fn titles_are_read_once_and_said_as_they_change() {
     assert_eq!(first.told().await, titled(PLAN, ""), "it has no name now");
     assert!(second.told().await.is_empty());
 }
+
+/// A document that cannot be read for a while is not taken for one without
+/// a name.
+#[tokio::test]
+async fn a_title_that_cannot_be_read_now_is_read_later() {
+    const PLAN: &str = "home/meals:plan";
+    let store = Arc::new(Flaky::default());
+    let doc = LoroDoc::new();
+    drive_spine::schema::set_title(&doc, "This week");
+    doc.commit();
+    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+    store.docs.save(PLAN, snapshot).await.unwrap();
+    let r = Arc::new(Rooms::new(store.clone()));
+
+    store.out.store(true, Ordering::Relaxed);
+    assert!(Lister::open(&r, all()).told().await.is_empty());
+    store.out.store(false, Ordering::Relaxed);
+    let told = Lister::open(&r, all()).told().await;
+    assert_eq!(told, titled(PLAN, "This week"));
+}

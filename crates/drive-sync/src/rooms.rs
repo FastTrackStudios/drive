@@ -627,8 +627,11 @@ impl Rooms {
         // Nothing is saved or discarded meanwhile, so what is read here
         // never replaces something newer.
         let _still = self.flushing.lock().await;
-        if !self.titles.knows(id) {
-            self.inspect(id, |doc| self.titles.keep(id, doc)).await;
+        // One that cannot be read now is asked for again the next time.
+        if !self.titles.knows(id)
+            && let Ok(doc) = self.look(id).await
+        {
+            self.titles.keep(id, &doc);
         }
     }
 
@@ -694,14 +697,18 @@ impl Rooms {
     /// Read a document without opening a room for it: its room if it has
     /// one open, else its stored snapshot (empty when there is none).
     pub async fn inspect<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
-        if let Some(room) = self.rooms.lock().await.get(id) {
-            return f(&room.doc);
+        match self.look(id).await {
+            Ok(doc) => f(&doc),
+            Err(_) => f(&LoroDoc::new()),
         }
-        let doc = match self.load(id).await {
-            Ok(room) => room.doc,
-            Err(_) => LoroDoc::new(),
-        };
-        f(&doc)
+    }
+
+    /// The document of a room that is open, else as it is stored.
+    async fn look(&self, id: &str) -> Result<LoroDoc, Unreadable> {
+        if let Some(room) = self.rooms.lock().await.get(id) {
+            return Ok(room.doc.clone());
+        }
+        self.load(id).await.map(|room| room.doc)
     }
 
     /// How many connections have a document open here.
