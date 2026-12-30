@@ -506,7 +506,12 @@ async fn insert_walk(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .await?;
-    for e in batch {
+    for (i, e) in batch.iter().enumerate() {
+        // Cached statements can complete synchronously for an entire
+        // transaction. Let shutdown and the mount's save task run too.
+        if i > 0 && i.is_multiple_of(128) {
+            tokio::task::yield_now().await;
+        }
         insert
             .execute(vec![
                 Value::Integer(walk),

@@ -151,9 +151,12 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     // (drive#29), not only after the agent restarts.
     let (fresh_tx, mut fresh) = mpsc::unbounded_channel::<String>();
     refresh_devices(&a, &view);
+    // Dropping serve on SIGTERM cancels the first pass before FUSE
+    // flushes its writes. A detached pass can starve that last save.
+    let mut startup = tokio::task::JoinSet::new();
     {
         let (a, view, lock, fresh) = (a.clone(), view.clone(), indexing.clone(), fresh_tx.clone());
-        tokio::spawn(async move {
+        startup.spawn(async move {
             let _pass = lock.lock().await;
             for loc in a.my_locations() {
                 match a.index_location(&loc).await {
