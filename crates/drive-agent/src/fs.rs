@@ -27,7 +27,7 @@ use tokio::runtime::Handle;
 
 use crate::agent::Agent;
 use crate::deadline::{Deadlines, within};
-use crate::writing::{self, Scratch, Start, Writing};
+use crate::writing::{self, Scratch, Start, Writing, process};
 
 /// Attributes are re-read often: others change the tree.
 const TTL: Duration = Duration::from_secs(1);
@@ -49,8 +49,8 @@ struct Open {
     /// disk never stalls every other file (drive#63).
     scratch: Option<Arc<Scratch>>,
     /// Reading: the blob's file in the cache, opened once (on open or the
-    /// first read) and read by offset from then on.
-    cached: Option<Arc<File>>,
+    /// first read) and read by offset from then on; with the version it is.
+    cached: Option<(String, Arc<File>)>,
 }
 
 pub struct DriveFs {
@@ -223,14 +223,19 @@ impl DriveFs {
     /// The scratch file to write `e` in, made from its current bytes unless
     /// it is about to be written whole. Pages are text documents people edit
     /// together, not bytes: a file written over one would hide it.
-    fn scratch_for(&self, e: &Entry, truncate: bool) -> Result<Arc<Scratch>, Errno> {
+    fn scratch_for(
+        &self,
+        e: &Entry,
+        truncate: bool,
+        who: Option<u32>,
+    ) -> Result<Arc<Scratch>, Errno> {
         if e.dir {
             return Err(Errno::EISDIR);
         }
         if !e.page.is_empty() {
             return Err(Errno::EACCES);
         }
-        let s = match self.writing.of(e.id) {
+        let s = match self.being_written(e) {
             Some(s) => s,
             None => {
                 let here = if truncate || e.hash.is_empty() {
@@ -243,13 +248,32 @@ impl DriveFs {
                     None if truncate => Start::Whole,
                     None => Start::Nothing,
                 };
-                self.writing.open(e, from).map_err(Errno::from_i32)?
+                let written = self.has_writer(e.id);
+                self.writing
+                    .open(e, from, who, written)
+                    .map_err(Errno::from_i32)?
             }
         };
         if truncate && s.len() != Some(0) {
             s.set_len(0).map_err(Errno::from_i32)?;
         }
         Ok(s)
+    }
+
+    /// Whether a program here has `id` open for writing.
+    fn has_writer(&self, id: TreeID) -> bool {
+        let open = self.open.lock().expect("open");
+        open.values().any(|o| o.write && o.id == id)
+    }
+
+    /// The scratch file everybody here sees as file `e`: while it is being
+    /// written, and until the tree has another version than what was. One
+    /// rule for its size, for reading it and for writing on in it: a size of
+    /// one version with the bytes of another puts the next write in the
+    /// wrong place.
+    fn being_written(&self, e: &Entry) -> Option<Arc<Scratch>> {
+        let s = self.writing.of(e.id)?;
+        (s.shows(e) || self.has_writer(e.id)).then_some(s)
     }
 
     /// The tree id behind an inode; `Ok(None)` is the top folder.
@@ -329,7 +353,7 @@ impl DriveFs {
             None => (true, 0, drive_files::now_ms()),
             Some(e) => {
                 // A file being written shows what is written so far.
-                let being = self.writing.of(e.id).filter(|s| s.shows(e));
+                let being = self.being_written(e);
                 let ahead = being.as_ref().is_some_and(|s| s.is_ahead());
                 let mtime = if ahead {
                     drive_files::now_ms()
@@ -382,30 +406,23 @@ impl DriveFs {
     /// Editors save by writing a new file (`e`) and renaming it over the old
     /// one: that one stays the file it is and gets the new bytes. Whether
     /// that was so (no: the new one takes the name, whatever it is).
-    fn save_by_rename(&self, e: &Entry, old: &Entry) -> Result<bool, Errno> {
-        let being = self.writing.of(e.id);
-        let has_bytes = !e.hash.is_empty() || being.is_some();
+    fn save_by_rename(&self, e: &Entry, old: &Entry, who: Option<u32>) -> Result<bool, Errno> {
+        let has_bytes = !e.hash.is_empty() || self.writing.of(e.id).is_some();
         if e.dir || !e.page.is_empty() || !has_bytes || tree::in_trash(&self.agent.files, old.id) {
             return Ok(false);
         }
         // Over the version a program here read last: a newer one that came
         // since is kept beside the file, not only in the Trash.
-        let read = self.writing.opened(old.id, &e.hash);
-        self.agent
-            .replace_file(old.id, e.id, read.as_deref())
-            .map_err(|_| Errno::EIO)?;
-        self.agent.commit_files();
-        // Who has the replaced file open goes on with that one, now in the
-        // Trash; who still writes the new one writes the file.
-        if let Some(s) = self.writing.of(old.id) {
-            s.unlinked();
-        }
-        self.writing.swap(old.id, e.id);
-        if e.hash.is_empty()
-            && let Some(s) = being
-        {
-            self.writing.based_on(&s, &old.hash);
-        }
+        let read = self.writing.opened(old.id, who, &e.hash);
+        self.writing
+            .replace(old.id, e.id, || {
+                self.agent
+                    .replace_file(old.id, e.id, read.as_deref())
+                    .map_err(|_| libc::EIO)?;
+                self.agent.commit_files();
+                Ok(())
+            })
+            .map_err(Errno::from_i32)?;
         self.inodes.lock().expect("inodes").swap(old.id, e.id);
         for o in self.open.lock().expect("open").values_mut() {
             if o.id == old.id {
@@ -479,7 +496,7 @@ impl Filesystem for DriveFs {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _mode: Option<u32>,
         _uid: Option<u32>,
@@ -488,7 +505,7 @@ impl Filesystem for DriveFs {
         _atime: Option<TimeOrNow>,
         _mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        fh: Option<FileHandle>,
+        _fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
@@ -503,14 +520,11 @@ impl Filesystem for DriveFs {
                 // kernel sends it after the open, as a plain truncate. Every
                 // writer of the file has the same scratch file, so it is the
                 // same thing.)
-                let open = self.writing.of(e.id);
-                let s = match open.clone() {
-                    Some(s) => s,
-                    None => self.scratch_for(e, size == 0)?,
-                };
+                let who = process(req.pid());
+                let s = self.scratch_for(e, size == 0, who)?;
                 s.set_len(size).map_err(Errno::from_i32)?;
                 // Nobody is writing it, so nobody's close follows.
-                if open.is_none() {
+                if !self.has_writer(e.id) {
                     self.publish(s)?;
                 }
             }
@@ -597,7 +611,7 @@ impl Filesystem for DriveFs {
 
     fn rename(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -631,7 +645,7 @@ impl Filesystem for DriveFs {
                 if !old.page.is_empty() {
                     return Err(Errno::EACCES);
                 }
-                if self.save_by_rename(&e, &old)? {
+                if self.save_by_rename(&e, &old, process(req.pid()))? {
                     return Ok(());
                 }
                 // The replaced one goes to the Trash (its bytes stay).
@@ -649,26 +663,30 @@ impl Filesystem for DriveFs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         let r = (|| {
             let e = self.entry_of(ino)?.ok_or(Errno::EISDIR)?;
+            let who = process(req.pid());
             let write = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
             let truncate = flags.0 & libc::O_TRUNC != 0;
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            let being = self.writing.of(e.id).filter(|s| s.shows(&e));
             let (scratch, cached) = if write {
-                (Some(self.scratch_for(&e, truncate)?), None)
-            } else if being.is_some() {
-                // As far as it is written: what everybody else sees too.
-                (being, None)
+                (Some(self.scratch_for(&e, truncate, who)?), None)
+            } else if let Some(s) = self.being_written(&e) {
+                // As far as it is written: what everybody else sees too
+                // (looked at again with each read).
+                if s.shows(&e) {
+                    self.writing.opened(e.id, who, &e.hash);
+                }
+                (None, None)
             } else if e.hash.is_empty() {
                 (None, None)
             } else {
                 // Reading fetches the bytes now, once (a placeholder
                 // becomes local), and keeps the cached file open.
                 let file = self.cached_file(&e.hash)?;
-                self.writing.opened(e.id, &e.hash);
-                (None, Some(file))
+                self.writing.opened(e.id, who, &e.hash);
+                (None, Some((e.hash.clone(), file)))
             };
             self.open.lock().expect("open").insert(
                 fh,
@@ -700,39 +718,48 @@ impl Filesystem for DriveFs {
     ) {
         let r = (|| {
             let mut buf = vec![0u8; size as usize];
-            let n = {
+            let (id, own, kept) = {
                 let open = self.open.lock().expect("open");
-                let o = open.get(&fh.0);
-                let scratch = o.and_then(|o| o.scratch.clone());
-                let file = o.and_then(|o| o.cached.clone());
-                drop(open);
-                if let Some(s) = scratch {
-                    let n = s.file().read_at(&mut buf, offset).map_err(Errno::from)?;
-                    s.was_read();
-                    buf.truncate(n);
-                    return Ok(buf);
+                match open.get(&fh.0) {
+                    Some(o) => (Some(o.id), o.scratch.clone(), o.cached.clone()),
+                    None => (None, None, None),
                 }
-                let file = match file {
-                    Some(f) => Some(f),
-                    None => {
-                        let e = self.entry_of(ino)?.ok_or(Errno::EISDIR)?;
-                        if e.hash.is_empty() {
-                            None
-                        } else {
-                            // Opened before its bytes came: fetched once,
-                            // kept for the handle's next reads.
-                            let f = self.cached_file(&e.hash)?;
-                            if let Some(o) = self.open.lock().expect("open").get_mut(&fh.0) {
-                                o.cached.get_or_insert_with(|| f.clone());
-                            }
-                            Some(f)
+            };
+            let e = match id {
+                Some(id) => tree::entry(&self.agent.files, id),
+                None => self.entry_of(ino)?,
+            };
+            // Every program with the file open reads the same bytes, those
+            // its size is of: a writer may have come, or gone, since this
+            // one opened it.
+            if let Some(s) = &own {
+                s.was_read();
+            }
+            let being = own.or_else(|| e.as_ref().and_then(|e| self.being_written(e)));
+            if let Some(s) = being {
+                let n = s.file().read_at(&mut buf, offset).map_err(Errno::from)?;
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            let hash = e.map(|e| e.hash).unwrap_or_default();
+            let file = match kept {
+                Some((of, f)) if of == hash || hash.is_empty() => Some(f),
+                kept if !hash.is_empty() => match (self.cached_file(&hash), kept) {
+                    (Ok(f), _) => {
+                        if let Some(o) = self.open.lock().expect("open").get_mut(&fh.0) {
+                            o.cached = Some((hash, f.clone()));
                         }
+                        Some(f)
                     }
-                };
-                match file {
-                    Some(f) => f.read_at(&mut buf, offset).map_err(|_| Errno::EIO)?,
-                    None => 0,
-                }
+                    // The newer version cannot be had now: on with this one.
+                    (Err(_), Some((_, f))) => Some(f),
+                    (Err(e), None) => return Err(e),
+                },
+                _ => None,
+            };
+            let n = match file {
+                Some(f) => f.read_at(&mut buf, offset).map_err(|_| Errno::EIO)?,
+                None => 0,
             };
             buf.truncate(n);
             Ok::<_, Errno>(buf)
@@ -876,7 +903,7 @@ impl Filesystem for DriveFs {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         _mode: u32,
@@ -901,13 +928,15 @@ impl Filesystem for DriveFs {
             };
             let e = tree::entry(&self.agent.files, id).ok_or(Errno::EIO)?;
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            let scratch = self.scratch_for(&e, true).inspect_err(|_| {
-                // (Made just now, for nothing.)
-                if e.hash.is_empty() && e.page.is_empty() && !e.dir {
-                    let _ = tree::trash(&self.agent.files, id);
-                    self.agent.commit_files();
-                }
-            })?;
+            let scratch = self
+                .scratch_for(&e, true, process(req.pid()))
+                .inspect_err(|_| {
+                    // (Made just now, for nothing.)
+                    if e.hash.is_empty() && e.page.is_empty() && !e.dir {
+                        let _ = tree::trash(&self.agent.files, id);
+                        self.agent.commit_files();
+                    }
+                })?;
             self.open.lock().expect("open").insert(
                 fh,
                 Open {
@@ -1367,6 +1396,23 @@ mod tests {
             drop(two);
             assert_eq!(has("First"), id);
 
+            // One that reads on (`tail -f`) while another adds line after
+            // line: no line is written over the one before.
+            let mut tail = File::open(&song).unwrap();
+            let mut log = File::options().append(true).open(&song).unwrap();
+            let mut text = String::from("First");
+            for line in ["a\n", "bc\n", "def\n"] {
+                log.write_all(line.as_bytes()).unwrap();
+                text.push_str(line);
+                let mut so_far = String::new();
+                tail.seek(SeekFrom::Start(0)).unwrap();
+                tail.read_to_string(&mut so_far).unwrap();
+                assert_eq!(so_far, text);
+            }
+            drop(log);
+            assert_eq!(has(&text), id);
+            drop(tail);
+
             // As an editor does; the file stays the file it was.
             for text in ["second", "third"] {
                 std::fs::write(m.join(".song.txt.tmp"), text).unwrap();
@@ -1412,5 +1458,64 @@ mod tests {
         let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: the name is NUL-terminated.
         unsafe { libc::truncate(p.as_ptr(), len) }
+    }
+
+    /// A newer version arrives from another computer while a program has the
+    /// file open to add to it: what it adds goes to the end of what it has,
+    /// and both versions are there afterwards, whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_added_while_a_newer_version_arrives_goes_to_the_end() {
+        use std::io::Write;
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let (dir, mnt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let a = Arc::new(rt.block_on(Agent::start_with(
+            dir.path(),
+            config(),
+            "Voyager",
+            dir.path().join("state"),
+        )));
+        let fs = DriveFs::new(a.clone(), rt.handle().clone());
+        let mut config = fuser::Config::default();
+        config.mount_options = vec![fuser::MountOption::FSName("drive-append-test".into())];
+        config.n_threads = Some(4);
+        let session = match fuser::spawn_mount(fs, mnt.path(), &config) {
+            Ok(s) => s,
+            Err(_) => return, // no FUSE here (a CI container)
+        };
+        let (m, src) = (mnt.path().to_path_buf(), dir.path().join("newer"));
+        let (b, handle) = (a.clone(), rt.handle().clone());
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = m.join("log.txt");
+            std::fs::write(&path, "one two three\n").unwrap();
+            let id = tree::lookup(&b.files, None, "log.txt").unwrap().id;
+            let mut log = File::options().append(true).open(&path).unwrap();
+            log.write_all(b"four\n").unwrap();
+            log.sync_all().unwrap();
+            // Shorter than what the program has.
+            std::fs::write(&src, "newer\n").unwrap();
+            let (h, size) = handle.block_on(b.write_back(id, &src)).unwrap();
+            tree::set_content(&b.files, id, size, &h).unwrap();
+            b.commit_files();
+            // (The system asks for the size again after a second.)
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 19);
+            log.write_all(b"five\n").unwrap();
+            drop(log);
+            let _ = done.send(());
+        });
+        let got = outcome.recv_timeout(Duration::from_secs(60));
+        drop(session);
+        got.expect("the program could not write (see above), or never ended");
+        let mut texts: Vec<String> = tree::files(&a.files)
+            .into_iter()
+            .map(|(_, e)| std::fs::read_to_string(a.cache_path(&e.hash).unwrap()).unwrap())
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["newer\n", "one two three\nfour\nfive\n"]);
     }
 }

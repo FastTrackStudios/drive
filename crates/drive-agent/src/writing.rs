@@ -52,15 +52,31 @@ pub(crate) struct Writing {
     /// By file. A slot is locked while its scratch file is made, so making a
     /// copy of a big file holds up only who wants that file.
     slots: Mutex<HashMap<TreeID, Arc<Slot>>>,
-    /// The version of each file a program here last opened: what it knows of
-    /// when it writes the file whole later.
-    read: Mutex<HashMap<TreeID, String>>,
+    /// The version of each file each program here last opened: what it knows
+    /// of when it writes the file whole later.
+    read: Mutex<HashMap<TreeID, Read>>,
     /// Those that could not be published yet.
     late: Mutex<Vec<Arc<Scratch>>>,
     /// Held while this run is: another one's scratch files are not "left".
     only: Option<File>,
     /// Numbers the scratch files of this run.
     next: AtomicU64,
+}
+
+/// Which version of a file was opened last, by whom.
+#[derive(Default)]
+struct Read {
+    last: String,
+    /// By process: that a backup read a newer version does not mean the
+    /// editor that saves next knows it.
+    by: HashMap<u32, String>,
+}
+
+/// The process of a request's thread; `None` when the system does not say.
+pub(crate) fn process(thread: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("Tgid:"))?;
+    line.trim().parse().ok().filter(|p| *p != 0)
 }
 
 #[derive(Default)]
@@ -99,9 +115,13 @@ struct Now {
     /// The version last opened here before this, for a program that reads a
     /// file, closes it, and later writes it whole.
     read: Option<String>,
-    /// Changes so far, and how many of them are in the tree.
+    /// The program that has it open for writing (the last one of them).
+    who: Option<u32>,
+    /// Changes so far, how many of them are in the tree, and how many in the
+    /// tree as it is on this disk.
     writes: u64,
     published: u64,
+    on_disk: u64,
     /// A write that did not fit: the program was told, and what is here is
     /// not a whole version of the file until it writes that part again.
     failed: Option<Failed>,
@@ -116,6 +136,21 @@ struct Failed {
     to: u64,
 }
 
+impl Failed {
+    /// What is still missing after `from..to` was written. (A hole in the
+    /// middle of it: all of it, as before.)
+    fn without(self, from: u64, to: u64) -> Option<Failed> {
+        let mut f = self;
+        if from <= f.from {
+            f.from = f.from.max(to);
+        }
+        if to >= f.to {
+            f.to = f.to.min(from);
+        }
+        (f.from < f.to).then_some(f)
+    }
+}
+
 impl Now {
     fn is_ahead(&self) -> bool {
         self.writes != self.published
@@ -124,8 +159,9 @@ impl Now {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // What is not in the tree yet is left for the next start.
-        if !lock(&self.now).is_ahead() {
+        // What is not in the tree on this disk is left for the next start.
+        let now = lock(&self.now);
+        if now.writes == now.on_disk {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -172,9 +208,7 @@ impl Scratch {
         let mut now = lock(&self.now);
         match done {
             Ok(()) => {
-                if now.failed.is_some_and(|f| from <= f.from && f.to <= to) {
-                    now.failed = None;
-                }
+                now.failed = now.failed.and_then(|f| f.without(from, to));
                 Ok(())
             }
             Err(e) => {
@@ -224,9 +258,19 @@ impl Scratch {
             .map_err(|e| errno(&e))
     }
 
-    /// The file was removed or replaced by its name here.
+    /// The file was removed by its name here.
     pub(crate) fn unlinked(&self) {
         lock(&self.now).unlinked = true;
+    }
+
+    /// The tree on this disk has the first `upto` changes.
+    fn is_on_disk(&self, upto: u64) {
+        let mut now = lock(&self.now);
+        now.on_disk = now.on_disk.max(upto);
+    }
+
+    fn published(&self) -> u64 {
+        lock(&self.now).published
     }
 }
 
@@ -263,14 +307,20 @@ impl Writing {
         })
     }
 
-    /// A program here has version `hash` of `id` open now; the one it (or
-    /// another here) opened before.
-    pub(crate) fn opened(&self, id: TreeID, hash: &str) -> Option<String> {
+    /// Program `who` here has version `hash` of `id` open now; the one it
+    /// opened before (or any here did, when it did not or is not known).
+    pub(crate) fn opened(&self, id: TreeID, who: Option<u32>, hash: &str) -> Option<String> {
         let mut read = lock(&self.read);
         if read.len() > 100_000 {
             read.clear();
         }
-        read.insert(id, hash.to_string())
+        let r = read.entry(id).or_default();
+        let last = std::mem::replace(&mut r.last, hash.to_string());
+        if r.by.len() > 100 {
+            r.by.clear();
+        }
+        let own = who.and_then(|who| r.by.insert(who, hash.to_string()));
+        own.or(Some(last).filter(|l| !l.is_empty()))
     }
 
     /// The scratch file of `id`, if it is being written.
@@ -280,8 +330,16 @@ impl Writing {
         slot.0.try_lock().ok()?.upgrade()
     }
 
-    /// [`Writing::of`], started from the version `e` when nobody has it open.
-    pub(crate) fn open(&self, e: &Entry, from: Start<'_>) -> Result<Arc<Scratch>, Errno> {
+    /// [`Writing::of`] for program `who` to write in, started from the
+    /// version `e` when nobody writes it (`written`) and the one there is
+    /// does not show that version any more.
+    pub(crate) fn open(
+        &self,
+        e: &Entry,
+        from: Start<'_>,
+        who: Option<u32>,
+        written: bool,
+    ) -> Result<Arc<Scratch>, Errno> {
         let slot = {
             let mut slots = lock(&self.slots);
             if slots.len() > 1000 {
@@ -292,11 +350,13 @@ impl Writing {
             slots.entry(e.id).or_default().clone()
         };
         let mut there = lock(&slot.0);
-        if let Some(s) = there.upgrade() {
+        if let Some(s) = there.upgrade().filter(|s| written || s.shows(e)) {
+            lock(&s.now).who = who;
             return Ok(s);
         }
-        let read = self.opened(e.id, &e.hash);
+        let read = self.opened(e.id, who, &e.hash);
         let s = Arc::new(self.start(e, from, read).map_err(|e| errno(&e))?);
+        lock(&s.now).who = who;
         *there = Arc::downgrade(&s);
         Ok(s)
     }
@@ -346,26 +406,58 @@ impl Writing {
         })
     }
 
-    /// Files `a` and `b` changed places (a program renamed one over the
-    /// other): who has one open for writing goes on writing that one.
-    pub(crate) fn swap(&self, a: TreeID, b: TreeID) {
+    /// A program renames file `new` over file `old`: `change` does that in
+    /// the tree (`old` stays the file and gets the content of `new`, which
+    /// goes to the Trash with the old one). From here on who has `new` open
+    /// for writing writes the file, and who has the replaced one open goes
+    /// on with that. One step: a publish that ends meanwhile waits, and
+    /// then goes to the right one.
+    pub(crate) fn replace(
+        &self,
+        old: TreeID,
+        new: TreeID,
+        change: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let (so, sn) = (self.of(old), self.of(new));
+        // Always in the same order: another rename may want both too.
+        let (mut o, mut n) = if old < new {
+            let o = so.as_ref().map(|s| lock(&s.now));
+            (o, sn.as_ref().map(|s| lock(&s.now)))
+        } else {
+            let n = sn.as_ref().map(|s| lock(&s.now));
+            (so.as_ref().map(|s| lock(&s.now)), n)
+        };
+        let entry = |id| tree::entry(&self.agent.files, id);
+        let was = entry(old).map_or(String::new(), |e| e.hash);
+        let empty = entry(new).is_none_or(|e| e.hash.is_empty());
+        change()?;
+        if let Some(o) = &mut o {
+            o.id = Some(new);
+            o.unlinked = true;
+        }
+        if let Some(n) = &mut n {
+            n.id = Some(old);
+            if empty {
+                // Nothing of it is published yet: it is made from (and its
+                // publish replaces) what the file had.
+                n.had = !was.is_empty();
+                n.base = was;
+            }
+        }
+        drop((o, n));
         let mut slots = lock(&self.slots);
-        let (sa, sb) = (slots.remove(&a), slots.remove(&b));
-        for (slot, id) in [(sa, b), (sb, a)] {
+        let (a, b) = (slots.remove(&old), slots.remove(&new));
+        for (slot, id) in [(a, new), (b, old)] {
             let Some(slot) = slot else { continue };
-            if let Some(s) = lock(&slot.0).upgrade() {
+            slots.insert(id, slot.clone());
+            // (One that was being made just then.)
+            if let Ok(there) = slot.0.try_lock()
+                && let Some(s) = there.upgrade()
+            {
                 lock(&s.now).id = Some(id);
             }
-            slots.insert(id, slot);
         }
-    }
-
-    /// The content of `s` before anything it wrote was published is that of
-    /// the file it took the place of.
-    pub(crate) fn based_on(&self, s: &Scratch, base: &str) {
-        let mut now = lock(&s.now);
-        now.base = base.to_string();
-        now.had = !base.is_empty();
+        Ok(())
     }
 
     /// What was written up to now becomes the file's content. One that
@@ -431,9 +523,10 @@ impl Writing {
             })?;
         self.agent.commit_files();
         now.base = hash.to_string();
+        now.had = true;
         now.published = upto;
         now.read = None;
-        self.opened(id, hash);
+        self.opened(id, now.who, hash);
         Ok(())
     }
 
@@ -442,10 +535,13 @@ impl Writing {
     fn remove_later(self: Arc<Self>, s: Arc<Scratch>) {
         tokio::spawn(async move {
             tokio::time::sleep(TREE_SAVED_AFTER).await;
+            let mut upto = s.published();
             while let Err(e) = self.agent.drive.save_now().await {
                 tracing::warn!(error = %e, "the tree could not be saved: a file's bytes stay in the scratch folder");
                 tokio::time::sleep(AGAIN).await;
+                upto = s.published();
             }
+            s.is_on_disk(upto);
             drop(s);
         });
     }
@@ -460,13 +556,13 @@ impl Writing {
             };
             // Nobody has it open any more, and it is not the whole file:
             // beside the version that is.
-            if half && Arc::strong_count(&s) == 1 {
+            // (From here on nobody opens this one: who opens the file gets
+            // the whole version.)
+            if half && self.let_go(&s) {
                 let left = Left::of(&s.path);
+                let upto = lock(&s.now).writes;
                 match self.put_beside(&s.path, left.as_ref()).await {
-                    Ok(()) => {
-                        let mut now = lock(&s.now);
-                        now.published = now.writes;
-                    }
+                    Ok(()) => lock(&s.now).published = upto,
                     Err(_) => {
                         lock(&self.late).push(s);
                         continue;
@@ -481,17 +577,43 @@ impl Writing {
         lock(&self.late).len()
     }
 
+    /// Take `s` out of its slot when nobody else has it. Whether that was so.
+    fn let_go(&self, s: &Arc<Scratch>) -> bool {
+        // (Not both locks at once: a rename takes them the other way round.)
+        let id = lock(&s.now).id;
+        let slot = id.and_then(|id| lock(&self.slots).get(&id).cloned());
+        let Some(slot) = slot else {
+            return Arc::strong_count(s) == 1;
+        };
+        // Held: whoever wants it now waits here, and finds it gone.
+        let mut there = lock(&slot.0);
+        let alone = Arc::strong_count(s) == 1;
+        if alone && std::ptr::eq(there.as_ptr(), Arc::as_ptr(s)) {
+            *there = Weak::new();
+        }
+        alone
+    }
+
     /// Publish everything that is not in the tree yet (the mount goes).
     pub(crate) async fn publish_all(self: &Arc<Self>) {
         let slots: Vec<Arc<Slot>> = lock(&self.slots).values().cloned().collect();
-        for slot in slots {
-            let s = lock(&slot.0).upgrade();
-            if let Some(s) = s.filter(|s| s.is_ahead()) {
-                let _ = self.clone().publish(s).await;
-            }
+        let all: Vec<Arc<Scratch>> = slots
+            .iter()
+            .filter_map(|slot| lock(&slot.0).upgrade())
+            .collect();
+        for s in all.iter().filter(|s| s.is_ahead()) {
+            let _ = self.clone().publish(s.clone()).await;
         }
-        if let Err(e) = self.agent.drive.save_now().await {
-            tracing::warn!(error = %e, "the tree could not be saved as the mount went");
+        let upto: Vec<u64> = all.iter().map(|s| s.published()).collect();
+        match self.agent.drive.save_now().await {
+            Ok(()) => {
+                for (s, upto) in all.iter().zip(upto) {
+                    s.is_on_disk(upto);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the tree could not be saved as the mount went: what was written stays in the scratch folder");
+            }
         }
     }
 
@@ -554,7 +676,10 @@ impl Writing {
         let files = &self.agent.files;
         let e = tree::entry(files, left.id);
         let had = !left.base.is_empty() && hash.starts_with(&left.base);
-        if had || e.as_ref().is_some_and(|e| e.hash == hash) {
+        // (Under another name too: it was renamed over that file.)
+        let there = |(_, e): &(String, Entry)| e.hash == hash && !tree::in_trash(files, e.id);
+        if had || e.as_ref().is_some_and(|e| e.hash == hash) || tree::files(files).iter().any(there)
+        {
             return Ok(false);
         }
         // Made just before the crash, and nothing in it yet: this is as far
@@ -579,7 +704,10 @@ impl Writing {
     /// written for: `name (recovered DATE).ext`.
     async fn put_beside(&self, path: &Path, left: Option<&Left>) -> Result<(), Errno> {
         let files = &self.agent.files;
-        let e = left.and_then(|l| tree::entry(files, l.id));
+        // (In the Trash since, or renamed over another: where it was.)
+        let e = left
+            .and_then(|l| tree::entry(files, l.id))
+            .filter(|e| !tree::in_trash(files, e.id));
         let name = match (&e, left) {
             (Some(e), _) => e.name.clone(),
             (None, Some(l)) if !l.name.is_empty() => l.name.clone(),

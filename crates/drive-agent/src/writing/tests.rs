@@ -30,8 +30,13 @@ fn entry(a: &Agent, id: TreeID) -> Entry {
 fn open(a: &Agent, w: &Writing, id: TreeID) -> Arc<Scratch> {
     let e = entry(a, id);
     let from = a.cache_path(&e.hash).ok();
-    w.open(&e, from.as_deref().map_or(Start::Nothing, Start::Copy))
-        .unwrap()
+    w.open(
+        &e,
+        from.as_deref().map_or(Start::Nothing, Start::Copy),
+        None,
+        true,
+    )
+    .unwrap()
 }
 
 /// Every file of the tree with what is in it, from this disk.
@@ -119,9 +124,9 @@ async fn a_file_written_whole_knows_the_version_that_was_read() {
     let dir = tempfile::tempdir().unwrap();
     let (a, w) = device(dir.path()).await;
     let id = file(&a, "words.txt", b"first").await;
-    w.opened(id, &entry(&a, id).hash);
+    w.opened(id, None, &entry(&a, id).hash);
     let save = async |text: &[u8]| {
-        let s = w.open(&entry(&a, id), Start::Whole).unwrap();
+        let s = w.open(&entry(&a, id), Start::Whole, None, true).unwrap();
         s.write_at(text, 0).unwrap();
         w.clone().publish(s).await.unwrap();
     };
@@ -151,7 +156,7 @@ async fn a_write_that_does_not_fit_leaves_the_version_that_was_there() {
     let dir = tempfile::tempdir().unwrap();
     let (a, w) = device(dir.path()).await;
     let id = file(&a, "mix.rpp", b"the good one").await;
-    let s = w.open(&entry(&a, id), Start::Whole).unwrap();
+    let s = w.open(&entry(&a, id), Start::Whole, None, true).unwrap();
     s.write_at(b"half", 0).unwrap();
     s.touch();
     assert_eq!(s.wrote(4, 8, Err(no_room())), Err(libc::ENOSPC));
@@ -190,7 +195,7 @@ async fn a_new_file_that_does_not_fit_is_there_as_far_as_it_got() {
     let dir = tempfile::tempdir().unwrap();
     let (a, w) = device(dir.path()).await;
     let id = tree::create_file(&a.files, None, "take.wav").unwrap();
-    let s = w.open(&entry(&a, id), Start::Whole).unwrap();
+    let s = w.open(&entry(&a, id), Start::Whole, None, true).unwrap();
     s.write_at(b"an hour", 0).unwrap();
     s.touch();
     assert!(s.wrote(7, 9, Err(no_room())).is_err());
@@ -212,9 +217,9 @@ async fn what_was_being_written_when_the_power_went_is_back() {
     let (r, c, n) = (
         open(&a, &w, read),
         open(&a, &w, changed),
-        w.open(&entry(&a, new), Start::Whole).unwrap(),
+        w.open(&entry(&a, new), Start::Whole, None, true).unwrap(),
     );
-    let z = w.open(&entry(&a, empty), Start::Whole).unwrap();
+    let z = w.open(&entry(&a, empty), Start::Whole, None, true).unwrap();
     c.write_at(b"second", 0).unwrap();
     n.write_at(b"a take", 0).unwrap();
     c.sync().unwrap();
@@ -322,15 +327,18 @@ async fn files_that_change_places_keep_their_writers() {
     let (a, w) = device(dir.path()).await;
     let old = file(&a, "mix.rpp", b"first").await;
     let tmp = tree::create_file(&a.files, None, "tmp").unwrap();
-    let s = w.open(&entry(&a, tmp), Start::Whole).unwrap();
+    let s = w.open(&entry(&a, tmp), Start::Whole, None, true).unwrap();
     s.write_at(b"second", 0).unwrap();
-    w.swap(old, tmp);
-    w.based_on(&s, &entry(&a, old).hash);
+    w.replace(old, tmp, || {
+        a.replace_file(old, tmp, None).map_err(|_| libc::EIO)
+    })
+    .unwrap();
     assert!(w.of(tmp).is_none());
     assert!(Arc::ptr_eq(&w.of(old).unwrap(), &s));
     w.clone().publish(s).await.unwrap();
     let now = all_with_empty(&a);
-    assert_eq!(now, [at("mix.rpp", "second"), at("tmp", "")]);
+    assert!(now.contains(&at("mix.rpp", "second")), "{now:?}");
+    assert_eq!(live(&a).len(), 1);
 }
 
 /// The scratch file goes once the tree is saved, not before.
@@ -339,7 +347,7 @@ async fn a_scratch_file_goes_after_the_tree_is_saved() {
     let dir = tempfile::tempdir().unwrap();
     let (a, w) = device(dir.path()).await;
     let id = tree::create_file(&a.files, None, "take.wav").unwrap();
-    let s = w.open(&entry(&a, id), Start::Whole).unwrap();
+    let s = w.open(&entry(&a, id), Start::Whole, None, true).unwrap();
     s.write_at(b"a take", 0).unwrap();
     w.clone().publish(s.clone()).await.unwrap();
     drop(s);
@@ -399,7 +407,209 @@ async fn a_file_with_no_bytes_yet_is_not_made_empty_by_looking() {
     assert_eq!(entry(&a, id).hash, "");
     drop(s);
     // A new empty file is one.
-    let s = w.open(&entry(&a, id), Start::Whole).unwrap();
+    let s = w.open(&entry(&a, id), Start::Whole, None, true).unwrap();
     w.clone().publish(s).await.unwrap();
     assert_eq!(entry(&a, id).hash, drive_files::hash::of_bytes(b""));
+}
+
+/// Another file's bytes become what `id` has, as when a version from another
+/// computer arrives.
+async fn arrives(a: &Agent, id: TreeID, text: &str) {
+    let src = a.dir.join("arrives");
+    std::fs::write(&src, text).unwrap();
+    let (h, size) = a.write_back(id, &src).await.unwrap();
+    tree::set_content(&a.files, id, size, &h).unwrap();
+    a.commit_files();
+}
+
+fn live(a: &Agent) -> Vec<(String, String)> {
+    let mut all = all_with_empty(a);
+    all.retain(|(p, _)| !p.starts_with("Trash"));
+    all
+}
+
+/// A newer version arrived after a save here: who opens the file to write
+/// next goes on with that one, not with the one saved here.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_opens_a_file_after_a_newer_version_came_gets_that_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = file(&a, "log.txt", b"first").await;
+    let s = open(&a, &w, id);
+    s.write_at(b"here!", 0).unwrap();
+    w.clone().publish(s.clone()).await.unwrap();
+    arrives(&a, id, "a longer one from the laptop").await;
+
+    // While a program still writes the old one, it is the same file to all.
+    assert!(Arc::ptr_eq(&open(&a, &w, id), &s));
+    let e = entry(&a, id);
+    let from = a.cache_path(&e.hash).unwrap();
+    let next = w.open(&e, Start::Copy(&from), None, false).unwrap();
+    assert!(!Arc::ptr_eq(&next, &s));
+    let len = next.len().unwrap();
+    next.write_at(b"+", len).unwrap();
+    w.clone().publish(next).await.unwrap();
+    assert_eq!(live(&a), [at("log.txt", "a longer one from the laptop+")]);
+}
+
+/// A backup that reads the newer version does not make an editor know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_one_program_read_another_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = file(&a, "words.txt", b"first").await;
+    let (editor, backup) = (Some(10), Some(20));
+    w.opened(id, editor, &entry(&a, id).hash);
+    arrives(&a, id, "from the laptop").await;
+    w.opened(id, backup, &entry(&a, id).hash);
+
+    // The editor empties the file, then writes it: how nano saves.
+    let e = entry(&a, id);
+    let from = a.cache_path(&e.hash).unwrap();
+    let s = w.open(&e, Start::Copy(&from), editor, false).unwrap();
+    s.set_len(0).unwrap();
+    s.write_at(b"edited", 0).unwrap();
+    w.clone().publish(s).await.unwrap();
+    let now = live(&a);
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&at("words.txt", "edited")));
+    assert!(now.iter().any(|(_, t)| t == "from the laptop"));
+}
+
+/// A file made here has a whole version once it was saved: a later save the
+/// disk has no room for does not take its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_made_here_keeps_its_whole_version_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = tree::create_file(&a.files, None, "mix.rpp").unwrap();
+    let s = w.open(&entry(&a, id), Start::Whole, None, false).unwrap();
+    s.write_at(b"the good one", 0).unwrap();
+    w.clone().publish(s.clone()).await.unwrap();
+    s.set_len(0).unwrap();
+    s.write_at(b"half", 0).unwrap();
+    s.touch();
+    assert!(s.wrote(4, 12, Err(no_room())).is_err());
+    assert_eq!(w.clone().publish(s).await, Err(libc::ENOSPC));
+    assert_eq!(live(&a), [at("mix.rpp", "the good one")]);
+}
+
+/// The process ends before the tree was ever saved: the bytes stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scratch_file_stays_when_the_tree_was_never_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = file(&a, "mix.rpp", b"first").await;
+    let s = open(&a, &w, id);
+    s.write_at(b"second", 0).unwrap();
+    assert!(w.publish_once(&s).await.unwrap());
+    let path = s.path.clone();
+    drop(s);
+    assert_eq!(std::fs::read(path).unwrap(), b"second");
+
+    // One nothing was written to goes.
+    let s = open(&a, &w, id);
+    let path = s.path.clone();
+    drop(s);
+    assert!(!path.exists());
+}
+
+/// A save that did not fit is put beside the file while the program saves
+/// again: the second one is a save of its own, from the whole version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_during_the_rescue_of_the_one_before_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = file(&a, "mix.rpp", b"the good one").await;
+    let s = open(&a, &w, id);
+    s.write_at(b"half", 0).unwrap();
+    s.touch();
+    assert!(s.wrote(4, 12, Err(no_room())).is_err());
+    // Somebody has it: it is not taken away.
+    assert!(!{
+        let other = s.clone();
+        let gone = w.let_go(&s);
+        drop(other);
+        gone
+    });
+    assert!(w.let_go(&s));
+    let again = open(&a, &w, id);
+    assert!(!Arc::ptr_eq(&again, &s));
+    assert_eq!(std::fs::read(&again.path).unwrap(), b"the good one");
+    again.write_at(b"the next one", 0).unwrap();
+    lock(&w.late).push(s);
+    assert_eq!(w.try_late().await, 0);
+    w.clone().publish(again).await.unwrap();
+    let now = live(&a);
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&at("mix.rpp", "the next one")));
+}
+
+/// A new file is still being kept when it is renamed over the old one: the
+/// name gets it, and nothing else appears.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_that_ends_after_a_rename_goes_to_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let old = file(&a, "mix.rpp", b"first").await;
+    let tmp = tree::create_file(&a.files, None, "tmp").unwrap();
+    let s = w.open(&entry(&a, tmp), Start::Whole, None, false).unwrap();
+    s.write_at(b"second", 0).unwrap();
+    // The first half of a publish, the rename, the second half.
+    let (hash, size) = w.keep(tmp, &s.path).await.unwrap();
+    let upto = lock(&s.now).writes;
+    w.replace(old, tmp, || {
+        a.replace_file(old, tmp, None).map_err(|_| libc::EIO)
+    })
+    .unwrap();
+    w.record(&s, &hash, size, upto).unwrap();
+    assert_eq!(live(&a), [at("mix.rpp", "second")]);
+}
+
+/// The power goes just after a save by rename: what is in the tree under
+/// the other name does not come back a second time, at the top.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_by_rename_does_not_come_back_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let songs = tree::mkdir(&a.files, None, "Songs").unwrap();
+    let old = file(&a, "mix.rpp", b"first").await;
+    tree::rename(&a.files, old, Some(songs), "mix.rpp").unwrap();
+    let tmp = tree::create_file(&a.files, Some(songs), "tmp").unwrap();
+    let s = w.open(&entry(&a, tmp), Start::Whole, None, false).unwrap();
+    s.write_at(b"second", 0).unwrap();
+    let copy = a.dir.join("copy");
+    std::fs::copy(&s.path, &copy).unwrap();
+    w.clone().publish(s.clone()).await.unwrap();
+    w.replace(old, tmp, || {
+        a.replace_file(old, tmp, None).map_err(|_| libc::EIO)
+    })
+    .unwrap();
+    assert_eq!(w.recover(vec![s.path.clone()]).await, 0);
+    assert_eq!(live(&a), [at("Songs/mix.rpp", "second")]);
+
+    // Bytes the tree does not have come back beside it, not at the top.
+    std::fs::write(&s.path, b"third!").unwrap();
+    assert_eq!(w.recover(vec![s.path.clone()]).await, 1);
+    let now = live(&a);
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.iter().all(|(p, _)| p.starts_with("Songs/")), "{now:?}");
+}
+
+/// Several writes did not fit; all of it written later is a whole file.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_did_not_fit_can_be_written_in_parts_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, w) = device(dir.path()).await;
+    let id = file(&a, "mix.rpp", b"first").await;
+    let s = open(&a, &w, id);
+    for (from, to) in [(0, 4), (4, 8)] {
+        s.touch();
+        assert!(s.wrote(from, to, Err(no_room())).is_err());
+    }
+    s.write_at(b"abcd", 0).unwrap();
+    assert_eq!(w.clone().publish(s.clone()).await, Err(libc::ENOSPC));
+    s.write_at(b"efgh", 4).unwrap();
+    w.clone().publish(s).await.unwrap();
+    assert_eq!(live(&a), [at("mix.rpp", "abcdefgh")]);
 }
