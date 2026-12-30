@@ -175,7 +175,7 @@ pub fn use_no_connection() -> bool {
     let status = use_drive().status;
     let online = use_memo(move || status() == drive_dioxus::Status::Online);
     let mut gone = use_signal(|| false);
-    let _ = use_resource(move || {
+    let _waits = use_resource(move || {
         let online = online();
         async move {
             if !online {
@@ -257,9 +257,10 @@ pub fn destination_of(p: &Place) -> Option<String> {
         | Place::Adopted(_)
         | Place::Location { .. }
         | Place::Volume { .. }
+        | Place::Computer(_)
         | Place::Kind(_)
         | Place::App(_) => "drive",
-        Place::Overview | Place::AllOrgs | Place::Everything => "search",
+        Place::Overview => "search",
         Place::Tags | Place::Tag(_) => "tags",
         Place::Project(_) => "projects",
         _ => return None,

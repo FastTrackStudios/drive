@@ -28,6 +28,7 @@ pub fn icon(name: &str) -> String {
     format!("{ICONS}/{name}.webp")
 }
 
+pub use crate::common::human;
 pub use crate::items::Items;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
 use crate::shell::browsable;
@@ -308,16 +309,6 @@ pub fn enc(s: &str) -> String {
     crate::host::enc(s)
 }
 
-pub fn human(n: u64) -> String {
-    match n {
-        0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
-        1_048_576..1_073_741_824 => format!("{:.1} MB", n as f64 / 1_048_576.0),
-        1_073_741_824..1_099_511_627_776 => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
-        _ => format!("{:.2} TB", n as f64 / 1_099_511_627_776.0),
-    }
-}
-
 pub fn date(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
@@ -432,6 +423,9 @@ pub fn Content(space: String) -> Element {
         },
         Place::Volume { device, root, path } => rsx! {
             crate::browse::VolumeFolder { key: "{device}{root}/{path}", space, device, root, path }
+        },
+        Place::Computer(id) => rsx! {
+            crate::computer::ComputerPage { key: "{id}", space, id }
         },
         Place::Kind(kind) => rsx! {
             KindView { space, kind }
@@ -851,6 +845,23 @@ async fn read_folder(space: &str, loc: &str, path: &str) -> Folder {
     }
     let answer: Answer = serde_json::from_slice(&bytes).ok()?;
     Some(Rc::new(answer.entries))
+}
+
+/// The names of the folders in a location's folder: as it was read lately,
+/// or read now.
+pub async fn folders_of(space: &str, loc: &str, path: &str) -> Vec<String> {
+    let key = format!("{space}/{loc}/{path}");
+    let folder = match lately(&key) {
+        Some(known) => Some(known),
+        None => read_folder(space, loc, path).await,
+    };
+    let Some(folder) = folder else {
+        return Vec::new();
+    };
+    let dirs = folder.iter().filter(|h| h.dir).map(|h| h.name.clone());
+    let dirs = dirs.collect();
+    keep_lately(key, folder);
+    dirs
 }
 
 /// A folder of a location's index (the computer may be off).

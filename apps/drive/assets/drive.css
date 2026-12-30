@@ -135,29 +135,67 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 /* ── The window (app-shell draws the sidebar, the top bar and the tabs) ── */
 .window { position: absolute; inset: 0; display: flex; }
 
+/* A place in the sidebar; on its rail (a narrow window) only its picture. */
+.drive-row { position: relative; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: var(--as-radius); color: var(--as-text); white-space: nowrap; overflow: hidden; flex: none; cursor: default; }
+.drive-row.on { background: var(--as-selected); color: var(--as-selected-text); }
 .drive-row .sicon { width: 18px; height: 18px; }
 .drive-row .tagdot { width: 9px; height: 9px; margin: 0 4px 0 5px; }
+.drive-row.rail { justify-content: center; width: 44px; height: 40px; padding: 0; }
+.drive-row.rail .sicon { width: 22px; height: 22px; }
+.drive-row.rail .dot { position: absolute; right: 7px; bottom: 7px; width: 7px; height: 7px; box-shadow: 0 0 0 2px #111114; }
+.letters { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--surface-2); color: var(--ink-2); font: 700 11px/1 var(--font); letter-spacing: .02em; }
+.drive-row.on .letters { color: var(--ink); }
 .sicon { width: 20px; height: 20px; object-fit: contain; flex: none; }
 .slabel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snote { color: var(--ink-3); font-size: 11.5px; }
 
 /* The top bar: where the tab is, and its tools. */
 .crumbs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; white-space: nowrap; }
-.crumbs button { flex: none; color: var(--ink-2); font-weight: 600; padding: 3px 6px; border-radius: 6px; }
+.crumbs button { color: var(--ink-2); font-weight: 600; padding: 3px 6px; border-radius: 6px; }
 .crumbs button:hover { background: var(--surface-2); color: var(--ink); }
 .crumbs .sep { color: var(--ink-3); flex: none; }
-.crumbtext { color: var(--ink-2); font-weight: 600; padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; }
-.crumbtext.here { color: var(--ink); font-weight: 650; }
-[data-form=phone] .crumbs > :not(:last-child) { display: none; }
-[data-form=phone] .crumbtext.here { padding-left: 2px; }
+/* With little room the folders above give way first, the one you are in last. */
+.crumb, .crumbtext { flex: 0 1000 auto; min-width: 24px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumbtext { color: var(--ink-2); font-weight: 600; padding: 3px 6px; }
+.crumbtext.here { flex: 0 1 auto; max-width: none; color: var(--ink); font-weight: 650; }
+.crumbmore { flex: none; }
+.crumbs button.path { display: flex; align-items: center; gap: 4px; min-width: 0; height: 44px; padding: 0 4px; color: var(--ink); font-weight: 650; }
+.path span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-form=phone] .crumbtext.here { padding-left: 2px; font-size: 16px; }
 .tbwrap { display: flex; }
-.as-topbar .who { display: flex; align-items: center; gap: 6px; margin-left: 6px; }
-[data-form=phone] .tbwrap.desk, [data-form=phone] .as-topbar .who { display: none; }
+.as-topbar .who { display: flex; align-items: center; gap: 12px; margin-left: 10px; }
+/* The search never lies under the buttons: they take their room first. */
+.as-topbar[data-form=desktop] { grid-template-columns: minmax(0, 1fr) minmax(0, 340px) minmax(max-content, 1fr) !important; }
+@media (max-width: 1100px) {
+  .as-topbar[data-form=desktop] { grid-template-columns: minmax(0, 1fr) minmax(0, 230px) max-content !important; }
+}
+.searchbox { position: relative; display: flex; flex: 1 1 auto; min-width: 0; max-width: 420px; }
+.searchbox .as-search { width: auto !important; }
+.clear { position: absolute; right: 2px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 26px; height: 24px; border-radius: 6px; color: var(--ink-3); }
+.clear:hover { color: var(--ink); }
+/* The connection: a dot, and a word once it is gone. */
+.conn { display: inline-flex; align-items: center; gap: 7px; font: 600 12.5px/1 var(--font); color: #fca5a5; white-space: nowrap; }
+.conn i { width: 8px; height: 8px; border-radius: 4px; background: var(--ok); }
+.conn.away i { background: #ef4444; }
+.conn.away { padding: 6px 10px; border-radius: 9px; background: rgba(239, 68, 68, .14); }
+.phonetop { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 
 /* A tab: its place, and the inspector beside it. */
 .tab { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); font: 400 15px/1.45 var(--font); user-select: text; }
 .tab.inspecting { grid-template-columns: minmax(0, 1fr) 300px; }
-.content { min-height: 0; overflow-y: auto; }
+/* The column view: the folders above, the nearest beside the files
+   (src/columns.rs lists them nearest first, so the row runs backwards and
+   starts at its right end). */
+.tab.columned { grid-template-columns: fit-content(55%) minmax(0, 1fr); }
+.tab.columned.inspecting { grid-template-columns: fit-content(45%) minmax(0, 1fr) 300px; }
+.above { display: flex; flex-direction: row-reverse; min-width: 0; min-height: 0; overflow-x: auto; overflow-y: hidden; background: var(--sheet); }
+.column { flex: none; width: 210px; overflow-y: auto; padding: 8px 6px 24px; border-right: 1px solid var(--rule); display: flex; flex-direction: column; gap: 1px; }
+.colrow { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 7px; text-align: left; font-size: 13.5px; color: var(--ink-2); }
+.colrow:hover { background: var(--surface); }
+.colrow.on { background: var(--surface-2); color: var(--ink); font-weight: 600; }
+.colrow .sicon { width: 18px; height: 18px; }
+.colrow .sep { color: var(--ink-3); }
+.content { min-height: 0; overflow-y: auto; container: files / inline-size; }
 
 .viewhead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 18px 4px; }
 .viewhead .crumbs { margin: 0; flex: 1; min-width: 0; }
@@ -208,6 +246,15 @@ code { font: 12.5px/1.5 ui-monospace, monospace; background: #0a0a0c; padding: 6
 .row .kbox .thumb { border-radius: 3px; }
 .row .lname { padding-left: 34px; display: flex; flex-direction: column; min-width: 0; }
 .row .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* With less room beside the name, the least needed columns go first. */
+@container files (max-width: 760px) {
+  .lhead, .row { grid-template-columns: minmax(0, 1fr) 110px 84px 110px; }
+  .lhead .lcopies, .row .lcopies { display: none; }
+}
+@container files (max-width: 560px) {
+  .lhead, .row { grid-template-columns: minmax(0, 1fr) 84px 110px; }
+  .lhead .lkind, .row .lkind { display: none; }
+}
 .lkind, .ldate { color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lsize { color: var(--ink-3); text-align: right; }
 .chip { font-size: 11.5px; font-weight: 650; padding: 2px 8px; border-radius: 9px; background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
@@ -302,6 +349,24 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
 }
 
 /* Projects and availability */
+/* One computer, and lists of places to go to (src/computer.rs). */
+.machinehead { display: flex; align-items: center; gap: 16px; margin: 2px 0 6px; }
+.machinehead img { width: 64px; height: 64px; }
+.machinehead h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.machinehead .count { display: flex; align-items: center; gap: 8px; }
+.machinehead .count.on { color: #86efac; }
+.placerows { display: flex; flex-direction: column; gap: 6px; }
+.placerow { display: flex; align-items: center; gap: 14px; min-height: 60px; padding: 8px 14px; background: var(--surface); border: 1px solid #1d1d22; border-radius: 12px; text-align: left; }
+.placerow:hover { background: var(--surface-2); }
+.placerow img { width: 36px; height: 36px; flex: none; }
+.placerow b, .placerow .s1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.placerow .s1 { color: var(--ink-3); font-size: 13px; }
+.placerow .count { flex: none; font-size: 13px; }
+.placerow .meter { display: block; margin-top: 7px; max-width: 320px; }
+.placerow .fill { display: block; background: var(--ink-3); }
+.placerow .fill.full { background: #f0c24b; }
+@media (max-width: 599px) { .placerow { flex-wrap: wrap; row-gap: 2px; } .placerow .pmain { flex-basis: 60%; } .placerow .count { margin-left: 50px; } }
+
 .sidenew { margin: 4px 0 0; flex: none; height: 28px; border-radius: 7px; border: 1px dashed var(--rule); background: transparent; padding: 0 8px; outline: none; font-size: 13px; color: var(--ink-2); }
 .sidenew:focus { border-style: solid; border-color: var(--accent); color: var(--ink); }
 .chip.any { background: rgba(99,102,241,.18); color: #c7d2fe; margin-left: 4px; }

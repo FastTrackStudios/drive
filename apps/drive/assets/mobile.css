@@ -80,3 +80,24 @@
   .projhead .pmain { flex: 1 1 60%; min-width: 0; }
   .projhead .pname { width: 100%; font-size: 22px !important; text-overflow: ellipsis; }
 }
+
+/* app-shell's closed drawer lies just off the left edge: its shadow would
+   still fall on the page. */
+.as-drawer[data-open=false] .as-sidebar { box-shadow: none !important; }
+/* The labels under the pill's icons keep their g and j. */
+.as-pill-tab > span:not(.as-pill-badge) { line-height: 1.35 !important; }
+
+/* A finger needs 44 points: the bar's buttons, the sidebar's rows, the search. */
+@media (max-width: 599px), (pointer: coarse) {
+  .as-topbar [role=button] { min-width: 44px !important; height: 44px !important; }
+  .as-tool-group { padding: 0 !important; }
+  .as-search { height: 40px !important; border-radius: 10px !important; }
+  .as-search input { font-size: 16px !important; }
+  .clear { width: 44px; height: 44px; right: 0; }
+  .crumbs button { min-height: 44px; }
+  .drive-row { height: 44px; gap: 12px; font-size: 15px; }
+  .drive-row .sicon { width: 22px; height: 22px; }
+  .drive-row.rail { height: 44px; }
+  .as-section-heading { height: 40px !important; }
+  .sidenew { height: 44px; font-size: 16px; }
+}
