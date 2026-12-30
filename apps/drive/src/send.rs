@@ -152,6 +152,7 @@ pub enum Ask {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Sending {
     ask: Signal<Option<Ask>>,
+    creating: Signal<bool>,
     /// The address last copied: its button says so.
     pub copied: Signal<Option<String>>,
     /// The link that Links opens at.
@@ -165,6 +166,9 @@ impl Sending {
     }
 
     fn close(self) {
+        if *self.creating.peek() {
+            return;
+        }
         let mut to = self.ask;
         to.set(None);
     }
@@ -173,6 +177,7 @@ impl Sending {
 pub fn use_sending_provider() -> Sending {
     use_context_provider(|| Sending {
         ask: Signal::new(None),
+        creating: Signal::new(false),
         copied: Signal::new(None),
         shown: Signal::new(None),
     })
@@ -560,7 +565,7 @@ fn NewLink(offer: Offer) -> Element {
     let me = use_drive().me;
     let mut draft = use_signal(|| Draft::new(&offer.title));
     let mut made = use_signal(|| None::<Made>);
-    let mut busy = use_signal(|| false);
+    let mut busy = use_sending().creating;
     let mut failed = use_signal(String::new);
     let project = offer.scope == Scope::Project;
     let file = if project || offer.at.path.is_empty() {
