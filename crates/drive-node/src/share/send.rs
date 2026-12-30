@@ -242,6 +242,15 @@ async fn sent(
         tracing::info!(share.space = %r.space, share.why = why, "a link's file cannot be had now");
         Shut::Away
     })?;
+    let tag = match &got {
+        Got::Blob(hash) => r.validator(hash),
+        Got::Device(_, src) => r.validator(&src.hash.to_hex().to_string()),
+    };
+    let mut request = headers.clone();
+    if crate::requested_range(headers, &tag).is_none() {
+        request.remove(header::RANGE);
+    }
+    request.remove(header::IF_RANGE);
     let res = match got {
         Got::Blob(hash) => {
             let mut query = HashMap::from([("name".to_string(), f.name.clone())]);
@@ -249,7 +258,7 @@ async fn sent(
                 query.insert("inline".to_string(), "1".to_string());
             }
             let blobs = State(c.blobs.clone());
-            crate::get_blob_ranged(UrlPath(hash), Query(query), headers.clone(), blobs)
+            crate::get_blob_ranged(UrlPath(hash), Query(query), request, blobs)
                 .await
                 .map_err(|_| Shut::Broken)?
         }
@@ -260,10 +269,10 @@ async fn sent(
                 cache: None,
                 inline,
             };
-            crate::transfer::respond(t, &got, src, headers, reply)
+            crate::transfer::respond(t, &got, src, &request, reply)
         }
     };
-    Ok(gate::quiet(res))
+    Ok(gate::quiet(crate::with_validator(res, &tag)))
 }
 
 // ── the zip ─────────────────────────────────────────────────────────────
@@ -538,7 +547,9 @@ async fn archive(
     headers: &HeaderMap,
 ) -> Response {
     let len = zipstream::len(&plan.entries);
-    let tag = hashes.as_ref().map(|h| archive_tag(&plan.entries, h));
+    let tag = hashes
+        .as_ref()
+        .map(|h| r.validator(&archive_tag(&plan.entries, h)));
     let cut = match (&tag, &hashes) {
         (Some(tag), Some(hashes)) => cut(&c.rooms.store, &plan, hashes, tag, headers).await,
         _ => Cut::Whole,

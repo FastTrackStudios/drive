@@ -512,6 +512,24 @@ pub(crate) fn media_of(name: &str) -> &'static str {
     }
 }
 
+/// The same revision has a stable name for the lifetime of a link.
+fn revision(link: &str, value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut h = blake3::Hasher::new_derive_key("drive link revision v1");
+    h.update(link.as_bytes());
+    h.update(&[0]);
+    h.update(value.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+impl Resolved {
+    fn validator(&self, value: &str) -> String {
+        format!("\"{}\"", revision(&links::id_of(&self.link.token), value))
+    }
+}
+
 /// What the page shows of a link, as JSON: who sent it, what it allows, and
 /// each file with where it stands. It names no computer, no address and
 /// nothing secret.
@@ -520,9 +538,16 @@ pub(crate) async fn data(c: &Catalog, r: &Resolved) -> Value {
     let newest = r.files.iter().map(version).max().unwrap_or(1);
     let mut files: Vec<&(Part, Found)> = r.files.iter().filter(|(_, f)| !f.dir).collect();
     files.sort_by_cached_key(|x| (r.folder(&x.0, &x.1), Reverse(version(x)), x.1.path.clone()));
+    let mut noted = HashSet::new();
+    if r.link.comments || r.link.approve {
+        let spaces: HashSet<_> = files.iter().map(|(p, _)| r.space_of(p)).collect();
+        for space in spaces {
+            noted.extend(notes::comment_docs(c, space).await);
+        }
+    }
     let rows: Vec<_> = files
         .into_iter()
-        .map(|(p, f)| row(c, r, p, f, newest))
+        .map(|(p, f)| row(c, r, p, f, newest, &noted))
         .collect();
     let files: Vec<Value> = futures::stream::iter(rows)
         .buffered(AT_ONCE)
@@ -547,11 +572,18 @@ pub(crate) async fn data(c: &Catalog, r: &Resolved) -> Value {
 
 /// One file of [`data`]; `newest`: the latest version there is of what was
 /// sent.
-async fn row(c: &Catalog, r: &Resolved, part: &Part, f: &Found, newest: usize) -> Value {
+async fn row(
+    c: &Catalog,
+    r: &Resolved,
+    part: &Part,
+    f: &Found,
+    newest: usize,
+    noted: &HashSet<String>,
+) -> Value {
     let stack = r.stack(part, f);
     let (v, versions) = stack.unwrap_or((1, 1));
     let ok = r.reachable(c, part, f).await;
-    let said = if r.link.comments || r.link.approve {
+    let said = if !noted.is_empty() && noted.contains(&notes::doc_of(r, part, f)) {
         notes::summary(c, r, part, f).await
     } else {
         notes::Summary::default()
@@ -565,7 +597,7 @@ async fn row(c: &Catalog, r: &Resolved, part: &Part, f: &Found, newest: usize) -
         "mtime": f.mtime,
         "media": media_of(&f.name),
         "ok": ok,
-        "version": r.version(part, f),
+        "version": revision(&links::id_of(&r.link.token), &r.version(part, f)),
         "stack": if stack.is_some() { "sent" } else { "" },
         "v": v,
         "versions": versions,
@@ -706,7 +738,7 @@ pub async fn grant(
 /// Whether a link is for working on a project's songs with the others, over
 /// `/sync`: one of a whole project, that opens without a password.
 pub(crate) fn meets(l: &Link) -> bool {
-    l.scope == Scope::Project && l.kinds.is_empty() && !l.locked()
+    l.scope == Scope::Project && l.kinds.is_empty() && !l.locked() && l.limit == 0
 }
 
 /// Text as one part of a URL.

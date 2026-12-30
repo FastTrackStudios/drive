@@ -208,8 +208,14 @@ fn thread_for(d: &LoroDoc, link: &str, parent: Option<&str>) -> Result<Option<St
     shown(d, link)
         .into_iter()
         .find(|t| t.root.id == parent || t.replies.iter().any(|x| x.id == parent && !x.deleted))
-        .map(|t| Some(t.root.id))
         .ok_or(MISSING)
+        .and_then(|t| {
+            if t.replies.len() < 100 {
+                Ok(Some(t.root.id))
+            } else {
+                Err(TOO_MANY)
+            }
+        })
 }
 
 /// A comment the link shows, that `me` wrote and may still change.
@@ -385,7 +391,7 @@ fn said(c: &Comment, me: &str) -> Value {
 }
 
 /// A thread, to the browser marked `me`.
-fn thread(t: &Thread, me: &str) -> Value {
+fn thread(t: &Thread, me: &str, link: &str) -> Value {
     let (at, until, page) = match t.root.anchor {
         Anchor::Time { start_ms, end_ms } => {
             (Some(start_ms), Some(end_ms).filter(|e| *e > start_ms), None)
@@ -401,7 +407,7 @@ fn thread(t: &Thread, me: &str) -> Value {
         .collect();
     let mut v = said(&t.root, me);
     v["done"] = json!(t.root.resolved);
-    v["version"] = json!(t.root.version);
+    v["version"] = json!(super::revision(link, &t.root.version));
     v["at"] = json!(at);
     v["until"] = json!(until);
     v["page"] = json!(page);
@@ -442,7 +448,7 @@ pub(crate) async fn summary(c: &Catalog, r: &Resolved, part: &Part, f: &Found) -
 }
 
 /// The document a file's comments are in.
-fn doc_of(r: &Resolved, part: &Part, f: &Found) -> String {
+pub(super) fn doc_of(r: &Resolved, part: &Part, f: &Found) -> String {
     drive_proto::qualify(r.space_of(part), &r.target(part, f).doc_id())
 }
 
@@ -554,9 +560,12 @@ impl<'a> Sheet<'a> {
                 )
             })
             .await;
-        let threads: Vec<Value> = threads.iter().map(|t| thread(t, &self.me)).collect();
+        let threads: Vec<Value> = threads
+            .iter()
+            .map(|t| thread(t, &self.me, &self.link))
+            .collect();
         json!({
-            "version": self.version,
+            "version": super::revision(&self.link,&self.version),
             "threads": threads,
             "review": standing(&verdicts),
             "can": { "edit_ms": EDIT_MS },
@@ -913,7 +922,7 @@ async fn is_lent(c: &Catalog, space: &str, theirs: &str, project: &Project, part
 
 /// The ids of an org's comments documents: a project has thousands of files
 /// and few of them have notes.
-async fn comment_docs(c: &Catalog, space: &str) -> HashSet<String> {
+pub(super) async fn comment_docs(c: &Catalog, space: &str) -> HashSet<String> {
     c.rooms
         .sync
         .list(&format!("{space}/comments:"))
@@ -1338,7 +1347,10 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{v}");
 
         let seen = w.list(&mut dana).await;
-        assert_eq!(seen["version"], "v1");
+        assert_eq!(
+            seen["version"],
+            super::super::revision(&links::id_of(&w.token), "v1")
+        );
         assert_eq!(seen["can"]["edit_ms"], 900_000);
         let t = &seen["threads"][0];
         assert_eq!((&t["at"], &t["until"]), (&json!(45_000), &json!(54_000)));
@@ -1414,6 +1426,20 @@ mod tests {
     async fn a_verdict_is_ones_own_and_of_one_version() {
         let dir = tempfile::tempdir().unwrap();
         let w = world(dir.path(), "notes-verdict").await;
+        let link = Link {
+            token: w.token.clone(),
+            scope: Scope::Project,
+            project: w.project.clone(),
+            comments: true,
+            approve: true,
+            ..Link::default()
+        };
+        w.c.rooms
+            .edit(&links::links_doc(&w.space), "t", |d| {
+                links::put(d, &link).unwrap()
+            })
+            .await
+            .unwrap();
         let (mut dana, mut kim) = (Browser::default(), Browser::default());
         let state = |s: &str| json!({ "state": s });
         let (s, v) = w.post(&mut dana, "review", state("changes")).await;
@@ -1446,9 +1472,15 @@ mod tests {
         let seen = w.list(&mut dana).await;
         assert_eq!(
             (&seen["version"], &seen["review"]),
-            (&json!("v2"), &Value::Null)
+            (
+                &json!(super::super::revision(&links::id_of(&w.token), "v2")),
+                &Value::Null
+            )
         );
-        assert_eq!(seen["threads"][0]["version"], "v1");
+        assert_eq!(
+            seen["threads"][0]["version"],
+            super::super::revision(&links::id_of(&w.token), "v1")
+        );
         let (s, v) = w.post(&mut dana, "review", state("")).await;
         assert_eq!((s, v), (StatusCode::OK, Value::Null));
     }

@@ -576,7 +576,7 @@ async fn a_limit_counts_the_downloads_that_arrived() {
     let said = w.get(&format!("{url}&inline=1&played=1")).await;
     assert_eq!(said.status, StatusCode::NO_CONTENT);
     let head = w.get_with(&url, &[("range", "bytes=0-99")]).await;
-    assert_eq!(head.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(head.status, StatusCode::RANGE_NOT_SATISFIABLE);
     let res = w
         .open(Request::get(&url).body(Body::empty()).unwrap())
         .await;
@@ -1026,4 +1026,87 @@ async fn home_serves_ranges_until_the_link_ends() {
     peer.shutdown().await;
     server.abort();
     no_audio(host.path(), &bytes);
+}
+
+#[tokio::test]
+async fn a_revision_belongs_to_one_link_and_resumes_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    for (path, bytes) in [(CHART, b"Am F C G".to_vec()), (V1, sound(V1))] {
+        let body = if path == CHART {
+            json!({"scope":"tree","path":path,"comments":true})
+        } else {
+            json!({"scope":"path","location":"desk","path":path,"comments":true})
+        };
+        let token = w.link(body.clone()).await;
+        let other = w.link(body).await;
+        let original = drive_files::hash::of_bytes(&bytes);
+        let url = at(&token, &mix(path));
+        let first = w.get_with(&url, &[("range", "bytes=0-3")]).await;
+        assert_eq!(first.status, StatusCode::PARTIAL_CONTENT);
+        let tag = first.headers["etag"].to_str().unwrap();
+        let rest = w
+            .get_with(&url, &[("range", "bytes=4-"), ("if-range", tag)])
+            .await;
+        assert_eq!(rest.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&rest.body[..], &bytes[4..]);
+        let fresh = w
+            .get_with(
+                &at(&other, &mix(path)),
+                &[("range", "bytes=4-"), ("if-range", tag)],
+            )
+            .await;
+        assert_eq!(fresh.status, StatusCode::OK);
+        assert_ne!(fresh.headers["etag"], tag);
+        for suffix in [
+            "",
+            "/data",
+            "/comments",
+            "/thumb",
+            "/peaks",
+            "/pages",
+            "/page",
+            "/zip",
+            "/file",
+        ] {
+            let route = if suffix.is_empty() || suffix == "/data" || suffix == "/zip" {
+                suffix.to_string()
+            } else {
+                format!("{suffix}?part=f&path={path}")
+            };
+            let response = w.get(&at(&token, &route)).await;
+            assert!(!format!("{:?}", response.headers).contains(&original));
+            assert!(!response.text().contains(&original));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_large_folder_lists_notes_in_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let entries = (0..10_000)
+        .map(|n| IndexEntry {
+            path: format!("{MIXES}/track-{n}.wav"),
+            dir: false,
+            size: 10,
+            mtime: 1,
+            sampled: String::new(),
+        })
+        .collect();
+    let index = LocationIndex {
+        location: "desk".into(),
+        root: String::new(),
+        built: 2,
+        entries,
+    };
+    w.rooms.store.put_index(SPACE, &index).await.unwrap();
+    let token = w.link_to(MIXES, json!({"comments":true})).await;
+    let start = std::time::Instant::now();
+    let listing = w.shown(&token).await;
+    assert_eq!(listing["files"].as_array().unwrap().len(), 10_000);
+    tracing::info!(
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "large listing ready"
+    );
 }

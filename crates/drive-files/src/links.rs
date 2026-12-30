@@ -174,7 +174,7 @@ impl From<Share> for Link {
             by: s.by,
             download: s.download,
             comments: s.comments,
-            approve: s.comments,
+            approve: false,
             expires: s.expires,
             level: Some(s.level),
             person: s.person,

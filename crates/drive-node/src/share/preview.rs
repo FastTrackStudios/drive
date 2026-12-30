@@ -249,7 +249,7 @@ pub(crate) async fn thumb(
         Ok(row) => {
             let picture = sidecars::serve(&p.sc, &row).await;
             if picture.status().is_success() {
-                private(picture)
+                private(crate::with_validator(picture, &r.validator(&row.blob)))
             } else {
                 NOT_HERE.into_response()
             }
@@ -507,7 +507,10 @@ async fn drawing<T: Send + 'static>(
     pdf: Bytes,
     f: impl FnOnce(PdfDoc) -> Result<T, String> + Send + 'static,
 ) -> Result<T, Without> {
-    let permit = DRAWING.acquire().await.map_err(|_| FAILED)?;
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DRAWING.acquire())
+        .await
+        .map_err(|_| FAILED)?
+        .map_err(|_| FAILED)?;
     let done = tokio::task::spawn_blocking(move || {
         // Held until the work is done, whoever still waits for it.
         let _permit = permit;
@@ -575,7 +578,19 @@ pub(crate) async fn page(
         return NOT_HERE.into_response();
     };
     let w = q(&query, "w").parse::<u32>().unwrap_or(900);
-    match picture(&p, &r, part, f, n, w.clamp(NARROWEST, WIDEST)).await {
+    match picture(
+        &p,
+        &r,
+        part,
+        f,
+        n,
+        [NARROWEST, 480, 800, 1200, 1600, WIDEST]
+            .into_iter()
+            .find(|&size| size >= w)
+            .unwrap_or(WIDEST),
+    )
+    .await
+    {
         Ok(png) => {
             let mut res = private(Response::new(png.into()));
             let h = res.headers_mut();

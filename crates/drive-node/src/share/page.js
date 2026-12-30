@@ -473,7 +473,7 @@ function said1(t, x, root) {
     : h('.x', {}, x.body);
   const acts = edit === x.id ? [] : own(t, x);
   if (root && D.comments) acts.unshift(h('button', { onclick: () => { reply = t.id; edit = null; notes(); } }, 'Reply'));
-  return [h('.h', {}, h('span.who', {}, x.by), root && place(t) && h('button.t', { onclick: e => { e.stopPropagation(); choose(t); } }, place(t)), root && t.old && h('i', {}, t.old), h('span', {}, when(x.created) + (x.edited ? ', edited' : ''))), text, acts.length > 0 && h('.ac', {}, ...acts)];
+  return [h('.h', {}, h('span.who', {}, x.by + (x.member ? '' : ' (guest)')), root && place(t) && h('button.t', { onclick: e => { e.stopPropagation(); choose(t); } }, place(t)), root && t.old && h('i', {}, t.old), h('span', {}, when(x.created) + (x.edited ? ', edited' : ''))), text, acts.length > 0 && h('.ac', {}, ...acts)];
 }
 function thread(t) {
   const answer = reply === t.id && editor('', `Reply to ${t.by}`, async v => {
@@ -656,7 +656,7 @@ function open(f, play, quiet) {
 }
 /** Back to the list (a phone's back button, or a changed address). */
 function follow() {
-  const id = decodeURIComponent(location.hash.slice(1)), f = shown.find(x => x.part + ':' + x.path === id);
+  const id = fragment(), f = shown.find(x => x.part + ':' + x.path === id);
   if (f) return same(f, cur) || open(f, false, true);
   if (!many()) return;
   if (wide.matches) return;
@@ -672,7 +672,7 @@ function build() {
   document.body.append(h('.bar', { hidden: true }, h('.err', { hidden: true, role: 'alert' }), D.comments && writer(), h('.tr')));
   if (many() || !shown.length) {
     side();
-    const id = decodeURIComponent(location.hash.slice(1)), f = shown.find(x => x.part + ':' + x.path === id) || (wide.matches && shown.find(x => x.ok && x.media === 'audio') || wide.matches && shown.find(x => x.ok));
+    const id = fragment(), f = shown.find(x => x.part + ':' + x.path === id) || (wide.matches && shown.find(x => x.ok && x.media === 'audio') || wide.matches && shown.find(x => x.ok));
     if (f) open(f, false, true);
   } else open(shown[0], false, true);
 }
@@ -702,3 +702,5 @@ if (window.visualViewport) {
   visualViewport.addEventListener('resize', kb); visualViewport.addEventListener('scroll', kb);
 }
 if (app && document.getElementById('data')) { build(); setInterval(again, 20000); }
+
+function fragment() { try { return decodeURIComponent(location.hash.slice(1)); } catch { return ''; } }

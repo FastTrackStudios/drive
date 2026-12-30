@@ -31,14 +31,19 @@ where
             loop {
                 if Instant::now() >= next || rx.has_changed().unwrap_or(true) {
                     rx.borrow_and_update();
-                    if !tokio::time::timeout(Duration::from_secs(3), valid())
-                        .await
-                        .unwrap_or(false)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "link ended",
-                        ));
+                    // A busy store can delay the answer. Pause the stream
+                    // throughout the wait, and stop on the first refusal.
+                    for attempt in 1..=3 {
+                        match tokio::time::timeout(Duration::from_secs(3), valid()).await {
+                            Ok(true) => break,
+                            Err(_) if attempt < 3 => continue,
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "link ended",
+                                ));
+                            }
+                        }
                     }
                     next = Instant::now() + Duration::from_millis(500);
                 }

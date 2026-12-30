@@ -179,6 +179,24 @@ pub(super) async fn reserve(
     if r.link.limit <= 0 {
         return Ok(None);
     }
+    // A limited download can start over or resume through the end.
+    if let Some(range) = headers.get("range") {
+        let resume = range
+            .to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("bytes="))
+            .and_then(|s| s.strip_suffix('-'))
+            .and_then(|s| s.parse::<u64>().ok());
+        if resume.is_none() {
+            return Err(gate::quiet(
+                (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "Resume through the end of the file.",
+                )
+                    .into_response(),
+            ));
+        }
+    }
     let key = (r.space.clone(), links::id_of(&r.link.token));
     let busy = || {
         gate::quiet(
