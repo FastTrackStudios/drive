@@ -2,9 +2,8 @@
 //! folder on screen, what is worth knowing about it (badges), the one or two
 //! things people do there, and everything rarer behind "…".
 
-use app_shell::ui::{
-    Detent, FormFactor, IconView, MenuItem, SheetContent, SheetSpec, Shell, icons, under,
-};
+use app_shell::gestures::Detent;
+use app_shell::ui::{FormFactor, IconView, MenuItem, SheetContent, SheetSpec, Shell, icons, under};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::{projects as proj, space, space_doc, tree, working};

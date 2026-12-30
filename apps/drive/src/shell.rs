@@ -270,7 +270,8 @@ fn PlaceTab(pane: String, active: bool) -> Element {
                 if phone {
                     phone::Title { key: "{view}", space: view.clone() }
                 }
-                Content { key: "{view}", space: view.clone() }
+                // Another org is another page: made afresh, not changed under it.
+                {rsx! { Content { key: "{view}", space: view.clone() } }}
             }
             crate::together::PickBar { key: "{view}", space: view.clone() }
             if !phone {
@@ -815,7 +816,8 @@ fn DriveTopBar() -> Element {
                 // apps (app-shell's own is an arrow).
                 BarButton { icon: phone::BACK, label: "Back", disabled: !can_back, on_press: move |()| nav.back_or_up() }
                 BarButton { icon: icons::CHEVRON_RIGHT, label: "Forward", disabled: !nav.can_step(true), on_press: move |()| nav.step(true) }
-                PlaceCrumbs { key: "{space}", space: space.clone() }
+                // Another org is another page: made afresh, not changed under it.
+                {rsx! { PlaceCrumbs { key: "{space}", space: space.clone() } }}
             },
             search: searches.then(|| rsx! {
                 SearchBox {}
