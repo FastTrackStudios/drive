@@ -67,7 +67,7 @@ fn end(cfg: &Config) -> Option<i64> {
     cfg.token_expires.as_deref().and_then(seconds)
 }
 
-fn ended(cfg: &Config, now: i64) -> bool {
+pub fn ended(cfg: &Config, now: i64) -> bool {
     cfg.token_expires.is_some() && (cfg.token.is_none() || end(cfg).is_some_and(|end| end <= now))
 }
 
