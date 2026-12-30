@@ -71,6 +71,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_backfill: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signed_reads: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_iroh: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub iroh_local: bool,
@@ -87,6 +89,7 @@ impl Settings {
     ) -> Result<bool, String> {
         match name {
             "no-backfill" => self.no_backfill = true,
+            "signed-reads" => self.signed_reads = true,
             "no-iroh" => self.no_iroh = true,
             "iroh-local" => self.iroh_local = true,
             "listen" | "data" | "org" | "issuer" | "relay" | "space-org" | "backup-to"
@@ -149,6 +152,7 @@ impl Settings {
             self.space_org = over.space_org;
         }
         self.no_backfill |= over.no_backfill;
+        self.signed_reads |= over.signed_reads;
         self.no_iroh |= over.no_iroh;
         self.iroh_local |= over.iroh_local;
         self
@@ -188,6 +192,7 @@ impl Settings {
             media,
             api_at: self.api_at.clone(),
             no_backfill: self.no_backfill,
+            signed_reads: self.signed_reads,
             iroh: drive_transfer::Settings {
                 relay: (!self.relay.is_empty()).then(|| self.relay.join(",")),
                 local_only: self.iroh_local,
@@ -321,6 +326,7 @@ mod tests {
             "--space-org",
             "cody=codywright",
             "--no-backfill",
+            "--signed-reads",
             "--iroh-local",
             "--api-at",
             "/studio/api/",
@@ -335,7 +341,7 @@ mod tests {
         let o = s.options().unwrap();
         assert_eq!(o.org.as_deref(), Some("o"));
         assert_eq!(o.iroh.relay.as_deref(), Some("https://r"));
-        assert!(o.iroh.local_only && o.no_backfill && !o.no_iroh);
+        assert!(o.iroh.local_only && o.no_backfill && o.signed_reads && !o.no_iroh);
         assert_eq!(o.space_org, vec![("cody".into(), "codywright".into())]);
         assert_eq!(o.api_at, vec!["/studio/api".to_string()]);
         assert!(parse(&["--media"]).is_err());

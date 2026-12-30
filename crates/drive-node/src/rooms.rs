@@ -106,6 +106,8 @@ pub struct Rooms {
     pub blob_source: BlobSourceCell,
     /// The registries as those outside their orgs have them.
     outside: outside::Outside,
+    /// Reads by content address that came without a sign-in.
+    pub(crate) open_reads: crate::reads::counted::Counts,
     /// The share links whose holders are connected.
     guests: guests::Guests,
     /// The share links' files being made ready to download.
@@ -161,6 +163,7 @@ impl Rooms {
                 sandbox.clone(),
             )))),
             sandbox,
+            open_reads: crate::reads::counted::Counts::new(store.clone()),
             store,
             agents: Mutex::new(HashMap::new()),
             outside: outside::Outside::default(),

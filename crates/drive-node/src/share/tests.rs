@@ -992,13 +992,15 @@ async fn home(
         local_only: true,
         relay: None,
     };
-    let t = Arc::new(
-        crate::transfer::Transfer::start(host, &settings)
-            .await
-            .unwrap(),
-    );
-    let id = t.fetcher.id();
-    assert!(w.rooms.transfer.set(t).is_ok());
+    if w.rooms.transfer.get().is_none() {
+        let t = Arc::new(
+            crate::transfer::Transfer::start(host, &settings)
+                .await
+                .unwrap(),
+        );
+        assert!(w.rooms.transfer.set(t).is_ok());
+    }
+    let id = w.rooms.transfer.get().unwrap().fetcher.id();
     let peer =
         drive_transfer::Provider::start(&dir.join("home"), &settings, Arc::new(move |p| *p == id))
             .await
@@ -1056,12 +1058,18 @@ async fn home(
                 assert!(
                     matches!(ask,Browse::ProvideLocation{location,path} if location=="desk" && path==BASS)
                 );
-                let result = Ok(Browsed::Provided(drive_proto::Provided {
-                    hash: file.hash.clone(),
-                    size: file.size,
-                    mtime: file.mtime,
-                    endpoint: endpoint.clone(),
-                }));
+                let result = if !path.exists() {
+                    Err(drive_proto::BROWSE_ENTRY_MISSING.to_string())
+                } else if path.with_extension("busy").exists() {
+                    Err("not readable here".to_string())
+                } else {
+                    Ok(Browsed::Provided(drive_proto::Provided {
+                        hash: file.hash.clone(),
+                        size: file.size,
+                        mtime: file.mtime,
+                        endpoint: endpoint.clone(),
+                    }))
+                };
                 if tx.send(ToNode::Browsed { req, result }).is_err() {
                     break;
                 }
@@ -1434,4 +1442,515 @@ async fn the_requests_of_a_visit_are_grouped_by_route() {
     }
     assert!(!captured.contains(&token));
     assert!(!captured.contains(media.strip_prefix("/m/").unwrap()));
+}
+
+#[tokio::test]
+async fn review_from_home() {
+    let host = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let w = world(host.path()).await;
+    let bytes = tone();
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes).await;
+    let base = format!("/reviews/{SPACE}");
+    let version = |id: &str| {
+        json!({"id":id,"label":id,"rate":48000,"length":8000000,"start":0,
+        "source":{"location":"desk","path":BASS,"hash":hash,"size":bytes.len(),"mime":"audio/wav"}})
+    };
+    let mut album = json!({"album":"album","title":"Example","password":"listen now","comments":true,
+        "songs":[{"id":"one","title":"One","versions":[version("v2"),version("v1")]}]});
+    let made = w.app("sam", Method::POST, &base, album.clone()).await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let grant = made.json();
+    let member = format!("{base}/{}", grant["id"].as_str().unwrap());
+    let guest = format!("{member}/guest");
+    let login = format!("{guest}/session");
+    assert_eq!(w.get(&guest).await.status, 401);
+    assert_eq!(
+        w.app(
+            "sam",
+            Method::POST,
+            &login,
+            json!({"secret":grant["secret"]})
+        )
+        .await
+        .status,
+        401
+    );
+    let session = w
+        .app(
+            "sam",
+            Method::POST,
+            &login,
+            json!({"secret":grant["secret"],"password":"listen now"}),
+        )
+        .await;
+    assert_eq!(session.status, 204, "{}", session.text());
+    let cookie = session.cookie("drive_review").unwrap();
+    let h = [("cookie", cookie.as_str())];
+    let manifest = w.get_with(&guest, &h).await;
+    assert!(manifest.cookie("drive_review").is_some());
+    let validator = manifest.headers["etag"].to_str().unwrap();
+    assert!(!manifest.headers.contains_key(header::CONTENT_ENCODING));
+    let gzip = ("accept-encoding", "gzip");
+    let packed = w.get_with(&guest, &[h[0], gzip]).await;
+    assert_eq!(packed.status, 200);
+    assert_eq!(packed.headers["content-encoding"], "gzip");
+    assert!(packed.body.len() < manifest.body.len());
+    assert_eq!(packed.headers["cache-control"], "no-store");
+    assert_eq!(packed.headers["etag"], validator);
+    let renewed = packed.cookie("drive_review").unwrap();
+    let same = w
+        .get_with(
+            &guest,
+            &[("cookie", &renewed), gzip, ("if-none-match", validator)],
+        )
+        .await;
+    assert_eq!(same.status, 304);
+    assert_eq!(same.headers["etag"], validator);
+    assert_eq!(same.headers["cache-control"], "no-store");
+    assert!(same.body.is_empty());
+    assert!(same.cookie("drive_review").is_some());
+    assert_eq!(
+        w.get_with(&guest, &[("if-none-match", validator)])
+            .await
+            .status,
+        401
+    );
+    assert_eq!(manifest.status, 200, "{}", manifest.text());
+    assert_eq!(manifest.json()["songs"][0]["versions"][1]["online"], true);
+    for word in [BASS, &hash, "sams-tower", "listen"] {
+        assert!(!manifest.text().contains(word));
+    }
+    assert!(manifest.json().get("album").is_none());
+    assert_eq!(manifest.json()["songs"][0]["versions"][0]["note"], "");
+    let audio = format!("{guest}/audio/one/v2");
+    for (range, expected) in [("bytes=1-2", 206), ("bytes=99999999-", 416)] {
+        let got = w.get_with(&audio, &[h[0], gzip, ("range", range)]).await;
+        assert!(!got.headers.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(got.status, expected);
+        assert!(!format!("{:?}", got.headers).contains(&hash));
+        assert_eq!(got.headers["cache-control"], "no-store");
+    }
+    assert_eq!(
+        w.get_with(&format!("{guest}/audio/other/v2"), &h)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        w.get_with(&format!("{audio}?quality=lossless"), &h)
+            .await
+            .status,
+        404
+    );
+    let file = device.path().join("tone.wav");
+    let busy = file.with_extension("busy");
+    std::fs::write(&busy, []).unwrap();
+    assert_eq!(w.get_with(&audio, &h).await.status, 503);
+    std::fs::remove_file(busy).unwrap();
+    let moved = file.with_extension("moved");
+    std::fs::rename(&file, &moved).unwrap();
+    let missing = w.get_with(&audio, &[h[0], ("range", "bytes=0-0")]).await;
+    assert_eq!(missing.status, 409);
+    assert_eq!(missing.json(), json!({"error":"changed"}));
+    let page = w
+        .get_with(&guest, &[h[0], ("if-none-match", validator)])
+        .await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.json()["songs"][0]["versions"][0]["changed"], true);
+    std::fs::rename(moved, file).unwrap();
+    assert_eq!(
+        w.get_with(&audio, &[h[0], ("range", "bytes=0-0")])
+            .await
+            .status,
+        206
+    );
+    assert!(
+        w.get_with(&guest, &h).await.json()["songs"][0]["versions"][0]
+            .get("changed")
+            .is_none()
+    );
+    let entire = w.get_with(&audio, &h).await;
+    assert_eq!(entire.status, 200);
+    assert_eq!(&entire.body[..], bytes.as_slice());
+    assert!(!format!("{:?}", entire.headers).contains(&hash));
+    no_audio(host.path(), &bytes);
+    let multiple = w
+        .get_with(
+            &audio,
+            &[("cookie", cookie.as_str()), ("range", "bytes=0-1,8-9")],
+        )
+        .await;
+    assert_eq!(multiple.status, 416);
+    assert_eq!(
+        multiple.headers["content-range"],
+        format!("bytes */{}", bytes.len())
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = w.app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let res = client
+        .get(format!("http://{addr}{audio}"))
+        .header("cookie", &cookie)
+        .header("range", "bytes=512-2047")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 206);
+    assert_eq!(&res.bytes().await.unwrap()[..], &bytes[512..2048]);
+    album.as_object_mut().unwrap().remove("password");
+    album["songs"][0]["versions"] = json!([version("v3"), version("v2")]);
+    assert_eq!(
+        w.app("sam", Method::PUT, &member, album.clone())
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        w.get_with(&format!("{guest}/audio/one/v1"), &h)
+            .await
+            .status,
+        404
+    );
+    let mut different = album.clone();
+    different["songs"][0]["versions"][0] = version("different");
+    different["songs"][0]["versions"][0]["source"]["size"] = json!(bytes.len() + 1);
+    assert_eq!(
+        w.app("sam", Method::PUT, &member, different).await.status,
+        204
+    );
+    let mismatch = w
+        .get_with(
+            &format!("{guest}/audio/one/different"),
+            &[h[0], ("range", "bytes=0-0")],
+        )
+        .await;
+    assert_eq!(mismatch.status, 409);
+    assert_eq!(mismatch.json()["error"], "changed");
+    assert_eq!(
+        w.get_with(&guest, &h).await.json()["songs"][0]["versions"][0]["changed"],
+        true
+    );
+    assert_eq!(
+        w.app("sam", Method::GET, &member, json!({})).await.json()["songs"][0]["versions"][0]["source"]
+            ["changed"],
+        true
+    );
+    assert_eq!(
+        w.app("sam", Method::PUT, &member, album.clone())
+            .await
+            .status,
+        204
+    );
+    let mut edited = album.clone();
+    edited["songs"][0]["versions"][1] = version("v1");
+    edited["songs"][0]["versions"][1]["start"] = json!(1);
+    assert_eq!(w.app("sam", Method::PUT, &member, edited).await.status, 400);
+    let open = || {
+        w.open(
+            Request::get(&audio)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let before_disconnect = w.get_with(&guest, &h).await;
+    let mut body = open().await.into_body();
+    body.frame().await.unwrap().unwrap();
+    task.abort();
+    peer.shutdown().await;
+    let incomplete = tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(f) = body.frame().await {
+            if f.is_err() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(incomplete);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while w
+            .rooms
+            .agents_online(SPACE)
+            .await
+            .iter()
+            .any(|d| d == "sams-tower")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let new_state = w
+        .get_with(
+            &guest,
+            &[
+                h[0],
+                (
+                    "if-none-match",
+                    before_disconnect.headers["etag"].to_str().unwrap(),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(new_state.status, 200);
+    assert_eq!(new_state.json()["songs"][0]["versions"][0]["online"], false);
+    let note =
+        json!({"song":"one","version":"v2","at":1200,"until":2400,"by":"Dana","body":"Here"});
+    let posted = whole(
+        w.open(
+            Request::post(format!("{guest}/notes"))
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(note.to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(posted.status, 201, "{}", posted.text());
+    let offline = w.get_with(&guest, &h).await.json();
+    assert_eq!(offline["songs"][0]["versions"][0]["online"], false);
+    assert_eq!(offline["threads"][0]["body"], "Here");
+    assert_eq!(w.get_with(&audio, &h).await.status, 503);
+    let (peer, task, _) = home(&w, device.path(), host.path(), &bytes).await;
+    let mut body = open().await.into_body();
+    body.frame().await.unwrap().unwrap();
+    assert_eq!(
+        w.app("sam", Method::DELETE, &member, json!({}))
+            .await
+            .status,
+        204
+    );
+    assert!(body.frame().await.unwrap().is_err());
+    assert_eq!(w.get_with(&audio, &h).await.status, 410);
+    task.abort();
+    peer.shutdown().await;
+    server.abort();
+    no_audio(host.path(), &bytes);
+}
+
+#[tokio::test]
+async fn review_orders_songs_and_keeps_the_conversation_with_its_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let v = |id: &str| {
+        json!({"id":id,"label":"Take","rate":48000,"length":48000,"start":-240,
+        "bars":[{"number":1,"at":0,"beats":3},{"number":2,"at":48000}],
+        "waveform":[-0.25,0.5],"sections":[{"name":"Intro","at":0,"rgb":[1,2,3]}],
+        "source":{"location":"desk","path":V1,"hash":"a".repeat(64),"size":55,"mime":"audio/mpeg"},
+        "lossless":{"location":"desk","path":V2,"hash":"b".repeat(64),"size":100,"mime":"audio/wav"}})
+    };
+    let mut album = json!({"album":"listen","title":"Review","comments":true,
+        "songs":[{"id":"b","title":"B","versions":[v("two"),v("one")]},{"id":"a","title":"A","versions":[v("one")]}]});
+    album["artwork"] = json!("data:image/png;base64,YWJj");
+    let base = "/reviews/band";
+    for (key, value) in [("password", json!("short")), ("expires", json!(0))] {
+        let mut invalid = album.clone();
+        invalid[key] = value;
+        assert_eq!(w.app("sam", Method::POST, base, invalid).await.status, 400);
+    }
+    for bad in [
+        json!([v("one"), v("two"), v("three")]),
+        json!([v("one"), v("one")]),
+        json!([]),
+    ] {
+        let mut wrong = album.clone();
+        wrong["songs"][0]["versions"] = bad;
+        assert_eq!(w.app("sam", Method::POST, base, wrong).await.status, 400);
+    }
+    let malformed = w.app("sam", Method::POST, base, json!({"album":123})).await;
+    assert_eq!(malformed.status, 400);
+    assert_eq!(malformed.json(), json!({"error":"invalid"}));
+    assert_eq!(malformed.headers["cache-control"], "no-store");
+    let mut wrong = album.clone();
+    wrong["songs"][0]["versions"][0]["source"]["location"] = json!("unknown");
+    assert_eq!(w.app("sam", Method::POST, base, wrong).await.status, 400);
+    let made = w.app("sam", Method::POST, base, album.clone()).await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_owned();
+    let member = format!("{base}/{id}");
+    let guest = format!("{member}/guest");
+    for _ in 0..61 {
+        assert_eq!(
+            w.app(
+                "sam",
+                Method::POST,
+                &format!("{guest}/session"),
+                json!({"secret":"wrong"})
+            )
+            .await
+            .status,
+            404
+        );
+    }
+    let root = format!("/studio/api{guest}");
+    let app = axum::Router::new().nest("/studio/api", w.app.clone());
+    let login = Request::post(format!("{root}/session"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(
+            json!({"secret":made.json()["secret"]}).to_string(),
+        ))
+        .unwrap();
+    let reply = whole(app.oneshot(login).await.unwrap()).await;
+    let set = reply.headers["set-cookie"].to_str().unwrap();
+    for part in [
+        &format!("Path={root};"),
+        "HttpOnly",
+        "SameSite=Lax",
+        "Secure",
+    ] {
+        assert!(set.contains(part));
+    }
+    let cookie = reply.cookie("drive_review").unwrap();
+    let h = [("cookie", cookie.as_str())];
+    let first_page = w.get_with(&guest, &h).await;
+    let validator = first_page.headers["etag"].to_str().unwrap();
+    let member_headers = [("authorization", "Bearer sam")];
+    let details = w.get_with(&member, &member_headers).await;
+    assert_eq!(details.status, 200);
+    let owner = [
+        member_headers[0],
+        ("if-none-match", details.headers["etag"].to_str().unwrap()),
+    ];
+    assert_eq!(w.get_with(&member, &owner).await.status, 304);
+    let page = first_page.json();
+    assert_eq!(page["artwork"], album["artwork"]);
+    assert_eq!(
+        page["songs"][0]["versions"][0]["waveform"],
+        json!([-0.25, 0.5])
+    );
+    w.rooms
+        .peek(&drive_files::links::links_doc(SPACE), |d| {
+            let Some(loro::ValueOrContainer::Value(loro::LoroValue::String(raw))) =
+                d.get_map("reviews").get(&id)
+            else {
+                panic!("grant missing")
+            };
+            assert!(!raw.contains("base64") && !raw.contains("-0.25"));
+        })
+        .await;
+    assert_eq!(page["songs"][0]["id"], "b");
+    assert_eq!(page["songs"][1]["id"], "a");
+    let x = &page["songs"][0]["versions"][0];
+    assert_eq!(
+        x["lossless"],
+        json!({"online":false,"mime":"audio/wav","size":100})
+    );
+    let bars = album["songs"][0]["versions"][0]["bars"].clone();
+    assert_eq!(x["bars"], bars);
+    assert_eq!(x["start"], -240);
+    assert_eq!(x["sections"][0]["rgb"], json!([1, 2, 3]));
+    let note = json!({"song":"b","version":"one","at":100,"by":"Sam","body":"Listen"});
+    let notes = format!("{member}/notes");
+    let first = w
+        .app("sam", Method::POST, &notes, note.clone())
+        .await
+        .json();
+    let mut reply = note.clone();
+    reply["parent"] = first["id"].clone();
+    assert_eq!(
+        w.app("sam", Method::POST, &notes, reply.clone())
+            .await
+            .status,
+        201
+    );
+    reply["song"] = json!("a");
+    assert_eq!(w.app("sam", Method::POST, &notes, reply).await.status, 404);
+    let done = format!("{notes}/{}", first["id"].as_str().unwrap());
+    assert_eq!(
+        w.app("sam", Method::PUT, &done, json!({"done":true}))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(w.get_with(&member, &owner).await.status, 200);
+    let updated = w
+        .get_with(&guest, &[h[0], ("if-none-match", validator)])
+        .await;
+    assert_eq!(updated.status, 200);
+    let shown = updated.json();
+    assert_eq!(shown["threads"].as_array().unwrap().len(), 2);
+    assert!(
+        shown["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["done"] == true && t["member"] == true)
+    );
+    let display = std::fs::read_dir(dir.path().join("review-display"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&display).unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&display, b"damaged").unwrap();
+        }
+        for view in [
+            w.get_with(&guest, &h).await,
+            w.get_with(&member, &member_headers).await,
+        ] {
+            assert_eq!(view.status, 200);
+            let content = view.json();
+            assert!(content["artwork"].is_null());
+            assert_eq!(content["songs"][0]["versions"][0]["waveform"], json!([]));
+            assert_eq!(content["threads"].as_array().unwrap().len(), 2);
+        }
+    }
+    assert_eq!(
+        w.app("sam", Method::PUT, &member, album.clone())
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        w.get_with(&guest, &h).await.json()["artwork"],
+        album["artwork"]
+    );
+    album["songs"][0]["versions"] = json!([v("two")]);
+    assert_eq!(w.app("sam", Method::PUT, &member, album).await.status, 204);
+    assert_eq!(w.get_with(&member, &owner).await.status, 200);
+    let updated = w
+        .get_with(&guest, &[h[0], ("if-none-match", validator)])
+        .await;
+    assert_eq!(updated.status, 200);
+    let shown = updated.json();
+    assert_eq!(shown["threads"], json!([]));
+    assert_eq!(shown["expires"], page["expires"]);
+    let own = w.app("sam", Method::GET, &member, json!({})).await.json();
+    assert_eq!(own["songs"][0]["versions"][0]["bars"], bars);
+    assert_eq!(own["threads"].as_array().unwrap().len(), 2);
+    assert!(own.get("secret").is_none());
+    w.rooms
+        .edit(&drive_files::links::links_doc(SPACE), "review", |d| {
+            let notes = d.get_map(format!("review-notes-{id}").as_str());
+            for i in 2..2000 {
+                notes.insert(&i.to_string(), "{}").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    let extra = json!({"song":"b","version":"two","at":1,"by":"Sam","body":"More"});
+    let full = whole(
+        w.open(
+            Request::post(format!("{guest}/notes"))
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(extra.to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(full.status, 429);
+    assert_eq!(full.json(), json!({"error":"full"}));
+    assert_eq!(w.app("sam", Method::POST, &notes, extra).await.status, 201);
 }

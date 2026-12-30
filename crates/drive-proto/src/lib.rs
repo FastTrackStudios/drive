@@ -411,6 +411,10 @@ pub enum ToClient {
     },
 }
 
+/// Stable browse refusal when the root is available but the requested
+/// entry is missing. Older agents send this exact text.
+pub const BROWSE_ENTRY_MISSING: &str = "no such file or folder";
+
 /// What the node asks of a device's disks. Every path is relative to a
 /// `root`: the mount point of one of the device's volumes, the system
 /// root `/`, or the home folder, exactly as [`Browsed::Roots`] names it.

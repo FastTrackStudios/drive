@@ -98,8 +98,9 @@ async fn picture(url: &str) -> Option<Rc<str>> {
                     }
                     bytes
                 }
-                // No connection: it is asked for again when it is seen again.
-                None => return None,
+                // No connection, not signed in just now, or the node is not
+                // well: it is asked for again when it is seen again.
+                None | Some((401 | 403 | 408 | 429 | 502..=504, _)) => return None,
                 Some(_) => {
                     SHELF.with_borrow_mut(|s| s.missed.insert(url.to_string(), now));
                     return None;

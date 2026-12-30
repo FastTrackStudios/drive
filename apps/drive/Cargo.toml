@@ -36,7 +36,7 @@ web = ["dioxus/web"]
 mobile = ["dioxus/mobile", "dep:base64"]
 # The same app drawn by Blitz on a desktop or a phone:
 # `dx build --platform linux --renderer native --features native --no-default-features`.
-native = ["dioxus/native", "dep:app-shell-native", "dep:tokio"]
+native = ["dioxus/native", "dep:base64", "dep:app-shell-native", "dep:tokio"]
 # The desktop app: `native` in the menu bar / system tray (app-shell's tray),
 # its window a click away (src/desktop.rs).
 desktop = ["native", "app-shell-native/tray"]

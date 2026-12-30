@@ -131,6 +131,7 @@ impl Ctx {
             space: cfg.space.clone(),
             node: cfg.node_http(),
             http: reqwest::Client::builder()
+                .user_agent(crate::agent::USER_AGENT)
                 .timeout(Duration::from_secs(20))
                 .build()
                 .unwrap_or_default(),

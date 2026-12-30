@@ -305,7 +305,7 @@ pub fn what(item: &Item) -> String {
 
 /// The file as a download, under its own name: a word with its sign, on a
 /// phone's narrow header the sign alone (`.fvhead`).
-#[cfg(not(feature = "mobile"))]
+#[cfg(not(any(feature = "mobile", feature = "native")))]
 #[component]
 pub fn Download(url: String, name: String, #[props(default = true)] quiet: bool) -> Element {
     rsx! {
@@ -317,6 +317,46 @@ pub fn Download(url: String, name: String, #[props(default = true)] quiet: bool)
             "aria-label": "Download",
             IconView { icon: DOWNLOAD, size: 18.0 }
             span { "Download" }
+        }
+    }
+}
+
+/// Fetch a file into the Downloads folder, and say how that went.
+#[cfg(feature = "native")]
+pub async fn downloaded(url: &str, name: &str) -> String {
+    match drive_dioxus::auth::download(url, name).await {
+        Ok(path) => {
+            let kept = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("Downloaded {kept}")
+        }
+        Err(why) => format!("{name} was not downloaded: {why}"),
+    }
+}
+
+/// The file into the Downloads folder: a link would open in the browser,
+/// where nobody may be signed in.
+#[cfg(feature = "native")]
+#[component]
+pub fn Download(url: String, name: String, #[props(default = true)] quiet: bool) -> Element {
+    let shell = app_shell::ui::use_shell();
+    let mut going = use_signal(|| false);
+    rsx! {
+        button {
+            class: if quiet { "primary ghost download" } else { "primary download" },
+            title: "Download",
+            "aria-label": "Download",
+            disabled: going(),
+            onclick: move |_| {
+                let (url, name) = (url.clone(), name.clone());
+                going.set(true);
+                // (To its end, also when the file is closed meanwhile.)
+                drive_dioxus::auth::spawn_forever(async move {
+                    shell.toast(downloaded(&url, &name).await);
+                    let _ = going.try_write().map(|mut g| *g = false);
+                });
+            },
+            IconView { icon: DOWNLOAD, size: 18.0 }
+            span { if going() { "Downloading…" } else { "Download" } }
         }
     }
 }

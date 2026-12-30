@@ -198,7 +198,7 @@ impl Hands {
         })]
     }
 
-    /// Having it elsewhere: the file, a link to it, where it is on disk.
+    /// Having it elsewhere: the file, where it is on disk.
     fn taking(&self, item: &Item) -> Vec<MenuItem> {
         let mut rows = Vec::new();
         if let Some(url) = file_url(item, &self.space) {
@@ -445,25 +445,35 @@ fn copy(shell: Shell, text: &str, done: &str) {
     });
 }
 
-/// Save a file from the node: the browser's download, the phone's share
-/// sheet, or (outside both) the system's browser.
+/// Save a file from the node: the phone's share sheet.
+#[cfg(feature = "mobile")]
 fn download(shell: Shell, url: &str, name: &str) {
-    if cfg!(feature = "mobile") {
-        shell.toast("Getting the file…");
-        let (url, name) = (url.to_string(), name.to_string());
-        dioxus::core::spawn_forever(async move {
-            if let Err(why) = crate::host::share_file(&url, &name).await {
-                shell.toast(why);
-            }
-        });
-    } else if cfg!(target_arch = "wasm32") {
-        if let (Ok(url), Ok(name)) = (serde_json::to_string(url), serde_json::to_string(name)) {
-            crate::host::eval(&format!(
-                "const a = document.createElement('a'); a.href = {url}; a.download = {name}; document.body.append(a); a.click(); a.remove();"
-            ));
+    shell.toast("Getting the file…");
+    let (url, name) = (url.to_string(), name.to_string());
+    drive_dioxus::auth::spawn_forever(async move {
+        if let Err(why) = crate::host::share_file(&url, &name).await {
+            shell.toast(why);
         }
-    } else {
-        drive_dioxus::env::go(&absolute(url));
+    });
+}
+
+/// Save a file from the node: into the Downloads folder.
+#[cfg(feature = "native")]
+fn download(shell: Shell, url: &str, name: &str) {
+    shell.toast("Getting the file…");
+    let (url, name) = (url.to_string(), name.to_string());
+    drive_dioxus::auth::spawn_forever(async move {
+        shell.toast(crate::look::downloaded(&url, &name).await);
+    });
+}
+
+/// Save a file from the node: the browser's download.
+#[cfg(not(any(feature = "mobile", feature = "native")))]
+fn download(_: Shell, url: &str, name: &str) {
+    if let (Ok(url), Ok(name)) = (serde_json::to_string(url), serde_json::to_string(name)) {
+        crate::host::eval(&format!(
+            "const a = document.createElement('a'); a.href = {url}; a.download = {name}; document.body.append(a); a.click(); a.remove();"
+        ));
     }
 }
 

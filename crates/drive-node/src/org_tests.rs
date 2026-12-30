@@ -32,6 +32,10 @@ const NO_ORG: &[&str] = &[
     "/s/{space}/{token}/thumb",
     "/s/{space}/{token}/pages",
     "/s/{space}/{token}/page",
+    "/reviews/{space}/{id}/guest/session",
+    "/reviews/{space}/{id}/guest",
+    "/reviews/{space}/{id}/guest/audio/{song}/{version}",
+    "/reviews/{space}/{id}/guest/notes",
     "/sync",
     "/health",
     "/sandbox/status",
@@ -86,6 +90,11 @@ fn asks() -> Vec<Ask> {
     let get = |route, url: String| ask(Method::GET, route, url, Vec::new());
     let in_query = |route, more: &str| get(route, format!("{route}?space=a{more}"));
     let json = |v: serde_json::Value| v.to_string().into_bytes();
+    let album = json(
+        serde_json::json!({"album":"album","title":"Review","comments":true,
+        "songs":[{"id":"song","title":"Example","versions":[{"id":"v","label":"Take","rate":48000,"length":48000,"start":0,
+        "source":{"location":"desk","path":"mix.wav","hash":"a".repeat(64),"size":55,"mime":"audio/wav"}}]}]}),
+    );
     let on_disk = format!("root=%2F&path={SECRET}.wav&name={SECRET}.wav&size=10&mtime=1");
     vec![
         ask(
@@ -99,6 +108,38 @@ fn asks() -> Vec<Ask> {
             "/index/{space}/{location}",
             "/index/a/gone".into(),
             Vec::new(),
+        ),
+        ask(
+            Method::POST,
+            "/reviews/{space}",
+            "/reviews/a".into(),
+            album.clone(),
+        ),
+        ask(
+            Method::PUT,
+            "/reviews/{space}/{id}",
+            "/reviews/a/missing".into(),
+            album,
+        ),
+        ask(
+            Method::DELETE,
+            "/reviews/{space}/{id}",
+            "/reviews/a/missing".into(),
+            vec![],
+        ),
+        get("/reviews/{space}", "/reviews/a".into()),
+        get("/reviews/{space}/{id}", "/reviews/a/missing".into()),
+        ask(
+            Method::POST,
+            "/reviews/{space}/{id}/notes",
+            "/reviews/a/missing/notes".into(),
+            json(serde_json::json!({"song":"song","version":"v","at":0,"by":"a","body":"ok"})),
+        ),
+        ask(
+            Method::PUT,
+            "/reviews/{space}/{id}/notes/{note}",
+            "/reviews/a/missing/notes/n".into(),
+            json(serde_json::json!({"done":true})),
         ),
         get("/links/{space}", "/links/a".into()),
         get("/review/{space}/{project}", "/review/a/missing".into()),
