@@ -233,7 +233,8 @@ mod tests {
         assert_eq!(conflicts::saved_by(&doc, mix).as_deref(), Some("app-1"));
         doc.commit();
         let all = conflicts::History::since(&doc, &loro::VersionVector::default());
-        let again = conflicts::keep_displaced(&doc, [mix], &all, &names).unwrap();
+        let again =
+            conflicts::keep_displaced(&doc, [mix], &all, &names, &Default::default()).unwrap();
         assert!(again.is_empty(), "{again:?}");
     }
 
