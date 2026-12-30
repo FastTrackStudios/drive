@@ -56,9 +56,9 @@ impl Tags {
         Ok(Tags { a, id, doc, by })
     }
 
-    async fn done(&self) {
+    async fn done(&self) -> Result<(), String> {
         self.a.drive.commit(&self.id);
-        settle(&self.a).await;
+        settle(&self.a).await
     }
 
     /// A tag by name, shorthand, alias or id; made when `create` and none is.
@@ -243,7 +243,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 }
                 .map_err(|e| e.to_string())?;
             }
-            t.done().await;
+            t.done().await?;
             let lib = Library::load(&t.doc);
             let on: Vec<String> = lib
                 .on(&target)
@@ -287,7 +287,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                     tags::add_alias(&t.doc, &id, al).map_err(|e| e.to_string())?;
                 }
             }
-            t.done().await;
+            t.done().await?;
             out(format!("{name} ({id})"));
         }
         "field" => {
@@ -311,7 +311,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 None => tags::add_field(&t.doc, &target, name, kind, value, &t.by, now).map(|_| ()),
             }
             .map_err(|e| e.to_string())?;
-            t.done().await;
+            t.done().await?;
             out(format!("{}: {name} = {value}", target.key()));
         }
         "search" => {

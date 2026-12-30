@@ -255,6 +255,21 @@ pub(crate) fn meta(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<LoroMap> {
     tree(doc).get_meta(id)
 }
 
+/// `name.ext`, else `name (2).ext`, …: the first that is not `taken`.
+pub fn unused_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut free = name.to_string();
+    let mut n = 2;
+    while taken(&free) {
+        free = format!("{stem} ({n}){ext}");
+        n += 1;
+    }
+    free
+}
+
 /// Move and/or rename.
 pub fn rename(
     doc: &LoroDoc,
@@ -295,6 +310,7 @@ pub fn trash(doc: &LoroDoc, id: TreeID) -> loro::LoroResult<bool> {
         put = format!("{name} ({n})");
         n += 1;
     }
+    crate::rescue::note(doc, id, &name)?;
     rename(doc, id, Some(bin), &put)?;
     tree(doc).get_meta(id)?.insert("trashed", crate::now_ms())?;
     Ok(true)

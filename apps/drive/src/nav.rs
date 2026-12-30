@@ -6,6 +6,7 @@
 //! layout saved in the browser opens every tab where it was.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_shell::{Pane, PaneId, Workspace};
@@ -13,6 +14,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::browser::Item;
+use crate::items::PageBox;
 
 /// Where the browser is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -72,6 +74,7 @@ pub enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sort {
     Name,
+    Kind,
     Size,
     Modified,
 }
@@ -145,8 +148,9 @@ pub struct Nav {
     pub pane: CopyValue<String>,
     store: Store,
     pub place: Signal<Place>,
-    back: Signal<Vec<At>>,
-    fwd: Signal<Vec<At>>,
+    /// Where it was, and how far each page was scrolled.
+    back: Signal<Vec<(At, f64)>>,
+    fwd: Signal<Vec<(At, f64)>>,
     pub selected: Signal<Option<Item>>,
     pub query: Signal<String>,
     pub view: Signal<View>,
@@ -155,7 +159,9 @@ pub struct Nav {
     /// The picked file, full screen.
     pub preview: Signal<bool>,
     /// The items on screen, in their order (what the arrow keys walk).
-    pub visible: CopyValue<Vec<Item>>,
+    pub visible: CopyValue<Rc<Vec<Item>>>,
+    /// The box its page scrolls in.
+    pub page: PageBox,
     /// Shared by every tab: the Raw documents place shows.
     pub debug: Signal<bool>,
     /// Another org whose project (shared with this one) is being viewed;
@@ -177,7 +183,8 @@ impl Nav {
             sort: Signal::new_in_scope(state.sort, owner),
             inspector: Signal::new_in_scope(true, owner),
             preview: Signal::new_in_scope(false, owner),
-            visible: CopyValue::new_in_scope(Vec::new(), owner),
+            visible: CopyValue::new_in_scope(Rc::default(), owner),
+            page: PageBox::new(owner),
             debug,
             within: Signal::new_in_scope(state.at.within, owner),
         }
@@ -217,8 +224,9 @@ impl Nav {
     fn arrive(mut self, to: At) {
         let here = self.at();
         if here != to {
-            self.back.write().push(here);
+            self.back.write().push((here, self.page.top()));
             self.fwd.write().clear();
+            self.page.arrive(0.0);
             if *self.place.peek() != to.place {
                 self.place.set(to.place);
             }
@@ -271,10 +279,11 @@ impl Nav {
         } else {
             (self.back, self.fwd)
         };
-        let Some(next) = from.write().pop() else {
+        let Some((next, top)) = from.write().pop() else {
             return;
         };
-        to.write().push(self.at());
+        to.write().push((self.at(), self.page.top()));
+        self.page.arrive(top);
         self.place.set(next.place);
         self.within.set(next.within);
         self.selected.set(None);

@@ -36,11 +36,9 @@ impl Agent {
         let mut dirs: BTreeSet<String> = in_tree.dirs.keys().cloned().collect();
         let mut done = 0;
         while let Some(r) = renamed(disk, &dirs, last) {
-            let id = tree::resolve(&self.files, &super::aside_path(root, &self.files, &r.from))
-                .flatten()
-                .filter(|e| e.dir)
-                .ok_or_else(|| format!("{}: not a folder in the Drive", r.from))?
-                .id;
+            let id = self
+                .tree_dir(root, &r.from)
+                .ok_or_else(|| format!("{}: not a folder in the Drive", r.from))?;
             let (parent, name) = split(&r.to);
             let parent = ensure_tree_dir(&self.files, root, parent)?;
             tree::rename(&self.files, id, Some(parent), name).map_err(|e| e.to_string())?;
@@ -140,15 +138,58 @@ impl Agent {
     }
 
     /// The tree folder at `dir` in the working copy.
-    fn tree_dir(&self, root: loro::TreeID, dir: &str) -> Option<loro::TreeID> {
+    pub(super) fn tree_dir(&self, root: loro::TreeID, dir: &str) -> Option<loro::TreeID> {
         let mut at = root;
-        for part in dir.split('/') {
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
             at = tree::lookup(&self.files, Some(at), part)
                 .filter(|e| e.dir)?
                 .id;
         }
         Some(at)
     }
+}
+
+/// Folders whose capitals changed in the Drive, renamed on a disk that does
+/// not tell capitals apart: to such a disk the new name is there already, so
+/// nothing would ever be made or moved, and the old spelling would go back up
+/// as a rename made here.
+pub(super) fn respell_folders(
+    folder: &std::path::Path,
+    disk: &mut Disk,
+    in_tree: &InDrive,
+    last: &mut View,
+) -> Result<(), String> {
+    for to in in_tree.dirs.keys() {
+        if disk.dirs.contains(to) {
+            continue;
+        }
+        let spelled = disk
+            .dirs
+            .iter()
+            .find(|d| last.seen.dirs.contains(*d) && d.to_lowercase() == to.to_lowercase())
+            .cloned();
+        let Some(from) = spelled else { continue };
+        let (old, new) = (folder.join(&from), folder.join(to));
+        if in_tree.dirs.contains_key(&from) || !is_one_folder(&old, &new) {
+            continue;
+        }
+        std::fs::rename(&old, &new).map_err(|e| format!("{from} to {to}: {e}"))?;
+        let r = Renamed {
+            from,
+            to: to.clone(),
+        };
+        disk.files = moved_keys(std::mem::take(&mut disk.files), &r);
+        disk.dirs = moved_set(&disk.dirs, &r);
+        last.files = moved_keys(std::mem::take(&mut last.files), &r);
+        last.seen.dirs = moved_set(&last.seen.dirs, &r);
+    }
+    Ok(())
+}
+
+/// Whether two paths lead to one folder.
+fn is_one_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let id = |p: &std::path::Path| super::folder_id(p);
+    id(a).is_some() && id(a) == id(b)
 }
 
 /// The first folder of the last sync that is gone from disk while one new
@@ -223,7 +264,7 @@ fn moved_path(path: &str, r: &Renamed) -> String {
     }
 }
 
-fn moved_keys(files: BTreeMap<String, Synced>, r: &Renamed) -> BTreeMap<String, Synced> {
+fn moved_keys<T>(files: BTreeMap<String, T>, r: &Renamed) -> BTreeMap<String, T> {
     files
         .into_iter()
         .map(|(k, v)| (moved_path(&k, r), v))

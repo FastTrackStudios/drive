@@ -15,13 +15,14 @@ use app_shell::{PaneId, Target, Theme, Workspace};
 use dioxus::prelude::*;
 use drive_dioxus::ui::{Avatars, ConnectionStatus};
 use drive_dioxus::{use_doc, use_docs, use_drive};
+use drive_files::space::SignIn;
 use drive_files::{files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
 use crate::browser::{
-    Content, Inspector, Preview, app_label, device_icon, get, online, plural, project_icon, s,
-    use_quick_look,
+    Content, Inspector, NotSaved, Preview, any_not_saved, app_label, device_icon, get, online,
+    plural, project_icon, s, sign_in, sign_in_words, use_edits_provider, use_quick_look,
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
@@ -133,7 +134,15 @@ pub fn Browser() -> Element {
     let naming = use_signal(|| None::<Naming>);
     let destination = mobile::destination_of(&(navs.active().place)());
     let projects_space = space.clone();
-    let accessory = mobile::uploads_showing(uploads).then(|| rsx! { mobile::UploadAccessory {} });
+    let edits = use_edits_provider();
+    let accessory = (mobile::uploads_showing(uploads) || any_not_saved(edits)).then(|| {
+        rsx! {
+            if mobile::uploads_showing(uploads) {
+                mobile::UploadAccessory {}
+            }
+            NotSaved {}
+        }
+    });
     let kinds = use_hook(|| {
         TabKinds::new().with(
             TabKind::new(TAB_KIND, "Place", |ctx: TabCtx| {
@@ -212,7 +221,7 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     );
     rsx! {
         div { class: "{class}", "data-active-tab": if active { "1" } else { "0" },
-            div { class: "content",
+            crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
             if !phone {
@@ -558,6 +567,7 @@ fn DriveTopBar() -> Element {
             y + 16.0,
             vec![
                 row("Name", (Sort::Name, false)),
+                row("Kind", (Sort::Kind, false)),
                 row("Size", (Sort::Size, true)),
                 row("Modified", (Sort::Modified, true)),
             ],
@@ -785,6 +795,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
     let locations = space::locations(&r);
     let storages = space::storages(&r);
     let up = online(&reg);
+    let status = (use_drive().status)();
     let kinds = Kinds::load(&spine_doc.loro());
     let projects = drive_files::projects::projects(&r);
     let mut new_project = use_signal(String::new);
@@ -880,9 +891,17 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                         {
                             let locs: Vec<&space::Location> = locations.iter().filter(|l| l.device == d.id && l.storage.is_empty()).collect();
                             let first = locs.first().map_or(Place::Devices, |l| Place::Location { loc: l.id.clone(), path: String::new() });
+                            let out = sign_in(&reg, status, &up, &d.id).filter(|s| matches!(s, SignIn::Ended(_)));
                             rsx! {
                                 Fragment { key: "{d.id}",
-                                    PlaceRow { at: here(first), label: d.name.clone(), icon: device_icon(d), live: up.contains(&d.id) }
+                                    PlaceRow {
+                                        at: here(first),
+                                        label: d.name.clone(),
+                                        icon: device_icon(d),
+                                        note: out.map(|_| "signed out".to_string()),
+                                        title: out.map(sign_in_words),
+                                        live: up.contains(&d.id),
+                                    }
                                     for l in locs {
                                         PlaceRow {
                                             key: "{l.id}",

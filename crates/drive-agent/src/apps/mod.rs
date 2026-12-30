@@ -15,12 +15,17 @@
 //! - [`leases`]: what each connected app holds pinned;
 //! - [`peer`]: asking another computer to make a file fetchable;
 //! - [`warm`] and [`watch`]: bringing many files here ahead of use, and
-//!   noticing new versions.
+//!   noticing new versions;
+//! - [`saving`] and [`state`]: an app's file into the Drive, and where a
+//!   file is saved.
 
 pub mod cache;
+mod known;
 pub mod leases;
 pub mod peer;
 pub mod resolve;
+mod saving;
+mod state;
 pub mod warm;
 pub mod watch;
 
@@ -120,6 +125,19 @@ impl Apps {
         locks.entry(hash.to_string()).or_default().clone()
     }
 
+    /// What a connecting app is told of this agent.
+    fn info(&self) -> drive_local::AgentInfo {
+        use drive_local::proto::can;
+        drive_local::AgentInfo {
+            version: env!("CARGO_PKG_VERSION").into(),
+            device: self.a.device_id(),
+            name: self.a.cfg.lock().expect("cfg").device_name.clone(),
+            can: [can::ANSWERS_ALL, can::SAVE, can::STATE]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         let (files, bytes) = self.cache.stats();
         let (pf, pb) = self.cache.partial_stats();
@@ -134,6 +152,9 @@ impl Apps {
             partial_bytes: pb,
             apps: self.a.leases.apps(),
             pins,
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol: drive_proto::VERSION,
+            online: self.a.drive.is_online(),
         }
     }
 
@@ -147,7 +168,8 @@ impl Apps {
         on_bytes: resolve::OnBytes<'_>,
     ) -> Result<drive_local::LocalFile, String> {
         let src = self.resolve(target).await?;
-        let f = self.materialize(&src, opts, on_bytes).await?;
+        let mut f = self.materialize(&src, opts, on_bytes).await?;
+        self.name_it(target, &src, &mut f, why == "open").await;
         if opts.lease {
             self.hold_file(conn, target, why, &f)?;
         }
@@ -368,6 +390,9 @@ pub(crate) struct ConnCtx {
     pub apps: Arc<Apps>,
     /// Running jobs and watches, by their request id.
     pub tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// The files whose state it follows, and its saves in their order.
+    states: state::Watched,
+    saves: saving::Line,
 }
 
 impl ConnCtx {
@@ -446,7 +471,7 @@ where
             let _ = tx.send(
                 serde_json::to_string(&Message::Answer {
                     id,
-                    ok: Some(serde_json::json!({ "agent": env!("CARGO_PKG_VERSION"), "device": apps.a.device_id() })),
+                    ok: Some(json(apps.info())),
                     err: None,
                 })
                 .expect("a message"),
@@ -467,15 +492,30 @@ where
         tx,
         apps: apps.clone(),
         tasks: Mutex::new(HashMap::new()),
+        states: Default::default(),
+        saves: Default::default(),
     });
     let mut running = tokio::task::JoinSet::new();
     while let Some(line) = read_line(&mut lines, &mut buf).await {
-        let Ok(req) = serde_json::from_str::<Request>(&line) else {
-            continue;
+        let req = match serde_json::from_str::<Request>(&line) {
+            Ok(r) => r,
+            // A newer app's request: answered all the same, so it never
+            // waits for an answer that does not come.
+            Err(e) => {
+                tracing::debug!(apps.app = %app, error = %e, "a request this agent does not know");
+                if let Some(id) = id_of(&line) {
+                    ctx.answer(id, Err(drive_local::proto::UNKNOWN_REQUEST.into()));
+                }
+                continue;
+            }
         };
         while running.try_join_next().is_some() {}
         let c = ctx.clone();
-        running.spawn(async move { handle(c, req).await });
+        let mut turn = ctx.saves.turn(&req.op);
+        running.spawn(async move {
+            turn.come().await;
+            handle(c, req).await;
+        });
     }
     // Gone: everything it started stops; its leases end.
     running.abort_all();
@@ -486,6 +526,14 @@ where
     tracing::info!(apps.app = %app, apps.conn = conn_id, apps.leases_ended = ended, "an app disconnected");
     drop(ctx);
     let _ = writer.await;
+}
+
+/// The id of a request line that did not parse as one.
+fn id_of(line: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("id")?
+        .as_u64()
 }
 
 async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut String) -> Option<String> {
@@ -540,6 +588,7 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             if let Some(t) = c.tasks.lock().expect("tasks").remove(&watch) {
                 t.abort();
             }
+            c.states.end(watch);
             c.answer(id, Ok(serde_json::Value::Null));
         }
         Op::Release { target } => {
@@ -581,14 +630,19 @@ async fn handle(c: Arc<ConnCtx>, req: Request) {
             name,
             parent,
             from,
+            base,
         } => {
+            let (name, parent) = (name.as_deref(), parent.as_deref());
             let r = apps
                 .a
-                .fp_modify(&item, name.as_deref(), parent.as_deref(), from.as_deref())
+                .fp_modify(&item, name, parent, from.as_deref(), base.as_deref())
                 .await;
             c.answer(id, r.map(json));
         }
         Op::Index(q) => c.answer(id, crate::indexes::answer(&apps.a, q).await),
+        Op::Save(s) => saving::start(c.clone(), id, s).await,
+        Op::Keep { folder, at } => saving::keep(c.clone(), id, folder, at).await,
+        Op::State { target, watch } => state::start(&c, id, target, watch),
         Op::FpDelete { item } => c.answer(
             id,
             apps.a.fp_delete(&item).map(|()| serde_json::Value::Null),

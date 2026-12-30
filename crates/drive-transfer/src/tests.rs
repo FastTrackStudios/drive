@@ -428,6 +428,18 @@ async fn through_a_local_relay() {
     .expect("through the relay within a minute")
     .unwrap();
     assert!(bytes == data, "the file arrives whole");
+    let connected = async {
+        loop {
+            match f.relay() {
+                Some((relay, true)) => break relay,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let relay = tokio::time::timeout(std::time::Duration::from_secs(10), connected)
+        .await
+        .expect("the fetcher says it is connected to its relay");
+    assert_eq!(relay.trim_end_matches('/'), url);
     p.shutdown().await;
     server.shutdown().await.unwrap();
 }

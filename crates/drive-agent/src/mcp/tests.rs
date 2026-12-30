@@ -130,6 +130,7 @@ async fn world(max_writes: usize) -> World {
         pins: Vec::new(),
         token: None,
         token_expires: None,
+        token_since: None,
         signed_in_as: None,
         allow_evict: false,
         relay: None,
@@ -1215,6 +1216,25 @@ fn a_session_catches_up_with_the_agents_copy_and_keeps_its_own() {
         got.get_map("m").get_deep_value().to_json_value()["operations"],
         "1765618 files"
     );
+}
+
+#[tokio::test]
+async fn a_signed_out_computer_says_since_when() {
+    let w = world(100).await;
+    let registry = &w.ctx().a.space;
+    space::add_device(registry, &crate::agent::this_device("laptop", "Laptop")).unwrap();
+    let session = space::Session {
+        ends: 1_000,
+        due: 500,
+    };
+    space::set_session(registry, "laptop", Some(session)).unwrap();
+    let d = w.call("devices", json!({})).await.unwrap();
+    let since = |id: &str| {
+        let devices = d["devices"].as_array().unwrap();
+        devices.iter().find(|x| x["id"] == id).unwrap()["signed_out_since"].clone()
+    };
+    assert_eq!(since("laptop"), json!(1_000));
+    assert_eq!(since("battleship"), Value::Null);
 }
 
 #[tokio::test]

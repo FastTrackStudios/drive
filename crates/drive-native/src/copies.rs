@@ -232,15 +232,17 @@ impl Writer {
 
     /// Replace the copy with a snapshot, whole or not at all, then empty
     /// the log. A copy another process wrote meanwhile is merged with it
-    /// ([`Writer::ahead`]).
+    /// ([`Writer::ahead`]). One that cannot be read just now (too many open
+    /// files, a failing disk) is an error, and stays: it may be the only
+    /// place that has what is in it.
     pub fn snapshot(&mut self, bytes: &[u8]) -> io::Result<()> {
         let _held = lock(&self.path)?;
         if self.ahead.is_some() || Stamp::of(&self.path) != self.base {
-            if let Some((all, version)) = merge(&self.path, bytes) {
+            if let Some((all, version)) = merge(&self.path, bytes)? {
                 self.ahead = Some(version);
                 return self.replace(&all);
             }
-            set_aside(&self.path);
+            set_aside(&self.path)?;
         }
         self.replace(bytes)
     }
@@ -321,34 +323,54 @@ impl Writer {
 }
 
 /// `ours` (a snapshot) with everything the copy at `path` has, as one
-/// snapshot, and its version. `None`: there is no copy that reads, so
-/// `ours` is all there is.
-fn merge(path: &Path, ours: &[u8]) -> Option<(Vec<u8>, VersionVector)> {
+/// snapshot, and its version. `None`: there is no copy, or what it holds is
+/// not a document, so `ours` is all there is.
+fn merge(path: &Path, ours: &[u8]) -> io::Result<Option<(Vec<u8>, VersionVector)>> {
+    let pieces = match read(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let doc = LoroDoc::new();
-    if !import(&doc, path) {
-        return None;
+    if !import_pieces(&doc, &pieces) {
+        return Ok(None);
     }
-    doc.import(ours).ok()?;
-    let all = doc.export(loro::ExportMode::Snapshot).ok()?;
-    Some((all, doc.oplog_vv()))
+    doc.import(ours).map_err(io::Error::other)?;
+    let all = doc
+        .export(loro::ExportMode::Snapshot)
+        .map_err(io::Error::other)?;
+    Ok(Some((all, doc.oplog_vv())))
 }
 
 /// A copy that does not read, out of the way of the one that replaces it:
-/// `x.loro.unreadable` (one is kept), for a person to look at.
-fn set_aside(copy: &Path) {
-    if !copy.is_file() {
-        return;
+/// `x.loro.unreadable`, with the edits made since (its log), for a person
+/// to look at. Never over an earlier one.
+fn set_aside(copy: &Path) -> io::Result<()> {
+    let log = log_path(copy);
+    if !copy.exists() && !log.exists() {
+        return Ok(());
     }
-    let mut name = copy.file_name().unwrap_or_default().to_os_string();
-    name.push(".unreadable");
-    match std::fs::rename(copy, copy.with_file_name(name)) {
-        Ok(()) => {
-            tracing::warn!(copy = %copy.display(), "a document's copy did not read; it was set aside")
+    let name = |n: u32| {
+        let mut name = copy.file_name().unwrap_or_default().to_os_string();
+        name.push(".unreadable");
+        if n > 1 {
+            name.push(format!(".{n}"));
         }
-        Err(e) => {
-            tracing::warn!(copy = %copy.display(), error = %e, "a document's copy did not read, and could not be set aside")
+        copy.with_file_name(name)
+    };
+    let to = (1..)
+        .map(name)
+        .find(|to| !to.exists() && !log_path(to).exists())
+        .unwrap_or_else(|| name(1));
+    // The log first: when only that worked, the copy is still found here.
+    for (from, to) in [(&log, log_path(&to)), (&copy.to_path_buf(), to.clone())] {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
     }
+    tracing::warn!(copy = %copy.display(), to = %to.display(), "a document's copy did not read; it was set aside");
+    Ok(())
 }
 
 /// An exclusive lock on a copy, across processes, held until dropped.
@@ -663,12 +685,18 @@ mod tests {
     fn a_copy_that_does_not_read_is_set_aside() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("x.loro");
-        std::fs::write(&path, b"garbled").unwrap();
         let doc = LoroDoc::new();
         edit(&doc, 1);
-        Writer::new(path.clone())
-            .snapshot(&doc.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        for n in 1..=2 {
+            std::fs::write(&path, b"garbled").unwrap();
+            std::fs::write(log_path(&path), b"its edits").unwrap();
+            Writer::new(path.clone())
+                .snapshot(&doc.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            let aside = ["x.loro.unreadable", "x.loro.unreadable.2"][n - 1];
+            let log = std::fs::read(log_path(&t.path().join(aside)));
+            assert_eq!(log.unwrap(), b"its edits");
+        }
         let back = LoroDoc::new();
         assert!(import(&back, &path));
         same(&doc, &back);
@@ -676,6 +704,35 @@ mod tests {
             std::fs::read(t.path().join("x.loro.unreadable")).unwrap(),
             b"garbled"
         );
+    }
+
+    /// A copy that cannot be read just now (a failing disk, too many open
+    /// files) is not one that is damaged: it stays, with the edits only it
+    /// has, and the save is tried again.
+    #[test]
+    fn a_copy_that_cannot_be_read_just_now_is_not_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("x.loro");
+        let offline = LoroDoc::new();
+        edit(&offline, 1);
+        Writer::new(path.clone())
+            .snapshot(&offline.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        // Its log does not read: a folder is in its place.
+        std::fs::create_dir(log_path(&path)).unwrap();
+        let doc = LoroDoc::new();
+        doc.get_map("held").insert("agent", 1).unwrap();
+        doc.commit();
+        let mut w = Writer::new(path.clone());
+        let bytes = doc.export(ExportMode::Snapshot).unwrap();
+        assert!(w.snapshot(&bytes).is_err());
+        assert!(w.wants_snapshot());
+        std::fs::remove_dir(log_path(&path)).unwrap();
+        w.snapshot(&bytes).unwrap();
+        let back = LoroDoc::new();
+        assert!(import(&back, &path));
+        assert!(back.get_map("held").get("agent").is_some());
+        assert!(back.oplog_vv().includes_vv(&offline.oplog_vv()));
     }
 
     #[test]

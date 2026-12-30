@@ -74,6 +74,7 @@ for the new device's key.
 | **Cloud only** | In the tree; its bytes are not on this device. Opening it downloads it. |
 | **Downloading** | Being fetched. |
 | **Local** | Its bytes are in this device's cache (may be evicted when space is short). |
+| **Here** | A plain file on this disk, in a folder this device has a working copy of ([working-copies.md](working-copies.md)). |
 | **Pinned** | Always kept here ("Make available offline"). |
 | **Uploading** | Changed here; its blob is going to storage. |
 | **Synced** | Its blob is in at least one storage the placement asks for. |
@@ -139,8 +140,9 @@ Voyager while it is off.
   the registry, its index off the node (`DELETE /index/{space}/{id}`) and
   this device's copy of it, its watch stopped; the folder and its files
   are never touched. Refused while a folder is adopted from it (`drive
-  unadopt` first), and for another device's location without `--force`
-  (the registry is shared).
+  unadopt` first), and without `--force` while it holds a working copy
+  (whose sync ends with it; its files stay in the Drive and in the folder)
+  or when it is another device's location (the registry is shared).
 - **A location's ignore list** (`locations.<id>.ignores` in the registry,
   so it is set from any device and shown everywhere): gitignore lines,
   relative to the location's root, for folders that are no use as an
@@ -157,6 +159,10 @@ Voyager while it is off.
   the index (sidecars, hashing ahead, rules); a live watch drops changes
   under it. A list that leaves out everything in the folder empties its
   index (a folder found empty or unreadable instead keeps the last one).
+  Nor does part of a location leave its index for being out of reach: what
+  was known in a folder that cannot be read, or where one of this device's
+  disks is mounted that is not there now (an empty folder, or none), stays
+  until it can be looked at again, or is ignored.
   A location rescanned every ten minutes for being too big to watch is
   watched live once a walk finds it small enough. Taken back, the files come back on that walk. Nothing on disk
   is ever touched: unlike a `.driveignore`, nothing is written into the

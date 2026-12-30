@@ -38,6 +38,8 @@ pub(crate) enum Why {
     Unreadable(String),
     /// A page whose text has not arrived on this device.
     NotHereYet,
+    /// A file with no content yet: somebody is still writing it.
+    BeingWritten,
 }
 
 impl Why {
@@ -67,7 +69,9 @@ impl Unseen {
             .iter()
             .filter_map(|(rel, why)| match why {
                 Why::Unreadable(e) => Some(format!("{rel}: {e}; left as it is")),
-                Why::Link | Why::NotAFile | Why::Moving | Why::NotHereYet => None,
+                Why::Link | Why::NotAFile | Why::Moving | Why::NotHereYet | Why::BeingWritten => {
+                    None
+                }
             })
             .collect()
     }
@@ -81,7 +85,7 @@ impl Unseen {
     }
 }
 
-/// The folder on disk. Left out: `.drive-trash` (where deleted and
+/// The folder on disk. Left out: any `.drive-trash` (where deleted and
 /// replaced files go) and temporary files (a write in progress,
 /// `.name.pid.n.tmp`). Only the folder itself being unreadable is an error.
 pub(crate) fn walk_disk(root: &Path) -> Result<Disk, String> {
@@ -111,7 +115,7 @@ fn read_folder(
         let ent = ent?;
         let name = ent.file_name();
         let text = name.to_string_lossy();
-        if rel.is_empty() && text == crate::rules_fs::TRASH_DIR {
+        if text == crate::rules_fs::TRASH_DIR {
             continue;
         }
         let sub = if rel.is_empty() {

@@ -43,6 +43,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         pins: Vec::new(),
         token: None,
         token_expires: None,
+        token_since: None,
         signed_in_as: None,
         allow_evict: false,
         relay: None,

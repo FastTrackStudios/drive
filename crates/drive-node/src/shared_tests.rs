@@ -70,7 +70,8 @@ async fn world(dir: &std::path::Path) -> World {
             projects::share_with_org(d, &p, "band", true).unwrap();
             (p, x)
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .edit("cody/drive:space", "t", |d| {
             space::add_location(d, &location("laptop-music", "dev1", "/home/c/Music")).unwrap();
@@ -87,7 +88,8 @@ async fn world(dir: &std::path::Path) -> World {
             )
             .unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let ok = || async { "ok" };
     let app = Router::new()
         .merge(
@@ -224,7 +226,8 @@ async fn a_part_without_its_lend_is_not_readable() {
         .edit("church/drive:space", "t", |d| {
             projects::add_part_in(d, &p, "Diary", "cody", "private", "").unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
         status(&w.app, "tb", "/fetch/cody/private?path=diary.txt").await,
         StatusCode::FORBIDDEN
@@ -235,7 +238,8 @@ async fn a_part_without_its_lend_is_not_readable() {
         .edit("cody/drive:space", "t", |d| {
             projects::unlend(d, "church", &p, &x).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     assert_eq!(status(&w.app, "tb", STEM).await, StatusCode::FORBIDDEN);
     assert_eq!(status(&w.app, "tc", STEM).await, StatusCode::FORBIDDEN);
     assert_eq!(status(&w.app, "tm", STEM).await, StatusCode::OK);
@@ -290,7 +294,8 @@ async fn a_share_link_offers_a_lent_part_and_only_while_it_is_lent() {
         .edit("church/drive:space", "t", |d| {
             projects::add_share(d, token, &p, &[], "t").unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let blobs = drive_files::storage::StorageConfig::Fs {
         root: dir.path().join("blobs").to_string_lossy().into_owned(),
     }
@@ -325,7 +330,8 @@ async fn a_share_link_offers_a_lent_part_and_only_while_it_is_lent() {
         .edit("cody/drive:space", "t", |d| {
             projects::unlend(d, "church", &p, &x).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let html = page(app).await;
     assert!(!html.contains("kick.wav"), "taken back: no longer offered");
     assert!(html.contains("a.pdf"));
@@ -402,7 +408,8 @@ async fn share_link_permissions_and_guest_name_dedup() {
             projects::add_share_with(d, comment_tok, &p, &[], "t", false, true).unwrap();
             projects::add_share_with(d, view_tok, &p, &[], "t", false, false).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
 
     let blobs = drive_files::storage::StorageConfig::Fs {
         root: dir.path().join("blobs").to_string_lossy().into_owned(),
@@ -624,7 +631,8 @@ async fn download_all_says_its_length_and_fails_rather_than_ends_short() {
             };
             projects::set_available(d, "church-pc", "Charts/mix.wav", Some(&a)).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let catalog = crate::catalog::Catalog {
         rooms: w.rooms.clone(),
         blobs,
@@ -726,7 +734,8 @@ async fn a_share_links_grant_says_its_level_person_and_files_until_it_expires() 
             let old = Grant { expires: 1, ..g };
             projects::add_share_grant(d, gone, &p, &[], "t", &old).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let catalog = crate::catalog::Catalog {
         rooms: w.rooms.clone(),
         blobs: drive_files::storage::StorageConfig::Memory.blobs().unwrap(),
@@ -815,7 +824,8 @@ async fn a_share_link_opens_drive_tree_parts() {
             file(sets, "other.setlist", &secret, &h_secret);
             file(songs, "Secret.song", &secret, &h_secret);
         })
-        .await;
+        .await
+        .unwrap();
     let token = "4b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f";
     let (songs_part, set_part) = w
         .rooms
@@ -833,7 +843,8 @@ async fn a_share_link_opens_drive_tree_parts() {
             projects::add_share_grant(d, token, &p, &[], "t", &g).unwrap();
             (songs, set)
         })
-        .await;
+        .await
+        .unwrap();
     let catalog = crate::catalog::Catalog {
         rooms: w.rooms.clone(),
         blobs,
@@ -1002,7 +1013,8 @@ async fn a_share_link_opens_drive_tree_parts() {
                 .unwrap();
             tree::set_content(d, f.id, setlist.len() as u64, &hash).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let req = axum::http::Request::get(format!("/s/church/{token}/zip"))
         .header("range", "bytes=1-")
         .header("if-range", &original_tag)

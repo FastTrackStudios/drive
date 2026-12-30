@@ -54,10 +54,10 @@ pub(super) async fn settle(
         if super::disk_now(&path).as_ref() != Some(d) {
             continue;
         }
-        if hash == s.hash {
+        if hash == s.hash && crate::stream::on_disk(&path).await.is_ok() {
             s.mtime = d.mtime;
             s.ctime = d.ctime;
-        } else {
+        } else if hash != s.hash {
             s.mark_changed();
         }
     }

@@ -96,14 +96,15 @@ pub(crate) async fn object_to_file(
 /// renamed over anything: a power cut after the rename could otherwise
 /// leave an empty file where a whole one was.
 pub(crate) async fn on_disk(file: &Path) -> Result<u64, String> {
-    let f = tokio::fs::File::open(file)
-        .await
-        .map_err(|e| e.to_string())?;
-    f.sync_all().await.map_err(|e| e.to_string())?;
-    f.metadata()
-        .await
-        .map(|m| m.len())
-        .map_err(|e| e.to_string())
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(path)?;
+        crate::pending::sync_file(&f)?;
+        f.metadata().map(|m| m.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// A file on disk into `tmp`, a piece at a time, checked against `hash`
@@ -243,19 +244,20 @@ pub(crate) async fn put_file(
 }
 
 /// Keep a file in `store` as blob `hash`, a piece at a time (refused by
-/// the store when the bytes are not the hash's). Already there: nothing
-/// written.
+/// the store when the bytes are not the hash's). Already there, as long as
+/// the file is (a shorter one was cut short by a crash): nothing written.
 pub(crate) async fn file_to_store(
     store: &BlobStore,
     hash: &str,
     file: &Path,
 ) -> Result<(), String> {
-    if store.has(hash).await.unwrap_or(false) {
-        return Ok(());
-    }
     let mut f = tokio::fs::File::open(file)
         .await
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let len = f.metadata().await.map_err(|e| e.to_string())?.len();
+    if matches!(store.size(hash).await, Ok(Some(n)) if n == len) {
+        return Ok(());
+    }
     let mut w = store.writer(hash).await.map_err(|e| e.to_string())?;
     loop {
         let mut buf = vec![0u8; PIECE];
