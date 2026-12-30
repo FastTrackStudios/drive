@@ -648,17 +648,14 @@ fn Name(class: String, name: String) -> Element {
 /// The line under a name on a phone: where it is when that is what tells it
 /// apart, else how much it is and when it was changed.
 fn under_name(i: &Item, size: &str, at: Option<String>) -> String {
-    let said = at.map_or_else(
-        || {
-            let when = short_date(i.mtime);
-            let said: Vec<&str> = [size, &when]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-            said.join(" · ")
-        },
-        |at| at,
-    );
+    let said = at.unwrap_or_else(|| {
+        let when = short_date(i.mtime);
+        let said: Vec<&str> = [size, when.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        said.join(" · ")
+    });
     if said.is_empty() {
         i.kind.name.clone()
     } else {
