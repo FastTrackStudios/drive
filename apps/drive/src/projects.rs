@@ -603,7 +603,7 @@ fn NewestFiles(items: Vec<Item>, space: String) -> Element {
                             KindIcon { icon: icon(&i.kind.icon), thumb: crate::items::row_thumb(i, &space) }
                             span { class: "lname",
                                 span { class: "nm", title: "{i.name}", "{i.name}" }
-                                span { class: "cat", "{ago(i.mtime)} · {i.at}" }
+                                span { class: "cat", title: "{i.at}", "{ago(i.mtime)} · {crate::results::place_line(i)}" }
                             }
                             span { class: "lsize", "{human(i.size)}" }
                         }
