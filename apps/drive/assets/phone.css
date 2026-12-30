@@ -128,7 +128,7 @@
   .projfacts { justify-content: center; gap: 0 10px; font-size: 15px; color: var(--second); }
   .projfacts .s1, .reach { font-size: 15px; color: var(--second); }
   .projfacts select { min-height: 44px; padding: 0; border: 0; background: none; color: var(--second); font-size: 15px; text-align: center; appearance: none; -webkit-appearance: none; }
-  .projtabs { justify-content: center; gap: 20px; margin: 0 calc(-1 * var(--edge)) 4px; padding: 0 var(--edge); overflow-x: auto; scrollbar-width: none; }
+  .projtabs { justify-content: flex-start; gap: 22px; margin: 0 calc(-1 * var(--edge)) 4px; padding: 0 var(--edge); overflow-x: auto; scrollbar-width: none; }
   .projtabs button { flex: none; }
   .project .list.newest { margin: 0 calc(-1 * var(--edge)); }
 
@@ -158,4 +158,28 @@
   .as-action-list .as-item { position: relative; min-height: 52px !important; font-size: 17px !important; border-radius: 0 !important; padding: 0 8px !important; gap: 16px !important; }
   .as-action-list .as-item::after { content: ""; position: absolute; left: 44px; right: -12px; bottom: 0; height: 1px; background: var(--hair); }
   .as-action-list > div:not(.as-item)[style*="height: 1px"] { display: none; }
+
+  /* ── what is over a search: how many; its words are in the field ── */
+  .resultshead .clearsearch { display: none; }
+  .pgtiles.three .pgtile, .pgtiles.two .pgtile { height: auto; padding: 9px var(--edge); }
+  .placerow { flex-wrap: nowrap; align-items: center; }
+  .placerow .pmain { padding: 0; }
+  .projtabs button { padding: 0; }
+  .as-action-list .as-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── said once ── the page's big name and the open section already say it ── */
+  .resultshead .kindtitle > :not(.count):not(.searchparts) { display: none; }
+  .projsec > .dcm > .dcm-head > b { display: none; }
+  .projsec > .dcm > .dcm-head:not(:has(> :not(b))) { display: none; }
+
+  /* ── a photo: edge to edge, one plain word for its other size ── */
+  .dv-is-image { padding: 0; }
+  .dv-is-image .dv-bar { padding: 0 var(--edge); min-height: 44px; justify-content: space-between; flex-direction: row-reverse; }
+  .dv-is-image .dv-btn { min-height: 44px; padding: 0; border: 0; background: none; color: var(--ink); font-size: 15px; font-weight: 500; }
+  .dv-is-image .dv-btn.on { display: none; }
+  .dv-is-image .dv-stage { border: 0; border-radius: 0; }
+  .fvbody:has(> .dv-is-image) { padding-left: 0; padding-right: 0; }
+  .dv-is-image .dv-stage { padding: 0; }
+  .resultshead { padding-left: var(--edge); padding-right: var(--edge); }
+  .projfacts select { field-sizing: content; }
 }

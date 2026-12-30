@@ -491,18 +491,17 @@ fn PartRow(
             }
         }
     };
-    let keep = {
+    let keep = use_callback({
         let (reg, project, id) = (from.reg.clone(), project.clone(), part.id.clone());
-        move |e: FormEvent| {
-            let on = e.checked();
+        move |on: bool| {
             reg.edit(|d| {
                 let _ = proj::set_part_available(d, &project, &id, on);
             });
         }
-    };
-    let take = {
+    });
+    let take = use_callback({
         let (reg, id, name) = (from.reg.clone(), part.id.clone(), name.clone());
-        move |_: MouseEvent| {
+        move |()| {
             let Some(taken) = reg.edit(|d| proj::take_part(d, &project, &id)) else {
                 shell.toast(format!("{name} could not be taken out"));
                 return;
@@ -511,6 +510,22 @@ fn PartRow(
             undoable(shell, format!("Took {name} out of {called}"), move |()| {
                 put_back(&reg, &taken);
             });
+        }
+    });
+    // On a phone what is rarely done to a folder is behind its "…".
+    let phone = shell.form() == FormFactor::Phone;
+    let more = {
+        let (name, kept) = (name.clone(), part.available);
+        move |e: MouseEvent| {
+            let mut rows = Vec::new();
+            if on.is_some() {
+                let always = Callback::new(move |()| keep.call(!kept));
+                rows.push(MenuItem::call("Always available", always).checked(kept));
+            }
+            let out = MenuItem::call("Take out of project", take).icon(icons::X);
+            rows.push(out.danger());
+            let p = e.client_coordinates();
+            crate::folder::open_menu_of(shell, &name, (p.x, p.y), rows);
         }
     };
     rsx! {
@@ -521,25 +536,34 @@ fn PartRow(
                     b { "{name}" }
                     span { class: "s1", "{spot.words()}" }
                 }
-                if let Some(on) = on {
+                // That it is on is said over them all.
+                if let Some(on) = on.filter(|on| !phone || !on) {
                     span { class: "reach",
                         span { class: if on { "dot on" } else { "dot" } }
                         if on { "On" } else { "Off" }
                     }
                 }
             }
-            if mine && on.is_some() {
-                label { class: "pin", title: "Keep a copy that is there while the computer is off",
-                    input { r#type: "checkbox", checked: part.available, onchange: keep }
-                    span { "Always available" }
+            if mine && phone {
+                button { class: "lmore", "aria-label": "More for {name}", "aria-haspopup": "menu", onclick: more,
+                    IconView { icon: icons::MORE, size: 20.0 }
                 }
-            }
-            if mine {
+            } else if mine {
+                if on.is_some() {
+                    label { class: "pin", title: "Keep a copy that is there while the computer is off",
+                        input {
+                            r#type: "checkbox",
+                            checked: part.available,
+                            onchange: move |e: FormEvent| keep.call(e.checked()),
+                        }
+                        span { "Always available" }
+                    }
+                }
                 button {
                     class: "x",
                     title: "Take {name} out of the project",
                     "aria-label": "Take {name} out of the project",
-                    onclick: take,
+                    onclick: move |_| take.call(()),
                     "✕"
                 }
             }
