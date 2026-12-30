@@ -954,7 +954,7 @@ impl Agent {
         // on (and tried again later): a minute, and a second per 256 KiB.
         let wait = std::time::Duration::from_secs(60 + meta.len() / (256 << 10));
         let sent = async {
-            if crate::stream::node_has(&self.http(), &url).await {
+            if crate::stream::node_has(&self.http(), &url, meta.len()).await {
                 return Ok(None);
             }
             crate::stream::put_file(&self.http(), &url, &file)
