@@ -448,7 +448,7 @@ fn put_beside(
 /// Say that `copy` holds the version `hash` of file `of`.
 fn mark(doc: &LoroDoc, copy: TreeID, of: TreeID, hash: &str) -> LoroResult<()> {
     let m = tree::meta(doc, copy)?;
-    m.insert(BESIDE, format!("{hash} {}", tree::id_string(of)))
+    m.insert(BESIDE, format!("{} {hash}", tree::id_string(of)))
 }
 
 /// What a copy is of, while it is as it was made: in its folder, with its
@@ -466,7 +466,8 @@ fn untouched(doc: &LoroDoc, id: TreeID) -> Option<Beside> {
         ValueOrContainer::Value(LoroValue::String(s)) => s.to_string(),
         _ => return None,
     };
-    if mark.split(' ').next() != Some(e.hash.as_str()) || tree::in_trash(doc, id) {
+    let hash = mark.split_once(' ').map(|(_, hash)| hash);
+    if hash != Some(e.hash.as_str()) || tree::in_trash(doc, id) {
         return None;
     }
     Some(Beside {
