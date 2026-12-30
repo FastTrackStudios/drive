@@ -33,13 +33,6 @@ pub async fn only_on(
     Query(p): Q,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let (space_id, id) = (q(&p, "space"), q(&p, "project"));
-    let _project = c
-        .rooms
-        .peek(&drive_files::space_doc(space_id), projects::projects)
-        .await
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or(StatusCode::NOT_FOUND)?;
     let kinds = q(&p, "kinds").split(',').filter(|k| !k.is_empty());
     let link = link_of(id, kinds.map(str::to_string).collect());
     let r = resolve(&c, space_id, link.into(), 0)

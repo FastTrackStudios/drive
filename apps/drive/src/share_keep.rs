@@ -4,31 +4,26 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
-use drive_files::projects::{self as proj, Grant, Level, Part, Share};
+use drive_files::projects::{self as proj, Part, Share};
+#[cfg(test)]
+use drive_files::projects::{Grant, Level};
 use drive_files::{now_ms, space, space_doc};
 use loro::LoroDoc;
 use serde_json::Value;
 
 use crate::browser::{date, enc, get, human, s};
 
-/// How long a link works, in days (0: until it is taken back).
-const ENDS: [(u32, &str); 5] = [
-    (0, "No end"),
-    (1, "1 day"),
-    (7, "7 days"),
-    (30, "30 days"),
-    (90, "90 days"),
-];
-
 const KEEP_TITLE: &str = "Its files stay on the server until the link ends: they download while their computer is off too";
 
 /// How long the next link works, and whether it keeps its files.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Terms {
     days: u32,
     keep: bool,
 }
 
+#[cfg(test)]
 impl Terms {
     /// When a link made at `now` ends (0: never), in ms.
     fn end(self, now: i64) -> i64 {
@@ -41,6 +36,7 @@ impl Terms {
 
 /// Make a link: what it shows is `kinds` (none: every file), `allow` is
 /// whether it lets people download and comment.
+#[cfg(test)]
 pub fn make(
     doc: &LoroDoc,
     token: &str,
@@ -152,34 +148,6 @@ pub fn OnlyOnNotes(space: String, project: String, keeping_now: bool) -> Element
     rsx! {
         for (i , line) in lines.into_iter().enumerate() {
             p { key: "{i}", class: "note", "{line}" }
-        }
-    }
-}
-
-/// The next link's end, and whether it keeps its files.
-#[component]
-pub fn LinkTerms(terms: Signal<Terms>) -> Element {
-    let mut terms = terms;
-    let Terms { days, keep } = terms();
-    rsx! {
-        select {
-            title: "When the link stops working",
-            onchange: move |e: FormEvent| {
-                if let Ok(days) = e.value().parse() {
-                    terms.write().days = days;
-                }
-            },
-            for (n , name) in ENDS {
-                option { key: "{n}", value: "{n}", selected: n == days, "{name}" }
-            }
-        }
-        label { class: "pin", title: KEEP_TITLE,
-            input {
-                r#type: "checkbox",
-                checked: keep,
-                onchange: move |e: FormEvent| terms.write().keep = e.checked(),
-            }
-            span { "Keep on the server" }
         }
     }
 }

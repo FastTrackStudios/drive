@@ -256,6 +256,7 @@ struct Row {
     expires: i64,
     limit: i64,
     download: bool,
+    keep: bool,
     opens: i64,
     last_open: i64,
     downloads: i64,
@@ -275,6 +276,7 @@ impl Row {
             expires: number(&v["expires"]),
             limit: number(&v["limit"]),
             download: v["download"].as_bool().unwrap_or(false),
+            keep: v["keep"] == true,
             opens: number(&came["opens"]),
             last_open: number(&came["last_open"]),
             downloads: number(&came["downloads"]),
@@ -319,6 +321,9 @@ fn line(r: &Row, tokens: bool, now: i64, zone: Zone) -> String {
         parts.push(format!("for {}", plain(&r.to)));
     }
     parts.push(plain(&r.state));
+    if r.keep && !r.ended() {
+        parts.push("kept on the server".into());
+    }
     parts.push(opened(r, now, zone));
     parts.push(downloaded(r));
     parts.push(match r.expires {

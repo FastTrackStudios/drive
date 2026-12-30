@@ -362,7 +362,13 @@ fn the_registrys_links_are_listed_and_taken_back_by_token() {
     let other = "link-for-day-off-only";
     projects::add_share(&doc, first, &a, &[], "Sam").unwrap();
     projects::add_share(&doc, other, &b, &[], "Sam").unwrap();
+    projects::set_share_keep(&doc, other, true).unwrap();
     let lines = registry_lines(&doc, false, false);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Day Off") && l.ends_with("kept on the server"))
+    );
     assert_eq!(lines.len(), 2);
     assert!(lines.iter().all(|s| !s.contains("link-for-")));
     assert!(

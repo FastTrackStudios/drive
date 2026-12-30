@@ -106,6 +106,32 @@ async function name(again) {
 // ── what is on the page ──────────────────────────────────────────────────
 
 const app = $('#app');
+// A computer may still be preparing a large file. Keep the page in view.
+app.addEventListener('click', async e => {
+  const a = e.target.closest('a[download]');
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+  const file = new URL(a.href);
+  if (file.origin !== location.origin || file.pathname !== B + '/file') return;
+  e.preventDefault();
+  if (a.ariaBusy === 'true') return;
+  a.ariaBusy = 'true';
+  const status = h('span.preparing', { role: 'status' });
+  a.after(status);
+  const slow = setTimeout(() => { status.textContent = 'Preparing…'; }, 400);
+  try {
+    let r;
+    do { r = await fetch(B + '/ready' + file.search, {cache:'no-store'}); } while (r.status === 202);
+    if (r.status !== 200) throw Error();
+    status.remove();
+    location.assign(file.href);
+  } catch {
+    status.textContent = 'File unavailable. Try again.';
+    setTimeout(() => status.remove(), 4500);
+  } finally {
+    clearTimeout(slow);
+    a.ariaBusy = 'false';
+  }
+}, true);
 let F = [];          // every file
 let shown = [];      // one per row: the newest of each stack
 let cur = null;      // the row that is open
