@@ -99,6 +99,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         apps: Default::default(),
         server: Default::default(),
         search: Default::default(),
+        stay_home: None,
     };
     cfg.save(dir.path()).unwrap();
     #[cfg(unix)]
@@ -1655,4 +1656,29 @@ async fn a_file_that_cannot_be_mirrored_does_not_stop_the_ones_after_it() {
         std::fs::read(mirror.join("notes.txt")).unwrap(),
         b"bridge twice"
     );
+}
+
+/// A storage server keeps no copy of what stays on its computer, though
+/// the node would stream it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_stays_on_its_computer_is_not_mirrored() {
+    let w = world().await;
+    agents_on(&w).await;
+    let server = &w.b.a;
+    server.sync_indexes().await;
+    let e = server.index_entry(&w.loc.id, "notes.txt").await.unwrap();
+    space::set_stay_home(&server.space, &w.loc.id).unwrap();
+    server.commit_space();
+    let mut done = Done::default();
+    server.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed, done.no_room), (0, 0, 0));
+    // Marked while a pass is under way.
+    let part = server.dir.join("mirror-part").join("notes.txt.part");
+    let why = server.mirror_copy(&w.loc, &e, &part).await.unwrap_err();
+    assert_eq!(why, crate::stay_home::STAYS);
+    for kept in ["mirror", "mirror-part"] {
+        assert!(!server.dir.join(kept).exists(), "{kept}");
+    }
+    let mirrors = space::locations(&server.space);
+    assert!(mirrors.iter().all(|l| l.mirror_of.is_empty()));
 }

@@ -119,6 +119,9 @@ pub struct Rules {
     /// Folders never listed or read (canonical): [`NEVER`] and the agent's
     /// own data folder.
     pub deny: Vec<PathBuf>,
+    /// Links that lead out of the roots are not listed at all: elsewhere
+    /// they only cannot be opened.
+    pub closed: bool,
 }
 
 impl Rules {
@@ -128,7 +131,24 @@ impl Rules {
         Rules {
             roots: roots.iter().map(|r| r.mount.clone()).collect(),
             deny,
+            closed: false,
         }
+    }
+
+    /// The same, and nothing said of what links outside the roots lead to.
+    pub fn closed(mut self) -> Rules {
+        self.closed = true;
+        self
+    }
+
+    /// Whether a link's target may be told of.
+    fn tells(&self, target: &Path) -> bool {
+        !self.closed
+            || std::fs::canonicalize(target).is_ok_and(|real| {
+                (self.roots.iter())
+                    .filter_map(|r| std::fs::canonicalize(r).ok())
+                    .any(|r| real.starts_with(r))
+            })
     }
 
     /// `rel` inside `root`, resolved on disk; `Err` when the root is not one
@@ -254,8 +274,8 @@ pub fn list(
         // it points somewhere never shown: then it is not followed at all.
         let (is_dir, target) = match e.file_type() {
             Ok(t) if t.is_symlink() => match follow(&path, &rules.deny) {
-                Some(to) => (to.is_dir(), to),
-                None => {
+                Some(to) if rules.tells(&to) => (to.is_dir(), to),
+                _ => {
                     left_out += 1;
                     continue;
                 }
@@ -341,6 +361,45 @@ pub fn key(path: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Answer what only looks: a folder's entries, a file's bytes or its key.
+pub(crate) async fn look(rules: Rules, ask: Browse) -> Result<Browsed, String> {
+    match ask {
+        Browse::List {
+            root,
+            path,
+            offset,
+            limit,
+            hidden,
+        } => {
+            let dir = rules.resolve(&root, &path)?;
+            tokio::task::spawn_blocking(move || list(&rules, &dir, offset, limit, hidden))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Browsed::Listing)
+        }
+        Browse::Read {
+            root,
+            path,
+            start,
+            len,
+        } => {
+            let file = rules.resolve(&root, &path)?;
+            tokio::task::spawn_blocking(move || read(&file, start, len))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Browsed::Chunk)
+        }
+        Browse::Key { root, path } => {
+            let file = rules.resolve(&root, &path)?;
+            tokio::task::spawn_blocking(move || key(&file))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Browsed::Key)
+        }
+        _ => Err("not a look".into()),
+    }
+}
+
 impl Agent {
     /// The roots this device lets be browsed now.
     pub fn browse_roots(&self) -> Vec<Root> {
@@ -359,40 +418,14 @@ impl Agent {
 
     /// Answer the node's [`Browse`] request.
     pub async fn answer_browse(&self, ask: Browse) -> Result<Browsed, String> {
+        if let Some(home) = &self.home {
+            return self.answer_home_browse(home, ask).await;
+        }
         let rules = self.browse_rules();
         match ask {
             Browse::Roots => Ok(Browsed::Roots(self.browse_roots())),
-            Browse::List {
-                root,
-                path,
-                offset,
-                limit,
-                hidden,
-            } => {
-                let dir = rules.resolve(&root, &path)?;
-                tokio::task::spawn_blocking(move || list(&rules, &dir, offset, limit, hidden))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(Browsed::Listing)
-            }
-            Browse::Read {
-                root,
-                path,
-                start,
-                len,
-            } => {
-                let file = rules.resolve(&root, &path)?;
-                tokio::task::spawn_blocking(move || read(&file, start, len))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(Browsed::Chunk)
-            }
-            Browse::Key { root, path } => {
-                let file = rules.resolve(&root, &path)?;
-                tokio::task::spawn_blocking(move || key(&file))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(Browsed::Key)
+            ask @ (Browse::List { .. } | Browse::Read { .. } | Browse::Key { .. }) => {
+                look(rules, ask).await
             }
             Browse::Sidecars {
                 root, path, kinds, ..

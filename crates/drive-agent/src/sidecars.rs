@@ -211,6 +211,19 @@ impl Agent {
         }
     }
 
+    /// The kinds asked for that this device makes: where files stay home,
+    /// only [`crate::stay_home::KINDS`].
+    fn may_make(&self, asked: &[String]) -> Result<Vec<Kind>, String> {
+        let mut kinds: Vec<Kind> = asked.iter().filter_map(|k| Kind::parse(k)).collect();
+        if self.home.is_some() {
+            kinds.retain(|k| crate::stay_home::KINDS.contains(k));
+            if kinds.is_empty() {
+                return Err(format!("no generator: {}", crate::stay_home::STAYS));
+            }
+        }
+        Ok(kinds)
+    }
+
     /// The file at `path` in one of this device's locations, ready to read.
     async fn job_for(&self, loc: &Location, rel: &str, kinds: Vec<Kind>) -> Result<Job, String> {
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
@@ -317,6 +330,9 @@ impl Agent {
     }
 
     async fn upload_sidecar(&self, key: &str, full: Option<&str>, m: Made) -> Result<(), String> {
+        if self.home.is_some() && !crate::stay_home::KINDS.contains(&m.kind) {
+            return Err(crate::stay_home::STAYS.into());
+        }
         let (node, _) = self.node_and_token();
         let mut q = vec![
             ("version", m.kind.version().to_string()),
@@ -356,7 +372,7 @@ impl Agent {
             .into_iter()
             .find(|l| l.id == location)
             .ok_or("not one of this device's locations")?;
-        let kinds: Vec<Kind> = kinds.iter().filter_map(|k| Kind::parse(k)).collect();
+        let kinds = self.may_make(kinds)?;
         let mut job = self.job_for(&loc, path, kinds).await?;
         let key = job.key.clone();
         if remake == Remake::Missing {
@@ -380,7 +396,7 @@ impl Agent {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut kinds: Vec<Kind> = kinds.iter().filter_map(|k| Kind::parse(k)).collect();
+        let mut kinds = self.may_make(kinds)?;
         let fits = kinds_for(&name);
         kinds.retain(|k| fits.contains(k));
         if kinds.is_empty() {

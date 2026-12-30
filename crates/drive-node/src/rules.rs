@@ -393,6 +393,7 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
         .collect();
     let locations: Vec<LocInfo> = space::locations(&reg)
         .into_iter()
+        .filter(|l| !space::stays_home(&reg, &l.id))
         .map(|l| LocInfo {
             id: l.id,
             name: l.name,

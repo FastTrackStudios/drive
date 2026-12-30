@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use loro::{LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 
+use crate::adopt::{self, Adoption};
+
 /// A folder or a file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -417,6 +419,137 @@ fn put_back(doc: &LoroDoc, t: &Trashed) -> loro::LoroResult<()> {
     Ok(())
 }
 
+/// Where an entry was before it was moved to another folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    pub id: TreeID,
+    from: Option<TreeID>,
+    to: Option<TreeID>,
+    was: String,
+}
+
+/// Whether `id` is `folder` or somewhere inside it.
+pub fn is_within(doc: &LoroDoc, id: TreeID, folder: TreeID) -> bool {
+    let mut at = Some(id);
+    while let Some(cur) = at {
+        if cur == folder {
+            return true;
+        }
+        at = parent_of(doc, cur);
+    }
+    false
+}
+
+/// Move entries into a folder (`None`: the top). One whose name is taken
+/// there, by a folder kept on a computer (`adoptions`) too, gets a number. Left where they are: what is there already, what
+/// comes along inside another of them, a folder that would go into itself,
+/// and what is in the Trash. Returns what [`move_back`] undoes.
+pub fn move_all(
+    doc: &LoroDoc,
+    ids: &[TreeID],
+    to: Option<TreeID>,
+    adoptions: &[Adoption],
+) -> loro::LoroResult<Vec<Moved>> {
+    if to.is_some_and(|f| in_trash(doc, f) || !entry(doc, f).is_some_and(|e| e.dir)) {
+        return Ok(Vec::new());
+    }
+    let all: HashSet<TreeID> = ids.iter().copied().collect();
+    let along = |id: TreeID| {
+        let mut at = parent_of(doc, id);
+        while let Some(cur) = at {
+            if all.contains(&cur) {
+                return true;
+            }
+            at = parent_of(doc, cur);
+        }
+        false
+    };
+    let going: Vec<(TreeID, Entry)> = ids
+        .iter()
+        .filter(|&&id| parent_of(doc, id) != to && !in_trash(doc, id) && !along(id))
+        .filter(|&&id| !to.is_some_and(|f| is_within(doc, f, id)))
+        .filter_map(|&id| Some((id, entry(doc, id)?)))
+        .collect();
+    let mut taken = names_in(doc, to, adoptions);
+    let mut moved = Vec::new();
+    for (id, e) in going {
+        let from = parent_of(doc, id);
+        put_in(doc, id, to, &e, &mut taken)?;
+        moved.push(Moved {
+            id,
+            from,
+            to,
+            was: e.name,
+        });
+    }
+    Ok(moved)
+}
+
+/// Every one back where it was, under the name it had. What went on to
+/// somewhere else since stays there.
+pub fn move_back(doc: &LoroDoc, moved: &[Moved], adoptions: &[Adoption]) -> loro::LoroResult<()> {
+    let mut done = Ok(());
+    for m in moved.iter().rev() {
+        let Some(e) = entry(doc, m.id).filter(|_| parent_of(doc, m.id) == m.to) else {
+            continue;
+        };
+        let back = crate::rescue::home_for(doc, m.from).and_then(|folder| {
+            let was = Entry {
+                name: m.was.clone(),
+                ..e
+            };
+            put_in(
+                doc,
+                m.id,
+                folder,
+                &was,
+                &mut names_in(doc, folder, adoptions),
+            )
+        });
+        done = done.and(back);
+    }
+    done
+}
+
+/// The names nothing new in a folder can have. At the top the Trash's is
+/// kept for the Trash, there yet or not. A folder kept on a computer is
+/// shown at its place, and what has its name in the tree is not.
+fn names_in(doc: &LoroDoc, folder: Option<TreeID>, adoptions: &[Adoption]) -> HashSet<String> {
+    let at = folder.map(|f| path_of(doc, f)).unwrap_or_default();
+    let kept = adopt::names_in(adoptions, &at).into_iter().map(|(n, _)| n);
+    let own = children(doc, folder).into_iter().map(|e| e.name);
+    let mut names: HashSet<String> = own.chain(kept).collect();
+    if folder.is_none() {
+        names.insert(TRASH.to_string());
+    }
+    names
+}
+
+/// Move `e` into a folder where `taken` are the names. What kind of file it
+/// is does not change with where it is.
+fn put_in(
+    doc: &LoroDoc,
+    id: TreeID,
+    folder: Option<TreeID>,
+    e: &Entry,
+    taken: &mut HashSet<String>,
+) -> loro::LoroResult<()> {
+    let name = if e.dir {
+        let mut names = (2..).map(|n| format!("{} ({n})", e.name));
+        std::iter::once(e.name.clone())
+            .chain(&mut names)
+            .find(|n| !taken.contains(n))
+            .unwrap_or_default()
+    } else {
+        unused_name(&e.name, |n| taken.contains(n))
+    };
+    let t = tree(doc);
+    t.mov(id, parent_id(folder))?;
+    t.get_meta(id)?.insert("name", name.as_str())?;
+    taken.insert(name);
+    Ok(())
+}
+
 /// Whether an entry is the Trash or inside it.
 pub fn in_trash(doc: &LoroDoc, id: TreeID) -> bool {
     let mut at = Some(id);
@@ -534,6 +667,100 @@ pub fn mime_of(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_move_to_a_folder_and_back() {
+        let a = LoroDoc::new();
+        let songs = mkdir(&a, None, "Songs v1.2").unwrap();
+        let takes = mkdir(&a, Some(songs), "Takes").unwrap();
+        let one = create_file(&a, Some(takes), "one.wav").unwrap();
+        let old = mkdir(&a, None, "Old").unwrap();
+        let there = create_file(&a, Some(old), "one.wav").unwrap();
+        let page = create_page(&a, Some(songs), "Words", "x:1").unwrap();
+        a.commit();
+        let before: Vec<String> = [songs, takes, one, there, page]
+            .map(|id| path_of(&a, id))
+            .to_vec();
+        let mime = entry(&a, page).unwrap().mime;
+
+        // Into itself, or into something inside it: nothing happens.
+        assert!(move_all(&a, &[songs], Some(songs), &[]).unwrap().is_empty());
+        assert!(move_all(&a, &[songs], Some(takes), &[]).unwrap().is_empty());
+        // Where it is already.
+        assert!(move_all(&a, &[one], Some(takes), &[]).unwrap().is_empty());
+
+        // What is inside a folder that goes comes along in it.
+        let gone = move_all(&a, &[one, takes, page], Some(old), &[]).unwrap();
+        assert_eq!(gone.len(), 2);
+        assert_eq!(path_of(&a, one), "Old/Takes/one.wav");
+        assert_eq!(path_of(&a, page), "Old/Words");
+        assert_eq!(entry(&a, page).unwrap().mime, mime);
+
+        // A name that is taken gets a number, and loses it again.
+        let more = move_all(&a, &[one], Some(old), &[]).unwrap();
+        assert_eq!(path_of(&a, one), "Old/one (2).wav");
+        move_back(&a, &more, &[]).unwrap();
+        move_back(&a, &gone, &[]).unwrap();
+        let after: Vec<String> = [songs, takes, one, there, page]
+            .map(|id| path_of(&a, id))
+            .to_vec();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_move_never_goes_into_the_trash_or_takes_its_name() {
+        let a = LoroDoc::new();
+        let odd = mkdir(&a, None, "Odd").unwrap();
+        let named = mkdir(&a, Some(odd), TRASH).unwrap();
+        let old = create_file(&a, None, "old.txt").unwrap();
+        move_all(&a, &[named], None, &[]).unwrap();
+        assert_eq!(path_of(&a, named), "Trash (2)");
+        trash(&a, old).unwrap();
+        let bin = lookup(&a, None, TRASH).unwrap().id;
+        assert!(move_all(&a, &[odd], Some(bin), &[]).unwrap().is_empty());
+        assert!(move_all(&a, &[old], Some(odd), &[]).unwrap().is_empty());
+    }
+
+    /// A folder kept on a computer is shown at its place: nothing else
+    /// there gets its name, moved in or put back.
+    #[test]
+    fn a_move_does_not_hide_behind_a_folder_kept_on_a_computer() {
+        let kept = |at: &str| Adoption {
+            at: at.into(),
+            location: "l1".into(),
+            sub: String::new(),
+            by: "d1".into(),
+            added: 1,
+        };
+        let a = LoroDoc::new();
+        let studio = mkdir(&a, None, "Studio").unwrap();
+        let archive = mkdir(&a, None, "Archive").unwrap();
+        let file = create_file(&a, None, "Tapes").unwrap();
+        let kept_there = [kept("Studio/Archive"), kept("Studio/Tapes/1998")];
+        let moved = move_all(&a, &[archive, file], Some(studio), &kept_there).unwrap();
+        assert_eq!(path_of(&a, archive), "Studio/Archive (2)");
+        assert_eq!(path_of(&a, file), "Studio/Tapes (2)");
+        move_back(&a, &moved, &kept_there).unwrap();
+        assert_eq!(path_of(&a, archive), "Archive");
+        assert_eq!(path_of(&a, file), "Tapes");
+
+        // One kept meanwhile where it came from.
+        let moved = move_all(&a, &[archive], Some(studio), &[]).unwrap();
+        assert_eq!(path_of(&a, archive), "Studio/Archive");
+        move_back(&a, &moved, &[kept("Archive")]).unwrap();
+        assert_eq!(path_of(&a, archive), "Archive (2)");
+    }
+
+    #[test]
+    fn a_move_undone_leaves_what_somebody_moved_on() {
+        let a = LoroDoc::new();
+        let (x, y) = (mkdir(&a, None, "X").unwrap(), mkdir(&a, None, "Y").unwrap());
+        let f = create_file(&a, None, "f.txt").unwrap();
+        let moved = move_all(&a, &[f], Some(x), &[]).unwrap();
+        move_all(&a, &[f], Some(y), &[]).unwrap();
+        move_back(&a, &moved, &[]).unwrap();
+        assert_eq!(path_of(&a, f), "Y/f.txt");
+    }
 
     #[test]
     fn files_under_a_folder_a_file_or_the_top() {

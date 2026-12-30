@@ -1132,6 +1132,7 @@ impl Engine {
 
     /// A file's bytes onto the node, checked by their hash there.
     async fn upload(&self, a: &Agent, src: &Path) -> Result<String, String> {
+        a.may_send()?;
         let bytes = tokio::fs::read(src).await.map_err(|e| e.to_string())?;
         let h = drive_files::hash::of_bytes(&bytes);
         let url = format!("{}/blobs/{h}", a.cfg.lock().expect("cfg").node_http());

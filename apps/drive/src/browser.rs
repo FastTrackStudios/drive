@@ -2106,8 +2106,11 @@ fn Opened(
     // Opened again while an edit of it is on its way: this is the version
     // before that one, and nothing is made from it. Then the newest is here.
     let waits = {
-        let file = file.clone();
-        move || file.as_ref().is_some_and(|f| edits.state(f).is_some())
+        let (file, me) = (file.clone(), item.key());
+        move || {
+            file.as_ref().is_some_and(|f| edits.state(f).is_some())
+                || changing.read().as_ref() == Some(&me)
+        }
     };
     let mut held = use_signal(waits.clone());
     use_effect({
@@ -2154,8 +2157,9 @@ fn Opened(
             let (files, reg, file, mut item) =
                 (files.clone(), reg.clone(), file.clone(), item.clone());
             let base = made_from();
-            changing.set(Some(item.key()));
-            let pages_of = format!("pages {}", item.key());
+            let me = item.key();
+            changing.set(Some(me.clone()));
+            let pages_of = format!("pages {me}");
             drive_dioxus::env::set_unfinished(&pages_of, true);
             // (To its end, also when the file is closed meanwhile.)
             drive_dioxus::auth::spawn_forever(async move {
@@ -2180,7 +2184,11 @@ fn Opened(
                     }
                     Err(e) => format!("{name} was not changed: {e}"),
                 };
-                let _ = changing.try_write().map(|mut c| *c = None);
+                // (The next PDF can be the one being changed by now.)
+                let mine = changing.try_peek().is_ok_and(|c| c.as_ref() == Some(&me));
+                if mine {
+                    changing.set(None);
+                }
                 drive_dioxus::env::set_unfinished(&pages_of, false);
                 shell.toast(said);
             });
