@@ -86,6 +86,11 @@ the adoption, makes a tree folder in its place, records the binding, and
 reconciles once. That first reconcile puts every file in the tree. No file
 on disk is moved or changed.
 
+The binding names the location the folder is in, so `drive location rm`
+refuses to remove that location. With `--force` it ends the working copy
+too: every file stays in the Drive and in the folder, and neither follows
+the other any more.
+
 ## Finding files with Drive down
 
 `drive where` ([where.md](where.md)) knows working copies. For a path

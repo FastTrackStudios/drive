@@ -44,8 +44,9 @@
 //! drive [--dir DIR] location ignores NAME          # its ignore list
 //! drive [--dir DIR] location rm NAME_OR_ID [--force]   # stop tracking it (alias remove);
 //!                                   # its folder and files stay; refused while a
-//!                                   # folder is adopted from it, and for another
-//!                                   # device's location without --force
+//!                                   # folder is adopted from it, and without --force
+//!                                   # while it holds a working copy or when it is
+//!                                   # another device's
 //! drive [--dir DIR] location add NAME PATH --storage STORAGE   # in a storage it runs
 //! drive [--dir DIR] locations | volumes | index [NAME]
 //! drive [--dir DIR] search WORDS…                 # every device's files
@@ -1032,6 +1033,11 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     for m in r.mirrors {
                         out(format!("{} mirrored it and stays a location.", m.name));
                     }
+                    for at in r.unsynced {
+                        out(format!(
+                            "{at} in the Drive and the folder that was its working copy are no longer synced."
+                        ));
+                    }
                 }
                 // Out of the registry already (the node was unreachable
                 // when it was removed): its index on the node, by id.
@@ -1504,13 +1510,18 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let d = a.place().await;
             settle(&a).await;
             out(format!(
-                "{:?}: {} fetched, {} let go, {} mirrored{}",
+                "{:?}: {} fetched, {} let go, {} mirrored{}{}",
                 a.role(),
                 d.fetched,
                 d.evicted,
                 d.mirrored,
                 if d.no_room > 0 {
                     format!(", {} did not fit", human(d.no_room))
+                } else {
+                    String::new()
+                },
+                if d.failed > 0 {
+                    format!(", {} could not be mirrored (tried again)", d.failed)
                 } else {
                     String::new()
                 }
