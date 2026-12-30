@@ -135,6 +135,9 @@ pub enum Op {
         parent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<std::path::PathBuf>,
+        /// The content version the new bytes were made from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// Into the Drive's Trash (nothing is ever deleted).
     FpDelete {
@@ -704,6 +707,7 @@ mod tests {
                 name: Some("b".into()),
                 parent: None,
                 from: Some("/tmp/y".into()),
+                base: Some("h:3".into()),
             },
             Op::FpDelete { item: "1@2".into() },
         ] {

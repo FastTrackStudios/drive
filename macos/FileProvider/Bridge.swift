@@ -163,11 +163,15 @@ enum Agent {
         return try call(req, as: DriveItem.self)
     }
 
-    static func modify(_ id: String, name: String?, parent: String?, from: String?) throws -> DriveItem {
+    /// `base`: the content version the new bytes were made from. A newer one
+    /// that arrived since is kept beside the file.
+    static func modify(_ id: String, name: String?, parent: String?, from: String?,
+                       base: String?) throws -> DriveItem {
         var req: [String: Any] = ["op": "fp_modify", "item": id]
         if let name { req["name"] = name }
         if let parent { req["parent"] = parent }
         if let from { req["from"] = from }
+        if from != nil, let base { req["base"] = base }
         return try call(req, as: DriveItem.self)
     }
 

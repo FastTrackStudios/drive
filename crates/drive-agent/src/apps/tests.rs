@@ -1564,3 +1564,58 @@ async fn a_mirror_resumes_a_partial_file_from_the_node_for_a_version_3_device() 
     mirror_resumes(&w).await;
     assert!(!hashed_on_voyager(&w, "Mixes/take.wav").await);
 }
+
+/// Voyager's index as it is now, on Battleship at once (a later one is
+/// fetched only once it is a minute newer).
+async fn hand_over_index(w: &World) {
+    w.v.a.index_location(&w.loc).await.unwrap();
+    let from = w.v.a.index_db.db().await.unwrap();
+    let index = from.load(&w.loc.id).await.unwrap().unwrap();
+    let to = w.b.a.index_db.db().await.unwrap();
+    to.put(&index).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_takes_a_changed_file_of_the_same_size() {
+    let w = world().await;
+    agents_on(&w).await;
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (4, 0));
+    let copy = w.b.a.dir.join("mirror").join(&w.loc.id).join("notes.txt");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"bridge twice");
+    // Mirrored by an older version: the time is that of the copying.
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (0, 0), "it holds the same");
+
+    std::fs::write(w.v.disk.path().join("notes.txt"), b"BRIDGE TWICE").unwrap();
+    hand_over_index(&w).await;
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (1, 0));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"BRIDGE TWICE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_mirrored_does_not_stop_the_ones_after_it() {
+    let w = world().await;
+    agents_on(&w).await;
+    // Gone since it was indexed; the first of them all by path.
+    std::fs::remove_file(w.v.disk.path().join("Kits/kick.wav")).unwrap();
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (3, 1));
+    let mirror = w.b.a.dir.join("mirror").join(&w.loc.id);
+    assert!(!mirror.join("Kits/kick.wav").exists());
+    assert_eq!(
+        std::fs::read(mirror.join("notes.txt")).unwrap(),
+        b"bridge twice"
+    );
+}

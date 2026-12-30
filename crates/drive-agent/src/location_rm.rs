@@ -9,6 +9,8 @@
 
 use drive_files::adopt::Adoption;
 use drive_files::space::{self, Location};
+use drive_files::tree;
+use drive_files::working::{self, WorkingCopy};
 
 use crate::agent::Agent;
 
@@ -22,17 +24,23 @@ pub struct Removed {
     /// Other locations mirroring this one (a storage server's copies):
     /// left as they are.
     pub mirrors: Vec<Location>,
+    /// Drive folders whose working copy was in it (their paths): their
+    /// files in the Drive and on the disk stay, no longer synced.
+    pub unsynced: Vec<String>,
 }
 
 /// Why `loc` may not be removed, if it may not: an adopted folder maps
-/// into it (always refused: unadopt first), or it is another device's and
-/// `force` was not given (the registry is shared, so removing it there
-/// removes it for that device too).
+/// into it (always refused: unadopt first); or, without `force`, it holds
+/// the working copies of the Drive folders `owned` (their sync would stop
+/// while someone goes on working in them), or it is another device's (the
+/// registry is shared, so removing it there removes it for that device
+/// too).
 pub fn refusal(
     loc: &Location,
     me: &str,
     holder: &str,
     adoptions: &[Adoption],
+    owned: &[String],
     force: bool,
 ) -> Option<String> {
     let into: Vec<&str> = adoptions
@@ -46,6 +54,13 @@ pub fn refusal(
             "{} holds adopted folders ({}): `drive unadopt {first}` first",
             loc.name,
             into.join(", ")
+        ));
+    }
+    if !owned.is_empty() && !force {
+        return Some(format!(
+            "{} holds the working copy of {}: without it, edits in its folder no longer reach the Drive, nor the Drive's changes the folder; add --force to stop that sync (every file stays where it is)",
+            loc.name,
+            owned.join(", ")
         ));
     }
     if loc.device != me && !force {
@@ -81,6 +96,14 @@ pub fn find(locations: &[Location], me: &str, who: &str) -> Result<Location, Str
 }
 
 impl Agent {
+    /// Where a working copy's folder is in the Drive (its logical path).
+    fn owned_at(&self, w: &WorkingCopy) -> String {
+        tree::parse_id(&w.root)
+            .map(|id| tree::path_of(&self.files, id))
+            .filter(|at| !at.is_empty())
+            .unwrap_or_else(|| w.root.clone())
+    }
+
     /// Stop tracking a location (see the module). Never touches its
     /// folder or files.
     #[tracing::instrument(name = "drive.location.rm", skip_all, fields(
@@ -103,10 +126,16 @@ impl Agent {
             .into_iter()
             .find(|d| d.id == loc.device)
             .map_or(loc.device.clone(), |d| d.name);
-        if let Some(why) = refusal(&loc, &me, &holder, &self.adoptions(), force) {
+        let mut copies = working::working_copies(&self.space);
+        copies.retain(|w| w.location == loc.id);
+        let owned: Vec<String> = copies.iter().map(|w| self.owned_at(w)).collect();
+        if let Some(why) = refusal(&loc, &me, &holder, &self.adoptions(), &owned, force) {
             span.record("location.outcome", "refused");
             tracing::warn!(location.id = %loc.id, location.elsewhere = loc.device != me, "a location was not removed");
             return Err(why);
+        }
+        for w in &copies {
+            working::unbind(&self.space, &w.root).map_err(|e| e.to_string())?;
         }
         space::remove_location(&self.space, &loc.id).map_err(|e| e.to_string())?;
         self.commit_space();
@@ -122,6 +151,7 @@ impl Agent {
             location: loc,
             node_dropped,
             mirrors,
+            unsynced: owned,
         })
     }
 

@@ -633,7 +633,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 t.a.drive.commit(&drive_spine::tags::tags_doc(
                     &t.a.cfg.lock().expect("cfg").space,
                 ));
-                crate::settle(&t.a).await;
+                crate::settle(&t.a).await?;
                 out(format!("{n} tags put on notes"));
             } else {
                 out(format!(
@@ -788,7 +788,7 @@ async fn link_command(t: &Tags, add: bool, rest: &[String]) -> Result<(), String
     }
     .map_err(|e| e.to_string())?;
     t.a.drive.commit(&id);
-    crate::settle(&t.a).await;
+    crate::settle(&t.a).await?;
     for l in drive_spine::links::from(&doc, &from) {
         let kind = if l.kind.is_empty() {
             "link".into()

@@ -198,7 +198,8 @@ struct Seen {
 pub const EMIT: usize = 1024;
 
 /// [`walk`] on `threads` threads, with the last walk as `previous` and
-/// the location's `ignores`: the whole index, in path order.
+/// the location's `ignores`: the whole index, in path order, without what
+/// could not be read.
 pub fn walk_with(
     location: &str,
     root: &Path,
@@ -207,7 +208,7 @@ pub fn walk_with(
     threads: usize,
 ) -> (LocationIndex, WalkStats) {
     let found = std::sync::Mutex::new(Vec::new());
-    let stats = walk_into(root, previous, ignores, threads, &|mut batch| {
+    let (stats, _) = walk_into(root, previous, ignores, threads, &|mut batch| {
         found.lock().expect("walk").append(&mut batch);
     });
     let mut entries = found.into_inner().expect("walk");
@@ -226,12 +227,16 @@ pub fn walk_with(
 /// never holds the whole index: the agent writes them to its index
 /// database as they come (drive#156). New and changed files are hashed
 /// as they are found.
+///
+/// Also returned: the files and folders it could not look at (`""`: the
+/// root), which are not gone for that. What the last walk knew at and
+/// under them is still the best there is to say.
 pub fn walk_streamed(
     root: &Path,
     previous: Option<&dyn Previous>,
     ignores: &Ignores,
     emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
-) -> WalkStats {
+) -> (WalkStats, Vec<String>) {
     walk_into(root, previous, ignores, walk_threads(), emit)
 }
 
@@ -242,8 +247,9 @@ pub fn walk_into(
     ignores: &Ignores,
     threads: usize,
     emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
-) -> WalkStats {
+) -> (WalkStats, Vec<String>) {
     let total = std::sync::Mutex::new(WalkStats::default());
+    let unread = std::sync::Mutex::new(Vec::<String>::new());
     walker(root, ignores, threads).run(|| {
         let mut out = Emitter {
             batch: Vec::with_capacity(EMIT),
@@ -252,18 +258,43 @@ pub fn walk_into(
             emit,
         };
         let mut old = FolderCache::default();
+        let unread = &unread;
         Box::new(move |dent| {
-            let Ok(dent) = dent else {
-                return ignore::WalkState::Continue;
-            };
             let mut lookup = |path: &str| previous.and_then(|p| old.get(p, path));
-            if let Some(seen) = seen(root, &dent, &mut lookup) {
-                out.push(hashed(root, seen));
+            match dent.and_then(|d| seen(root, &d, &mut lookup)) {
+                Ok(Some(seen)) => out.push(hashed(root, seen)),
+                Ok(None) => {}
+                Err(e) => unread.lock().expect("walk").extend(hidden_by(root, &e)),
             }
             ignore::WalkState::Continue
         })
     });
-    total.into_inner().expect("walk")
+    (
+        total.into_inner().expect("walk"),
+        unread.into_inner().expect("walk"),
+    )
+}
+
+/// `path` as the index of `root` names it (`""`: the root itself); `None`
+/// for one that is not UTF-8.
+fn name_in(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?.to_str()?;
+    Some(rel.replace('\\', "/"))
+}
+
+/// The file or folder an error of the walk hides, as the index names it.
+/// `None` when it hides nothing: gone since its folder was listed, or an
+/// ignore file that does not read.
+fn hidden_by(root: &Path, e: &ignore::Error) -> Option<String> {
+    match e {
+        ignore::Error::WithDepth { err, .. } => hidden_by(root, err),
+        ignore::Error::WithPath { path, err } => err
+            .io_error()
+            .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+            .then(|| name_in(root, path))
+            .flatten(),
+        _ => None,
+    }
 }
 
 /// The parallel walker over `root`, with Drive's ignore rules and the
@@ -436,44 +467,45 @@ fn kept_hash(old: Option<IndexEntry>, size: u64, mtime: i64) -> Option<String> {
 }
 
 /// One walked entry as the index keeps it (`None`: the root, a path that
-/// is not UTF-8, something unreadable, or neither a file nor a folder).
+/// is not UTF-8, or neither a file nor a folder).
+///
+/// # Errors
+/// It is there, but could not be looked at.
 fn seen(
     root: &Path,
     dent: &ignore::DirEntry,
     old: &mut impl FnMut(&str) -> Option<IndexEntry>,
-) -> Option<Seen> {
-    let rel = dent.path().strip_prefix(root).ok()?;
-    if rel.as_os_str().is_empty() {
-        return None;
-    }
-    let rel = rel.to_str()?.replace('\\', "/");
-    let meta = dent.metadata().ok()?;
+) -> Result<Option<Seen>, ignore::Error> {
+    let Some(rel) = name_in(root, dent.path()).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let meta = dent.metadata()?;
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as i64);
     if meta.is_dir() {
-        return Some(Seen {
+        return Ok(Some(Seen {
             path: rel,
             dir: true,
             size: 0,
             mtime,
             kept: None,
-        });
+        }));
     }
     if !meta.is_file() {
-        return None;
+        return Ok(None);
     }
     let size = meta.len();
     let kept = kept_hash(old(&rel), size, mtime);
-    Some(Seen {
+    Ok(Some(Seen {
         path: rel,
         dir: false,
         size,
         mtime,
         kept,
-    })
+    }))
 }
 
 /// The last walk's entries of the folders a storage's listing is in. A
@@ -1121,7 +1153,7 @@ mod tests {
         }
         let (whole, stats) = walk_with("loc", r, None, &Ignores::default(), 4);
         let batches = std::sync::Mutex::new(Vec::new());
-        let streamed = walk_into(r, None, &Ignores::default(), 4, &|b| {
+        let (streamed, unread) = walk_into(r, None, &Ignores::default(), 4, &|b| {
             batches.lock().unwrap().push(b)
         });
         let batches = batches.into_inner().unwrap();
@@ -1130,12 +1162,37 @@ mod tests {
         got.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(got, whole.entries);
         assert_eq!(streamed, stats);
+        assert!(unread.is_empty());
         assert_eq!((stats.dirs, stats.hashed), (14, 7 * (EMIT / 3)));
 
         // Again with the first walk as its last: nothing hashed.
         let tree = Tree::new(whole.clone());
-        let again = walk_into(r, Some(&tree), &Ignores::default(), 4, &|_| {});
+        let (again, _) = walk_into(r, Some(&tree), &Ignores::default(), 4, &|_| {});
         assert_eq!((again.files, again.hashed), (stats.files, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_says_which_folders_it_could_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        std::fs::create_dir_all(r.join("Media/Takes")).unwrap();
+        std::fs::write(r.join("Media/a.wav"), b"a").unwrap();
+        std::fs::write(r.join("b.txt"), b"b").unwrap();
+        let mode = |mode| {
+            let to = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(r.join("Media"), to).unwrap();
+        };
+        mode(0o000);
+        // Root reads everything: there is nothing to see here as root.
+        let denied = std::fs::read_dir(r.join("Media")).is_err();
+        let (stats, unread) = walk_into(r, None, &Ignores::default(), 2, &|_| {});
+        mode(0o755);
+        if denied {
+            assert_eq!(unread, ["Media"]);
+            assert_eq!((stats.dirs, stats.files), (1, 1), "Media itself, b.txt");
+        }
     }
 
     #[test]
