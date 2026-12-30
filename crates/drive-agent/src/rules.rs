@@ -23,8 +23,9 @@ use std::time::UNIX_EPOCH;
 
 use drive_files::index::IndexEntry;
 use drive_files::{projects, space, tree as ftree};
-use drive_rules::eval::{self, Effect, Facts, Item, Spot};
-use drive_rules::guard::Guard;
+use drive_rules::clock::{self, Clock};
+use drive_rules::eval::{self, Effect, Facts, Item, Plan, Spot};
+use drive_rules::guard::{self, Guard};
 use drive_rules::journal::{self, Entry, Preview, Row, Status, Undo};
 use drive_rules::names::{bundle_of, is_bundle, is_temporary};
 use drive_rules::{DeviceInfo, LocInfo, Matcher, Mode, Rule, Runner, World, doc};
@@ -40,6 +41,11 @@ use crate::{out, settle, start};
 /// A file modified this recently may still be being written: rules wait.
 pub const SETTLE_MS: i64 = 60_000;
 
+/// How long this device's clock must have run steadily after a jump before
+/// a rule acts on a file's age: time to reach a time server, short enough
+/// for a computer that is on for an evening a week.
+const CLOCK_HOLD_MS: i64 = 3600 * 1000;
+
 /// What this device remembers between runs (in its data folder).
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -52,6 +58,60 @@ struct State {
     /// edited: it runs once at once).
     #[serde(default)]
     seen_rules: BTreeMap<String, String>,
+    /// How this device's clock has run.
+    #[serde(default)]
+    clock: Clock,
+    /// Rule → what it waits for before it runs again: a location of this
+    /// device that was not there (an unplugged disk), or, empty, only a
+    /// steady clock.
+    #[serde(default)]
+    waiting: BTreeMap<String, String>,
+    /// The hash of this state as it was last written: a pass that changed
+    /// nothing writes nothing.
+    #[serde(skip)]
+    written: String,
+}
+
+/// The state from the last start, and whether there is one that does not
+/// read: then what the rules did before is unknown, which is not the same
+/// as nothing. That one is kept beside it, and stays in place until the
+/// next save, so a stop before that finds it again.
+fn load_state(path: &Path) -> (State, bool) {
+    let read = match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (State::default(), false),
+        Err(e) => Err(e),
+    };
+    match read {
+        Ok(st) => (st, false),
+        Err(e) => {
+            let _ = std::fs::copy(path, path.with_extension("json.unreadable"));
+            tracing::warn!(error = %e, "the rules' state does not read: live rules leave the files already there alone");
+            (State::default(), true)
+        }
+    }
+}
+
+impl State {
+    /// After the state was lost: every rule there is only learns what is
+    /// there on its next live run ([`Guard::unsure`]), and does so at once,
+    /// so that what comes later is taken. "Run now" requests from before
+    /// are answered.
+    fn unsure_of_every_rule(&mut self, rules: &LoroDoc) {
+        for r in doc::rules(rules) {
+            if let Some(q) = doc::request(rules, &r.id) {
+                self.handled.insert(r.id.clone(), q.at);
+            }
+            self.seen_rules.insert(r.id.clone(), sig(&r));
+            self.waiting.insert(r.id.clone(), String::new());
+            self.guard.unsure.insert(r.id);
+        }
+    }
+}
+
+/// What a rule is, as a string (its switches and its content).
+fn sig(r: &Rule) -> String {
+    serde_json::to_string(r).unwrap_or_default()
 }
 
 /// The rules, the journal and the tags, open; this device's memory.
@@ -76,6 +136,27 @@ fn file_ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
     t.ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
+}
+
+fn state_file(a: &Agent) -> PathBuf {
+    a.dir.join("rules-state.json")
+}
+
+/// The location of device `me` a step writes into, if it does.
+fn writes_into<'e>(effect: &'e Effect, me: &str) -> Option<&'e str> {
+    match effect {
+        Effect::Copy {
+            to: Spot::Location {
+                device, location, ..
+            },
+        }
+        | Effect::Move {
+            to: Spot::Location {
+                device, location, ..
+            },
+        } if device == me => Some(location.as_str()),
+        _ => None,
+    }
 }
 
 /// One thing a rule may take in a location: a file, or a bundle whole.
@@ -154,10 +235,10 @@ impl Engine {
             a.drive.synced(&tags_id).await;
         })
         .await;
-        let state = std::fs::read(a.dir.join("rules-state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let (mut state, lost) = load_state(&state_file(a));
+        if lost {
+            state.unsure_of_every_rule(&rules);
+        }
         Engine {
             rules_id,
             journal_id,
@@ -171,9 +252,20 @@ impl Engine {
 
     async fn save_state(&self, a: &Agent) {
         let mut st = self.state.lock().await;
-        st.guard.prune(drive_files::now_ms());
-        if let Ok(b) = serde_json::to_vec(&*st) {
-            let _ = std::fs::write(a.dir.join("rules-state.json"), b);
+        let now = drive_files::now_ms();
+        if st.clock.steady(now, CLOCK_HOLD_MS) {
+            st.guard.prune(now);
+        }
+        let Ok(bytes) = serde_json::to_vec(&*st) else {
+            return;
+        };
+        let hash = drive_files::hash::of_bytes(&bytes);
+        if hash == st.written {
+            return;
+        }
+        match crate::pending::write_durably(&state_file(a), &bytes) {
+            Ok(()) => st.written = hash,
+            Err(e) => tracing::warn!(error = %e, "the rules' state was not saved"),
         }
     }
 
@@ -211,6 +303,7 @@ impl Engine {
     pub async fn tick(&self, a: &Agent) {
         let now = drive_files::now_ms();
         let me = self.me(a);
+        self.look_at_clock(now).await;
         for r in doc::rules(&self.rules) {
             if !eval::runs_on(&r, &me) {
                 continue;
@@ -224,29 +317,36 @@ impl Engine {
                 .get(&r.id)
                 .copied()
                 .unwrap_or(0);
-            if let Some(req) = req.filter(|q| q.at > handled) {
+            if let Some(req) = req.filter(|q| clock::asked_since(q.at, handled, now)) {
+                // Asked for: a dry run whatever the rule's switches say;
+                // live only when asked live of a rule that is on and live.
+                let live = req.live && r.enabled && r.mode == Mode::Live;
                 {
                     let mut st = self.state.lock().await;
                     st.handled.insert(r.id.clone(), req.at);
                     // Asked to run now: every file again (copies are
                     // still never made twice, `Guard::copied`).
                     st.guard.forget_handled(&r.id);
+                    if live {
+                        st.guard.learned(&r.id);
+                    }
                 }
-                // Asked for: a dry run whatever the rule's switches say;
-                // live only when asked live of a rule that is on and live.
-                let live = req.live && r.enabled && r.mode == Mode::Live;
                 self.run(a, &r, live, None).await;
                 continue;
             }
-            let sig = serde_json::to_string(&r).unwrap_or_default();
+            let sig = sig(&r);
             if r.enabled && self.state.lock().await.seen_rules.get(&r.id) != Some(&sig) {
+                let live = r.mode == Mode::Live;
                 {
                     let mut st = self.state.lock().await;
                     st.seen_rules.insert(r.id.clone(), sig);
                     // Edited (or switched on, made live): every file again.
                     st.guard.forget_handled(&r.id);
+                    if live {
+                        st.guard.learned(&r.id);
+                    }
                 }
-                self.run(a, &r, r.mode == Mode::Live, None).await;
+                self.run(a, &r, live, None).await;
                 continue;
             }
             if r.enabled && r.trigger.every_minutes > 0 {
@@ -258,10 +358,14 @@ impl Engine {
                     .get(&r.id)
                     .copied()
                     .unwrap_or(0);
-                if now - last >= i64::from(r.trigger.every_minutes) * 60_000 {
+                if clock::due(last, i64::from(r.trigger.every_minutes) * 60_000, now) {
                     self.state.lock().await.scheduled.insert(r.id.clone(), now);
                     self.run(a, &r, r.mode == Mode::Live, None).await;
+                    continue;
                 }
+            }
+            if r.enabled && self.wait_is_over(a, &r.id, now).await {
+                self.run(a, &r, r.mode == Mode::Live, None).await;
             }
         }
         self.incoming(a).await;
@@ -269,6 +373,34 @@ impl Engine {
         self.undos(a).await;
         self.forget_gone_rules().await;
         self.save_state(a).await;
+    }
+
+    /// Look at this device's clock. Returns whether a file's age may be
+    /// acted on: it has run steadily for [`CLOCK_HOLD_MS`].
+    async fn look_at_clock(&self, now: i64) -> bool {
+        let mut st = self.state.lock().await;
+        if st.clock.look(now) {
+            tracing::warn!(
+                "this device's clock jumped by more than a day (or it was off that long): rules by date wait"
+            );
+        }
+        st.clock.steady(now, CLOCK_HOLD_MS)
+    }
+
+    /// Whether a rule waited for something that is so now.
+    async fn wait_is_over(&self, a: &Agent, rule: &str, now: i64) -> bool {
+        let (steady, waits_for) = {
+            let st = self.state.lock().await;
+            (
+                st.clock.steady(now, CLOCK_HOLD_MS),
+                st.waiting.get(rule).cloned(),
+            )
+        };
+        match waits_for {
+            Some(location) if !location.is_empty() => self.root_of(a, &location).await.is_ok(),
+            Some(_) => steady,
+            None => false,
+        }
     }
 
     /// What this device remembers of rules that are no longer there.
@@ -280,6 +412,7 @@ impl Engine {
         st.handled.retain(|k, _| live(k));
         st.scheduled.retain(|k, _| live(k));
         st.seen_rules.retain(|k, _| live(k));
+        st.waiting.retain(|k, _| live(k));
     }
 
     /// A location changed and was indexed again: the rules that run on
@@ -314,15 +447,23 @@ impl Engine {
             },
             rows: Vec::new(),
         };
+        let steady = self.look_at_clock(now).await;
+        // Its memory was lost: this run learns what is there, and does nothing.
+        let learning = {
+            let mut st = self.state.lock().await;
+            if steady && only.is_none() {
+                st.waiting.remove(&rule.id);
+            }
+            live && st.guard.unsure.contains(&rule.id)
+        };
         let matcher = match Matcher::new(rule) {
             Ok(m) => m,
-            Err(e) => {
-                o.run.error = e.to_string();
-                let _ = journal::put_run(&self.journal, &o.run);
-                self.commit(a);
-                return o;
-            }
+            Err(e) => return self.not_run(a, o, e.to_string()),
         };
+        if live && !steady && eval::tests_dates(rule) {
+            self.wait_for(&rule.id, "").await;
+            return self.not_run(a, o, clock::UNSTEADY.into());
+        }
         let moves_allowed = a.cfg.lock().expect("cfg").allow_rule_moves;
         let kinds = Kinds::load(&a.spine);
         let lib = Library::load(&self.tags);
@@ -369,6 +510,8 @@ impl Engine {
         // of: what the rule handled elsewhere in them is forgotten after.
         let mut seen: std::collections::HashSet<String> = Default::default();
         let mut looked: Vec<String> = Vec::new();
+        // Whether the locations it writes into are there, as far as asked.
+        let mut there = HashMap::new();
         for loc in a.my_locations() {
             if !loc.storage.is_empty()
                 || only.is_some_and(|l| l != loc.id)
@@ -397,14 +540,26 @@ impl Engine {
                 let held = a.index_db.locations_of(&hashes).await.unwrap_or_default();
                 for c in cands {
                     let abs = root.join(&c.path);
-                    let meta = match std::fs::symlink_metadata(&abs) {
-                        Ok(m) if !m.file_type().is_symlink() => m,
-                        _ => continue,
-                    };
                     let item = Item::Location {
                         device: me.id.clone(),
                         location: loc.id.clone(),
                         path: c.path.clone(),
+                    };
+                    let fp = guard::fingerprint(&c.sampled, c.size, c.mtime);
+                    let meta = match std::fs::symlink_metadata(&abs) {
+                        Ok(m) if !m.file_type().is_symlink() => m,
+                        Ok(_) => continue,
+                        Err(_) => {
+                            // Not there while the index still has it: its
+                            // disk is away, perhaps. What the rule did with
+                            // it is remembered until the index lets it go.
+                            if learning {
+                                let mut st = self.state.lock().await;
+                                st.guard.did(&rule.id, &item.key(), &fp);
+                            }
+                            seen.insert(item.key());
+                            continue;
+                        }
                     };
                     let (n, holders) = held
                         .get(&c.sampled)
@@ -448,7 +603,6 @@ impl Engine {
                         o.run.skipped += 1;
                         continue;
                     }
-                    let fp = drive_rules::guard::fingerprint(&c.sampled, c.size, c.mtime);
                     if self
                         .state
                         .lock()
@@ -459,23 +613,53 @@ impl Engine {
                         // Done before, unchanged since: nothing to do.
                         continue;
                     }
-                    let plan = matcher.plan(&facts, &world);
+                    let mut plan = matcher.plan(&facts, &world);
                     o.run.matched += 1;
+                    let away = if live && !learning {
+                        self.hold_back(a, &mut plan, &mut there).await
+                    } else {
+                        None
+                    };
                     o.rows.push(Row::of(&plan));
+                    if let Some(location) = away {
+                        // Not handled: the whole file waits for that disk.
+                        o.run.skipped += 1;
+                        self.wait_for(&rule.id, &location).await;
+                        continue;
+                    }
                     if !live || !plan.does_something() {
                         continue;
                     }
+                    if learning {
+                        o.run.skipped += 1;
+                        let mut st = self.state.lock().await;
+                        st.guard.did(&rule.id, &item.key(), &fp);
+                        continue;
+                    }
                     // Unchanged since it was indexed, or not now.
-                    let changed = !c.bundle
-                        && (meta.len() != c.size
-                            || file_ms(meta.modified())
-                                .is_some_and(|m| (m - c.mtime).abs() > 2_000));
+                    let changed = if c.bundle {
+                        rules_fs::last_written(&abs)
+                            .and_then(|t| file_ms(Ok(t)))
+                            .is_some_and(|m| now - m < SETTLE_MS)
+                    } else {
+                        meta.len() != c.size
+                            || file_ms(meta.modified()).is_some_and(|m| (m - c.mtime).abs() > 2_000)
+                    };
                     if changed {
                         o.run.skipped += 1;
                         continue;
                     }
+                    let failed = o.run.failed;
                     self.carry_out(a, rule, &run_id, &facts, &plan, &root, &mut o.run)
                         .await;
+                    if o.run.failed > failed {
+                        // Because a disk went away meanwhile: once it is back.
+                        there.clear();
+                        if let Some(location) = self.hold_back(a, &mut plan, &mut there).await {
+                            self.wait_for(&rule.id, &location).await;
+                            continue;
+                        }
+                    }
                     self.state
                         .lock()
                         .await
@@ -484,9 +668,16 @@ impl Engine {
                 }
             }
         }
-        self.state.lock().await.guard.keep_handled(&rule.id, |k| {
-            seen.contains(k) || !looked.iter().any(|l| k.starts_with(&format!("loc:{l}:")))
-        });
+        {
+            let mut st = self.state.lock().await;
+            st.guard.keep_handled(&rule.id, |k| {
+                seen.contains(k) || !looked.iter().any(|l| k.starts_with(&format!("loc:{l}:")))
+            });
+            if learning && only.is_none() {
+                st.guard.learned(&rule.id);
+                o.run.error = guard::LOST.into();
+            }
+        }
         let _ = journal::put_preview(
             &self.journal,
             &Preview {
@@ -512,6 +703,74 @@ impl Engine {
         o
     }
 
+    /// A rule that did not run: why, for the app.
+    fn not_run(&self, a: &Agent, mut o: Outcome, why: String) -> Outcome {
+        o.run.error = why;
+        let _ = journal::put_run(&self.journal, &o.run);
+        self.commit(a);
+        o
+    }
+
+    /// Run a rule again once `location` is there (`""`: the clock steady).
+    async fn wait_for(&self, rule: &str, location: &str) {
+        let mut st = self.state.lock().await;
+        st.waiting.insert(rule.to_string(), location.to_string());
+    }
+
+    /// Hold back the steps of a plan that write into a location of this
+    /// device that is not there now, and say which: the file is left whole,
+    /// as its later steps count on the earlier ones (a move after a copy to
+    /// a backup disk). `there`: what was found out before in this run, a
+    /// location → why it is not there, if it is not.
+    async fn hold_back(
+        &self,
+        a: &Agent,
+        plan: &mut Plan,
+        there: &mut HashMap<String, Option<String>>,
+    ) -> Option<String> {
+        let me = a.device_id();
+        let mut away = None;
+        for step in &mut plan.steps {
+            if step.blocked.is_some() || step.noop {
+                continue;
+            }
+            let Some(location) = writes_into(&step.effect, &me).map(str::to_string) else {
+                continue;
+            };
+            let why = match there.get(&location) {
+                Some(why) => why.clone(),
+                None => {
+                    let why = self.root_of(a, &location).await.err();
+                    there.insert(location.clone(), why.clone());
+                    why
+                }
+            };
+            if why.is_some() {
+                step.blocked = why;
+                away.get_or_insert(location);
+            }
+        }
+        away
+    }
+
+    /// Whether a copy to a folder of this device is there already, by what
+    /// it holds and under a name it would have got.
+    async fn is_there(&self, a: &Agent, src: &Path, to: &Spot) -> bool {
+        let Spot::Location {
+            location,
+            folder,
+            name,
+            ..
+        } = to
+        else {
+            return false;
+        };
+        let Ok(root) = self.root_of(a, location).await else {
+            return false;
+        };
+        rules_fs::copy_there(src, &root.join(folder), name).is_some()
+    }
+
     /// Do a plan's steps to one file, journalling each.
     #[allow(clippy::too_many_arguments)]
     async fn carry_out(
@@ -520,7 +779,7 @@ impl Engine {
         rule: &Rule,
         run_id: &str,
         facts: &Facts,
-        plan: &drive_rules::Plan,
+        plan: &Plan,
         root: &Path,
         run: &mut journal::Run,
     ) {
@@ -528,7 +787,7 @@ impl Engine {
         let by = format!("rule {} on {}", rule.name, self.me(a).name);
         let mut cur = facts.item().clone();
         let mut cur_root = root.to_path_buf();
-        let fp = drive_rules::guard::fingerprint(&facts.content, facts.size, facts.modified);
+        let fp = guard::fingerprint(&facts.content, facts.size, facts.modified);
         // The last move of this file in this plan (its journal entry and
         // undo): a move after it moves its copy again, keeping one original.
         let mut moved: Option<(String, Undo)> = None;
@@ -540,16 +799,22 @@ impl Engine {
             if step.noop {
                 continue;
             }
-            if let Effect::Copy { to } = &step.effect
-                && self
-                    .state
-                    .lock()
-                    .await
-                    .guard
-                    .has_copied(&rule.id, &to.key(), &fp)
-            {
-                // Handled again (edited, Run now): copied there already.
-                continue;
+            if let Effect::Copy { to } = &step.effect {
+                let copied = {
+                    let st = self.state.lock().await;
+                    st.guard.has_copied(&rule.id, &to.key(), &fp)
+                };
+                if copied {
+                    // Handled again (edited, Run now): copied there already.
+                    continue;
+                }
+                if self.is_there(a, &cur_root.join(cur.path()), to).await {
+                    // Not by what is remembered, but it is: no second one,
+                    // and nothing to undo.
+                    let mut st = self.state.lock().await;
+                    st.guard.did_copy(&rule.id, &to.key(), &fp);
+                    continue;
+                }
             }
             let now = drive_files::now_ms();
             let mut e = Entry {
@@ -693,7 +958,7 @@ impl Engine {
                 if !a.cfg.lock().expect("cfg").allow_rule_moves {
                     return Err(eval::MOVES_OFF.into());
                 }
-                let to_root = self.root_of(a, to_loc)?;
+                let to_root = self.root_of(a, to_loc).await?;
                 if let Some(Undo::DeviceMove {
                     location: first_loc,
                     from: first,
@@ -707,7 +972,7 @@ impl Engine {
                 {
                     // This file is the copy the last move made: moved on,
                     // one original stays in .drive-trash.
-                    let first_root = self.root_of(a, first_loc)?;
+                    let first_root = self.root_of(a, first_loc).await?;
                     let (copy, kept) = rules_fs::move_again(
                         root,
                         path,
@@ -741,33 +1006,27 @@ impl Engine {
                         path: to_rel,
                     }));
                 }
-                // 1. Copy, verified byte for byte.
-                let (copy, full) = rules_fs::copy_verified(&src, &to_root.join(folder), name)?;
-                let to_rel = rel(&to_root, &copy);
-                // 2. Only then the original, into .drive-trash (never unlinked).
-                let trashed = match rules_fs::to_trash(root, path) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        e.error = format!("copied; the original stays where it was ({err})");
-                        e.undo = Undo::DeviceCopy {
+                // Copied and checked, and only then the original into
+                // .drive-trash (never unlinked).
+                let moved = rules_fs::move_verified(root, path, &to_root.join(folder), name)?;
+                let to_rel = rel(&to_root, &moved.copy);
+                e.undo = match moved.trashed {
+                    Ok(trashed) => Undo::DeviceMove {
+                        location: location.clone(),
+                        from: path.clone(),
+                        trashed,
+                        to_location: to_loc.clone(),
+                        to: to_rel.clone(),
+                        full: moved.full,
+                    },
+                    Err(why) => {
+                        e.error = format!("copied; the original stays where it was ({why})");
+                        Undo::DeviceCopy {
                             location: to_loc.clone(),
                             path: to_rel.clone(),
-                            full,
-                        };
-                        return Ok(Some(Item::Location {
-                            device: device.clone(),
-                            location: to_loc.clone(),
-                            path: to_rel,
-                        }));
+                            full: moved.full,
+                        }
                     }
-                };
-                e.undo = Undo::DeviceMove {
-                    location: location.clone(),
-                    from: path.clone(),
-                    trashed,
-                    to_location: to_loc.clone(),
-                    to: to_rel.clone(),
-                    full,
                 };
                 Ok(Some(Item::Location {
                     device: device.clone(),
@@ -778,12 +1037,17 @@ impl Engine {
         }
     }
 
-    fn root_of(&self, a: &Agent, location: &str) -> Result<PathBuf, String> {
-        a.my_locations()
+    /// The folder of a location of this device, which is there now: nothing
+    /// is written into the mount point of an unplugged disk, or looked for
+    /// in it.
+    async fn root_of(&self, a: &Agent, location: &str) -> Result<PathBuf, String> {
+        let loc = a
+            .my_locations()
             .into_iter()
             .find(|l| l.id == location && l.storage.is_empty())
-            .map(|l| PathBuf::from(l.path))
-            .ok_or_else(|| format!("{location} is not a folder of this device"))
+            .ok_or_else(|| format!("{location} is not a folder of this device"))?;
+        a.still_there(&loc).await?;
+        Ok(PathBuf::from(loc.path))
     }
 
     async fn copy(&self, a: &Agent, src: &Path, to: &Spot, e: &mut Entry) -> Result<Item, String> {
@@ -794,7 +1058,7 @@ impl Engine {
                 folder,
                 name,
             } if *device == a.device_id() => {
-                let root = self.root_of(a, location)?;
+                let root = self.root_of(a, location).await?;
                 let (copy, full) = rules_fs::copy_verified(src, &root.join(folder), name)?;
                 let path = rel(&root, &copy);
                 e.undo = Undo::DeviceCopy {
@@ -880,7 +1144,7 @@ impl Engine {
                 continue;
             };
             let result = async {
-                let root = self.root_of(a, &location)?;
+                let root = self.root_of(a, &location).await?;
                 let bytes = a.fetch_bytes(&e.blob).await?;
                 rules_fs::under(&root, &path)?;
                 let (folder, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
@@ -891,6 +1155,9 @@ impl Engine {
             .await;
             e.tries += 1;
             match result {
+                // As the last time: said once, not at every pass for as
+                // long as a disk is unplugged.
+                Err(err) if err == e.error => continue,
                 Ok(p) => {
                     e.status = Some(Status::Done);
                     e.error.clear();
@@ -934,7 +1201,7 @@ impl Engine {
             let Some(Item::Location { location, path, .. }) = &e.before else {
                 continue;
             };
-            let Ok(root) = self.root_of(a, location) else {
+            let Ok(root) = self.root_of(a, location).await else {
                 continue;
             };
             e.tries += 1;
@@ -1025,7 +1292,7 @@ impl Engine {
                     drive_rules::tree::undo_files(&a.files, &e.undo)
                 }
                 Undo::DeviceCopy { location, path, full } => {
-                    let root = self.root_of(a, location)?;
+                    let root = self.root_of(a, location).await?;
                     let now_hash = rules_fs::full_hash(&rules_fs::under(&root, path)?)
                         .map_err(|_| format!("the copy {path} is no longer there"))?;
                     if now_hash != *full {
@@ -1050,8 +1317,8 @@ impl Engine {
                             r.name
                         ));
                     }
-                    let root = self.root_of(a, location)?;
-                    let to_root = self.root_of(a, to_location)?;
+                    let root = self.root_of(a, location).await?;
+                    let to_root = self.root_of(a, to_location).await?;
                     let now_hash = rules_fs::full_hash(&rules_fs::under(&to_root, to)?)
                         .map_err(|_| format!("the moved file {to} is no longer there"))?;
                     if now_hash != *full {
@@ -1349,6 +1616,12 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                     }
                 }
             } else if eval::runs_on(&r, &me) {
+                if live {
+                    // As "Run now" everywhere: every file again.
+                    let mut st = e.state.lock().await;
+                    st.guard.forget_handled(&r.id);
+                    st.guard.learned(&r.id);
+                }
                 let o = e.run(&a, &r, live, None).await;
                 e.state.lock().await.handled.insert(r.id.clone(), drive_files::now_ms());
                 e.save_state(&a).await;
@@ -1372,7 +1645,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             } else {
                 out(format!("{} does not run on this device; asked the devices it runs on", r.name));
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         "journal" => {
             let only = match rest.first() {
@@ -1414,7 +1687,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
                 a.drive.commit(&e.journal_id);
                 out(format!("asked {} to undo it (it does so when it is on)", dev(&owner)));
             }
-            settle(&a).await;
+            settle(&a).await?;
         }
         "add" => {
             let file = rest.first().ok_or("rules add FILE.json")?;
@@ -1426,14 +1699,14 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             let id = doc::save(&e.rules, &r, &who, drive_files::now_ms()).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{} ({id}): off, a dry run. Look at it with `rules run {}`, then `rules on` and `rules live`.", r.name, r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "on" | "off" => {
             let r = find(&e, rest.first().ok_or("rules on|off NAME")?)?;
             doc::set_enabled(&e.rules, &r.id, sub == "on").map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{}: {sub}", r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "live" | "dry-run" => {
             let r = find(&e, rest.first().ok_or("rules live|dry-run NAME")?)?;
@@ -1441,14 +1714,14 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
             doc::set_mode(&e.rules, &r.id, mode).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{}: {}", r.name, mode.label()));
-            settle(&a).await;
+            settle(&a).await?;
         }
         "rm" => {
             let r = find(&e, rest.first().ok_or("rules rm NAME")?)?;
             doc::remove(&e.rules, &r.id).map_err(|e| e.to_string())?;
             a.drive.commit(&e.rules_id);
             out(format!("{} removed (its journal stays)", r.name));
-            settle(&a).await;
+            settle(&a).await?;
         }
         _ => return Err("rules ls|show NAME|run NAME [--live]|journal [NAME]|undo ID|add FILE|on|off|live|dry-run|rm NAME".into()),
     }
@@ -1547,7 +1820,6 @@ mod engine_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rename_then_a_move_keeps_one_original_and_undoes_whole() {
-        use drive_rules::{Action, Dest, Text, TextOp};
         let (url, _node_dir) = node().await;
         let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let a = device(&url, dir.path(), "studio", "Studio PC").await;
@@ -1627,5 +1899,373 @@ mod engine_tests {
         // The other entry has nothing left to undo: refused, nothing lost.
         assert!(engine.undo_here(&a, moves[1].clone()).await.is_err());
         assert_eq!(all(&songs).len(), 2);
+    }
+
+    use std::sync::Arc;
+
+    use drive_files::space::Location;
+    use drive_rules::{Action, DateOf, Dest, Range, Text, TextOp, Trigger, Unit};
+
+    const YEAR: i64 = 365 * 24 * 3600 * 1000;
+
+    /// A computer with two folders on a disk, both indexed: Songs, and
+    /// Backup, which holds an older file.
+    struct Studio {
+        a: Arc<Agent>,
+        songs: PathBuf,
+        backup: PathBuf,
+        from: Location,
+        to: Location,
+        disk: tempfile::TempDir,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    async fn studio(files: &[(&str, &str)]) -> Studio {
+        let (url, node_dir) = node().await;
+        let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&url, dir.path(), "studio", "Studio PC").await;
+        a.cfg.lock().expect("cfg").allow_rule_moves = true;
+        let (songs, backup) = (disk.path().join("songs"), disk.path().join("backup"));
+        for (path, bytes) in files {
+            aged(&songs.join(path), bytes.as_bytes());
+        }
+        aged(&backup.join("old/x.wav"), b"X");
+        let from = a.add_location("Songs", &songs).unwrap();
+        let to = a.add_location("Backup", &backup).unwrap();
+        a.index_location(&from).await.unwrap();
+        a.index_location(&to).await.unwrap();
+        Studio {
+            a,
+            songs,
+            backup,
+            from,
+            to,
+            disk,
+            _dirs: (dir, node_dir),
+        }
+    }
+
+    impl Studio {
+        /// The disk of `folder` is unplugged: its mount point stays, empty.
+        fn unplug(&self, folder: &Path) {
+            std::fs::rename(folder, self.disk.path().join("away")).unwrap();
+            std::fs::create_dir(folder).unwrap();
+        }
+
+        fn plug_in(&self, folder: &Path) {
+            std::fs::remove_dir(folder).unwrap();
+            std::fs::rename(self.disk.path().join("away"), folder).unwrap();
+        }
+
+        /// What rules put into Backup.
+        fn copied(&self) -> Vec<String> {
+            all(&self.backup)
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| path != "old/x.wav")
+                .collect()
+        }
+
+        /// A live rule: a file of Songs whose name has "mix" in it.
+        fn mixes(&self, actions: Vec<Action>) -> Rule {
+            Rule {
+                id: "r1".into(),
+                name: "Mixes".into(),
+                enabled: true,
+                mode: Mode::Live,
+                scope: drive_rules::Scope {
+                    places: vec![drive_rules::Place::Location {
+                        location: self.from.id.clone(),
+                        path: String::new(),
+                    }],
+                    ..Default::default()
+                },
+                when: When {
+                    all: true,
+                    groups: vec![Group {
+                        all: true,
+                        conditions: vec![Condition::is(Test::Name {
+                            text: Text {
+                                op: TextOp::Contains,
+                                value: "mix".into(),
+                            },
+                        })],
+                    }],
+                },
+                actions,
+                ..Rule::default()
+            }
+        }
+
+        fn backup(&self) -> Dest {
+            Dest::Location {
+                location: self.to.id.clone(),
+                path: String::new(),
+            }
+        }
+
+        fn copy_mixes(&self) -> Rule {
+            self.mixes(vec![Action::Copy {
+                to: self.backup(),
+                name: String::new(),
+            }])
+        }
+    }
+
+    /// The rule in the rules document, on and live.
+    fn keep(engine: &Engine, rule: &Rule) {
+        doc::save(&engine.rules, rule, "test", 1).unwrap();
+        doc::set_enabled(&engine.rules, &rule.id, true).unwrap();
+        doc::set_mode(&engine.rules, &rule.id, Mode::Live).unwrap();
+    }
+
+    /// Later than any rule remembers what it touched or made.
+    async fn long_after(engine: &Engine) {
+        let later = drive_files::now_ms() + guard::MADE_MS + 1;
+        engine.state.lock().await.guard.prune(later);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_waits_for_an_unplugged_disk() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        keep(&engine, &s.copy_mixes());
+        s.unplug(&s.backup);
+        engine.tick(&s.a).await;
+        assert!(all(&s.backup).is_empty(), "written into the mount point");
+        assert!(journal::entries(&engine.journal).is_empty());
+        let rows = &journal::previews(&engine.journal, "r1")
+            .into_iter()
+            .find(|p| p.device == "studio")
+            .unwrap()
+            .rows;
+        assert!(rows[0].steps[0].blocked.is_some(), "{rows:?}");
+
+        // Back: copied by the next pass, though nothing else happened.
+        s.plug_in(&s.backup);
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied(), ["one mix.wav"]);
+        assert!(engine.state.lock().await.waiting.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_waits_for_an_unplugged_disk() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let rule = s.mixes(vec![Action::Move {
+            to: s.backup(),
+            name: String::new(),
+        }]);
+        s.unplug(&s.backup);
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.done, out.run.skipped), (0, 1), "{:?}", out.run);
+        assert_eq!(all(&s.songs), [("one mix.wav".into(), "ONE".into())]);
+        assert!(all(&s.backup).is_empty());
+
+        s.plug_in(&s.backup);
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.done, out.run.failed), (1, 0), "{:?}", out.run);
+        assert_eq!(s.copied(), ["one mix.wav"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_from_another_device_waits_for_an_unplugged_disk() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let src = s.songs.join("one mix.wav");
+        let sent = Entry {
+            device: "laptop".into(),
+            rule: "r1".into(),
+            at: 1,
+            action: "copy".into(),
+            after: Some(Item::Location {
+                device: "studio".into(),
+                location: s.to.id.clone(),
+                path: "one mix.wav".into(),
+            }),
+            status: Some(Status::Waiting),
+            for_device: "studio".into(),
+            blob: engine.upload(&s.a, &src).await.unwrap(),
+            ..Entry::default()
+        };
+        let id = journal::record(&engine.journal, &sent).unwrap();
+        s.unplug(&s.backup);
+        engine.incoming(&s.a).await;
+        engine.incoming(&s.a).await;
+        assert!(all(&s.backup).is_empty());
+        let e = journal::entry(&engine.journal, &id).unwrap();
+        assert_eq!(e.status, Some(Status::Waiting));
+        assert_eq!(e.tries, 1, "said once: {}", e.error);
+
+        s.plug_in(&s.backup);
+        engine.incoming(&s.a).await;
+        assert_eq!(s.copied(), ["one mix.wav"]);
+        let e = journal::entry(&engine.journal, &id).unwrap();
+        assert_eq!(e.status, Some(Status::Done));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_being_saved_in_is_left_alone() {
+        let s = studio(&[("mix.logicx/Alternatives/Data", "OLD")]).await;
+        // Its folders as old as its file, and indexed so.
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for folder in ["mix.logicx/Alternatives", "mix.logicx"] {
+            std::fs::File::open(s.songs.join(folder))
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        }
+        s.a.index_location(&s.from).await.unwrap();
+        let data = s.songs.join("mix.logicx/Alternatives/Data");
+        std::fs::write(&data, b"NEWER").unwrap();
+        let engine = Engine::open(&s.a).await;
+        let rule = s.mixes(vec![Action::Move {
+            to: s.backup(),
+            name: String::new(),
+        }]);
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.done, out.run.skipped), (0, 1), "{:?}", out.run);
+        assert_eq!(std::fs::read(&data).unwrap(), b"NEWER");
+        assert!(s.copied().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_state_that_does_not_read_is_not_taken_for_an_empty_one() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let rule = s.copy_mixes();
+        keep(&engine, &rule);
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied(), ["one mix.wav"]);
+        let path = s.a.dir.join("rules-state.json");
+        let whole = std::fs::read(&path).unwrap();
+        serde_json::from_slice::<State>(&whole).expect("written whole");
+
+        std::fs::write(&path, b"{").unwrap();
+        let engine = Engine::open(&s.a).await;
+        assert!(path.exists(), "still found if this stops before it saves");
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!(out.run.error, guard::LOST);
+        assert_eq!(s.copied(), ["one mix.wav"], "copied again");
+
+        // It has learned what is there: a new file is taken as ever.
+        aged(&s.songs.join("two mix.wav"), b"TWO");
+        s.a.index_location(&s.from).await.unwrap();
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.done, out.run.error.as_str()), (1, ""));
+        assert_eq!(s.copied(), ["one mix.wav", "two mix.wav"]);
+
+        // Every file again: the first is there, whatever is remembered.
+        long_after(&engine).await;
+        engine.state.lock().await.guard.forget_handled("r1");
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.matched, out.run.done), (2, 0), "{:?}", out.run);
+        assert_eq!(s.copied(), ["one mix.wav", "two mix.wav"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_of_one_name_are_copied_once_though_their_disk_comes_and_goes() {
+        let s = studio(&[("Song A/kick mix.wav", "A"), ("Song B/kick mix.wav", "BB")]).await;
+        let engine = Engine::open(&s.a).await;
+        let rule = s.copy_mixes();
+        engine.run(&s.a, &rule, true, None).await;
+        assert_eq!(s.copied(), ["kick mix (2).wav", "kick mix.wav"]);
+        // A person renamed the copies: only what is remembered tells.
+        for (from, to) in [("kick mix (2).wav", "two"), ("kick mix.wav", "one")] {
+            std::fs::rename(s.backup.join(from), s.backup.join(to)).unwrap();
+        }
+        long_after(&engine).await;
+
+        s.unplug(&s.songs);
+        engine.run(&s.a, &rule, true, None).await;
+        s.plug_in(&s.songs);
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.matched, out.run.done), (0, 0), "{:?}", out.run);
+        // And asked for every file again: each is known to be copied.
+        engine.state.lock().await.guard.forget_handled("r1");
+        let out = engine.run(&s.a, &rule, true, None).await;
+        assert_eq!((out.run.matched, out.run.done), (2, 0), "{:?}", out.run);
+        assert_eq!(s.copied(), ["one", "two"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_rule_names_a_file_once() {
+        let s = studio(&[("in/take mix.wav", "TAKE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let rule = s.mixes(vec![Action::Rename {
+            name: "final {name}.{ext}".into(),
+        }]);
+        engine.run(&s.a, &rule, true, None).await;
+        let named: [(String, String); 2] = [
+            (".drive-trash/in/take mix.wav".into(), "TAKE".into()),
+            ("in/final take mix.wav".into(), "TAKE".into()),
+        ];
+        assert_eq!(all(&s.songs), named);
+        long_after(&engine).await;
+        s.a.index_location(&s.from).await.unwrap();
+        engine.run(&s.a, &rule, true, None).await;
+        assert_eq!(all(&s.songs), named, "named again after 30 days");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rule_by_date_waits_until_the_clock_runs_steadily() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let mut rule = s.copy_mixes();
+        rule.when.groups[0]
+            .conditions
+            .push(Condition::is(Test::Date {
+                of: DateOf::Modified,
+                range: Range::OlderThan {
+                    n: 30,
+                    unit: Unit::Minutes,
+                },
+            }));
+        keep(&engine, &rule);
+        // At its last look the clock said another year.
+        let now = drive_files::now_ms();
+        engine.state.lock().await.clock.last = now - YEAR;
+        engine.tick(&s.a).await;
+        engine.tick(&s.a).await;
+        assert!(s.copied().is_empty());
+        let runs = journal::runs(&engine.journal, "r1");
+        let here = runs.iter().find(|r| r.device == "studio").unwrap();
+        assert_eq!(here.error, clock::UNSTEADY);
+
+        engine.state.lock().await.clock.jumped = now - CLOCK_HOLD_MS;
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied(), ["one mix.wav"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn times_from_a_clock_that_was_ahead_hold_nothing_up() {
+        let s = studio(&[("one mix.wav", "ONE")]).await;
+        let engine = Engine::open(&s.a).await;
+        let mut rule = s.copy_mixes();
+        rule.trigger = Trigger {
+            on_change: false,
+            every_minutes: 60,
+        };
+        keep(&engine, &rule);
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied().len(), 1);
+
+        // It last ran on its schedule next year.
+        let now = drive_files::now_ms();
+        aged(&s.songs.join("two mix.wav"), b"TWO");
+        s.a.index_location(&s.from).await.unwrap();
+        let ahead = [("r1".to_string(), now + YEAR)];
+        engine.state.lock().await.scheduled = ahead.clone().into();
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied().len(), 2, "a schedule stuck until then");
+        assert!(engine.state.lock().await.scheduled["r1"] <= drive_files::now_ms());
+
+        // The last Run now it answered came from next year.
+        aged(&s.songs.join("three mix.wav"), b"THREE");
+        s.a.index_location(&s.from).await.unwrap();
+        engine.state.lock().await.handled = ahead.into();
+        doc::request_run(&engine.rules, "r1", true, "test", now).unwrap();
+        engine.tick(&s.a).await;
+        assert_eq!(s.copied().len(), 3, "Run now was not heard");
     }
 }

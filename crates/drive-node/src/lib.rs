@@ -8,6 +8,8 @@ pub mod auth;
 pub mod backup;
 pub mod browse;
 pub mod catalog;
+mod holdings;
+mod keeper;
 pub mod media;
 pub mod migrate;
 pub mod rooms;
@@ -536,6 +538,7 @@ pub(crate) async fn build(
         data.join("backups"),
         opts.backup_to.clone(),
     ));
+    tokio::spawn(keeper::run_loop(rooms.clone(), data.to_path_buf()));
     // File rules over each org's Drive tree (docs/rules.md).
     tokio::spawn(rules::run_loop(rooms.clone(), data.to_path_buf()));
     let default_org = opts.org.clone().unwrap_or_default();
@@ -550,6 +553,11 @@ pub(crate) async fn build(
     if let Some(sb) = &sandbox {
         sb.start(rooms.clone(), blobs.clone()).await;
     }
+    blobs
+        .sweep_unfinished(std::time::Duration::from_secs(24 * 3600))
+        .await;
+    // What the registry says is here, against what is.
+    tokio::spawn(holdings::daily(rooms.clone(), blobs.clone()));
     let catalog = catalog::Catalog {
         rooms: rooms.clone(),
         blobs: blobs.clone(),
@@ -1112,10 +1120,6 @@ pub(crate) async fn get_blob(
         Err(drive_files::blob::Error::BadHash(_)) => return Err(StatusCode::BAD_REQUEST),
         Err(_) => return Err(StatusCode::NOT_FOUND),
     };
-    if size == 0 && drive_files::hash::of_bytes(b"") != hash {
-        tracing::warn!(blob.hash = %hash, "a stored blob no longer matches its hash");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
     let mut resp = axum::response::Response::new(axum::body::Body::from_stream(checked_pieces(
         blobs, hash, size,
     )));
@@ -1192,11 +1196,16 @@ fn blob_routes(edits_max: usize) -> Router<BlobStore> {
         )
 }
 
-async fn head_blob(UrlPath(hash): UrlPath<String>, State(blobs): State<BlobStore>) -> StatusCode {
-    match blobs.has(&hash).await {
-        Ok(true) => StatusCode::OK,
-        Ok(false) => StatusCode::NOT_FOUND,
-        Err(_) => StatusCode::BAD_REQUEST,
+/// Whether a blob is kept, and how long it is here: a device holding the
+/// whole file sees from that when this one was cut short.
+async fn head_blob(
+    UrlPath(hash): UrlPath<String>,
+    State(blobs): State<BlobStore>,
+) -> Result<[(axum::http::HeaderName, String); 1], StatusCode> {
+    match blobs.size(&hash).await {
+        Ok(Some(len)) => Ok([(axum::http::header::CONTENT_LENGTH, len.to_string())]),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::BAD_REQUEST),
     }
 }
 
@@ -1235,25 +1244,37 @@ async fn put_streamed(
     hash: &str,
     body: axum::body::Body,
 ) -> Result<Result<(), drive_files::blob::Error>, String> {
+    use axum::body::HttpBody;
     use futures::StreamExt;
-    match blobs.has(hash).await {
-        // Already kept: the bytes are not needed, but they are read to the
-        // end and thrown away. A body left unread makes the server close
-        // the connection after answering, and a proxy in front (Tailscale
-        // serve, Caddy) that reuses it for the next request answers that
-        // one 502: a third of a busy uploader's PUTs failed so.
-        Ok(true) => {
-            let mut s = body.into_data_stream();
-            while let Some(piece) = s.next().await {
-                piece.map_err(|e| e.to_string())?;
-            }
-            return Ok(Ok(()));
-        }
-        Ok(false) => {}
+    let kept = match blobs.size(hash).await {
+        Ok(len) => len,
         Err(e) => return Ok(Err(e)),
+    };
+    // Already kept, as long as what comes (a blob of another length was cut
+    // short here, and is written again): the bytes are not needed, but they
+    // are read to the end and thrown away. A body left unread makes the
+    // server close the connection after answering, and a proxy in front
+    // (Tailscale serve, Caddy) that reuses it for the next request answers
+    // that one 502: a third of a busy uploader's PUTs failed so.
+    if kept.is_some() && kept == body.size_hint().exact() {
+        let mut s = body.into_data_stream();
+        while let Some(piece) = s.next().await {
+            piece.map_err(|e| e.to_string())?;
+        }
+        return Ok(Ok(()));
     }
     let mut w = match blobs.writer(hash).await {
         Ok(w) => w,
+        // No room for it a second time, and its length was not said: it is
+        // kept if what comes is as long.
+        Err(full) if kept.is_some() && body.size_hint().exact().is_none() => {
+            let mut s = body.into_data_stream();
+            let mut len = 0;
+            while let Some(piece) = s.next().await {
+                len += piece.map_err(|e| e.to_string())?.len() as u64;
+            }
+            return Ok(if kept == Some(len) { Ok(()) } else { Err(full) });
+        }
         Err(e) => return Ok(Err(e)),
     };
     let mut s = body.into_data_stream();
@@ -1554,6 +1575,44 @@ mod inline_tests {
             .map(|d| d.flatten().map(|e| e.file_name()).collect())
             .unwrap_or_default();
         assert!(left.is_empty(), "no half-written upload stays: {left:?}");
+    }
+
+    /// A blob cut short by a crash says so in its length, and the whole
+    /// one sent again takes its place.
+    #[tokio::test]
+    async fn a_blob_cut_short_is_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = StorageConfig::Fs {
+            root: dir.path().to_string_lossy().into_owned(),
+        }
+        .blobs()
+        .unwrap();
+        let bytes = b"a long take".to_vec();
+        let hash = blobs.put(bytes.clone()).await.unwrap();
+        let file = dir.path().join(drive_files::blob::key(&hash));
+        std::fs::write(&file, &bytes[..4]).unwrap();
+        let app = blob_routes(PDF_EDITS_MAX).with_state(blobs.clone());
+        let ask = |method: &str, body: Vec<u8>| {
+            app.clone().oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(format!("/blobs/{hash}"))
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let r = ask("HEAD", Vec::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(hv(r.headers(), "content-length"), "4");
+        let r = ask("PUT", bytes.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert_eq!(blobs.get(&hash).await.unwrap(), bytes);
+        let r = ask("HEAD", Vec::new()).await.unwrap();
+        assert_eq!(hv(r.headers(), "content-length"), "11");
+        // Nothing of it left: not there.
+        std::fs::write(&file, b"").unwrap();
+        let r = ask("HEAD", Vec::new()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     /// A `PUT` of a blob the node already keeps still reads its body, so

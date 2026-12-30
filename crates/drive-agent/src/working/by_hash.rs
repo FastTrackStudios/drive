@@ -49,13 +49,7 @@ impl ByHash {
             map.retain(|state, _| copies.iter().any(|c| &c.state == state));
             let mut out = Vec::new();
             for c in copies {
-                let stamp = stamp_of(&c.state);
-                let fresh = map.get(&c.state).is_some_and(|l| l.stamp == stamp);
-                if !fresh {
-                    let files = index(&c.folder, &load_files(&c.state));
-                    map.insert(c.state.clone(), Loaded { stamp, files });
-                }
-                if let Some(found) = map.get(&c.state).and_then(|l| l.files.get(hash)) {
+                if let Some(found) = loaded(&mut map, c).files.get(hash) {
                     out.extend(found.iter().cloned());
                 }
             }
@@ -67,11 +61,38 @@ impl ByHash {
             .map(|f| f.path)
     }
 
+    /// What the last sync recorded of the file at `path`, of a working copy
+    /// in `copies`: its hash, and the size and time it had then.
+    pub(crate) fn recorded(&self, copies: &[Copy], path: &Path) -> Option<(String, InPlace)> {
+        let mut map = self.copies.lock().expect("working by_hash");
+        copies.iter().find_map(|c| {
+            path.starts_with(&c.folder).then_some(())?;
+            loaded(&mut map, c).files.iter().find_map(|(hash, at)| {
+                let f = at.iter().find(|f| f.path == path)?;
+                Some((hash.clone(), f.clone()))
+            })
+        })
+    }
+
     /// A working copy's record was just written: read again next time,
     /// whatever its stamp says.
     pub(crate) fn forget(&self, state: &Path) {
         self.copies.lock().expect("working by_hash").remove(state);
     }
+}
+
+/// A working copy's record in `map`, read again when its file changed.
+fn loaded<'a>(map: &'a mut HashMap<PathBuf, Loaded>, c: &Copy) -> &'a Loaded {
+    let stamp = stamp_of(&c.state);
+    let read = || Loaded {
+        stamp,
+        files: index(&c.folder, &load_files(&c.state)),
+    };
+    let l = map.entry(c.state.clone()).or_insert_with(read);
+    if l.stamp != stamp {
+        *l = read();
+    }
+    l
 }
 
 /// A record file's size and modified time (`None`: not there).

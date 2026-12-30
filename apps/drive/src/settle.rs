@@ -4,7 +4,7 @@
 //! (docs/working-copies.md).
 
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, env};
+use drive_dioxus::Doc;
 use drive_files::conflicts::{self, Saver};
 use drive_files::standing::{self, Missing};
 use drive_files::versions::{self, Two};
@@ -120,7 +120,7 @@ fn words(two: &Two, saver: Option<&String>) -> Words {
 /// In one edit, so nobody sees it half done.
 fn settle(files: &Doc, reg: &Doc, two: &Two, keep: Keep) {
     let names = conflicts::device_names(&reg.peek());
-    let device = saver_id();
+    let device = crate::saves::device();
     let by = Saver {
         device: &device,
         names: &names,
@@ -132,19 +132,6 @@ fn settle(files: &Doc, reg: &Doc, two: &Two, keep: Keep) {
             Keep::Both => versions::keep_both(d, two.copy.id),
         };
     });
-}
-
-/// This browser's id in the notes about who saved what: its own for good,
-/// not a name anybody sees.
-fn saver_id() -> String {
-    const KEY: &str = "drive.saver";
-    if let Some(id) = env::get(KEY).filter(|id| !id.is_empty()) {
-        return id;
-    }
-    let random = env::random_hex32();
-    let id = format!("browser-{}", &random[..random.len().min(16)]);
-    env::set(KEY, &id);
-    id
 }
 
 // ── Held back ───────────────────────────────────────────────────────────

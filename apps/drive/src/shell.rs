@@ -20,8 +20,8 @@ use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
 use crate::browser::{
-    Content, Inspector, Preview, app_label, device_icon, get, online, plural, project_icon, s,
-    use_quick_look,
+    Content, Inspector, NotSaved, Preview, any_not_saved, app_label, device_icon, get, online,
+    plural, project_icon, s, use_edits_provider, use_quick_look,
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
@@ -133,7 +133,15 @@ pub fn Browser() -> Element {
     let naming = use_signal(|| None::<Naming>);
     let destination = mobile::destination_of(&(navs.active().place)());
     let projects_space = space.clone();
-    let accessory = mobile::uploads_showing(uploads).then(|| rsx! { mobile::UploadAccessory {} });
+    let edits = use_edits_provider();
+    let accessory = (mobile::uploads_showing(uploads) || any_not_saved(edits)).then(|| {
+        rsx! {
+            if mobile::uploads_showing(uploads) {
+                mobile::UploadAccessory {}
+            }
+            NotSaved {}
+        }
+    });
     let kinds = use_hook(|| {
         TabKinds::new().with(
             TabKind::new(TAB_KIND, "Place", |ctx: TabCtx| {
@@ -212,7 +220,7 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     );
     rsx! {
         div { class: "{class}", "data-active-tab": if active { "1" } else { "0" },
-            div { class: "content",
+            crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
             if !phone {
@@ -558,6 +566,7 @@ fn DriveTopBar() -> Element {
             y + 16.0,
             vec![
                 row("Name", (Sort::Name, false)),
+                row("Kind", (Sort::Kind, false)),
                 row("Size", (Sort::Size, true)),
                 row("Modified", (Sort::Modified, true)),
             ],

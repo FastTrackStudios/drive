@@ -337,6 +337,12 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                         reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
                     }
                 }
+                // A page of a working copy: its plain file follows, a little
+                // later than a person types.
+                Ok(Event::Changed(doc)) if doc.contains("/drive:page:") && !a.my_working_copies().is_empty() => {
+                    let at = tokio::time::Instant::now() + Duration::from_secs(20);
+                    reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
+                }
                 Ok(Event::Presence { .. }) => {
                     view.write().expect("view").online = online_devices(&a);
                 }

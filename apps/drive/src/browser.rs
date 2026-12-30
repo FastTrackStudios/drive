@@ -7,11 +7,18 @@
 //! grid or a list; the inspector shows the picked item: what it is, where
 //! its copies are, and what can be done with it.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_files::conflicts::Content;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
+use serde::Deserialize;
 use serde_json::Value;
 
 const ICONS: Asset = asset!("/assets/icons");
@@ -21,6 +28,7 @@ pub fn icon(name: &str) -> String {
     format!("{ICONS}/{name}.webp")
 }
 
+pub use crate::items::Items;
 pub use crate::nav::{Nav, Place, Sort, View, use_nav};
 use crate::shell::browsable;
 
@@ -57,7 +65,7 @@ pub struct Item {
     pub dir: bool,
     pub size: u64,
     pub mtime: i64,
-    pub kind: Kind,
+    pub kind: Arc<Kind>,
     pub src: Src,
     /// Where it is, for results from many places: `Studio PC · Samples · /Drums`.
     pub at: String,
@@ -91,33 +99,58 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
-/// A hit from the node's catalog (search, a folder, at-risk files).
-pub fn hit_item(h: &Value, kinds: &Kinds) -> Item {
-    let name = s(h, "name");
-    let dir = h["dir"].as_bool() == Some(true);
-    let path = s(h, "path");
-    Item {
-        kind: kinds.of_file(&name, dir).clone(),
-        size: h["size"].as_u64().unwrap_or(0),
-        mtime: h["mtime"].as_i64().unwrap_or(0),
-        at: format!(
-            "{} · {} · /{}",
-            s(h, "device_name"),
-            s(h, "location_name"),
-            parent_of(&path)
-        ),
-        online: h["online"].as_bool() == Some(true),
-        copies: h["copies"].as_u64().unwrap_or(1) as usize,
-        kept: h.get("kept").cloned().filter(|v| !v.is_null()),
-        available: h["available"].as_str().map(str::to_string),
-        src: Src::Index {
-            location: s(h, "location"),
-            path,
-            sampled: s(h, "sampled"),
-        },
-        name,
-        dir,
+/// A hit from the node's catalog (search, a folder, at-risk files), as it
+/// is sent: read straight from the answer's bytes, since a folder can hold
+/// tens of thousands.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Hit {
+    name: String,
+    path: String,
+    dir: bool,
+    size: u64,
+    mtime: i64,
+    device_name: String,
+    location: String,
+    location_name: String,
+    sampled: String,
+    online: bool,
+    copies: Option<usize>,
+    available: Option<String>,
+    kept: Option<Value>,
+}
+
+impl Hit {
+    /// The hit as the browser shows it.
+    pub fn item(&self, kinds: &Kinds) -> Item {
+        Item {
+            kind: kinds.of_file(&self.name, self.dir).clone(),
+            size: self.size,
+            mtime: self.mtime,
+            at: format!(
+                "{} · {} · /{}",
+                self.device_name,
+                self.location_name,
+                parent_of(&self.path)
+            ),
+            online: self.online,
+            copies: self.copies.unwrap_or(1),
+            kept: self.kept.clone(),
+            available: self.available.clone(),
+            src: Src::Index {
+                location: self.location.clone(),
+                path: self.path.clone(),
+                sampled: self.sampled.clone(),
+            },
+            name: self.name.clone(),
+            dir: self.dir,
+        }
     }
+}
+
+/// [`Hit::item`] of a hit already read as JSON.
+pub fn hit_item(h: &Value, kinds: &Kinds) -> Item {
+    Hit::deserialize(h).unwrap_or_default().item(kinds)
 }
 
 /// Devices whose agent is connected now (its presence in the registry).
@@ -376,7 +409,7 @@ pub fn Content(space: String) -> Element {
             AdoptedFolder { key: "{path}", space, path }
         },
         Place::Location { loc, path } => rsx! {
-            LocationFolder { space, loc, path }
+            LocationFolder { key: "{loc}/{path}", space, loc, path }
         },
         Place::Volume { device, root, path } => rsx! {
             crate::browse::VolumeFolder { key: "{device}{root}/{path}", space, device, root, path }
@@ -434,140 +467,8 @@ pub fn Content(space: String) -> Element {
 
 // ── the views ───────────────────────────────────────────────────────────
 
-/// Items as a grid or a list, sorted, folders first.
-#[component]
-pub fn Items(items: Vec<Item>, show_at: bool, empty: String, loading: bool) -> Element {
-    let mut nav = use_nav();
-    // The space the items are in (a project another org shared: that org).
-    let space = (nav.within)().unwrap_or_else(|| drive_dioxus::use_drive().org.clone());
-    let (sort, desc) = (nav.sort)();
-    let mut items = items;
-    items.sort_by(|a, b| {
-        b.dir.cmp(&a.dir).then_with(|| {
-            let o = match sort {
-                Sort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                Sort::Size => a.size.cmp(&b.size),
-                Sort::Modified => a.mtime.cmp(&b.mtime),
-            };
-            if desc { o.reverse() } else { o }
-        })
-    });
-    let sel = (nav.selected)().map(|i| i.key());
-    nav.visible.set(items.clone());
-    let shell = app_shell::ui::use_shell();
-    // A folder in a new tab (the context menu, or ⌘/Ctrl-click).
-    let in_tab = move |i: &Item| {
-        if let Some(place) = folder_place(i) {
-            let within = nav.within.peek().clone();
-            crate::shell::open_tab(shell, crate::nav::At { place, within }, &i.name);
-        }
-    };
-    let mut open = move |i: Item| match folder_place(&i) {
-        Some(p) => nav.go(p),
-        None => nav.selected.set(Some(i)),
-    };
-    if items.is_empty() {
-        return rsx! {
-            p { class: "empty", if loading { "Loading…" } else { "{empty}" } }
-        };
-    }
-    let grid = (nav.view)() == View::Grid;
-    rsx! {
-        div { class: if grid { "grid" } else { "list" },
-            if !grid {
-                div { class: "lhead",
-                    span { class: "lname", "Name" }
-                    span { class: "lkind", "Kind" }
-                    span { class: "lsize", "Size" }
-                    span { class: "ldate", "Modified" }
-                    span { class: "lcopies", "Copies" }
-                }
-            }
-            for i in items {
-                {
-                    let key = i.key();
-                    let on = sel.as_deref() == Some(key.as_str());
-                    let it = i.clone();
-                    let it2 = i.clone();
-                    let ic = icon(&i.kind.icon);
-                    let copies = copies_label(&i);
-                    rsx! {
-                        div {
-                            key: "{key}",
-                            class: format!("{}{}{}", if grid { "cell" } else { "row" }, if on { " on" } else { "" }, if !i.online && i.available.is_none() && !i.dir && !matches!(i.src, Src::Doc { .. }) { " away" } else { "" }),
-                            onclick: move |e: MouseEvent| {
-                                let m = e.modifiers();
-                                if it.dir && (m.meta() || m.ctrl()) {
-                                    in_tab(&it);
-                                } else {
-                                    open(it.clone());
-                                }
-                            },
-                            ondoubleclick: {
-                                let it = i.clone();
-                                move |_| {
-                                    if !it.dir && viewable(&it) {
-                                        nav.selected.set(Some(it.clone()));
-                                        nav.preview.set(true);
-                                    }
-                                }
-                            },
-                            oncontextmenu: move |e: MouseEvent| {
-                                e.prevent_default();
-                                let p = e.client_coordinates();
-                                let it = it2.clone();
-                                nav.selected.set(Some(it.clone()));
-                                let mut rows = Vec::new();
-                                if it.dir {
-                                    let (a, b) = (it.clone(), it.clone());
-                                    let mut open = open;
-                                    rows.push(app_shell::ui::MenuItem::call("Open", Callback::new(move |()| open(a.clone()))).icon(app_shell::ui::icons::FOLDER));
-                                    rows.push(app_shell::ui::MenuItem::call("Open in new tab", Callback::new(move |()| in_tab(&b))).icon(app_shell::ui::icons::PLUS));
-                                } else if viewable(&it) {
-                                    rows.push(app_shell::ui::MenuItem::call("Quick Look", Callback::new(move |()| nav.preview.set(true))).icon(app_shell::ui::icons::MAXIMIZE));
-                                }
-                                if !rows.is_empty() {
-                                    shell.menu(p.x, p.y, rows);
-                                }
-                            },
-                            KindIcon { icon: ic.clone(), thumb: sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256) }
-                            if grid {
-                                span { class: "cname", "{i.name}" }
-                                span { class: "csub",
-                                    if i.dir { "{i.kind.name}" } else { "{human(i.size)}" }
-                                }
-                                if show_at || matches!(i.src, Src::Logical { .. }) && !i.at.is_empty() {
-                                    span { class: "cat", "{i.at}" }
-                                }
-                            } else {
-                                span { class: "lname",
-                                    span { class: "nm", "{i.name}" }
-                                    if show_at || matches!(i.src, Src::Logical { .. }) && !i.at.is_empty() {
-                                        span { class: "cat", "{i.at}" }
-                                    }
-                                }
-                                span { class: "lkind", "{i.kind.name}" }
-                                span { class: "lsize", if !i.dir { "{human(i.size)}" } }
-                                span { class: "ldate", "{date(i.mtime)}" }
-                                span { class: "lcopies",
-                                    if let Some((label, cls)) = copies {
-                                        span { class: "chip {cls}", "{label}" }
-                                    }
-                                    if i.available.is_some() && matches!(i.src, Src::Index { .. }) {
-                                        span { class: "chip any", title: "Kept on the node: reachable while its computer is off", "anywhere" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Where a folder goes when opened (`None`: not a folder).
-fn folder_place(i: &Item) -> Option<Place> {
+pub fn folder_place(i: &Item) -> Option<Place> {
     match &i.src {
         Src::Tree { id, .. } if i.dir => Some(Place::Drive(Some(id.clone()))),
         Src::Index { location, path, .. } if i.dir => Some(Place::Location {
@@ -584,7 +485,7 @@ fn folder_place(i: &Item) -> Option<Place> {
     }
 }
 
-fn copies_label(i: &Item) -> Option<(String, &'static str)> {
+pub fn copies_label(i: &Item) -> Option<(String, &'static str)> {
     if i.dir
         || matches!(
             i.src,
@@ -886,38 +787,94 @@ fn AdoptedFolder(space: String, path: String) -> Element {
     }
 }
 
+/// A folder of a location as the node last sent it (`None`: it did not
+/// answer).
+type Folder = Option<Rc<Vec<Hit>>>;
+
+thread_local! {
+    /// The folders read lately, the latest last: one gone back to is on
+    /// screen at once, and read again behind it.
+    static LATELY: RefCell<Vec<(String, Rc<Vec<Hit>>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many folders are kept so.
+const LATELY_MAX: usize = 24;
+
+fn lately(key: &str) -> Folder {
+    LATELY.with_borrow(|l| l.iter().find(|(k, _)| k == key).map(|(_, f)| f.clone()))
+}
+
+fn keep_lately(key: String, folder: Rc<Vec<Hit>>) {
+    LATELY.with_borrow_mut(|l| {
+        l.retain(|(k, _)| *k != key);
+        if l.len() >= LATELY_MAX {
+            l.remove(0);
+        }
+        l.push((key, folder));
+    });
+}
+
+/// A folder of a location, from the node's index of it.
+async fn read_folder(space: &str, loc: &str, path: &str) -> Folder {
+    #[derive(Deserialize)]
+    struct Answer {
+        entries: Vec<Hit>,
+    }
+    let url = format!(
+        "/list?space={}&location={}&path={}",
+        enc(space),
+        enc(loc),
+        enc(path)
+    );
+    let (status, bytes) = crate::host::request("GET", &url, None, None).await?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let answer: Answer = serde_json::from_slice(&bytes).ok()?;
+    Some(Rc::new(answer.entries))
+}
+
 /// A folder of a location's index (the computer may be off).
 #[component]
 fn LocationFolder(space: String, loc: String, path: String) -> Element {
     let reg = use_doc(space_doc(&space));
     let spine_doc = use_doc(spine::SPINE);
     let r = reg.loro();
-    let kinds = Kinds::load(&spine_doc.loro());
     let locations = space::locations(&r);
     let l = locations.iter().find(|x| x.id == loc).cloned();
     // Refetched whenever the location's index changes.
     let index = l.as_ref().map(|l| l.index.clone()).unwrap_or_default();
+    let key = format!("{space}/{loc}/{path}");
+    let kept = use_hook(|| CopyValue::new(lately(&key)));
     let (sp, lc, pt) = (space.clone(), loc.clone(), path.clone());
-    let rows = use_resource(use_reactive!(|(sp, lc, pt, index)| async move {
-        let _ = index;
-        get(format!(
-            "/list?space={}&location={}&path={}",
-            enc(&sp),
-            enc(&lc),
-            enc(&pt)
-        ))
-        .await
+    let rows = use_resource(use_reactive!(|(sp, lc, pt, index)| {
+        let key = key.clone();
+        async move {
+            let _ = index;
+            let folder = read_folder(&sp, &lc, &pt).await;
+            if let Some(f) = &folder {
+                keep_lately(key, f.clone());
+            }
+            folder
+        }
     }));
-    let items: Vec<Item> = rows()
-        .flatten()
-        .and_then(|v| v["entries"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .map(|h| hit_item(h, &kinds))
-        .collect();
+    let items = use_memo(move || {
+        let kinds = Kinds::load(&spine_doc.loro());
+        let folder = rows
+            .read()
+            .clone()
+            .flatten()
+            .or_else(|| kept.peek().clone());
+        folder.map(|f| f.iter().map(|h| h.item(&kinds)).collect::<Vec<Item>>())
+    });
+    let read = items.read().is_some();
+    let failed = !read && rows.read().is_some();
+    let listed = use_memo(move || items.read().clone().unwrap_or_default());
     let Some(l) = l else {
         return rsx! {
-            p { class: "empty", "This location is gone." }
+            p { class: if reg.synced() { "empty" } else { "empty waiting" },
+                if reg.synced() { "This location is gone." } else { "Loading…" }
+            }
         };
     };
     let holder_up = online(&reg).contains(&l.device);
@@ -944,10 +901,16 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
             LocationIgnores { reg: reg.clone(), loc: loc.clone() }
         }
         Items {
-            items,
+            items: listed,
             show_at: false,
-            empty: if l.index.is_empty() { "Not indexed yet." } else { "Empty." },
-            loading: rows().is_none(),
+            empty: if failed {
+                "This folder could not be read."
+            } else if l.index.is_empty() {
+                "Not indexed yet."
+            } else {
+                "This folder is empty."
+            },
+            loading: !read && !failed,
         }
     }
 }
@@ -1348,6 +1311,23 @@ pub fn sidecar_url(item: &Item, space: &str, kind: drive_sidecars::Kind) -> Opti
     }
 }
 
+thread_local! {
+    /// Thumbnails asked for that the node could not give, and when: most
+    /// sounds have no picture, and scrolling past them again asks nothing.
+    static NO_THUMB: RefCell<HashMap<String, f64>> = RefCell::default();
+}
+
+/// How long a missing thumbnail is not asked for again (its computer can
+/// come back).
+const NO_THUMB_MS: f64 = 5.0 * 60_000.0;
+
+fn no_thumb(url: &str) -> bool {
+    NO_THUMB.with_borrow(|n| {
+        n.get(url)
+            .is_some_and(|at| crate::host::now_ms() - at < NO_THUMB_MS)
+    })
+}
+
 /// An item's icon, with its thumbnail over it once that has loaded (lazily:
 /// only when it scrolls into view). No thumbnail, or none can be made: the
 /// icon stays.
@@ -1362,7 +1342,7 @@ pub fn KindIcon(icon: String, thumb: Option<String>, #[props(default)] class: St
         loaded.set(false);
         failed.set(false);
     }
-    let shown = thumb.filter(|_| !failed());
+    let shown = thumb.filter(|t| !failed() && !no_thumb(t));
     let has = loaded() && shown.is_some();
     rsx! {
         span { class: format!("kbox {class}{}", if has { " has" } else { "" }),
@@ -1376,7 +1356,13 @@ pub fn KindIcon(icon: String, thumb: Option<String>, #[props(default)] class: St
                     decoding: "async",
                     draggable: false,
                     onload: move |_| loaded.set(true),
-                    onerror: move |_| failed.set(true),
+                    onerror: {
+                        let t = t.clone();
+                        move |_| {
+                            NO_THUMB.with_borrow_mut(|n| n.insert(t.clone(), crate::host::now_ms()));
+                            failed.set(true);
+                        }
+                    },
                 }
             }
         }
@@ -1529,6 +1515,126 @@ async fn edit_pdf(hash: &str, edits: &[drive_view::PageEdit]) -> Result<(String,
     Ok((s(&v, "hash"), v["size"].as_u64().unwrap_or(0)))
 }
 
+/// The version of a tree file an item stands for; empty for another file.
+fn item_hash(item: &Item) -> String {
+    match &item.src {
+        Src::Tree { hash, .. } => hash.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The edits on their way, in context for the whole app.
+#[derive(Clone, Copy)]
+pub struct EditsHere(Signal<crate::saves::Edits>);
+
+pub fn use_edits_provider() -> EditsHere {
+    use_context_provider(|| EditsHere(Signal::new(crate::saves::Edits::default())))
+}
+
+fn use_edits() -> EditsHere {
+    use_context::<EditsHere>()
+}
+
+impl EditsHere {
+    fn state(self, file: &str) -> Option<Result<(), String>> {
+        self.0.read().state(file)
+    }
+
+    fn save(self, edit: crate::saves::Edit, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        let file = edit.file.clone();
+        if all.with_mut(|e| e.add(edit)) {
+            self.send(file, files, reg);
+        }
+    }
+
+    fn again(self, file: &str, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        if all.with_mut(|e| e.start(file)) {
+            self.send(file.to_string(), files, reg);
+        }
+    }
+
+    /// Send `file`'s edits one after another. The app's own task: it goes on
+    /// when the preview it came from is closed.
+    fn send(self, file: String, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        spawn_forever(async move {
+            loop {
+                // (On its own line: the look at the list ends before the wait.)
+                let next = all.peek().first(&file);
+                let Some(edit) = next else {
+                    break;
+                };
+                match put_blob(&edit.bytes).await {
+                    Ok(hash) => {
+                        let size = edit.bytes.len() as u64;
+                        put_version(&files, &reg, &file, &hash, size, &edit.base);
+                        all.with_mut(|e| e.sent(&file));
+                    }
+                    Err(why) => {
+                        if !all.with_mut(|e| e.refused(&file, why)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// A new version of a tree file, made here from `base`: point its entry at
+/// `hash`.
+fn put_version(files: &Doc, reg: &Doc, file: &str, hash: &str, size: u64, base: &str) {
+    let Some(id) = tree::parse_id(file) else {
+        return;
+    };
+    let names = crate::saves::names(&reg.peek());
+    files.edit(|d| {
+        let new = Content { hash, size };
+        let by = crate::saves::writer(d);
+        let _ = crate::saves::new_version(d, id, new, base, &by, &names);
+    });
+    reg.edit(|d| {
+        let _ = space::set_held(d, "node", hash, Some("stored"));
+    });
+}
+
+/// Whether an edit did not reach the Drive.
+pub fn any_not_saved(edits: EditsHere) -> bool {
+    !edits.0.read().not_saved().is_empty()
+}
+
+/// Edits that did not reach the Drive, wherever the app is by now.
+#[component]
+pub fn NotSaved() -> Element {
+    let left = use_edits().0.read().not_saved();
+    rsx! {
+        for (space, file, name) in left {
+            NotSavedOne { key: "{file}", space, file, name }
+        }
+    }
+}
+
+#[component]
+fn NotSavedOne(space: String, file: String, name: String) -> Element {
+    let edits = use_edits();
+    let files = use_doc(files_doc(&space));
+    let reg = use_doc(space_doc(&space));
+    rsx! {
+        div { class: "uploads",
+            div { class: "upmid",
+                span { class: "upline", "Not saved: {name}" }
+            }
+            button {
+                class: "primary",
+                onclick: move |_| edits.again(&file, files.clone(), reg.clone()),
+                "Try again"
+            }
+        }
+    }
+}
+
 /// The picked file, full screen: its viewer, with quick edits for files of
 /// the space's own tree (a new version of the file, as an upload makes).
 #[component]
@@ -1538,81 +1644,84 @@ pub fn Preview(space: String) -> Element {
     let reg = use_doc(space_doc(&space));
     let mut status = use_signal(String::new);
     let mut anchor = use_signal(|| None::<drive_view::Anchor>);
-    let Some(item) = (nav.selected)() else {
+    let edits = use_edits();
+    // The version what is typed here is made from: the one that was opened,
+    // then the one saved last.
+    let mut made_from = use_signal(|| match (nav.selected.peek()).as_ref().map(|i| &i.src) {
+        Some(Src::Tree { hash, .. }) => hash.clone(),
+        _ => String::new(),
+    });
+    // What the viewer shows: as it was opened (an edit saved from here is on
+    // the screen already), then what an edited PDF came to.
+    let mut shown = use_signal(|| nav.selected.peek().clone());
+    let mut picked = nav.selected;
+    let mut show = move |item: Item| {
+        shown.set(Some(item.clone()));
+        picked.set(Some(item));
+    };
+    let Some(item) = shown() else {
         return rsx! {};
     };
     let Some(url) = file_url(&item, &space) else {
         return rsx! {};
     };
-    // A new version of a tree file: point its entry at `hash`.
-    let commit = {
-        let files = files.clone();
-        let reg = reg.clone();
-        move |item: Item, hash: String, size: u64| {
-            let Src::Tree { id, .. } = &item.src else {
-                return;
-            };
-            let Some(tid) = tree::parse_id(id) else {
-                return;
-            };
-            files.edit(|d| {
-                let _ = tree::set_content(d, tid, size, &hash);
-            });
-            reg.edit(|d| {
-                let _ = space::set_held(d, "node", &hash, Some("stored"));
-            });
-            let mut next = item.clone();
-            next.size = size;
-            next.src = Src::Tree {
-                id: id.clone(),
-                hash,
-            };
-            let mut sel = nav.selected;
-            sel.set(Some(next));
-        }
+    let file = match &item.src {
+        Src::Tree { id, .. } => Some(id.clone()),
+        _ => None,
     };
-    let editable = matches!(item.src, Src::Tree { .. });
-    let on_save = editable.then(|| {
-        let item = item.clone();
-        let commit = commit.clone();
+    let on_save = file.clone().map(|file| {
+        let (files, reg, space, name) =
+            (files.clone(), reg.clone(), space.clone(), item.name.clone());
         EventHandler::new(move |bytes: Vec<u8>| {
-            let item = item.clone();
-            let commit = commit.clone();
-            spawn(async move {
-                status.set("Saving…".into());
-                match put_blob(&bytes).await {
-                    Ok(hash) => {
-                        commit(item, hash, bytes.len() as u64);
-                        status.set("Saved".into());
+            let base = made_from.replace(drive_files::hash::of_bytes(&bytes));
+            let edit = crate::saves::Edit {
+                space: space.clone(),
+                file: file.clone(),
+                name: name.clone(),
+                bytes,
+                base,
+            };
+            status.set(String::new());
+            edits.save(edit, files.clone(), reg.clone());
+        })
+    });
+    let on_pdf_edit = file.clone().map(|file| {
+        let (files, reg, item) = (files.clone(), reg.clone(), item.clone());
+        EventHandler::new(move |pages: Vec<drive_view::PageEdit>| {
+            let (files, reg, file, mut item) =
+                (files.clone(), reg.clone(), file.clone(), item.clone());
+            let base = made_from();
+            // (To its end, also when the preview is closed meanwhile.)
+            spawn_forever(async move {
+                let _ = status
+                    .try_write()
+                    .map(|mut s| *s = "Editing the PDF…".into());
+                let said = match edit_pdf(&base, &pages).await {
+                    Ok((hash, size)) => {
+                        put_version(&files, &reg, &file, &hash, size, &base);
+                        item.size = size;
+                        item.src = Src::Tree {
+                            id: file,
+                            hash: hash.clone(),
+                        };
+                        if let Ok(mut from) = made_from.try_write() {
+                            *from = hash;
+                            show(item);
+                        }
+                        "Saved".to_string()
                     }
-                    Err(e) => status.set(format!("Not saved: {e}")),
-                }
+                    Err(e) => format!("Not edited: {e}"),
+                };
+                let _ = status.try_write().map(|mut s| *s = said);
             });
         })
     });
-    let on_pdf_edit = match &item.src {
-        Src::Tree { hash, .. } if editable => {
-            let item = item.clone();
-            let hash = hash.clone();
-            Some(EventHandler::new(
-                move |edits: Vec<drive_view::PageEdit>| {
-                    let item = item.clone();
-                    let hash = hash.clone();
-                    let commit = commit.clone();
-                    spawn(async move {
-                        status.set("Editing the PDF…".into());
-                        match edit_pdf(&hash, &edits).await {
-                            Ok((new, size)) => {
-                                commit(item, new, size);
-                                status.set("Saved".into());
-                            }
-                            Err(e) => status.set(format!("Not edited: {e}")),
-                        }
-                    });
-                },
-            ))
-        }
-        _ => None,
+    let saving = file.as_ref().and_then(|f| edits.state(f));
+    let said = match &saving {
+        Some(Ok(())) => "Saving…".to_string(),
+        Some(Err(why)) => format!("Not saved: {why}"),
+        None if made_from() != item_hash(&item) => "Saved".to_string(),
+        None => status(),
     };
     let close = move |_| nav.preview.set(false);
     let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
@@ -1623,8 +1732,18 @@ pub fn Preview(space: String) -> Element {
                 b { "{item.name}" }
                 span { class: "ikind", "{item.kind.name} · {human(item.size)}" }
             }
-            if !status().is_empty() {
-                span { class: "fvstatus", "{status}" }
+            if !said.is_empty() {
+                span { class: "fvstatus", "{said}" }
+            }
+            if let (Some(Err(_)), Some(file)) = (&saving, &file) {
+                button {
+                    class: "primary",
+                    onclick: {
+                        let (files, reg, file) = (files.clone(), reg.clone(), file.clone());
+                        move |_| edits.again(&file, files.clone(), reg.clone())
+                    },
+                    "Try again"
+                }
             }
             a { class: "primary ghost", href: "{url}", "Download" }
             button { class: "x", title: "Close (Esc)", onclick: close, "✕" }

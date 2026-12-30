@@ -12,6 +12,8 @@
 //! diff), so an agent that rewrites one line does not overwrite what
 //! someone else is typing elsewhere in the page.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use loro::{ExportMode, Frontiers, LoroDoc, LoroText, UpdateOptions};
 
 /// A page document's id within an org, before the page's own id.
@@ -48,6 +50,21 @@ pub fn version(doc: &LoroDoc) -> Vec<u8> {
     doc.state_frontiers().encode()
 }
 
+/// The page's text and the version it is of. Not asked for one after the
+/// other: an edit that arrives in between would be in one and not in the
+/// other, and be taken out again (or put in twice) by the next
+/// [`merge_since`].
+pub fn read(doc: &LoroDoc) -> (String, Vec<u8>) {
+    doc.commit();
+    loop {
+        let at = version(doc);
+        let text = text(doc);
+        if version(doc) == at {
+            return (text, at);
+        }
+    }
+}
+
 /// Whether this copy of the page has `version` ([`version`]) and all that
 /// led to it: a copy that has not arrived, or is behind, does not.
 pub fn has_version(doc: &LoroDoc, version: &[u8]) -> bool {
@@ -58,12 +75,13 @@ pub fn has_version(doc: &LoroDoc, version: &[u8]) -> bool {
 /// at `version` (a file saved on disk since the last sync), merged into the
 /// page as it is now: both the page's edits since then and `text`'s stay
 /// (a three-way merge, by the CRDT itself: the edit is made on a fork at
-/// that version and imported).
+/// that version and imported). The version that is exactly `text` comes
+/// back: what the next edit of that file is to be merged against.
 ///
 /// # Errors
 ///
 /// A version this page does not have, or the merge failed.
-pub fn merge_since(doc: &LoroDoc, version: &[u8], text: &str) -> Result<(), String> {
+pub fn merge_since(doc: &LoroDoc, version: &[u8], text: &str) -> Result<Vec<u8>, String> {
     let base = Frontiers::decode(version).map_err(|e| e.to_string())?;
     let since = doc
         .frontiers_to_vv(&base)
@@ -78,11 +96,17 @@ pub fn merge_since(doc: &LoroDoc, version: &[u8], text: &str) -> Result<(), Stri
         .export(ExportMode::updates(&since))
         .map_err(|e| e.to_string())?;
     doc.import(&edit).map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(self::version(&fork))
 }
 
-/// A new page id: time-ordered and unique across devices.
+/// A new page id: time-ordered and unique across devices, and among the
+/// notes of a whole folder made in one millisecond.
 pub fn new_id(doc: &LoroDoc, now: i64) -> String {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let next = |last: i64| Some(now.max(last + 1));
+    let now = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
+        .map_or(now, |last| now.max(last + 1));
     format!("{now:x}-{:x}", doc.peer_id())
 }
 

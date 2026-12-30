@@ -456,6 +456,22 @@ impl Drive {
         }
     }
 
+    /// Edits brought into a document that were not made in it (merged on a
+    /// fork, as a file saved on disk is): sent and saved as [`Drive::commit`]
+    /// does with its own. `before`: the document's version without them.
+    pub fn commit_imported(&self, id: &str, before: &VersionVector) {
+        self.commit(id);
+        let Some((doc, _)) = self.open_doc(id) else {
+            return;
+        };
+        if doc.oplog_vv() == *before {
+            return;
+        }
+        self.tell_node(id, before);
+        let _ = self.0.events.send(Event::Changed(id.to_string()));
+        self.0.save.notify_one();
+    }
+
     pub fn set_presence(&self, id: &str, json: String) {
         if let Some(d) = self.0.docs.lock().expect("docs").get_mut(id) {
             d.presence = Some(json.clone());

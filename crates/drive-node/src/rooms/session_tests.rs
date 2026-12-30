@@ -166,7 +166,8 @@ async fn another_org_cannot_register_as_an_orgs_agent() {
             let p = drive_files::projects::add_project(d, "Song", "MusicRecording").unwrap();
             drive_files::projects::share_with_org(d, &p, "b", true).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms.auth.remember("tb", person("bob", &["b"])).await;
     assert!(rooms.may(&person("bob", &["b"]), "a/drive:space").await);
     let mut c = Client::connect(&rooms, "tb", Duration::from_secs(3600)).await;
@@ -204,7 +205,8 @@ async fn only_the_asked_agent_answers_a_fetch() {
             )
             .unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms.auth.remember("ta", person("agent", &["a"])).await;
     rooms.auth.remember("tm", person("mallory", &["a"])).await;
     let hour = Duration::from_secs(3600);
@@ -516,7 +518,8 @@ async fn a_mirror_s_file_comes_from_the_location_it_mirrors() {
             drive_files::space::add_location(d, &location("songs", "pc", "")).unwrap();
             drive_files::space::add_location(d, &location("songs-mirror", "nas", "songs")).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let blobs = drive_files::storage::StorageConfig::Fs {
         root: dir.path().join("blobs").to_string_lossy().into_owned(),
     }
@@ -628,7 +631,8 @@ async fn a_tree_file_the_node_does_not_hold_comes_from_its_working_copys_device(
             drive_files::tree::set_content(d, loose, chart.len() as u64, &hash).unwrap();
             *folder.lock().unwrap() = drive_files::tree::id_string(hey);
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .edit("a/drive:space", "t", |d| {
             drive_files::space::add_location(d, &location("songs", "pc", "")).unwrap();
@@ -645,7 +649,8 @@ async fn a_tree_file_the_node_does_not_hold_comes_from_its_working_copys_device(
             )
             .unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let c = crate::catalog::Catalog {
         rooms: rooms.clone(),
         blobs: blobs.clone(),
@@ -711,6 +716,134 @@ async fn a_tree_file_the_node_does_not_hold_comes_from_its_working_copys_device(
     assert_eq!(&body[..], &chart[..]);
 }
 
+/// The device whose working copy a file is in may be behind the tree (the
+/// newest save is on another one): its older version is not the answer, as
+/// an edit of it would undo that save. Whoever keeps the version the tree
+/// names is asked for it instead.
+#[tokio::test]
+async fn a_tree_file_is_never_answered_with_another_version() {
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: dir.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    let behind = blobs.put(b"Verse: G C D".to_vec()).await.unwrap();
+    let newest = b"Verse: G C D Em".to_vec();
+    let hash = drive_files::hash::of_bytes(&newest);
+    let songs = rooms
+        .edit("a/drive:files", "t", |d| {
+            let songs = drive_files::tree::mkdir(d, None, "Songs").unwrap();
+            let f = drive_files::tree::create_file(d, Some(songs), "chart.kf").unwrap();
+            drive_files::tree::set_content(d, f, newest.len() as u64, &hash).unwrap();
+            drive_files::tree::id_string(songs)
+        })
+        .await
+        .unwrap();
+    rooms
+        .edit("a/drive:space", "t", |d| {
+            drive_files::space::add_location(
+                d,
+                &drive_files::space::Location {
+                    id: "songs".into(),
+                    name: "songs".into(),
+                    device: "pc".into(),
+                    path: "/songs".into(),
+                    volume: String::new(),
+                    storage: String::new(),
+                    mirror_of: String::new(),
+                    index: String::new(),
+                    files: 0,
+                    bytes: 0,
+                    built: 0,
+                },
+            )
+            .unwrap();
+            drive_files::working::bind(
+                d,
+                &drive_files::working::WorkingCopy {
+                    root: songs.clone(),
+                    device: "pc".into(),
+                    location: "songs".into(),
+                    sub: String::new(),
+                    added: 1,
+                },
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    rooms.auth.remember("ta", person("agent", &["a"])).await;
+    let mut agent = Client::connect(&rooms, "ta", Duration::from_secs(3600)).await;
+    agent.send(ToNode::Agent {
+        space: "a".into(),
+        device: "pc".into(),
+    });
+    while !rooms.agent_online("a", "pc").await {
+        tokio::task::yield_now().await;
+    }
+    // Its disk has the version before.
+    tokio::spawn(async move {
+        while let Some(m) = agent.recv.recv().await {
+            if let ToClient::Fetch { req, .. } = m {
+                agent.send(ToNode::Fetched {
+                    req,
+                    result: Ok(behind.clone()),
+                });
+            }
+        }
+    });
+    let c = crate::catalog::Catalog {
+        rooms: rooms.clone(),
+        blobs: blobs.clone(),
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let ask = || {
+        let query: std::collections::HashMap<String, String> = [
+            ("space".to_string(), "a".to_string()),
+            ("path".to_string(), "Songs/chart.kf".to_string()),
+        ]
+        .into();
+        crate::adopted::file(State(c.clone()), Query(query), axum::http::HeaderMap::new())
+    };
+    assert_eq!(ask().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let on_disk = dir.path().join("keepers-copy");
+    std::fs::write(&on_disk, &newest).unwrap();
+    let keepers = Arc::new(Keepers {
+        file: on_disk,
+        asked: Default::default(),
+    });
+    assert!(rooms.blob_source.set(keepers.clone()).is_ok());
+    let res = ask().await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], &newest[..]);
+    assert_eq!(*keepers.asked.lock().unwrap(), vec![hash.clone()]);
+}
+
+/// Devices that keep a file, through what runs beside the node: which
+/// hashes it was asked for.
+struct Keepers {
+    file: std::path::PathBuf,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl super::BlobSource for Keepers {
+    fn get<'a>(
+        &'a self,
+        hash: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>> {
+        self.asked.lock().unwrap().push(hash.to_string());
+        Box::pin(async move { Ok(self.file.clone()) })
+    }
+}
+
 /// A tree file in no working copy (a setlist, a session) is brought by hash
 /// from the devices that keep it, through what runs beside the node, and
 /// kept here; one too big to keep is not asked for at all.
@@ -718,19 +851,6 @@ async fn a_tree_file_the_node_does_not_hold_comes_from_its_working_copys_device(
 async fn a_tree_file_in_no_working_copy_is_brought_by_hash_from_its_keepers() {
     use axum::extract::{Query, State};
     use axum::http::StatusCode;
-    struct Keepers {
-        file: std::path::PathBuf,
-        asked: std::sync::Mutex<Vec<String>>,
-    }
-    impl super::BlobSource for Keepers {
-        fn get<'a>(
-            &'a self,
-            hash: &'a str,
-        ) -> futures::future::BoxFuture<'a, Result<std::path::PathBuf, String>> {
-            self.asked.lock().unwrap().push(hash.to_string());
-            Box::pin(async move { Ok(self.file.clone()) })
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let rooms = rooms(dir.path(), refusing_issuer().await).await;
     let blobs = drive_files::storage::StorageConfig::Fs {
@@ -752,7 +872,8 @@ async fn a_tree_file_in_no_working_copy_is_brought_by_hash_from_its_keepers() {
             let big = drive_files::tree::create_file(d, Some(sets), "huge.wav").unwrap();
             drive_files::tree::set_content(d, big, 5 << 30, &"b".repeat(64)).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let c = crate::catalog::Catalog {
         rooms: rooms.clone(),
         blobs: blobs.clone(),
@@ -968,7 +1089,8 @@ async fn a_link(rooms: &Rooms, level: drive_files::projects::Level, expires: i64
             };
             projects::add_share_grant(d, LINK, &project, &[], "test", &grant).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms
         .edit(&drive_files::files_doc("a"), "test", |d| {
             let mut folder = None;
@@ -978,7 +1100,8 @@ async fn a_link(rooms: &Rooms, level: drive_files::projects::Level, expires: i64
             let song = tree::create_file(d, folder, "Paper Boats.session").unwrap();
             tree::set_content(d, song, 3, "abc").unwrap();
         })
-        .await;
+        .await
+        .unwrap();
 }
 
 /// `said` as the others hear it from a link's holder.
@@ -1069,7 +1192,8 @@ async fn a_links_holder_meets_the_others_and_the_node_says_what_they_may_do() {
         .edit(&drive_files::space_doc("a"), "test", |d| {
             remove_share(d, LINK).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     guest
         .ended("access changed: reconnect", super::Ended::AccessNarrowed)
         .await;
@@ -1099,7 +1223,8 @@ async fn a_link_run_out_or_changed_ends_there_and_then() {
             };
             drive_files::projects::add_share_grant(d, LINK, &project, &[], "test", &grant).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     guest
         .ended("access changed: reconnect", super::Ended::AccessNarrowed)
         .await;

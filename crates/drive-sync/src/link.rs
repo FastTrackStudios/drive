@@ -51,7 +51,9 @@ pub async fn link(
         joined: &mut HashSet<DocId>,
         id: DocId,
     ) {
-        let version_vector = rooms.attach(peer, tx, &id).await;
+        let Some(version_vector) = rooms.attach(peer, tx, &id).await else {
+            return;
+        };
         let _ = up.send(ToNode::Join {
             doc: id.clone(),
             version_vector,

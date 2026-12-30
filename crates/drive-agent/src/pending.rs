@@ -265,10 +265,14 @@ impl Pending {
     }
 
     /// The blobs due for a try now, and how long until the next one after
-    /// them is (none: nothing else waits).
+    /// them is (none: nothing else waits). A time further off than the
+    /// longest wait was written while the clock was ahead: due too.
     pub fn due(&self, now: i64) -> (Vec<Item>, Option<Duration>) {
-        let (due, later): (Vec<Item>, Vec<Item>) =
-            self.list().into_iter().partition(|i| i.next <= now);
+        let latest = now + MAX_WAIT.as_millis() as i64;
+        let (due, later): (Vec<Item>, Vec<Item>) = self
+            .list()
+            .into_iter()
+            .partition(|i| i.next <= now || i.next > latest);
         let next = later
             .iter()
             .map(|i| Duration::from_millis((i.next - now).max(0) as u64))
@@ -286,7 +290,7 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        sync_file(&f)?;
         std::fs::rename(&tmp, dest)?;
         sync_dir(dest)
     })();
@@ -300,9 +304,46 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// the disk.
 pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     match path.parent() {
-        Some(d) => std::fs::File::open(d)?.sync_all(),
+        Some(d) => sync_folder(d),
         None => Ok(()),
     }
+}
+
+/// A folder's own list of names, on the disk. Done when its file system
+/// does not know how (some network shares): there is nothing more to ask.
+pub(crate) fn sync_folder(dir: &Path) -> std::io::Result<()> {
+    match sync_file(&std::fs::File::open(dir)?) {
+        Err(e) if is_unsupported(&e) => Ok(()),
+        r => r,
+    }
+}
+
+/// A file's bytes, on the disk: as far as its file system can (macOS asks
+/// for the drive's own cache to be emptied too, which shares refuse).
+pub(crate) fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
+    match f.sync_all() {
+        #[cfg(unix)]
+        Err(e) if is_unsupported(&e) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for as long as `f` is.
+            match unsafe { libc::fsync(f.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+        r => r,
+    }
+}
+
+fn is_unsupported(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let known = matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+    );
+    #[cfg(not(unix))]
+    let known = true;
+    known || e.kind() == std::io::ErrorKind::Unsupported
 }
 
 #[cfg(test)]
@@ -387,6 +428,24 @@ mod tests {
         q.add_in_place(&h(7), 1, at(&old)).unwrap();
         q.add_in_place(&h(7), 1, at(&new)).unwrap();
         assert_eq!(q.get(&h(7)).unwrap().in_place, Some(at(&new)));
+    }
+
+    #[test]
+    fn a_try_put_off_by_a_clock_that_was_ahead_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Pending::new(dir.path());
+        let now = drive_files::now_ms();
+        let half = MAX_WAIT.as_millis() as i64 / 2;
+        for (n, next) in [(1, now + 365 * 24 * 3600 * 1000), (2, now + half)] {
+            q.add(&h(n), 1).unwrap();
+            let mut item = q.get(&h(n)).unwrap();
+            item.next = next;
+            q.write(&item).unwrap();
+        }
+        let (due, wait) = q.due(now);
+        let due: Vec<String> = due.into_iter().map(|i| i.hash).collect();
+        assert_eq!(due, [h(1)]);
+        assert_eq!(wait, Some(Duration::from_millis(half as u64)));
     }
 
     #[test]

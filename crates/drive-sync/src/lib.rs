@@ -36,7 +36,7 @@ pub mod net;
 pub use drive_proto::{DocId, DocInfo, Peer, ToClient, ToNode};
 pub use link::{Hello, link};
 pub use listings::{Heard, Listings};
-pub use rooms::{Change, IDLE, Outbox, Rooms};
+pub use rooms::{Change, IDLE, Outbox, REJOIN, Rooms, Unreadable};
 pub use serve::{Access, serve};
 pub use store::{BoxFuture, DirStore, MemStore, Store};
 

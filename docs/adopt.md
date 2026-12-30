@@ -94,9 +94,10 @@ They show the Drive tree as the mount does.
   folders that are there only on the way to them (`source: above`). The
   adoptions are read once per version of the space document, with the
   space's other names. `GET /tree/file?space=&path=` reads a file by its
-  logical path: a tree file from its blob, an adopted one from the
-  node's copy when it is kept available, else through its location
-  (`/fetch`).
+  logical path: a tree file from its blob (or a device that has the
+  version the tree names: another one is never the answer, `503` while
+  none of those is on), an adopted one from the node's copy when it is
+  kept available, else through its location (`/fetch`).
 - **The app** adds the adopted folders to a Drive folder from the space
   document, each saying where it is (`on Studio PC · Songs`). Opening one
   lists it through `/tree`. Its files are the location's files, so they

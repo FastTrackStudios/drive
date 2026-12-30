@@ -62,6 +62,10 @@ pub struct Synced {
     /// file saved on disk since merges with the page's own edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_at: Vec<u8>,
+    /// It came down over another version that was here: a program that had
+    /// that one open may still save over this one without having seen it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 impl Synced {
@@ -75,6 +79,7 @@ impl Synced {
             mtime: d.mtime,
             ctime: d.ctime,
             page_at,
+            replaced: false,
         }
     }
 
@@ -107,9 +112,8 @@ pub enum Action {
     TrashInTree { rel: String, id: String },
     /// Gone from the tree, unchanged on disk: the file to `.drive-trash`.
     TrashOnDisk { rel: String },
-    /// Changed on both sides: unless the bytes turn out the same, the disk
-    /// version is kept beside it under a conflict name (and goes up), and
-    /// the tree's comes down at `rel`.
+    /// Changed on both sides: unless the bytes turn out the same, both are
+    /// kept: the disk's at `rel`, the tree's beside it under a conflict name.
     Conflict {
         rel: String,
         id: String,
@@ -297,23 +301,6 @@ fn unchanged_on_disk(d: &OnDisk, s: &Synced) -> bool {
     d.size == s.size && d.mtime == s.mtime
 }
 
-/// `name.ext` → `name (conflict DEVICE YYYY-MM-DD).ext`.
-pub fn conflict_name(rel: &str, device: &str, date: &str) -> String {
-    let (dir, name) = match rel.rsplit_once('/') {
-        Some((d, n)) => (Some(d), n),
-        None => (None, rel),
-    };
-    let tag = format!(" (conflict {device} {date})");
-    let named = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem}{tag}.{ext}"),
-        _ => format!("{name}{tag}"),
-    };
-    match dir {
-        Some(d) => format!("{d}/{named}"),
-        None => named,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +327,7 @@ mod tests {
             mtime,
             ctime: 0,
             page_at: Vec::new(),
+            replaced: false,
         }
     }
     fn m<V: Clone>(items: &[(&str, V)]) -> BTreeMap<String, V> {
@@ -514,15 +502,5 @@ mod tests {
                 hash: "h".into()
             }]
         );
-    }
-
-    #[test]
-    fn conflict_names_keep_the_extension_and_the_folder() {
-        assert_eq!(
-            conflict_name("Mix/song.rpp", "Laptop", "2026-11-24"),
-            "Mix/song (conflict Laptop 2026-11-24).rpp"
-        );
-        assert_eq!(conflict_name("README", "L", "d"), "README (conflict L d)");
-        assert_eq!(conflict_name(".hidden", "L", "d"), ".hidden (conflict L d)");
     }
 }
