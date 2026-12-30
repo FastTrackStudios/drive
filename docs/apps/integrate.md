@@ -4,6 +4,8 @@ What an app has to write to keep its documents in the Drive, open and save
 its files, and show the tags, the comments and where things are saved. One
 small app does all of it and is there to copy from:
 [`crates/drive-dioxus/examples/notes.rs`](../../crates/drive-dioxus/examples/notes.rs).
+
+![The example app: a note, a mix opened from Drive, its state, tags and comments](notes.png)
 Written 2026-12-29.
 
 | An app wants | It writes |
