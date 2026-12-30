@@ -16,6 +16,8 @@
 //! - `policies`: protection rules (3-2-1 and the like) over locations;
 //! - `devices.<id>.build_group`: which devices share kache build caches
 //!   (docs/kache.md);
+//! - `devices.<id>.session_ends`, `session_due`: when the device's sign-in
+//!   ends and from when it renews it ([`sign_in`], docs/auth.md);
 //! - `adopted`: folders taken over in place, by the logical path they
 //!   show at in the Drive tree ([`crate::adopt`]);
 //! - `nodes`: the iroh endpoint ids of the nodes that keep the space (a
@@ -271,6 +273,73 @@ pub fn build_groups(doc: &LoroDoc) -> std::collections::HashMap<String, String> 
             (!g.is_empty()).then(|| (k.to_string(), g))
         })
         .collect()
+}
+
+/// A device's sign-in (ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    /// When it ends, or ended.
+    pub ends: i64,
+    /// From when on the device renews it.
+    pub due: i64,
+}
+
+/// What a device says of its sign-in, while it still can: once refused, it
+/// reaches no node to tell anyone. `None`: it has no sign-in. A device that
+/// is not in the registry is not brought back. Written only when it changed
+/// (`true`).
+pub fn set_session(
+    doc: &LoroDoc,
+    device: &str,
+    session: Option<Session>,
+) -> loro::LoroResult<bool> {
+    let Some(m) = child(&doc.get_map("devices"), device) else {
+        return Ok(false);
+    };
+    if session == session_of(&m) {
+        return Ok(false);
+    }
+    match session {
+        Some(s) => {
+            m.insert("session_ends", s.ends)?;
+            m.insert("session_due", s.due)?;
+        }
+        None => {
+            m.delete("session_ends")?;
+            m.delete("session_due")?;
+        }
+    }
+    Ok(true)
+}
+
+fn session_of(device: &LoroMap) -> Option<Session> {
+    let (ends, due) = (n(device, "session_ends"), n(device, "session_due"));
+    (ends > 0).then_some(Session { ends, due })
+}
+
+/// What is wrong with a device's sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    /// It ended then (ms): the device is out until someone signs it in.
+    Ended(i64),
+    /// It ends then (ms), and the device, which is on, has not renewed it.
+    Ending(i64),
+}
+
+/// How long a renewal may take (the issuer away, the device busy) before it
+/// is one that does not come.
+const LATE: i64 = 86_400_000;
+
+/// What is wrong with `device`'s sign-in at `now` (ms), if anything. A
+/// device that is `live` (connected now) is let in, whatever its sign-in:
+/// the node's own computer needs none.
+pub fn sign_in(doc: &LoroDoc, device: &str, live: bool, now: i64) -> Option<SignIn> {
+    let s = session_of(&child(&doc.get_map("devices"), device)?)?;
+    match (s.ends <= now, live) {
+        (true, false) => Some(SignIn::Ended(s.ends)),
+        (false, true) if now - s.due > LATE => Some(SignIn::Ending(s.ends)),
+        _ => None,
+    }
 }
 
 /// Replace a device's roles (`storage-server`, `workstation`, `client`).
@@ -1024,6 +1093,46 @@ mod tests {
         assert!(!build_groups(&d).contains_key("vps"));
         // The endpoint stays as it was.
         assert_eq!(endpoints(&d)["pc"].0, "e1");
+    }
+
+    /// A computer whose sign-in ended while it was away is said to be
+    /// signed out; a connected one never is.
+    #[test]
+    fn a_device_away_past_its_sign_in_is_signed_out() {
+        const DAY: i64 = 86_400_000;
+        let d = LoroDoc::new();
+        for (added, id) in [(1, "studio"), (2, "older")] {
+            add_device(&d, &Device { added, ..dev(id) }).unwrap();
+        }
+        let before = devices(&d);
+        let end = 100 * DAY;
+        let session = Some(Session {
+            ends: end,
+            due: end - 15 * DAY,
+        });
+        assert!(set_session(&d, "studio", session).unwrap());
+        d.commit();
+        let written = d.oplog_vv();
+        assert!(!set_session(&d, "studio", session).unwrap());
+        d.commit();
+        assert_eq!(d.oplog_vv(), written, "nothing is written again");
+
+        let at = |device: &str, live, now| sign_in(&d, device, live, now);
+        assert_eq!(at("studio", false, end - DAY), None, "only off");
+        assert_eq!(at("studio", false, end), Some(SignIn::Ended(end)));
+        assert_eq!(at("studio", true, end + DAY), None, "it is let in");
+        assert_eq!(at("studio", true, end - DAY), Some(SignIn::Ending(end)));
+        assert_eq!(at("studio", true, end - 15 * DAY), None, "being renewed");
+        assert_eq!(at("older", false, end), None, "a Drive that says nothing");
+
+        // The rest of the entry reads as before.
+        assert_eq!(devices(&d), before);
+        assert!(set_session(&d, "studio", None).unwrap());
+        assert_eq!(at("studio", false, end), None);
+        // One removed meanwhile stays removed.
+        remove_device(&d, "older").unwrap();
+        assert!(!set_session(&d, "older", session).unwrap());
+        assert_eq!(devices(&d).len(), 1);
     }
 
     fn loc(id: &str) -> Location {

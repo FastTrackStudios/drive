@@ -127,6 +127,29 @@ impl Agent {
         }
     }
 
+    /// Say in the registry when this device's sign-in ends, or ended: once
+    /// the node refuses it, the space's other computers still say why it
+    /// is away. Written only when it changed.
+    pub fn publish_session(&self, session: Option<space::Session>) {
+        let me = self.device_id();
+        if space::set_session(&self.space, &me, session).unwrap_or(false) {
+            self.commit_space();
+        }
+    }
+
+    /// Since when (ms) `device` is signed out, if it is. Not known, so not
+    /// said, while this device is not connected itself.
+    pub fn signed_out_since(&self, device: &str) -> Option<i64> {
+        if !self.drive.is_online() {
+            return None;
+        }
+        let live = crate::daemon::online_devices(self).contains(device);
+        match space::sign_in(&self.space, device, live, drive_files::now_ms())? {
+            space::SignIn::Ended(at) => Some(at),
+            space::SignIn::Ending(_) => None,
+        }
+    }
+
     /// Put this device's endpoint (and its address now) in the registry;
     /// written only when it changed.
     pub fn publish_endpoint(&self) {

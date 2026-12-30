@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_dioxus::{Doc, Status, use_doc, use_docs};
+use drive_files::space::SignIn;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
@@ -234,6 +235,25 @@ pub fn needs_update(
             it.version
         )
     })
+}
+
+/// What is wrong with `device`'s sign-in now, if anything. Nothing is said
+/// while this app is not connected: who is here, and what the registry
+/// says of it, may be old.
+pub fn sign_in(reg: &Doc, status: Status, up: &[String], device: &str) -> Option<SignIn> {
+    if status != Status::Online || !reg.synced() {
+        return None;
+    }
+    let live = up.iter().any(|d| d == device);
+    space::sign_in(&reg.loro(), device, live, crate::host::now_ms() as i64)
+}
+
+/// What to say of a sign-in that ended or is about to.
+pub fn sign_in_words(s: SignIn) -> String {
+    match s {
+        SignIn::Ended(at) => format!("Signed out since {}: run drive sign-in on it", date(at)),
+        SignIn::Ending(at) => format!("Sign-in ends {} and is not renewed yet", date(at)),
+    }
 }
 
 pub fn tree_item(
@@ -2102,7 +2122,23 @@ fn review_player_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Speaks, needs_update, review_player_id, safe_href, speaks_of};
+    use super::{
+        SignIn, Speaks, needs_update, review_player_id, safe_href, sign_in_words, speaks_of,
+    };
+
+    #[test]
+    fn a_signed_out_computer_says_since_when_and_what_to_do() {
+        // Noon, so it is that day in most time zones.
+        let at = 1_798_891_200_000;
+        assert_eq!(
+            sign_in_words(SignIn::Ended(at)),
+            "Signed out since Jan 2, 2027: run drive sign-in on it"
+        );
+        assert_eq!(
+            sign_in_words(SignIn::Ending(at)),
+            "Sign-in ends Jan 2, 2027 and is not renewed yet"
+        );
+    }
 
     #[test]
     fn an_older_device_or_one_lacking_a_capability_wants_updating() {

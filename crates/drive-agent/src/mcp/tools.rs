@@ -67,7 +67,7 @@ pub fn defs() -> Vec<Def> {
         Def {
             name: "devices",
             title: "Computers",
-            description: "Every computer (and phone, server) in the space: whether it is on now, its roles (workstation, storage-server), its disks with size and free space, and how many indexed folders it has. Start a survey here.",
+            description: "Every computer (and phone, server) in the space: whether it is on now or since when it is signed out, its roles (workstation, storage-server), its disks with size and free space, and how many indexed folders it has. Start a survey here.",
             write: false,
             schema: props(json!({}), &[]),
         },
