@@ -174,7 +174,7 @@ pub fn ProjectView(space: String, id: String) -> Element {
                         let at = format!("{owner} · {lname} /{}", part.path);
                         // In the Drive tree, or lent by another org: not on
                         // one computer this one knows of.
-                        let live = l.map(|l| up.contains(&l.device));
+                        let live = l.map(|l| space::location_online(&r, l, &up));
                         let go = if part.in_tree() {
                             Place::Drive(
                                 drive_files::tree::resolve(&tree_doc.peek(), &part.path)

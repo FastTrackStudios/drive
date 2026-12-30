@@ -598,6 +598,12 @@ fn media_of(name: &str) -> Option<&'static str> {
     }
 }
 
+fn link_id(token: &str) -> String {
+    let mut h = blake3::Hasher::new_derive_key("drive link id v1");
+    h.update(token.as_bytes());
+    h.finalize().to_hex()[..16].to_string()
+}
+
 fn guest_name(raw: &str) -> &str {
     let mut name = raw.trim();
     loop {
@@ -632,9 +638,10 @@ pub async fn comments(
     };
     let id = drive_proto::qualify(r.space_of(part), &r.target(part, f).doc_id());
     let threads = c.rooms.peek(&id, comments::threads).await;
+    let link = link_id(&token);
     let json: Vec<serde_json::Value> = threads
         .into_iter()
-        .filter(|t| !t.root.deleted)
+        .filter(|t| !t.root.deleted && (t.root.link == link || t.root.shown))
         .map(|t| {
             serde_json::json!({
                 "id": t.root.id,
@@ -705,7 +712,7 @@ pub async fn comment(
     let added = c
         .rooms
         .edit(&id, &by, |d| {
-            comments::add(
+            comments::add_from(
                 d,
                 comments::New {
                     author: &author,
@@ -715,6 +722,7 @@ pub async fn comment(
                     version: &f.sampled,
                     parent: None,
                 },
+                &link_id(&token),
                 now,
             )
             .map_err(|e| e.to_string())
