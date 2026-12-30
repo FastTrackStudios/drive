@@ -244,7 +244,8 @@ fn keep_for_the_system(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, S
 }
 
 /// `name` as one file name: no folders, nothing that starts a hidden file
-/// or climbs out of the folder, and never empty.
+/// or climbs out of the folder, never empty, and no longer than a file system
+/// takes (255 bytes), its ending kept: the system picks the viewer by it.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 fn file_name(name: &str) -> String {
     let flat: String = name
@@ -259,11 +260,26 @@ fn file_name(name: &str) -> String {
         .collect();
     let flat = flat.trim().trim_start_matches('.');
     if flat.is_empty() {
-        "file".to_string()
-    } else {
-        flat.to_string()
+        return "file".to_string();
     }
+    if flat.len() <= NAME_BYTES {
+        return flat.to_string();
+    }
+    let ending = flat
+        .rfind('.')
+        .map(|at| &flat[at..])
+        .filter(|e| e.len() <= 16)
+        .unwrap_or_default();
+    let stem = &flat[..flat.len() - ending.len()];
+    let mut end = NAME_BYTES - ending.len();
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ending}", &stem[..end])
 }
+
+/// The longest file name APFS (and most others) takes, in bytes.
+const NAME_BYTES: usize = 255;
 
 /// Text to the system clipboard. `false` when it did not get there: no
 /// clipboard to reach (no display, as on CI; a phone) or it refused. That
@@ -513,6 +529,16 @@ mod share_tests {
         assert_eq!(file_name(".hidden"), "hidden");
         assert_eq!(file_name("  "), "file");
         assert_eq!(file_name(""), "file");
+    }
+
+    #[test]
+    fn a_name_too_long_for_the_phone_is_cut_and_keeps_its_ending() {
+        let long = format!("{}.wav", "é".repeat(200));
+        let cut = file_name(&long);
+        assert!(cut.len() <= 255 && cut.ends_with("é.wav"), "{cut}");
+        // Only a dot far from the end: no ending to keep.
+        let odd = format!("a.{}", "b".repeat(400));
+        assert_eq!(file_name(&odd).len(), 255);
     }
 
     #[test]

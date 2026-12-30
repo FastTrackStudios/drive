@@ -7,7 +7,9 @@
 #                              upload to TestFlight from the branch it is run
 #                              on, so a build can reach the owner's phone
 #                              without a release tag.
-#   tag v*.*.*                 build, sign, upload to TestFlight. The tag's
+#   tag v*.*.*                 nothing, unless the repository variable
+#                              DRIVE_IOS_ON_TAG is `true` (it is off): then
+#                              build, sign, upload to TestFlight. The tag's
 #                              version is stamped into the checkout first
 #                              (scripts/release.sh stamp) and must match, as in
 #                              the release build.
@@ -53,6 +55,9 @@ permissions:
 
 jobs:
   ios:
+    # A release tag makes no iPhone build unless the owner has said so, once:
+    # the repository variable DRIVE_IOS_ON_TAG set to `true`.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') || vars.DRIVE_IOS_ON_TAG == 'true' }}
     runs-on: [self-hosted, macos, task-release-mac]
     # A job with no runner just queues and is eventually cancelled, which reads
     # as "cancelled", not "failed". A timeout turns a missing Mac into a red X.

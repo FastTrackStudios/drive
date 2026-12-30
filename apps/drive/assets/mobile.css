@@ -32,7 +32,44 @@
 .sheetrow .sicon { width: 22px; height: 22px; }
 .sheetlist .hint { color: var(--as-muted); padding: 8px 10px; }
 
+/* Fields of 16 pixels where there is no mouse: iOS zooms the whole page in on
+   a smaller one, and leaves it zoomed. */
+@media (pointer: coarse) {
+  input:not([type=checkbox]):not([type=radio]):not([type=color]), select, textarea { font-size: 16px !important; }
+}
+
+/* A phone: targets a thumb can hit (44 points). */
 @media (max-width: 599px) {
   /* app-shell's phone layout (below 600 points): its sheet holds the inspector. */
   .tab.picked .inspector { display: none; }
+
+  .as-search { min-height: 44px; }
+
+  /* The bar over a page, and the drawer. */
+  .as-topbar .as-hov, .as-hov.as-tool, .as-sidebar > div > .as-hov { min-width: 44px !important; min-height: 44px !important; flex: none; }
+  .as-sidebar .as-sidebar-item { min-height: 44px !important; }
+  .as-sidebar .as-section-heading { min-height: 36px !important; }
+  .as-sidebar input.sidenew { height: 44px; }
+
+  /* Buttons and pickers. */
+  .primary, .actions select, .sortpick, .fieldpick, .seg button, .tagadd, .mode-button, .toggle, .dcm button, .rulehead .back { min-height: 44px; }
+  .part .x, .mini.x, .fullview .x { min-width: 44px; min-height: 44px; }
+  .tagx { position: relative; }
+  .tagx::after { content: ""; position: absolute; inset: -9px; }
+  .part .partmain { min-height: 44px; }
+  label.pin { min-height: 44px; display: inline-flex; align-items: center; }
+  .seg button { padding-left: 14px; padding-right: 14px; }
+  .siteissues summary { min-height: 44px; align-content: center; }
+  .iacts { flex-wrap: wrap; }
+
+  /* The system's own picker is a white box on this page. */
+  select.sortpick, select.fieldpick { appearance: none; -webkit-appearance: none; background: var(--surface-2); color: var(--ink); border: 1px solid var(--rule); border-radius: 10px; padding: 0 12px; font-family: inherit; max-width: 100%; }
+
+  /* The round button uploads and makes folders: not twice. */
+  .viewhead .newfolder, .viewhead .uploadbtn { display: none; }
+
+  /* A project's name over its own line, not cut short by its kind. */
+  .projhead { flex-wrap: wrap; }
+  .projhead .pmain { flex: 1 1 60%; min-width: 0; }
+  .projhead .pname { width: 100%; font-size: 22px !important; text-overflow: ellipsis; }
 }

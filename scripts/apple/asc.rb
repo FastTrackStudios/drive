@@ -32,8 +32,6 @@ module Asc
     "#{input}.#{Base64.urlsafe_encode64(r + s, padding: false)}"
   end
 
-  TOKEN = jwt
-
   # One request; the parsed answer. A refusal ends the script with the
   # API's own words (they carry no secret).
   def self.api(method, path, body = nil)
@@ -41,9 +39,10 @@ module Asc
     req = case method
           when :get then Net::HTTP::Get.new(uri)
           when :post then Net::HTTP::Post.new(uri)
+          when :patch then Net::HTTP::Patch.new(uri)
           when :delete then Net::HTTP::Delete.new(uri)
           end
-    req["Authorization"] = "Bearer #{TOKEN}"
+    req["Authorization"] = "Bearer #{jwt}"
     req["Content-Type"] = "application/json"
     req.body = JSON.dump(body) if body
     res = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |h| h.request(req) }

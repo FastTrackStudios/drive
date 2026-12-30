@@ -119,9 +119,15 @@ Connect key are on that Mac, never in GitHub):
 - **Run workflow** with `upload` on builds, signs and uploads to TestFlight from
   the branch chosen, with no release tag (the marketing version is the latest
   release's, the build number unix seconds);
-- a **release tag** (`v*.*.*`) stamps the tag's version, then builds, signs and
-  uploads, and adds a line to the Release's notes. It is a separate run from
-  the release's own jobs: a failure here does not stop a release.
+- a **release tag** (`v*.*.*`) does nothing here, unless the repository variable
+  `DRIVE_IOS_ON_TAG` is `true` (it is off): then it stamps the tag's version,
+  builds, signs and uploads, and adds a line to the Release's notes. It is a
+  separate run from the release's own jobs: a failure here does not stop a
+  release.
+
+What to Test, and whether a build has reached the internal testers:
+`ruby scripts/apple/what-to-test.rb app.fasttrackstudio.drive BUILD notes.txt`
+(on that Mac, with `~/.appstoreconnect/config.env` exported).
 
 The upload needs an **App Store Connect app record** for
 `app.fasttrackstudio.drive`, which the API cannot create: App Store Connect,
