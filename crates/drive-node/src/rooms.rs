@@ -803,10 +803,8 @@ impl Rooms {
                 let _ = out.send(ToClient::Docs { prefix, docs });
             }
             ToNode::ListUnsubscribe { prefix } => listings.unsubscribe(&prefix),
-            ToNode::Titles { prefix } => {
-                if listings.want_titles(&self.sync, &prefix) {
-                    let _ = out.send(self.titles(who, &prefix).await);
-                }
+            ToNode::Titles { prefix } if listings.want_titles(&self.sync, &prefix) => {
+                let _ = out.send(self.titles(who, &prefix).await);
             }
             _ => {}
         }
