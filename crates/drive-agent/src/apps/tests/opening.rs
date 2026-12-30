@@ -9,10 +9,7 @@ use drive_local::{Client, Step};
 use super::*;
 
 /// Blocking client work beside the async world.
-async fn app<T: Send + 'static>(
-    dir: &Path,
-    f: impl FnOnce(Client) -> T + Send + 'static,
-) -> T {
+async fn app<T: Send + 'static>(dir: &Path, f: impl FnOnce(Client) -> T + Send + 'static) -> T {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || f(Client::connect_in(&dir, "studio").unwrap()))
         .await
@@ -48,7 +45,10 @@ async fn an_opened_file_carries_the_key_its_tags_are_under() {
         }
         // Another computer's file: its content, the same as `drive tag ls
         // Scratch:Kits/kick.wav` reads from the index.
-        for t in ["Scratch:Kits/kick.wav".to_string(), format!("content:{sampled}")] {
+        for t in [
+            "Scratch:Kits/kick.wav".to_string(),
+            format!("content:{sampled}"),
+        ] {
             let f = c.open(&t).unwrap();
             assert_eq!(f.key, Some(format!("content:{sampled}")), "{t}");
             assert_eq!(f.id, None, "{t}");
@@ -73,7 +73,13 @@ async fn a_drive_file_in_a_working_copy_here_is_the_real_file() {
     // Adopted: in no tree, but the real file all the same.
     let f =
         w.v.apps
-            .open_for(1, "drive:Studio/Songs/take.wav", &OpenOptions::new(), "open", &nothing)
+            .open_for(
+                1,
+                "drive:Studio/Songs/take.wav",
+                &OpenOptions::new(),
+                "open",
+                &nothing,
+            )
             .await
             .unwrap();
     assert_eq!((f.how, &f.path), (How::Local, &real));
@@ -92,7 +98,11 @@ async fn a_drive_file_in_a_working_copy_here_is_the_real_file() {
                 .await
                 .unwrap();
         assert_eq!((f.how, &f.path), (How::Local, &real), "{t}");
-        assert_eq!(f.drive_path.as_deref(), Some("Studio/Songs/take.wav"), "{t}");
+        assert_eq!(
+            f.drive_path.as_deref(),
+            Some("Studio/Songs/take.wav"),
+            "{t}"
+        );
         ids.push(f.id.expect("a tree file"));
     }
     assert_eq!(ids[0], ids[1]);
@@ -119,7 +129,10 @@ async fn a_request_the_agent_does_not_know_is_answered() {
         let line = lines.next().unwrap().expect("an answer within a second");
         assert_eq!(
             line,
-            format!(r#"{{"id":7,"err":"{}"}}"#, drive_local::proto::UNKNOWN_REQUEST)
+            format!(
+                r#"{{"id":7,"err":"{}"}}"#,
+                drive_local::proto::UNKNOWN_REQUEST
+            )
         );
         // No id to answer to: the connection goes on all the same.
         writeln!(w, "nonsense").unwrap();
@@ -176,7 +189,12 @@ async fn an_open_says_how_far_it_is_and_is_given_up() {
             }
         }
         let f = c.open("Scratch:Mixes/long.wav").unwrap();
-        assert_eq!(blake3::hash(&std::fs::read(&f.path).unwrap()).to_hex().to_string(), hash);
+        assert_eq!(
+            blake3::hash(&std::fs::read(&f.path).unwrap())
+                .to_hex()
+                .to_string(),
+            hash
+        );
         // A folder is not a file, and what is nowhere says so.
         assert!(c.open_progress("Scratch:Kits").is_err());
         assert!(c.open_progress("nowhere:thing").is_err());
@@ -198,7 +216,11 @@ async fn a_watch_says_once_that_its_computer_is_off() {
             Some(Event::Unreachable { device, .. }) => assert_eq!(device, "Voyager"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(watch.recv_timeout(Duration::from_secs(12)), None, "said once");
+        assert_eq!(
+            watch.recv_timeout(Duration::from_secs(12)),
+            None,
+            "said once"
+        );
     })
     .await;
 }
