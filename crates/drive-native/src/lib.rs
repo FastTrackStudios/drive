@@ -68,6 +68,9 @@ pub enum Event {
 }
 
 struct OpenDoc {
+    // A shared registry is transient. Never save it over this device's
+    // member copy or include it in the edits sent back on a later join.
+    view: Option<LoroDoc>,
     doc: LoroDoc,
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     _sub: Subscription,
@@ -236,7 +239,7 @@ impl Drive {
     /// Open a document: its copy on disk now, the node's as it arrives.
     pub async fn open(&self, id: &str) -> LoroDoc {
         if let Some(d) = self.0.docs.lock().expect("docs").get(id) {
-            return d.doc.clone();
+            return d.view.as_ref().unwrap_or(&d.doc).clone();
         }
         let path = copy_path(&self.0.dir.join("docs"), id);
         let bytes = tokio::task::spawn_blocking(move || copies::read(&path))
@@ -246,11 +249,17 @@ impl Drive {
         // Another open of the same id may have finished while this one
         // read the copy: both get its document, not one each (drive#63).
         if let Some(d) = docs.get(id) {
-            return d.doc.clone();
+            return d.view.as_ref().unwrap_or(&d.doc).clone();
         }
         let doc = LoroDoc::new();
         drive_spine::history::prepare(&doc, &self.0.name);
-        if let Ok(pieces) = bytes {
+        if let Ok(pieces) = bytes
+            && !(id.ends_with("/drive:space")
+                && pieces.iter().any(|b| {
+                    LoroDoc::decode_import_blob_meta(b, true)
+                        .is_ok_and(|m| m.partial_end_vv.contains_key(&drive_proto::OUTSIDE))
+                }))
+        {
             copies::import_pieces(&doc, &pieces);
         }
         let outbox = Arc::new(Mutex::new(Vec::new()));
@@ -265,6 +274,7 @@ impl Drive {
         docs.insert(
             id.to_string(),
             OpenDoc {
+                view: None,
                 doc: doc.clone(),
                 outbox,
                 _sub: sub,
@@ -313,7 +323,7 @@ impl Drive {
                     .lock()
                     .expect("docs")
                     .get(id)
-                    .map(|d| d.doc.oplog_vv())
+                    .map(|d| d.view.as_ref().unwrap_or(&d.doc).oplog_vv())
                 else {
                     return false;
                 };
@@ -328,9 +338,9 @@ impl Drive {
                 for _ in 0..10 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let held = self.0.docs.lock().expect("docs").get(id).and_then(|d| {
-                        d.node_vv
-                            .as_ref()
-                            .map(|theirs| theirs.includes_vv(&d.doc.oplog_vv()))
+                        d.node_vv.as_ref().map(|theirs| {
+                            theirs.includes_vv(&d.view.as_ref().unwrap_or(&d.doc).oplog_vv())
+                        })
                     });
                     if held == Some(true) {
                         return true;
@@ -629,7 +639,7 @@ impl Drive {
                     .iter()
                     .map(|(id, d)| ToNode::Join {
                         doc: id.clone(),
-                        version_vector: d.doc.oplog_vv().encode(),
+                        version_vector: d.view.as_ref().unwrap_or(&d.doc).oplog_vv().encode(),
                     })
                     .collect();
                 for j in joins {
@@ -649,10 +659,23 @@ impl Drive {
                 let (ours, presence) = {
                     let mut docs = self.0.docs.lock().expect("docs");
                     let Some(d) = docs.get_mut(&id) else { return };
+                    let theirs = VersionVector::decode(&version_vector).unwrap_or_default();
+                    if id.ends_with("/drive:space") && theirs.contains_key(&drive_proto::OUTSIDE) {
+                        let view = LoroDoc::new();
+                        if view.import(&bytes).is_err() || view.oplog_vv() != theirs {
+                            return;
+                        }
+                        d.view = Some(view);
+                        d.node_vv = Some(theirs);
+                        d.synced.send_replace(true);
+                        drop(docs);
+                        let _ = self.0.events.send(Event::Changed(id));
+                        return;
+                    }
+                    d.view = None;
                     if !bytes.is_empty() {
                         let _ = d.doc.import(&bytes);
                     }
-                    let theirs = VersionVector::decode(&version_vector).unwrap_or_default();
                     let ours = d
                         .doc
                         .export(ExportMode::updates(&theirs))
@@ -770,6 +793,37 @@ fn speaks() -> ToNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn registry_view_is_replaced_when_accounts_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::connect("ws://127.0.0.1:0/sync", "one", dir.path()).await;
+        let id = "viewer/drive:space";
+        let member = drive.open(id).await;
+        member.get_map("private").insert("saved", true).unwrap();
+        member.commit();
+        let sync = |doc: &LoroDoc| {
+            drive.receive(ToClient::Synced {
+                doc: id.into(),
+                bytes: doc.export(ExportMode::all_updates()).unwrap(),
+                version_vector: doc.oplog_vv().encode(),
+            })
+        };
+        for name in ["a", "b"] {
+            let view = LoroDoc::new();
+            view.set_peer_id(drive_proto::OUTSIDE).unwrap();
+            view.get_map("projects").insert(name, true).unwrap();
+            view.commit();
+            sync(&view);
+            let visible = drive.open(id).await;
+            assert!(visible.get_map("private").is_empty());
+            assert!(visible.get_map("projects").get(name).is_some());
+            assert_eq!(visible.get_map("projects").len(), 1);
+        }
+        sync(&member);
+        let visible = drive.open(id).await;
+        assert!(visible.get_map("private").get("saved").is_some());
+        assert!(!visible.oplog_vv().contains_key(&drive_proto::OUTSIDE));
+    }
 
     #[tokio::test]
     async fn replacing_the_session_wakes_a_refused_connection() {
