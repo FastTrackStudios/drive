@@ -700,7 +700,7 @@ pub fn stays_home(doc: &LoroDoc, location: &str) -> bool {
             return true; // A cycle has no trustworthy origin.
         }
         let Some(m) = location_map(doc, &id) else {
-            return seen.len() > 1; // A mirror outlived its source.
+            return false; // Ordinary mirrors can outlive their source.
         };
         if m.get("stay_home")
             .and_then(|v| v.into_value().ok())
@@ -791,6 +791,11 @@ pub fn location_online(doc: &LoroDoc, location: &Location, online: &[String]) ->
 }
 
 pub fn remove_location(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
+    if stays_home(doc, id) {
+        for mirror in locations(doc).into_iter().filter(|l| l.mirror_of == id) {
+            set_stay_home(doc, &mirror.id)?;
+        }
+    }
     doc.get_map("locations").delete(id)
 }
 
@@ -1076,6 +1081,24 @@ pub fn held_by(doc: &LoroDoc, holder: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removing_the_source_preserves_only_its_own_policy() {
+        for protected in [false, true] {
+            let d = loro::LoroDoc::new();
+            for (id, parent) in [("source", ""), ("mirror", "source"), ("other", "")] {
+                let m = d.get_map("locations").ensure_mergeable_map(id).unwrap();
+                m.insert("id", id).unwrap();
+                m.insert("mirror_of", parent).unwrap();
+            }
+            if protected {
+                super::set_stay_home(&d, "source").unwrap();
+            }
+            super::remove_location(&d, "source").unwrap();
+            assert_eq!(super::stays_home(&d, "mirror"), protected);
+            assert!(!super::stays_home(&d, "other"));
+        }
+    }
+
     #[test]
     fn mirrors_follow_the_origin_and_stop_at_cycles() {
         let d = loro::LoroDoc::new();
