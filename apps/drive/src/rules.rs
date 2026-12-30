@@ -312,7 +312,6 @@ pub fn RulePage(space: String, id: String) -> Element {
     rsx! {
         section { class: "pane wide rules",
             div { class: "panehead rulehead",
-                button { class: "back", onclick: move |_| nav.go(Place::Rules), "‹ Rules" }
                 h1 { "{rule.name}" }
                 OnOff { space: space.clone(), rule: rule.clone() }
             }

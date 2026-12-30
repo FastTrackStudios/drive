@@ -860,9 +860,6 @@ fn Results(space: String, wanted: Wanted) -> Element {
                 if !busy && !(silent && nothing) {
                     span { class: "count", role: "status", "{count}" }
                 }
-                if is_search {
-                    button { class: "clearsearch", onclick: move |_| nav.query.set(String::new()), "Clear" }
-                }
             }
             if !in_projects.is_empty() {
                 div { class: "tagprojects",

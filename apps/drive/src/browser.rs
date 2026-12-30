@@ -1254,6 +1254,9 @@ pub fn Inspector(space: String) -> Element {
     };
     let away = look::lookable(&item) && download.is_none() && !item.online;
     let big_thumb = sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024);
+    // One bright button: its app's, or else Open, or else Share….
+    let in_app = app_page.is_some() || !links.is_empty();
+    let opens = kind.is_some() && !looking;
     let page = rsx! {
         // Another item is another page: at its top, and with none of the
         // words begun on the last one.
@@ -1291,9 +1294,9 @@ pub fn Inspector(space: String) -> Element {
                         "Open in {app_label(&item.kind.app)}"
                     }
                 }
-                if kind.is_some() && !looking {
+                if opens {
                     button {
-                        class: "primary",
+                        class: if in_app { "primary ghost" } else { "primary" },
                         onclick: move |_| {
                             nav.info.set(false);
                             nav.preview.set(true);
@@ -1304,7 +1307,7 @@ pub fn Inspector(space: String) -> Element {
                 if let Some(url) = download.clone() {
                     look::Download { url, name: item.name.clone() }
                 }
-                crate::send::SendButton { space: space.clone(), item: item.clone() }
+                crate::send::SendButton { space: space.clone(), item: item.clone(), quiet: in_app || opens }
                 if away {
                     look::IsOff { keeper: look::keeper(&item, &reg) }
                 }

@@ -432,15 +432,6 @@ fn on_disk(reg: &LoroDoc, loc: &str, path: &str) -> String {
     joined(&root.unwrap_or_default(), path)
 }
 
-/// The app's own addresses in full, as another program needs them.
-fn absolute(url: &str) -> String {
-    if url.starts_with('/') {
-        format!("{}{url}", crate::host::origin())
-    } else {
-        url.to_string()
-    }
-}
-
 fn copy(shell: Shell, text: &str, done: &str) {
     shell.toast(if crate::host::copy_text(text) {
         done
