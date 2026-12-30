@@ -2,6 +2,7 @@
 //! computer has them; nobody needs the whole set), its app documents, and
 //! which parts are kept available on the node.
 
+use app_shell::ui::{IconView, MenuItem, SheetSpec, Shell, icons, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::tags::{TagsPanel, Thing};
 use drive_dioxus::{Doc, use_doc, use_docs};
@@ -12,6 +13,8 @@ use drive_spine::kinds::Kinds;
 use drive_spine::tags::Target;
 
 use crate::browser::{Item, Items, Place, Src, app_label, icon, online, project_icon, use_nav};
+use crate::common::undoable;
+use crate::folder::as_window;
 
 /// The schema.org types a project can be.
 const KINDS: [(&str, &str); 5] = [
@@ -273,47 +276,136 @@ pub fn ProjectView(space: String, id: String) -> Element {
     }
 }
 
-/// "Add to project" for the folder being browsed.
-#[component]
-pub fn AddToProject(reg: Doc, location: String, path: String, label: String) -> Element {
-    let r = reg.loro();
-    let projects = proj::projects(&r);
-    let mut note = use_signal(String::new);
-    let inside: Vec<String> = projects
-        .iter()
-        .filter(|p| {
-            p.parts
-                .iter()
-                .any(|x| x.location == location && x.path == path.trim_matches('/'))
-        })
-        .map(|p| p.name.clone())
-        .collect();
-    if projects.is_empty() {
-        return rsx! {};
+/// A folder as a project takes it: where it is, and its name there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsPart {
+    /// A location's id, or [`proj::TREE`] for the Drive.
+    pub location: String,
+    pub path: String,
+    pub label: String,
+}
+
+impl AsPart {
+    pub fn new(location: &str, path: &str, label: &str) -> AsPart {
+        AsPart {
+            location: location.to_string(),
+            path: path.trim_matches('/').to_string(),
+            label: label.to_string(),
+        }
     }
-    rsx! {
-        if !inside.is_empty() {
-            span { class: "chip ok", "In {inside.join(\", \")}" }
+
+    /// The part of `p` that is this folder.
+    pub fn part_of<'a>(&self, p: &'a proj::Project) -> Option<&'a proj::Part> {
+        p.parts.iter().find(|x| {
+            // Another org's Drive has folders of the same path.
+            x.location == self.location
+                && x.path == self.path
+                && (!x.in_tree() || x.space.is_empty())
+        })
+    }
+}
+
+/// Make a folder part of a project, or no longer, with an Undo.
+fn toggle_part(shell: Shell, reg: &Doc, project: &proj::Project, folder: &AsPart) {
+    let (reg, pid) = (reg.clone(), project.id.clone());
+    match folder.part_of(project).cloned() {
+        Some(part) => {
+            reg.edit(|d| {
+                let _ = proj::remove_part(d, &pid, &part.id);
+            });
+            undoable(shell, format!("Taken out of {}", project.name), move |()| {
+                reg.edit(|d| {
+                    let (label, at, path) = (&part.label, &part.location, &part.path);
+                    if let Ok(id) = proj::add_part(d, &pid, label, at, path)
+                        && part.available
+                    {
+                        let _ = proj::set_part_available(d, &pid, &id, true);
+                    }
+                });
+            });
         }
-        drive_dioxus::ui::AddPick {
-            class: "sortpick",
-            prompt: "Add to project…",
-            on_pick: {
-                let projects = projects.clone();
-                move |pid: String| {
-                    let name = projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_default();
-                    reg.edit(|d| {
-                        let _ = proj::add_part(d, &pid, &label, &location, &path);
-                    });
-                    note.set(format!("Added to {name}"));
+        None => {
+            let AsPart {
+                location,
+                path,
+                label,
+            } = folder;
+            let Ok(id) = reg.edit(|d| proj::add_part(d, &pid, label, location, path)) else {
+                return;
+            };
+            undoable(shell, format!("Added to {}", project.name), move |()| {
+                reg.edit(|d| {
+                    let _ = proj::remove_part(d, &pid, &id);
+                });
+            });
+        }
+    }
+}
+
+/// More projects than this are picked in a sheet, not in the menu itself.
+const IN_MENU: usize = 6;
+
+/// A menu's rows for the projects a folder can be part of, ticked where it
+/// is (none: there are no projects).
+pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<MenuItem> {
+    let projects = proj::projects(&reg.peek());
+    if projects.len() > IN_MENU {
+        let (space, folder) = (space.to_string(), folder.clone());
+        let pick = move |()| open_part_sheet(shell, space.clone(), folder.clone());
+        return vec![MenuItem::call("Projects…", Callback::new(pick)).icon(icons::LAYERS)];
+    }
+    let mut rows = Vec::new();
+    if !projects.is_empty() {
+        rows.push(MenuItem::heading("Projects"));
+    }
+    for p in projects {
+        let on = folder.part_of(&p).is_some();
+        let (reg, folder, name) = (reg.clone(), folder.clone(), p.name.clone());
+        let toggle = move |()| toggle_part(shell, &reg, &p, &folder);
+        rows.push(MenuItem::call(name, Callback::new(toggle)).checked(on));
+    }
+    rows
+}
+
+/// The projects a folder can be part of, as a sheet.
+fn open_part_sheet(shell: Shell, space: String, folder: AsPart) {
+    as_window(|| {
+        shell.open_sheet(
+            SheetSpec::new(move |()| {
+                rsx! {
+                    PartOf { space: space.clone(), folder: folder.clone() }
                 }
-            },
-            for p in projects.iter() {
-                option { key: "{p.id}", value: "{p.id}", "{p.name}" }
+            })
+            .title("Projects"),
+        );
+    });
+}
+
+#[component]
+fn PartOf(space: String, folder: AsPart) -> Element {
+    let shell = use_shell();
+    let reg = use_doc(space_doc(&space));
+    rsx! {
+        div { class: "sheetlist",
+            for p in proj::projects(&reg.loro()) {
+                {
+                    let on = folder.part_of(&p).is_some();
+                    let (reg, folder, it) = (reg.clone(), folder.clone(), p.clone());
+                    rsx! {
+                        button {
+                            key: "{p.id}",
+                            class: "sheetrow",
+                            "aria-pressed": on,
+                            onclick: move |_| toggle_part(shell, &reg, &it, &folder),
+                            img { class: "sicon", src: icon(project_icon(&p.kind)), alt: "" }
+                            span { class: "leftname", "{p.name}" }
+                            if on {
+                                IconView { icon: icons::CHECK, size: 18.0 }
+                            }
+                        }
+                    }
+                }
             }
-        }
-        if !note().is_empty() {
-            span { class: "count", "{note}" }
         }
     }
 }
