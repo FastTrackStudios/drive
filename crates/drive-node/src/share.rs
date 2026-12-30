@@ -17,6 +17,7 @@
 //! (`Studio/Songs/Know Me/chart.kf`); their bytes are the node's blobs,
 //! by each file's tree hash.
 
+pub(crate) mod album;
 mod gate;
 pub(crate) mod notes;
 mod only_on;

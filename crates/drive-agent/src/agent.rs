@@ -1330,6 +1330,10 @@ async fn import_index_files(dir: &Path, indexes: &crate::indexes::Indexes) {
     }
 }
 
+/// How this program names itself to the node, which counts by it what old
+/// versions still do.
+pub(crate) const USER_AGENT: &str = concat!("drive-agent/", env!("CARGO_PKG_VERSION"));
+
 /// The agent's HTTP client: its session token, if it has one, on every
 /// request.
 pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
@@ -1341,6 +1345,7 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
         headers.insert(reqwest::header::AUTHORIZATION, v);
     }
     reqwest::Client::builder()
+        .user_agent(USER_AGENT)
         .default_headers(headers)
         .build()
         .unwrap_or_default()

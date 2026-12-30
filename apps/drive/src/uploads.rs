@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use app_shell::gestures::Detent;
 use app_shell::ui::{FormFactor, Icon, IconView, Sheet, Shell, icons, use_shell};
-use dioxus::core::{Runtime, Task, spawn_forever};
+use dioxus::core::{Runtime, Task};
 use dioxus::html::FileData;
 use dioxus::prelude::*;
 use drive_dioxus::env::{self, Dragged, Drags, LocalFile};
@@ -69,6 +69,7 @@ impl UploadState {
 enum Why {
     Unreadable,
     NoAnswer,
+    SignedOut,
     NotAllowed,
     Full,
     Refused,
@@ -80,7 +81,8 @@ impl Why {
     fn of(status: Option<u16>) -> Option<Why> {
         match status {
             Some(200..=299) => None,
-            Some(401 | 403) => Some(Why::NotAllowed),
+            Some(401) => Some(Why::SignedOut),
+            Some(403) => Some(Why::NotAllowed),
             Some(507) => Some(Why::Full),
             Some(_) => Some(Why::Refused),
             None => Some(Why::NoAnswer),
@@ -91,6 +93,7 @@ impl Why {
         match self {
             Why::Unreadable => "Couldn't be read",
             Why::NoAnswer => "Drive didn't answer",
+            Why::SignedOut => "Sign in again",
             Why::NotAllowed => "Not allowed",
             Why::Full => "No room left",
             Why::Refused => "Drive refused it",
@@ -592,21 +595,23 @@ async fn send(
     let url = format!("/blobs/{hash}");
     let there = size >= ASK_FIRST && whole_there(&url, size).await;
     if !there {
-        let bearer = drive_dioxus::auth::bearer();
-        let mut headers = vec![("content-type", "application/octet-stream")];
-        if let Some(b) = &bearer {
-            headers.push(("authorization", b.as_str()));
-        }
-        let mut told = 0.0;
-        let status = env::put_file(&url, &headers, file, |sent| {
-            let now = crate::host::now_ms();
-            if now - told >= TICK || sent >= size {
-                told = now;
-                uploads.sent(id, sent, now);
+        let send = async |bearer: Option<String>| {
+            let mut headers = vec![("content-type", "application/octet-stream")];
+            if let Some(b) = &bearer {
+                headers.push(("authorization", b.as_str()));
             }
-        })
-        .await;
-        if let Some(why) = Why::of(status) {
+            let mut told = 0.0;
+            env::put_file(&url, &headers, file, |sent| {
+                let now = crate::host::now_ms();
+                if now - told >= TICK || sent >= size {
+                    told = now;
+                    uploads.sent(id, sent, now);
+                }
+            })
+            .await
+        };
+        let status = drive_dioxus::auth::signed(send, |status| *status == Some(401)).await;
+        if let Some(why) = Why::of(status.unwrap_or(Some(401))) {
             return Err(why);
         }
     }
@@ -616,14 +621,17 @@ async fn send(
 /// Whether the node has all of a file. Its copy can have been cut short,
 /// so the last byte is asked for, which only a whole one has.
 async fn whole_there(url: &str, size: u64) -> bool {
-    let bearer = drive_dioxus::auth::bearer();
     let last = format!("bytes={0}-{0}", size.saturating_sub(1));
-    let mut headers = vec![("range", last.as_str())];
-    if let Some(b) = &bearer {
-        headers.push(("authorization", b.as_str()));
-    }
-    env::http_bytes("GET", url, &headers, None)
+    let ask = async |bearer: Option<String>| {
+        let mut headers = vec![("range", last.as_str())];
+        if let Some(b) = &bearer {
+            headers.push(("authorization", b.as_str()));
+        }
+        env::http_bytes("GET", url, &headers, None).await
+    };
+    drive_dioxus::auth::signed(ask, |answer| matches!(answer, Some((401, _))))
         .await
+        .flatten()
         .is_some_and(|(status, bytes)| status == 206 && bytes.len() == 1)
 }
 
@@ -730,7 +738,7 @@ impl Uploads {
                 work.batch.with_mut(|b| b.finish(id, Err(Why::Unreadable)));
                 continue;
             };
-            let task = spawn_forever(async move {
+            let task = drive_dioxus::auth::spawn_forever(async move {
                 let went = send(self, id, &path, &file, &to).await;
                 self.finished(id, went);
             });
@@ -814,6 +822,7 @@ impl Uploads {
         if summary.peek().busy() != state.busy() {
             env::hold_page(state.busy());
         }
+        env::set_unfinished("uploads", showing);
         if state.total == 0 && *work.listed.peek() {
             work.listed.set(false);
         }

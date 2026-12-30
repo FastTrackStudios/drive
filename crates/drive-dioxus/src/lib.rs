@@ -193,6 +193,7 @@ async fn boot() -> Boot {
 }
 
 async fn boot_inner() -> Boot {
+    auth::anybody();
     // Peer to peer with no node: nothing to ask; this device's copies.
     #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
     if p2p::standalone() && !auth::is_callback() {
@@ -541,6 +542,8 @@ fn Connected(
     // is nothing to refresh: a refresh would fail and restart the app. One
     // the issuer did not answer for at the start has no good token yet.
     let has_token = token.is_some();
+    use_hook(|| auth::begin_as(token.as_deref()));
+    let mut gone = use_signal(|| None::<Gone>);
     use_future(move || {
         let ctx = ctx.clone();
         async move {
@@ -548,10 +551,25 @@ fn Connected(
                 return;
             }
             loop {
-                drive_client::sleep(60_000).await;
+                // Often enough that a computer that slept is signed in again
+                // before anybody has looked for a file.
+                drive_client::sleep(15_000).await;
                 match auth::refresh(5.0 * 60_000.0).await {
-                    auth::Refresh::Ready(t) => ctx.drive.set_token(Some(t)),
-                    auth::Refresh::SignedOut => env::reload(),
+                    auth::Refresh::Ready(t) => {
+                        ctx.drive.set_token(Some(t));
+                        if gone.peek().is_some() {
+                            gone.set(None);
+                        }
+                    }
+                    // Starting over asks for the sign-in, and forgets what
+                    // is on its way: then it is asked for here.
+                    auth::Refresh::SignedOut if env::is_unfinished() => {
+                        let now = Gone::now();
+                        if *gone.peek() != now {
+                            gone.set(now);
+                        }
+                    }
+                    auth::Refresh::SignedOut => start_over(),
                     auth::Refresh::Retry => {}
                 }
             }
@@ -564,6 +582,89 @@ fn Connected(
         }
         if guessed {
             FirstRun { org: org.clone() }
+        }
+        if let Some(why) = gone() {
+            SignedOut { why, on_signed_in: move |()| gone.set(Gone::now()) }
+        }
+    }
+}
+
+const NOTICE: &str = "position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:1000;max-width:min(520px,calc(100vw - 32px));display:flex;align-items:center;gap:12px;padding:10px 14px;background:#141417;border:1px solid #2b2b31;border-radius:12px;color:#f4f4f5;font:14px/1.4 -apple-system,system-ui,sans-serif;";
+
+/// Why this app has no sign-in any more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    SignedOut,
+    /// Somebody else signed in where this app keeps it.
+    Another,
+}
+
+impl Gone {
+    fn now() -> Option<Self> {
+        if auth::is_another() {
+            return Some(Gone::Another);
+        }
+        auth::token().is_none().then_some(Gone::SignedOut)
+    }
+}
+
+/// Open the app anew, with whoever is signed in now.
+fn start_over() {
+    // (A page is gone in a moment, and sends nothing as anybody else until
+    // then. A phone's app goes on in the same process.)
+    if !cfg!(target_arch = "wasm32") {
+        auth::anybody();
+    }
+    env::reload();
+}
+
+/// Signed out while something is not saved or sent yet: signing in goes on
+/// from here, with all of it still there. A page does it in another tab,
+/// which leaves the sign-in where this one finds it.
+#[component]
+fn SignedOut(why: Gone, on_signed_in: EventHandler<()>) -> Element {
+    let mut waiting = use_signal(|| false);
+    let mut failed = use_signal(|| None::<String>);
+    let start = move |_| {
+        if why == Gone::Another {
+            start_over();
+            return;
+        }
+        if cfg!(target_arch = "wasm32") {
+            env::open_beside(&mount::page("/"));
+            return;
+        }
+        waiting.set(true);
+        spawn(async move {
+            let result = auth::sign_in_again().await;
+            waiting.set(false);
+            match result {
+                Ok(()) => on_signed_in.call(()),
+                Err(why) => failed.set(Some(why)),
+            }
+        });
+    };
+    rsx! {
+        div { role: "status", style: NOTICE,
+            if let Some(why) = failed() {
+                span { "{why}" }
+            } else {
+                span {
+                    if why == Gone::Another { "Somebody else signed in" } else { "You're signed out" }
+                }
+            }
+            button {
+                style: "flex:none;height:44px;padding:0 14px;border-radius:10px;border:0;background:#f4f4f5;color:#000;font-weight:600;cursor:pointer;",
+                disabled: waiting(),
+                onclick: start,
+                if waiting() {
+                    "Waiting for the browser…"
+                } else if why == Gone::Another {
+                    "Start over"
+                } else {
+                    "Sign in again"
+                }
+            }
         }
     }
 }
@@ -932,6 +1033,8 @@ pub async fn members(org: &str) -> Result<Vec<OrgMember>, String> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod boot_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod signed_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod kinds_tests;
@@ -947,6 +1050,5 @@ mod status_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tags_tests;
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod titles_tests;

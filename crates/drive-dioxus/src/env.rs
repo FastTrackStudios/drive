@@ -14,6 +14,27 @@ mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::*;
 
+/// What this app has that starting over would lose, by who said so.
+static UNFINISHED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// `who` has something that is nowhere else yet (files on their way, words
+/// not saved), or has no more: while anybody does, the app does not start
+/// over by itself.
+pub fn set_unfinished(who: &str, on: bool) {
+    let mut all = UNFINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        all.insert(who.to_string());
+    } else {
+        all.remove(who);
+    }
+}
+
+pub(crate) fn is_unfinished() -> bool {
+    let all = UNFINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    !all.is_empty()
+}
+
 /// What happens to files dragged from the computer over the page.
 pub enum Dragged {
     /// They are over it (`true`), or no longer.

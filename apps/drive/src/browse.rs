@@ -466,7 +466,7 @@ fn search_row(shell: Shell, nav: Nav, folder: OnDisk) -> MenuItem {
 
 fn make_searchable(shell: Shell, nav: Nav, folder: OnDisk) {
     // Not the page's: it goes on when the page is left.
-    dioxus::core::spawn_forever(async move {
+    drive_dioxus::auth::spawn_forever(async move {
         let OnDisk {
             space,
             device,

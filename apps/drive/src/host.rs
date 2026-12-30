@@ -80,15 +80,7 @@ pub async fn request(
     content_type: Option<&str>,
     body: Option<Vec<u8>>,
 ) -> Option<(u16, Vec<u8>)> {
-    let bearer = drive_dioxus::auth::bearer();
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if let Some(b) = &bearer {
-        headers.push(("authorization", b.as_str()));
-    }
-    if let Some(c) = content_type {
-        headers.push(("content-type", c));
-    }
-    env::http_bytes(method, url, &headers, body).await
+    drive_dioxus::auth::request(method, url, content_type, body).await
 }
 
 /// A link to another page of the node's, one that works where it is shown:

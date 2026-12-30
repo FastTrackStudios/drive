@@ -165,6 +165,13 @@ impl Auth {
         self.cache.lock().await.insert(key, (Instant::now(), p));
     }
 
+    /// Take `token` as refused by the issuer just now (tests).
+    #[cfg(test)]
+    pub(crate) async fn refuse(&self, token: &str) {
+        let key: [u8; 32] = *blake3::hash(token.as_bytes()).as_bytes();
+        self.refused.lock().await.insert(key, Instant::now());
+    }
+
     /// Forget what the issuer said of `token` (tests: as if a minute passed).
     #[doc(hidden)]
     pub async fn forget(&self, token: &str) {

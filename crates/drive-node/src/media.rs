@@ -64,6 +64,10 @@ struct Claims {
 pub struct Signer(Arc<hmac::Key>);
 
 impl Signer {
+    pub(crate) fn review_key(&self) -> hmac::Key {
+        let seed = hmac::sign(&self.0, b"drive/review/session/v1");
+        hmac::Key::new(hmac::HMAC_SHA256, seed.as_ref())
+    }
     pub fn from_secret(secret: &[u8]) -> Signer {
         Signer(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret)))
     }
@@ -247,6 +251,8 @@ pub async fn put(
     match store.put_checked(&hash, body.to_vec()).await {
         Ok(()) => {
             tracing::info!(media.hash = %hash, media.size = size, "a blob is in the media store");
+            let org = q.get("space").map_or("", String::as_str);
+            crate::reads::note_put(&r.catalog.rooms.store, &hash, [org]).await;
             (
                 StatusCode::CREATED,
                 axum::Json(serde_json::json!({ "hash": hash, "size": size })),

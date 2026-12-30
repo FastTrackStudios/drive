@@ -3,7 +3,7 @@
 use super::*;
 
 /// Where the app under test keeps its store.
-const DIR: &str = "DRIVE_BOOT_TEST_DIR";
+pub(crate) const DIR: &str = "DRIVE_BOOT_TEST_DIR";
 
 /// A node's address with nobody listening.
 fn nobody() -> String {
@@ -24,13 +24,14 @@ fn keep_sign_in(expires_at: f64) {
     env::set("drive:auth", &tokens.to_string());
 }
 
-#[test]
-fn an_app_started_while_nobody_answers_stays_signed_in() {
+/// Run the ignored test `name` in a process of its own, as an app of the
+/// node at `node`: the store's folder is one for the whole process.
+pub(crate) fn on_its_own(name: &str, node: &str) {
     let dir = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "boot_tests::app", "--ignored"])
+        .args(["--exact", name, "--ignored"])
         .env(DIR, dir.path())
-        .env("DRIVE_NODE", nobody())
+        .env("DRIVE_NODE", node)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -41,8 +42,11 @@ fn an_app_started_while_nobody_answers_stays_signed_in() {
     );
 }
 
-/// The app started above: a process of its own, since the store's folder
-/// is one for the whole process.
+#[test]
+fn an_app_started_while_nobody_answers_stays_signed_in() {
+    on_its_own("boot_tests::app", &nobody());
+}
+
 #[tokio::test]
 #[ignore = "run by an_app_started_while_nobody_answers_stays_signed_in"]
 async fn app() {

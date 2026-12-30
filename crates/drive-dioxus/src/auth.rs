@@ -17,6 +17,10 @@
 //! `127.0.0.1` catches the code, traded here as [`finish`] does. The
 //! issuer takes any port on a loopback redirect registered for `drive`.
 
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -83,7 +87,87 @@ fn enc(s: &str) -> String {
 }
 
 fn load() -> Option<Tokens> {
+    stored().filter(|t| !is_anothers(&t.access_token))
+}
+
+/// The sign-in in the store, whoever's it is.
+fn stored() -> Option<Tokens> {
     serde_json::from_str(&env::get(TOKENS)?).ok()
+}
+
+/// Who a token is for: its issuer, and their id there.
+type Person = (String, String);
+
+/// Whose sign-in this app was opened with. Every window at this address
+/// shares the store, so somebody else can sign in there meanwhile: what was
+/// begun here is never sent as theirs.
+static BEGAN: Mutex<Option<Person>> = Mutex::new(None);
+
+fn began() -> Option<Person> {
+    BEGAN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// From here on only the sign-in of this token's person counts (without
+/// one: of the person whose is kept). Until [`anybody`].
+pub(crate) fn begin_as(token: Option<&str>) {
+    let kept = || stored().and_then(|t| person(&t.access_token));
+    let who = token.map_or_else(kept, person);
+    *BEGAN.lock().unwrap_or_else(|e| e.into_inner()) = who;
+}
+
+/// The app begins anew, with whoever is signed in.
+pub(crate) fn anybody() {
+    *BEGAN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+thread_local! {
+    /// Who began the job being polled ([`as_begun`]).
+    static JOB: RefCell<Option<Person>> = const { RefCell::new(None) };
+}
+
+/// Whose request one made now is.
+fn asking() -> Option<Person> {
+    JOB.with_borrow(Clone::clone).or_else(began)
+}
+
+/// `job` with every request of it ([`signed`]) as the person who begins it
+/// now: a phone's app starts over in the same process, and what still runs
+/// then is not the next person's.
+pub(crate) fn as_begun<T>(job: impl Future<Output = T>) -> impl Future<Output = T> {
+    let me = asking();
+    async move {
+        let mut job = std::pin::pin!(job);
+        std::future::poll_fn(move |cx| {
+            let before = JOB.replace(me.clone());
+            let polled = job.as_mut().poll(cx);
+            JOB.set(before);
+            polled
+        })
+        .await
+    }
+}
+
+/// Run a job to its end, also when what began it is gone, as the person who
+/// began it. (Dioxus' own `spawn_forever` does not remember them.)
+pub fn spawn_forever(job: impl Future<Output = ()> + 'static) -> dioxus::core::Task {
+    dioxus::core::spawn_forever(as_begun(job))
+}
+
+fn person(token: &str) -> Option<Person> {
+    let claims = base64_url_bytes(token.split('.').nth(1)?)?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
+    let says = |what: &str| claims[what].as_str().map(str::to_string);
+    Some((says("iss")?, says("sub")?))
+}
+
+fn is_anothers(token: &str) -> bool {
+    began().is_some_and(|me| person(token).is_some_and(|they| they != me))
+}
+
+/// Whether the sign-in kept now is somebody else's than the one this app
+/// was opened with.
+pub(crate) fn is_another() -> bool {
+    stored().is_some_and(|t| is_anothers(&t.access_token))
 }
 
 fn save(t: &Tokens) {
@@ -295,6 +379,25 @@ pub async fn sign_in(issuer: &Issuer) -> Result<(), String> {
     }
 }
 
+/// [`sign_in`] at the issuer the node names now.
+///
+/// # Errors
+///
+/// As [`sign_in`]'s, or the node does not answer.
+pub(crate) async fn sign_in_again() -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (_, v) = fetch("GET", "/orgs", &[], None)
+            .await
+            .ok_or("Drive didn't answer")?;
+        let issuer: Issuer = serde_json::from_value(v["auth"].clone())
+            .map_err(|_| "Drive doesn't say where to sign in".to_string())?;
+        sign_in(&issuer).await
+    }
+    #[cfg(target_arch = "wasm32")]
+    Err("a page signs in at the issuer's own".into())
+}
+
 /// The sign-in itself, on a desktop: the loopback port.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 async fn browser_sign_in(issuer: &Issuer) -> Result<Tokens, (&'static str, String)> {
@@ -363,18 +466,229 @@ pub async fn fresh_token(margin_ms: f64) -> Option<String> {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub(crate) enum Refresh {
     Ready(String),
     SignedOut,
     Retry,
 }
 
+/// How long one who wants the token renewed waits while another part of the
+/// app, or another window, is at it: as long as that one can take
+/// ([`ISSUER_MS`] and [`LATE_MS`]) and a little more.
+const TURN_MS: u32 = 32_000;
+
+/// How long the issuer has to answer. A connection that died while the
+/// computer slept never does.
+const ISSUER_MS: u32 = 25_000;
+
+/// How long an issuer that did not answer in that time is left alone, so
+/// those who waited for the one try do not each make another.
+const SILENT_MS: u64 = 10_000;
+
+/// How long a sign-in the issuer ended is looked at again before it is
+/// forgotten: another window can have renewed it and be about to say so.
+const LATE_MS: u32 = 4_000;
+
+/// One renewal at a time, in this app and in every other on this store: the
+/// issuer hands out a new refresh token each time, takes the second use of
+/// an old one for a theft, and ends the sign-in.
+struct Turn {
+    _windows: Option<env::Alone>,
+}
+
+static RENEWING: AtomicBool = AtomicBool::new(false);
+
+impl Turn {
+    /// `None`: the one before did not finish in time.
+    async fn take() -> Option<Self> {
+        let until = now() + f64::from(TURN_MS);
+        while RENEWING.swap(true, Ordering::AcqRel) {
+            if now() > until {
+                return None;
+            }
+            drive_client::sleep(50).await;
+        }
+        // (Let go of below whatever happens.)
+        let mut turn = Self { _windows: None };
+        let left = (until - now()).max(50.0) as u32;
+        turn._windows = Some(env::alone("drive-auth", left).await?);
+        Some(turn)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // The other windows' first: here nobody is next before they are.
+        self._windows = None;
+        RENEWING.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) async fn refresh(margin_ms: f64) -> Refresh {
+    renew(Due::Within(margin_ms)).await
+}
+
+/// Which token wants another in its place.
+enum Due {
+    /// One that runs out within so many ms.
+    Within(f64),
+    /// This one, which the node did not take although it had time left here
+    /// (this clock is slow, or the issuer took it back).
+    Refused(String),
+}
+
+impl Due {
+    fn is(&self, t: &Tokens) -> bool {
+        match self {
+            Due::Within(margin_ms) => t.expires_at - now() <= *margin_ms,
+            Due::Refused(token) => t.access_token == *token,
+        }
+    }
+}
+
+/// How often a token the node refuses is renewed at most: what it refuses
+/// may be the person, whom no new token helps.
+const REFUSED_MS: u64 = 60_000;
+
+/// Another token than `refused`, which the node did not take. `None`: there
+/// is none to be had now.
+async fn instead_of(refused: &str) -> Option<String> {
+    match renew(Due::Refused(refused.to_string())).await {
+        Refresh::Ready(token) if token != refused => Some(token),
+        _ => None,
+    }
+}
+
+/// A body is sent a second time only when it is no bigger: it has to be kept
+/// until the first answer.
+const AGAIN: usize = 32 << 20;
+
+/// `send` a request to the node with the token this person has, renewed
+/// first when it has run out, and once more with a new one when the node
+/// `refused` it.
+///
+/// `None`: this app was opened by somebody who is not signed in any more,
+/// and nothing was sent.
+pub async fn signed<T>(
+    mut send: impl AsyncFnMut(Option<String>) -> T,
+    refused: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let me = asking();
+    let mine = |token: &String| me.is_none() || person(token).is_none_or(|p| Some(p) == me);
+    let token = match refresh(0.0).await {
+        Refresh::Ready(token) => Some(token),
+        Refresh::SignedOut => None,
+        // The issuer is away: the node says what the old one is worth.
+        Refresh::Retry => token(),
+    };
+    let token = token.filter(mine);
+    // Without a token the browser would send its cookie, which may be
+    // somebody else's by now.
+    if token.is_none() && me.is_some() {
+        return None;
+    }
+    let bearer = |token: &str| format!("Bearer {token}");
+    let answer = send(token.as_deref().map(bearer)).await;
+    if refused(&answer)
+        && let Some(old) = token
+        && let Some(new) = instead_of(&old).await.filter(mine)
+    {
+        return Some(send(Some(bearer(&new))).await);
+    }
+    Some(answer)
+}
+
+/// One request to the node, [`signed`]: its status and the answer's bytes. A
+/// root path is the node's.
+pub async fn request(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<Vec<u8>>,
+) -> Option<(u16, Vec<u8>)> {
+    let again = body.as_ref().is_none_or(|b| b.len() <= AGAIN);
+    let mut body = body;
+    signed(
+        async |bearer: Option<String>| {
+            let mut headers: Vec<(&str, &str)> = Vec::new();
+            if let Some(b) = &bearer {
+                headers.push(("authorization", b));
+            }
+            if let Some(c) = content_type {
+                headers.push(("content-type", c));
+            }
+            let body = if again { body.clone() } else { body.take() };
+            env::http_bytes(method, url, &headers, body).await
+        },
+        |answer| again && matches!(answer, Some((401, _))),
+    )
+    .await
+    .unwrap_or(Some((401, Vec::new())))
+}
+
+/// A file of the node's into this person's downloads, [`signed`]: where it
+/// is now.
+///
+/// # Errors
+///
+/// Why it is not there, for the person.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn download(url: &str, name: &str) -> Result<std::path::PathBuf, String> {
+    let done = signed(
+        async |bearer: Option<String>| {
+            let headers: Vec<_> = (bearer.as_deref())
+                .map(|b| ("authorization", b))
+                .into_iter()
+                .collect();
+            env::download(url, &headers, name).await
+        },
+        |answer| matches!(answer, Ok((401, _))),
+    );
+    match done.await.unwrap_or(Ok((401, None)))? {
+        (_, Some(path)) => Ok(path),
+        (401, None) => Err("sign in again".into()),
+        (403, None) => Err("it isn't shared with you".into()),
+        (status, None) => Err(format!("the server could not send it ({status})")),
+    }
+}
+
+/// The stored sign-in, renewed at the issuer when it is `due`.
+async fn renew(due: Due) -> Refresh {
+    match load() {
+        None => return Refresh::SignedOut,
+        Some(t) if !due.is(&t) => return Refresh::Ready(t.access_token),
+        Some(_) => {}
+    }
+    // By itself: who asked can be gone before the issuer has answered (a row
+    // scrolled away, an upload stopped), and its answer is given only once.
+    let (tell, told) = futures_channel::oneshot::channel();
+    drive_client::spawn(async move {
+        let _ = tell.send(renew_in_turn(due).await);
+    });
+    told.await.unwrap_or(Refresh::Retry)
+}
+
+async fn renew_in_turn(due: Due) -> Refresh {
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    static SILENT: AtomicU64 = AtomicU64::new(0);
+    let turn = Turn::take().await;
+    // Whoever was at it may have done it.
     let Some(t) = load() else {
         return Refresh::SignedOut;
     };
-    if t.expires_at - now() > margin_ms {
+    if !due.is(&t) {
         return Refresh::Ready(t.access_token);
+    }
+    if turn.is_none() {
+        return Refresh::Retry;
+    }
+    if matches!(due, Due::Refused(_)) {
+        let at = now() as u64;
+        if at.saturating_sub(TRIED.load(Ordering::Relaxed)) < REFUSED_MS {
+            return Refresh::Retry;
+        }
+        TRIED.store(at, Ordering::Relaxed);
     }
     let Some(refresh) = &t.refresh_token else {
         return if t.expires_at > now() {
@@ -383,37 +697,58 @@ pub(crate) async fn refresh(margin_ms: f64) -> Refresh {
             Refresh::SignedOut
         };
     };
+    let old = || {
+        if t.expires_at > now() {
+            Refresh::Ready(t.access_token.clone())
+        } else {
+            Refresh::Retry
+        }
+    };
+    if (now() as u64).saturating_sub(SILENT.load(Ordering::Relaxed)) < SILENT_MS {
+        return old();
+    }
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         enc(refresh),
         enc(&t.client_id)
     );
+    let asked = now();
     let result = token_request(&t.issuer, &t.client_id, &body, Some(refresh)).await;
-    let current = load();
-    // Another refresh or a sign-out may have changed storage during the request.
-    match current {
-        None => return Refresh::SignedOut,
-        Some(current) if current != t => {
-            return if current.expires_at > now() {
-                Refresh::Ready(current.access_token)
-            } else {
-                Refresh::Retry
-            };
-        }
-        Some(_) => {}
+    if result.is_err() && now() - asked >= f64::from(ISSUER_MS) - 500.0 {
+        SILENT.store(now() as u64, Ordering::Relaxed);
     }
-
+    // Another window's renewal (one that takes no turns with this app) or a
+    // sign-out may have changed the store during the request.
+    if let Some(changed) = instead(&t) {
+        return changed;
+    }
     match result {
         Ok(new) => {
             save(&new);
             Refresh::Ready(new.access_token)
         }
         Err(error) if error.rejected_grant => {
+            let until = now() + f64::from(LATE_MS);
+            while now() < until {
+                drive_client::sleep(200).await;
+                if let Some(changed) = instead(&t) {
+                    return changed;
+                }
+            }
             sign_out();
             Refresh::SignedOut
         }
-        Err(_) if t.expires_at > now() => Refresh::Ready(t.access_token),
-        Err(_) => Refresh::Retry,
+        Err(_) => old(),
+    }
+}
+
+/// What the store has when it is not `t` any more.
+fn instead(t: &Tokens) -> Option<Refresh> {
+    match load() {
+        None => Some(Refresh::SignedOut),
+        Some(now_kept) if now_kept == *t => None,
+        Some(other) if other.expires_at > now() => Some(Refresh::Ready(other.access_token)),
+        Some(_) => Some(Refresh::Retry),
     }
 }
 
@@ -446,14 +781,16 @@ async fn token_request(
     body: &str,
     old_refresh: Option<&str>,
 ) -> Result<Tokens, TokenRequestError> {
-    let (status, v) = fetch(
-        "POST",
-        &format!("{}/oauth2/token", issuer.trim_end_matches('/')),
-        &[("content-type", "application/x-www-form-urlencoded")],
-        Some(body),
-    )
-    .await
-    .ok_or_else(|| TokenRequestError::unavailable("the issuer is unreachable"))?;
+    let url = format!("{}/oauth2/token", issuer.trim_end_matches('/'));
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let answer = std::pin::pin!(fetch("POST", &url, &form, Some(body)));
+    let late = std::pin::pin!(drive_client::sleep(ISSUER_MS));
+    let answer = match futures_util::future::select(answer, late).await {
+        futures_util::future::Either::Left((answer, _)) => answer,
+        futures_util::future::Either::Right(_) => None,
+    };
+    let (status, v) =
+        answer.ok_or_else(|| TokenRequestError::unavailable("the issuer is unreachable"))?;
     if status != 200 {
         return Err(TokenRequestError::response(status, &v));
     }
@@ -491,7 +828,29 @@ pub async fn fetch(
     ))
 }
 
-fn base64_url(bytes: &[u8]) -> String {
+fn base64_url_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut held, mut bits) = (0u32, 0);
+    for c in text.trim_end_matches('=').bytes() {
+        let six = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        held = (held << 6) | u32::from(six);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn base64_url(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
