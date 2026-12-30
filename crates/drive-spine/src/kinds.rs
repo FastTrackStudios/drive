@@ -340,6 +340,14 @@ impl Kinds {
             .collect()
     }
 
+    /// The ids of these kinds and of every kind under them.
+    pub fn families(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .flat_map(|id| self.family(id))
+            .map(|k| k.id.clone())
+            .collect()
+    }
+
     /// The extensions of a kind and every kind under it.
     pub fn extensions_of(&self, id: &str) -> Vec<String> {
         self.family(id)

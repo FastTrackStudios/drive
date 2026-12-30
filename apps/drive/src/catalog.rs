@@ -4,12 +4,15 @@
 //! browser.
 
 use dioxus::prelude::*;
-use drive_dioxus::use_doc;
+use drive_dioxus::{use_doc, use_drive};
+use drive_files::space::SignIn;
 use drive_files::{space, space_doc};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
-use crate::browser::{Item, Items, Place, enc, get, human, icon, kind_hue, online, s, use_nav};
+use crate::browser::{
+    Item, Items, Place, enc, get, human, icon, kind_hue, online, s, sign_in, use_nav,
+};
 
 /// Refetched whenever the registry changes (a new index, a new policy).
 fn use_reg_rev(space: &str) -> u64 {
@@ -76,6 +79,13 @@ pub fn Overview(space: String) -> Element {
     });
     let score = (ok * 100).checked_div(all);
     let live = devices.iter().filter(|d| up.contains(&d.id)).count();
+    let status = (use_drive().status)();
+    let signed_out = devices
+        .iter()
+        .filter(|d| matches!(sign_in(&reg, status, &up, &d.id), Some(SignIn::Ended(_))))
+        .map(|d| d.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
     rsx! {
         div { class: "pane wide",
             div { class: "hero",
@@ -106,6 +116,9 @@ pub fn Overview(space: String) -> Element {
                     }
                     span { if score.is_some() { "protected" } else { "no policy yet" } }
                 }
+            }
+            if !signed_out.is_empty() {
+                p { class: "note", title: "Run drive sign-in there", "Signed out: {signed_out}" }
             }
             h2 { class: "sec", "By kind" }
             div { class: "bar",

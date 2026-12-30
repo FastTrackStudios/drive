@@ -25,6 +25,10 @@ half: anything on the disk, now, read-only, while the device is on.
   picked folder) asks the device to add the folder as a location, as
   `drive location add` does, and index it; "Open location" goes to
   it.
+- **Keep in Drive…** (beside it) asks where in the Drive, then has the
+  device put the folder there with the folder on its disk as the working
+  copy ([working-copies.md](working-copies.md)); from then on the folder
+  shows what is still being sent and "Open in Drive".
 - **Offline:** the header says "Voyager is offline · last seen". Folders
   seen before still list (from the node's memory of them) and their
   thumbnails already made still show; a folder never seen says the
@@ -32,8 +36,8 @@ half: anything on the disk, now, read-only, while the device is on.
   until it is back.
 
 Code: `apps/drive/src/browse.rs` (`DeviceVolumes`, `VolumeFolder`,
-`InspectorActions`), hooked into the browser as `Place::Volume` and
-`Src::Browse`; styles in `assets/browse.css`.
+`InspectorActions`) and `keep_here.rs`, hooked into the browser as
+`Place::Volume` and `Src::Browse`; styles in `assets/browse.css`.
 
 ## The protocol
 
@@ -51,6 +55,7 @@ Browse::Read     { root, path, start, len }        -> Browsed::Chunk (len 0: siz
 Browse::Key      { root, path }                    -> Browsed::Key (the sampled content key)
 Browse::Sidecars { root, path, kinds, force }      -> Browsed::Key (made and put on the node)
 Browse::Index    { root, path, name }              -> Browsed::Key (the new location's id)
+Browse::Keep     { root, path, at }                -> Browsed::Key (its path in the Drive)
 ```
 
 `root` is a root's mount point exactly as `Roots` named it; `path` is
@@ -70,6 +75,7 @@ All under `/browse/{space}/{device}/`:
 | `GET file?root=&path=&name=` | the bytes, streamed 4 MiB at a time from the device; `Range` honoured (`206`, `Content-Range`), so audio and video seek. A download (`attachment`), or shown in place with `&inline=1` when its type runs nothing ([transfer.md](transfer.md)); `nosniff`, and `Content-Security-Policy: sandbox` (all but an inline PDF): a browsed HTML file never runs on the node's origin |
 | `GET sidecar/{kind}?root=&path=&size=&mtime=` | a thumbnail or peaks; see below |
 | `POST index` `{root, path, name}` | `{location}`; `409` when the folder already is one |
+| `POST keep` `{root, path, at}` | `{at}` once the device has checked that it can (the work follows); `409` with its reason when it cannot; `503` while it is off, `501` for one without the capability `keep` |
 
 Errors carry `{"state", "why"}`: `offline` (503), `timeout` (504),
 `refused` (403: outside what the device lets be browsed), `missing` (404),
@@ -115,8 +121,9 @@ node) everyone may, as for everything else. Every refusal logs one
   Nothing in the module creates, writes, renames, deletes, or changes the
   permissions or times of anything. "Index this folder" writes only the
   registry (a new location) and the index on the node, as `location add`
-  does; walking reads. Sidecars are made from a read of the file and put
-  on the node, never next to the file.
+  does; walking reads. "Keep in Drive…" writes the registry and the
+  tree and sends the files' bytes, as `drive own` does. Sidecars are made
+  from a read of the file and put on the node, never next to the file.
 
 Hidden by default (shown with `hidden=1`): names starting with `.` (so
 `.Spotlight-V100`, `.fseventsd`, `.Trashes`, `.DS_Store`), `System Volume
@@ -131,8 +138,9 @@ Information`, `$RECYCLE.BIN`, `lost+found`, `Thumbs.db`, `desktop.ini`.
 | `browse::tests::nothing_here_writes` | the module's source holds no writing call (`fs::write`, `OpenOptions`, `remove_*`, `rename`, `set_permissions`, …) |
 | `browse::tests::listing_pages_and_hides` | folders first, hidden names left out and counted, 2500 entries in pages of 2000 |
 | `browse::tests::reads_ranges_of_files_only` | byte ranges; folders refused |
+| `drive-agent` `keep::tests::*` | a folder asked for ends as `drive adopt` and `drive own` leave it, once however often it is asked, and no file on disk changes; what is refused, and that nothing is written then |
 | `drive-node` `browse::tests::only_members_of_the_devices_org_browse` | no token or a bad one: 401; a member of another org: 403; a member: through |
-| `drive-native` `tests/browse.rs` | a node and a device in one process: roots, pages, refusals, a whole file streamed and a range, Index, then the device gone: the folder seen still lists (offline), one never seen is 503, a file is 503 |
+| `drive-native` `tests/browse.rs` | a node and a device in one process: roots, pages, refusals, a whole file streamed and a range, Index, Keep, then the device gone: the folder seen still lists (offline), one never seen is 503, a file is 503 |
 | `drive-proto` `new_messages_leave_old_ones_alone` | an old agent's decoder still reads every old message and fails only on the new one |
 
 ## Next

@@ -36,6 +36,8 @@ fn list(doc: &LoroDoc, show_tokens: bool) -> Vec<String> {
             );
             if link.expired(now) {
                 line.push_str(" · expired");
+            } else if link.keep {
+                line.push_str(" · kept on the server");
             }
             if show_tokens {
                 line.push_str(" · ");
@@ -132,8 +134,11 @@ mod tests {
         let other = "link-for-monday-only";
         projects::add_share(&doc, first, &a, &[], "me").unwrap();
         projects::add_share(&doc, other, &b, &[], "also me").unwrap();
+        projects::set_share_keep(&doc, other, true).unwrap();
         let lines = list(&doc, false);
         assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("\"Monday\"") && lines[0].ends_with("kept on the server"));
+        assert!(!lines[1].contains("kept"));
         assert!(lines.iter().all(|s| !s.contains("link-for-")));
         assert!(
             list(&doc, true)

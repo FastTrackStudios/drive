@@ -475,7 +475,7 @@ not used for longest; when that would still not be enough, none of them goes.
 drive open TARGET [--hash]       # prints the path; how, size, hash and time on stderr
 drive warm TARGET… [--project NAME|ORG/NAME] [--kind audio]… [--priority low|normal|high]
 drive pins                       # what apps hold, by app, and why
-drive status                     # the app cache: files, bytes, budget, partials, apps, pins
+drive status                     # the node and the agent, the working copies, the app cache (files, bytes, budget, partials, apps, pins)
 drive apps budget GIB
 ```
 

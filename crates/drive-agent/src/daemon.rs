@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use drive_files::space;
+use drive_files::{projects, space};
 use drive_native::Event;
 use notify::Watcher;
 use tokio::sync::mpsc;
@@ -182,6 +182,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     // This device's locations' ignore lists as last seen: one changed
     // (here or from another device) is walked again soon.
     let mut ignored = my_ignores(&a);
+    // The share links as last seen: one made or changed has its files
+    // hashed, and kept on the node if it asks for that, at once.
+    let mut links = projects::all_shares(&a.space);
 
     // File rules (crate::rules): after a location is indexed, on their
     // schedules and when asked; the first pass catches what changed while
@@ -207,6 +210,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     let mut last_full = tokio::time::Instant::now();
     let mut last_view = tokio::time::Instant::now();
     let mut last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
+    let mut to_keep = asked_to_keep(&a);
     // Sidecars: missing ones made in the background, a few files at a
     // time, starting a minute after the first indexing.
     let backfilling = Busy::default();
@@ -217,6 +221,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     let mut reconcile_due: Option<tokio::time::Instant> =
         Some(tokio::time::Instant::now() + Duration::from_secs(10));
     let mut last_reconcile = tokio::time::Instant::now();
+    // What waits to be sent, for the others to see (crate::working::status).
+    let saying = Busy::default();
+    let mut last_said = tokio::time::Instant::now();
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
@@ -248,26 +255,19 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let (a, lock, fresh) = (a.clone(), indexing.clone(), fresh_tx.clone());
                     tokio::spawn(async move {
                         let index = matches!(ask, drive_proto::Browse::Index { .. });
+                        let keep = matches!(ask, drive_proto::Browse::Keep { .. });
                         let r = a.answer_browse(ask).await;
                         let added = match (&r, index) {
                             (Ok(drive_proto::Browsed::Key(id)), true) => Some(id.clone()),
                             _ => None,
                         };
                         a.drive.browsed(req, r);
-                        // A folder made a location from a browser: index it now,
-                        // then watch it (or the full pass every ten minutes
-                        // keeps it, if it is not watched).
+                        // A folder made a location from a browser.
                         if let Some(loc) = added.and_then(|id| a.my_locations().into_iter().find(|l| l.id == id)) {
-                            let r = {
-                                let _pass = lock.lock().await;
-                                a.index_location(&loc).await
-                            };
-                            match r {
-                                Ok(_) => {
-                                    let _ = fresh.send(loc.id.clone());
-                                }
-                                Err(e) => tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index"),
-                            }
+                            index_new(&a, &lock, &fresh, &loc).await;
+                        }
+                        if keep {
+                            crate::keep::run(&a, &lock, &fresh).await;
                         }
                     });
                 }
@@ -305,12 +305,31 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                         tracing::info!(location.id = %id, "a location's ignores changed: it is walked again");
                         pending.insert(id, tokio::time::Instant::now() + Duration::from_secs(2));
                     }
+                    let now_links = projects::all_shares(&a.space);
+                    if now_links != links {
+                        links = now_links;
+                        a.hash_soon.notify_one();
+                        last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
+                    }
+                    // A folder or file to be kept here (the app's "Keep
+                    // offline on"): fetched now, not at the next minute.
+                    let now_kept = asked_to_keep(&a);
+                    if now_kept != to_keep {
+                        to_keep = now_kept;
+                        last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
+                    }
                     // A location made here by another process (`drive
                     // adopt`, `drive location add`): watched from now on.
                     watchers.add_new(&a, &changed_tx).await;
                     if changed_set {
                         refresh_devices(&a, &view);
                         last_view = tokio::time::Instant::now() - Duration::from_secs(30);
+                    }
+                    // What to do with files a pass held back (the Drive app,
+                    // `drive working --allow-deletes`).
+                    if a.has_new_answer() {
+                        let at = tokio::time::Instant::now() + Duration::from_secs(1);
+                        reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
                     }
                     // A site added or removed (the Drive app, another device).
                     let now: Vec<String> = drive_files::sites::listed(&a.space).into_keys().collect();
@@ -356,11 +375,17 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
             _ = a.reconcile_soon.notified() => {
                 // A working copy's file changed before its upload reached
                 // the node: its next pass sends the new bytes.
+                if a.looked.note_change() {
+                    a.announce();
+                }
                 let at = tokio::time::Instant::now() + Duration::from_secs(2);
                 reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
             }
             Some(id) = changed.recv() => {
                 if a.my_working_copies().iter().any(|w| w.location == id) {
+                    if a.looked.note_change() {
+                        a.announce();
+                    }
                     let at = tokio::time::Instant::now() + Duration::from_secs(5);
                     reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
                 }
@@ -444,6 +469,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let a = a.clone();
                     tokio::spawn(async move {
                         let _busy = busy;
+                        let began = drive_files::now_ms();
                         for w in a.my_working_copies() {
                             match a.reconcile(&w).await {
                                 Ok(r) if r != crate::working::Reconciled::default() => tracing::info!(
@@ -461,6 +487,18 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                                 Err(e) => tracing::warn!(working.root = %w.root, error = %e, "a working copy did not reconcile"),
                             }
                         }
+                        a.looked.done(began);
+                        a.announce();
+                    });
+                }
+                if now.duration_since(last_said) > Duration::from_secs(5)
+                    && let Some(busy) = saying.claim()
+                {
+                    last_said = now;
+                    let a = a.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _busy = busy;
+                        a.say_waiting();
                     });
                 }
                 if now.duration_since(last_sites) > Duration::from_secs(60) && sites_due.is_none() {
@@ -525,6 +563,28 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         }
     }
     drop(watchers);
+}
+
+/// Index a location just made, then watch it (or the full pass every ten
+/// minutes keeps it, if it is not watched).
+pub(crate) async fn index_new(
+    a: &Agent,
+    indexing: &tokio::sync::Mutex<()>,
+    fresh: &mpsc::UnboundedSender<String>,
+    loc: &space::Location,
+) {
+    let indexed = {
+        let _pass = indexing.lock().await;
+        a.index_location(loc).await
+    };
+    match indexed {
+        Ok(_) => {
+            let _ = fresh.send(loc.id.clone());
+        }
+        Err(e) => {
+            tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index");
+        }
+    }
 }
 
 /// A background pass that runs one at a time: [`Busy::claim`] it, and
@@ -974,6 +1034,12 @@ fn all_ignored(
         })
 }
 
+/// The folders and files this device is to keep.
+fn asked_to_keep(a: &Agent) -> (Vec<String>, Vec<String>) {
+    let me = a.device_id();
+    (space::active(&a.space, &me), space::pins(&a.space, &me))
+}
+
 /// This device's locations' ignore lists, by location id.
 fn my_ignores(a: &Agent) -> HashMap<String, Vec<String>> {
     a.my_locations()
@@ -1000,10 +1066,11 @@ fn ignores_changed(
     out
 }
 
-/// Hash this device's media ahead of the node's first ask, a pass every
-/// ten minutes (the index lock held, as other whole-location readers do),
-/// and once a day let go of served files that are gone. Nothing when the
-/// device doesn't serve files over iroh.
+/// Hash what share links show and this device's media ahead of the node's
+/// first ask, a pass every ten minutes and when a link is made (the index
+/// lock held, as other whole-location readers do), and once a day let go
+/// of served files that are gone. Nothing when the device doesn't serve
+/// files over iroh.
 async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
     const EVERY: Duration = Duration::from_secs(600);
     const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1032,11 +1099,17 @@ async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
                     transfer.ahead_files = got.files,
                     transfer.ahead_bytes = got.bytes,
                     transfer.ahead_failed = got.failed,
-                    "media hashed ahead for serving"
+                    "files hashed ahead for serving"
                 );
             }
+            if got.more {
+                continue;
+            }
         }
-        tokio::time::sleep(EVERY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(EVERY) => {}
+            _ = a.hash_soon.notified() => {}
+        }
     }
 }
 

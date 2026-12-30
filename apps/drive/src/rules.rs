@@ -27,7 +27,8 @@ fn now() -> i64 {
     crate::host::now_ms() as i64
 }
 
-fn me() -> String {
+/// Who edits here, by name.
+pub fn me() -> String {
     let ctx = use_drive();
     if ctx.who.is_empty() {
         ctx.me.peek().name.clone()

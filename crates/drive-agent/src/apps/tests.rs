@@ -88,6 +88,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         pins: Vec::new(),
         token: None,
         token_expires: None,
+        token_since: None,
         signed_in_as: None,
         allow_evict: false,
         relay: None,
@@ -1199,6 +1200,42 @@ async fn media_is_hashed_ahead_once_and_let_go_when_gone() {
     assert_eq!(v.a.hash_ahead(50).await.files, 0, "hashed once");
     std::fs::remove_file(d.join("take.wav")).unwrap();
     assert_eq!(v.a.prune_served().await.paths, 1);
+}
+
+/// What a share link shows is hashed ahead too, whatever its kind and
+/// size; what is beside it is not, nor what a link that ran out showed.
+#[tokio::test]
+async fn what_a_share_link_shows_is_hashed_ahead_whatever_its_kind() {
+    let (url, _node) = node().await;
+    let v = device(&url, "voyager", "Voyager").await;
+    let d = v.disk.path();
+    std::fs::create_dir_all(d.join("Send")).unwrap();
+    std::fs::write(d.join("Send/session.zip"), pattern(40_000, 1)).unwrap();
+    std::fs::write(d.join("Send/cover.png"), pattern(20_000, 2)).unwrap();
+    std::fs::write(d.join("archive.zip"), pattern(40_000, 3)).unwrap();
+    let loc = v.a.add_location("Scratch", d).unwrap();
+    v.a.index_location(&loc).await.unwrap();
+    let song = projects::add_project(&v.a.space, "Song A", "MusicRecording").unwrap();
+    projects::add_part(&v.a.space, &song, "Send", &loc.id, "Send").unwrap();
+    assert_eq!(v.a.hash_ahead(50).await.files, 0, "no link yet");
+
+    let token = "11111111-1111-4111-8111-111111111111";
+    projects::add_share(&v.a.space, token, &song, &[], "t").unwrap();
+    // The limit is the media's: a link's files are all hashed.
+    let got = v.a.hash_ahead(0).await;
+    assert_eq!((got.files, got.bytes, got.failed), (2, 60_000, 0));
+    assert_eq!(v.a.hash_ahead(50).await.files, 0, "hashed once");
+
+    let ran_out = projects::Grant {
+        level: projects::Level::View,
+        person: String::new(),
+        expires: 1,
+        download: true,
+    };
+    projects::add_share_grant(&v.a.space, token, &song, &[], "t", &ran_out).unwrap();
+    std::fs::write(d.join("Send/later.zip"), pattern(30_000, 4)).unwrap();
+    v.a.index_location(&loc).await.unwrap();
+    assert_eq!(v.a.hash_ahead(50).await.files, 0);
 }
 
 /// A file saved on Voyager through write-back: Voyager has not sent its
