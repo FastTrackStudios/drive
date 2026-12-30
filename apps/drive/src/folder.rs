@@ -241,7 +241,13 @@ pub fn clean_name(typed: &str) -> Option<String> {
 
 /// "New folder", which becomes the field for its name where it stands.
 #[component]
-pub fn NewFolder(files: Doc, cur: Option<TreeID>) -> Element {
+pub fn NewFolder(
+    files: Doc,
+    cur: Option<TreeID>,
+    /// The folder is there.
+    #[props(default)]
+    on_made: EventHandler<TreeID>,
+) -> Element {
     let mut naming = use_signal(|| false);
     let mut name = use_signal(String::new);
     // Enter, or leaving the field with something in it, makes the folder.
@@ -249,10 +255,10 @@ pub fn NewFolder(files: Doc, cur: Option<TreeID>) -> Element {
         let typed = clean_name(&name.peek());
         name.set(String::new());
         naming.set(false);
-        if let Some(n) = typed {
-            files.edit(|d| {
-                let _ = tree::mkdir(d, cur, &n);
-            });
+        if let Some(n) = typed
+            && let Ok(made) = files.edit(|d| tree::mkdir(d, cur, &n))
+        {
+            on_made.call(made);
         }
     });
     if !naming() {
