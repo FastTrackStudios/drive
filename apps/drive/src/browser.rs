@@ -467,6 +467,7 @@ pub fn Content(space: String) -> Element {
         Place::Protection => rsx! {
             crate::catalog::Protection { space }
         },
+        Place::Links => rsx! { crate::links::LinksPage { space } },
         Place::Devices => rsx! {
             crate::files::DevicesPage { space }
         },
@@ -1303,14 +1304,13 @@ pub fn Inspector(space: String) -> Element {
                 if let Some(url) = download.clone() {
                     look::Download { url, name: item.name.clone() }
                 }
-                if let Some(hash) = &item.available {
-                    ShareLink { hash: hash.clone(), name: item.name.clone() }
-                }
+                crate::send::SendButton { space: space.clone(), item: item.clone() }
                 if away {
                     look::IsOff { keeper: look::keeper(&item, &reg) }
                 }
                 crate::item_menu::ItemMore { space: space.clone(), item: item.clone() }
             }
+            crate::links::ItemLinks { space: space.clone(), item: item.clone() }
             section { class: "isec",
                 h4 { "Details" }
                 if !place.is_empty() {
@@ -2159,31 +2159,6 @@ fn Opened(
     }
 }
 
-/// Copies a link to a file kept on the node, to send.
-#[component]
-fn ShareLink(hash: String, name: String) -> Element {
-    let origin = crate::host::origin();
-    let url = format!("{origin}/blobs/{hash}?name={}", enc(&name));
-    // The link copied, not just "something was": the same panel showing
-    // another file's link says "Copy link" again (drive#64).
-    let mut copied = use_signal(|| None::<String>);
-    let shell = app_shell::ui::use_shell();
-    let done = copied().as_deref() == Some(url.as_str());
-    rsx! {
-        button {
-            class: "primary ghost",
-            onclick: move |_| {
-                if crate::host::copy_text(&url) {
-                    copied.set(Some(url.clone()));
-                } else {
-                    shell.toast("The link could not be copied");
-                }
-            },
-            if done { "Copied" } else { "Copy link" }
-        }
-    }
-}
-
 #[component]
 pub fn Row(k: String, v: String) -> Element {
     rsx! {
@@ -2363,32 +2338,6 @@ fn KeepOn(reg: Doc, id: String, devices: Vec<space::Device>) -> Element {
 /// a note can be pinned to a moment (and a moment played back).
 #[component]
 fn ItemComments(space: String, item: Item, player: Option<String>) -> Element {
-    use drive_files::projects as proj;
-    let reg = use_doc(space_doc(&space));
-    let files = use_doc(files_doc(&space));
-    let place = match &item.src {
-        Src::Tree { id, .. } => {
-            tree::parse_id(id).map(|id| (proj::TREE, tree::path_of(&files.loro(), id)))
-        }
-        Src::Index { location, path, .. } => Some((location.as_str(), path.clone())),
-        _ => None,
-    };
-    let on_a_link = place.is_some_and(|(location, path)| {
-        let r = reg.loro();
-        proj::projects(&r).iter().any(|project| {
-            project
-                .parts
-                .iter()
-                .any(|p| p.space.is_empty() && p.location == location && p.contains(&path))
-                && proj::shares(&r, &project.id).iter().any(|l| {
-                    l.comments
-                        && (l.expires == 0 || l.expires > drive_files::now_ms())
-                        && (l.kinds.is_empty()
-                            || l.kinds.contains(&item.kind.id)
-                            || l.kinds.contains(&item.kind.parent))
-                })
-        })
-    });
     let (target, version) = match &item.src {
         Src::Tree { id, hash } => (
             drive_spine::comments::Target::File(id.clone()),
@@ -2414,7 +2363,7 @@ fn ItemComments(space: String, item: Item, player: Option<String>) -> Element {
     };
     rsx! {
         section { class: "isec",
-            drive_dioxus::comments::CommentsPanel { key: "{item.key()}", target, version, player, on_a_link }
+            crate::links::ItemNotes { key: "{item.key()}", space, item: item.clone(), target, version, player }
         }
     }
 }

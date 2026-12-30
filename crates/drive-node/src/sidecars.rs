@@ -637,88 +637,117 @@ pub async fn get(
     let (Some(kind), true) = (Kind::parse(&kind), valid_key(&key)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let current = kind.version();
-    if let Some(r) = s.sc.row(&key, kind).await
-        && r.version >= current
-    {
-        return serve(&s.sc, &r).await;
-    }
     if q.get("make").is_some_and(|m| m == "0") {
         return match s.sc.row(&key, kind).await {
             Some(r) => serve(&s.sc, &r).await,
             None => state(StatusCode::NOT_FOUND, "missing", ""),
         };
     }
-    let lock = s.sc.lock_for(&key);
-    let _one = lock.lock().await;
-    // Made while this request waited for the lock.
-    if let Some(r) = s.sc.row(&key, kind).await
-        && r.version >= current
-    {
-        return serve(&s.sc, &r).await;
-    }
-    if let Some(why) = s.sc.miss(&key, kind).await {
-        return state(StatusCode::NOT_FOUND, "no-generator", &why);
-    }
-    let name = q.get("name").map(String::as_str).unwrap_or_default();
-    let all = kinds_for(name);
-    if !all.contains(&kind) {
-        return state(
-            StatusCode::NOT_FOUND,
-            "no-generator",
-            "nothing derives this from that kind of file",
-        );
-    }
-    // The bytes on the node (a file of a space's tree, or a computer's file
-    // kept available), else on the device that has the file.
-    let local = full_hash_of(&key)
-        .map(str::to_string)
-        .or_else(|| q.get("hash").cloned())
-        .filter(|h| drive_files::blob::valid_hash(h));
-    let outcome = match local {
-        Some(h) if s.sc.keeps(&h).await => {
-            s.sc.make_local(&h, name, &all)
-                .await
-                .map(|_| ())
-                .map_err(|e| match e {
-                    produce::Error::NoGenerator(w) => ("no-generator", w),
-                    produce::Error::Failed(w) => ("failed", w),
-                })
-        }
-        _ => match (q.get("space"), q.get("location"), q.get("path")) {
-            (Some(space), Some(loc), Some(path)) => {
-                let kinds = all.iter().map(|k| k.as_str().to_string()).collect();
-                match s.rooms.make_sidecars(space, loc, path, kinds, false).await {
-                    Ok(_) => Ok(()),
-                    Err(FetchError::Refused(w)) if w.starts_with("no generator") => {
-                        s.sc.record_miss(std::slice::from_ref(&key), &all, &w).await;
-                        Err(("no-generator", w))
-                    }
-                    Err(FetchError::Refused(w)) => Err(("failed", w)),
-                    Err(FetchError::Outdated(w)) => Err(("outdated", w)),
-                    Err(FetchError::Offline(_)) => {
-                        Err(("offline", "the device that has this file is offline".into()))
-                    }
-                    Err(FetchError::Timeout) => {
-                        Err(("offline", "its device did not answer".into()))
-                    }
-                    Err(FetchError::NoLocation) => Err(("missing", "no such location".into())),
-                }
+    let of = Of {
+        key: &key,
+        name: q.get("name").map(String::as_str).unwrap_or_default(),
+        hash: full_hash_of(&key).or_else(|| q.get("hash").map(String::as_str)),
+        at: match (q.get("space"), q.get("location"), q.get("path")) {
+            (Some(space), Some(location), Some(path)) => {
+                Some([space.as_str(), location.as_str(), path.as_str()])
             }
-            _ => Err(("missing", "no producer can reach the bytes".into())),
+            _ => None,
         },
     };
-    if let Some(r) = s.sc.row(&key, kind).await {
-        return serve(&s.sc, &r).await;
+    match have(&s.sc, &s.rooms, kind, &of).await {
+        Ok(r) => serve(&s.sc, &r).await,
+        Err((st, why)) => state(StatusCode::NOT_FOUND, st, &why),
     }
-    match outcome {
-        Ok(()) => state(StatusCode::NOT_FOUND, "missing", "made, but not this kind"),
-        Err((st, why)) => {
-            if st == "failed" {
-                tracing::warn!(sidecar.source = %key, sidecar.kind = kind.as_str(), sidecar.why = %why, "a sidecar could not be made");
-            }
-            state(StatusCode::NOT_FOUND, st, &why)
+}
+
+/// A file to have a sidecar of, and where its bytes can be read.
+pub(crate) struct Of<'a> {
+    /// Its content key: what the sidecar is kept under.
+    pub key: &'a str,
+    pub name: &'a str,
+    /// Its full hash, when known: the node may keep its bytes.
+    pub hash: Option<&'a str>,
+    /// Its org, location and path, on the computer that has it.
+    pub at: Option<[&'a str; 3]>,
+}
+
+/// Why there is no sidecar: a state (`missing`, `no-generator`, `offline`,
+/// `outdated`, `failed`) and the words for it.
+pub(crate) type Without = (&'static str, String);
+
+/// A file's sidecar, made now when there is none by the current producer
+/// (one by an older producer stands in when it cannot be).
+pub(crate) async fn have(
+    sc: &Sidecars,
+    rooms: &Rooms,
+    kind: Kind,
+    of: &Of<'_>,
+) -> Result<Row, Without> {
+    let current = |r: &Row| r.version >= kind.version();
+    if let Some(r) = sc.row(of.key, kind).await.filter(current) {
+        return Ok(r);
+    }
+    let lock = sc.lock_for(of.key);
+    let _one = lock.lock().await;
+    // Made while this request waited for the lock.
+    if let Some(r) = sc.row(of.key, kind).await.filter(current) {
+        return Ok(r);
+    }
+    if let Some(why) = sc.miss(of.key, kind).await {
+        return Err(("no-generator", why));
+    }
+    let all = kinds_for(of.name);
+    if !all.contains(&kind) {
+        let why = "nothing derives this from that kind of file";
+        return Err(("no-generator", why.into()));
+    }
+    let made = make(sc, rooms, of, &all).await;
+    if let Some(r) = sc.row(of.key, kind).await {
+        return Ok(r);
+    }
+    let (st, why) = match made {
+        Ok(()) => ("missing", "made, but not this kind".into()),
+        Err(without) => without,
+    };
+    if st == "failed" {
+        tracing::warn!(sidecar.source = %of.key, sidecar.kind = kind.as_str(), sidecar.why = %why, "a sidecar could not be made");
+    }
+    Err((st, why))
+}
+
+/// Make `kinds` of a file: from the node's own copy of its bytes (a file of
+/// a space's tree, or a computer's file kept available), else on the
+/// computer that has it.
+async fn make(sc: &Sidecars, rooms: &Rooms, of: &Of<'_>, kinds: &[Kind]) -> Result<(), Without> {
+    if let Some(h) = of.hash.filter(|h| drive_files::blob::valid_hash(h))
+        && sc.keeps(h).await
+    {
+        return match sc.make_local(h, of.name, kinds).await {
+            Ok(_) => Ok(()),
+            Err(produce::Error::NoGenerator(w)) => Err(("no-generator", w)),
+            Err(produce::Error::Failed(w)) => Err(("failed", w)),
+        };
+    }
+    let Some([space, location, path]) = of.at else {
+        return Err(("missing", "no producer can reach the bytes".into()));
+    };
+    let names = kinds.iter().map(|k| k.as_str().to_string()).collect();
+    match rooms
+        .make_sidecars(space, location, path, names, false)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(FetchError::Refused(w)) if w.starts_with("no generator") => {
+            sc.record_miss(&[of.key.to_string()], kinds, &w).await;
+            Err(("no-generator", w))
         }
+        Err(FetchError::Refused(w)) => Err(("failed", w)),
+        Err(FetchError::Outdated(w)) => Err(("outdated", w)),
+        Err(FetchError::Offline(_)) => {
+            Err(("offline", "the device that has this file is offline".into()))
+        }
+        Err(FetchError::Timeout) => Err(("offline", "its device did not answer".into())),
+        Err(FetchError::NoLocation) => Err(("missing", "no such location".into())),
     }
 }
 

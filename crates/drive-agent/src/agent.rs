@@ -255,6 +255,7 @@ pub struct Agent {
     pub drive: Drive,
     pub files: LoroDoc,
     pub space: LoroDoc,
+    pub outgoing: LoroDoc,
     /// The spine: the kinds apps register (which of them to keep available).
     pub spine: LoroDoc,
     pub files_id: String,
@@ -382,6 +383,7 @@ impl Agent {
         let space_id = space_doc(&cfg.space);
         let files = drive.open(&files_id).await;
         let space = drive.open(&space_id).await;
+        let outgoing = drive.open(&drive_files::links::links_doc(&cfg.space)).await;
         let spine = drive.open(&drive_spine::spine_doc(&cfg.space)).await;
         let _ = tokio::time::timeout(first_sync, async {
             drive.synced(&files_id).await;
@@ -406,6 +408,7 @@ impl Agent {
             drive,
             files,
             space,
+            outgoing,
             spine,
             files_id,
             space_id,

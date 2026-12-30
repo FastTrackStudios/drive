@@ -45,6 +45,23 @@ fn a_links_files_are_those_its_page_shows() {
     assert!(kept.keeps(&kinds, "disk", "Song A/Mixes/v3.wav"));
     assert!(!kept.keeps(&kinds, "disk", "Song A/Mixes/cover.png"));
     assert!(!Linked::at(1_000, &d, &kinds).shows_some_of("disk"));
+    let doc = LoroDoc::new();
+    let link = drive_files::links::Link {
+        token: OTHER.into(),
+        scope: drive_files::links::Scope::Project,
+        project: song,
+        keep: true,
+        expires: 2000,
+        ..Default::default()
+    };
+    drive_files::links::put(&doc, &link).unwrap();
+    let held = |now| {
+        Linked::with_links(now, &d, &doc, &kinds).keeps(&kinds, "disk", "Song A/Mixes/v3.wav")
+    };
+    assert!(held(1000));
+    assert!(!held(2000));
+    drive_files::links::take_back(&doc, OTHER, 1500).unwrap();
+    assert!(!held(1501));
 }
 
 #[tokio::test(flavor = "multi_thread")]

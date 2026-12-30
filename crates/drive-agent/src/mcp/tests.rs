@@ -255,6 +255,7 @@ fn tools_are_described_and_none_destroys() {
         "folder_summary",
         "duplicates",
         "projects",
+        "links",
         "tags",
         "rules",
         "rule_preview",
@@ -278,6 +279,7 @@ fn tools_are_described_and_none_destroys() {
         "create_project",
         "index_folder",
         "ignore_folder",
+        "share_link",
         "propose_rule",
         "plan",
         "apply_plan",
@@ -322,7 +324,7 @@ fn tools_are_described_and_none_destroys() {
 fn nothing_here_destroys() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp");
     for f in [
-        "mod.rs", "ctx.rs", "read.rs", "write.rs", "plan.rs", "tools.rs",
+        "mod.rs", "ctx.rs", "read.rs", "write.rs", "plan.rs", "tools.rs", "links.rs",
     ] {
         let src = std::fs::read_to_string(dir.join(f)).unwrap();
         for bad in [
@@ -343,6 +345,7 @@ fn nothing_here_destroys() {
             "request_undo",
             "OpenOptions",
             "sidecars/purge",
+            "take_back",
         ] {
             assert!(!src.contains(bad), "{f} calls {bad}");
         }
@@ -1146,6 +1149,69 @@ async fn a_folder_is_ignored_without_touching_it() {
         );
     }
     assert_eq!(snapshot(w.disk.path()), before, "nothing on disk changed");
+}
+
+/// A link is sent once it is meant, offers what was named, and its address
+/// is in the answer that made it and in no list.
+#[tokio::test]
+async fn a_link_is_sent_when_it_is_meant() {
+    let w = world(100).await;
+    let a = &w.ctx().a;
+    assert!(
+        a.drive
+            .held_by_node(&a.files_id, Duration::from_secs(10))
+            .await
+    );
+    let mut ask = json!({
+        "thing": "drive:Songs/lyrics.txt", "for": "Dana", "expires": "7d",
+        "password": "blue notes", "dry_run": true
+    });
+    let v = w.call("share_link", ask.clone()).await.unwrap();
+    assert_eq!(v["would_send"]["title"], "lyrics.txt");
+    assert_eq!(v["would_send"]["path"], "Songs/lyrics.txt");
+    assert_eq!(v["would_send"]["password"], true);
+    assert_eq!(w.ctx().writes_used(), 0);
+    let none = w.call("links", json!({ "all": true })).await.unwrap();
+    assert_eq!(none["total"], 0);
+
+    ask["dry_run"] = json!(false);
+    let v = w.call("share_link", ask).await.unwrap();
+    let url = v["url"].as_str().unwrap();
+    assert!(url.contains("/s/home/"), "{url}");
+    assert_eq!(v["opens_elsewhere"], false);
+    assert_eq!(w.ctx().writes_used(), 1);
+    let l = w.call("links", json!({})).await.unwrap();
+    assert_eq!(l["total"], 1);
+    let link = &l["items"][0];
+    assert_eq!(
+        (&link["title"], &link["for"]),
+        (&json!("lyrics.txt"), &json!("Dana"))
+    );
+    assert_eq!(
+        (&link["state"], &link["password"]),
+        (&json!("works"), &json!(true))
+    );
+    let token = url.rsplit('/').next().unwrap();
+    assert!(!l.to_string().contains(token), "{l}");
+
+    let loc = w.ctx().location("Scratch").unwrap();
+    let folder = json!({ "thing": "Scratch:Mixes", "dry_run": true });
+    let v = w.call("share_link", folder).await.unwrap();
+    assert_eq!(v["would_send"]["location"], json!(loc.id));
+    assert_eq!(v["would_send"]["path"], "Mixes");
+    for bad in [
+        json!({ "thing": "drive:Songs/none.txt" }),
+        json!({ "thing": "Scratch:Songs/../Mixes" }),
+        json!({ "thing": "Scratch:Mixes", "expires": "soon" }),
+        json!({ "thing": "Scratch:Mixes", "password": 1234 }),
+        json!({ "thing": "Scratch:Mixes", "download": "no" }),
+        json!({ "thing": "Scratch:Mixes", "limit": -1 }),
+        json!({ "thing": "Scratch:Mixes", "dry_run": "yes" }),
+        json!({ "for": "Dana" }),
+    ] {
+        assert!(w.call("share_link", bad.clone()).await.is_err(), "{bad}");
+    }
+    assert_eq!(w.ctx().writes_used(), 1, "what is refused makes nothing");
 }
 
 // ── a session's view of the space (drive#236) ───────────────────────────

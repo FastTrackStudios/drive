@@ -16,9 +16,7 @@ use drive_spine::tags::{self, Library, OnTarget, Target};
 use loro::LoroDoc;
 use serde_json::Value;
 
-use crate::browser::{
-    Item, Items, Place, Src, app_label, enc, hit_item, icon, online, tree_item, use_nav,
-};
+use crate::browser::{Item, Items, Place, Src, enc, hit_item, icon, online, tree_item, use_nav};
 use crate::common::{Failed, Nothing, Waiting, ask, counted, number};
 use crate::tags::target_of;
 

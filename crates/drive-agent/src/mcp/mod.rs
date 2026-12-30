@@ -15,6 +15,8 @@
 //! - a rule an agent proposes is always off and a dry run; no tool switches
 //!   a rule on or live (a person does, in the app or the CLI), and moves of
 //!   a computer's files stay gated by `allow_rule_moves` on that device;
+//! - a link out offers what was named and nothing more, and no tool takes one
+//!   back (a person does, in the app or the CLI);
 //! - every write tool takes `dry_run`; a session has a cap on writes; reads
 //!   are paged and every call has a timeout.
 //!
@@ -27,6 +29,7 @@
 
 mod ctx;
 mod graph;
+mod links;
 mod plan;
 mod read;
 mod summary;
@@ -262,7 +265,9 @@ impl Server {
             Err(e) => {
                 let refused = e.starts_with("refused");
                 span.record("mcp.outcome", if refused { "refused" } else { "error" });
-                if refused {
+                if matches!(name.as_str(), "share_link" | "links") {
+                    tracing::info!("link request declined");
+                } else if refused {
                     tracing::warn!(mcp.why = %e, "a tool call was refused");
                 } else {
                     tracing::info!(mcp.error = %e, "tool call");

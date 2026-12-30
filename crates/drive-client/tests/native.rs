@@ -99,7 +99,13 @@ async fn an_edit_reaches_the_other_app_and_is_kept_here() {
     .await
     .unwrap_or(false);
     assert!(arrived, "b sees a's edit");
-    assert!(a.is_synced(id));
+    // The node answered `a` before that, and `a` may hear it after `b` does.
+    let answered = tokio::time::timeout(Duration::from_secs(10), async {
+        while !a.is_synced(id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert!(answered.await.is_ok(), "the node answered a's join");
 
     // The copy is saved here a moment after a change.
     tokio::time::sleep(Duration::from_millis(1500)).await;

@@ -76,7 +76,8 @@ scripts/dev.sh down          # stops only the dev PIDs
 ## Documentation
 
 - [docs/design.md](docs/design.md): overall architecture and data model.
-- [docs/files.md](docs/files.md): files, locations, projects, share links, and 3-2-1 protection.
+- [docs/files.md](docs/files.md): files, locations, projects, and 3-2-1 protection.
+- [docs/links.md](docs/links.md): links to a file, a folder or a project for anyone with a browser: what they allow, what comes back, and how to make one.
 - [docs/mount.md](docs/mount.md): one folder for everything: the Drive tree and every device's locations and disks under `Devices/`.
 - [docs/adopt.md](docs/adopt.md): adopting a folder in place at a logical path in the Drive tree (nothing copied or moved).
 - [docs/browse.md](docs/browse.md): every computer's disks, browsed live and read-only.
