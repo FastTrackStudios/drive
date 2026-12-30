@@ -231,11 +231,10 @@ mod tests {
         assert!(in_folder(&doc, None).is_empty());
         // Settled for good: no version turns up beside it later.
         assert_eq!(conflicts::saved_by(&doc, mix).as_deref(), Some("app-1"));
-        assert!(
-            conflicts::keep_displaced(&doc, [mix], &names)
-                .unwrap()
-                .is_empty()
-        );
+        doc.commit();
+        let all = conflicts::History::since(&doc, &loro::VersionVector::default());
+        let again = conflicts::keep_displaced(&doc, [mix], &all, &names).unwrap();
+        assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
