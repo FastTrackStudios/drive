@@ -515,6 +515,11 @@ pub async fn file(
         return answer(StatusCode::NOT_FOUND, "missing", "no such device");
     };
     let (root, path) = (q(&p, "root").to_string(), q(&p, "path").to_string());
+    if !crate::transfer::accepts_stream(&headers, &p)
+        && s.rooms.restricted_provider(&space, &device, None).await
+    {
+        return crate::transfer::update_client();
+    }
     // Over iroh when the device serves files that way (docs/transfer.md):
     // the ranges asked for, verified, streamed as they come.
     let ask = Browse::Provide {
@@ -522,7 +527,12 @@ pub async fn file(
         path: path.clone(),
     };
     match crate::transfer::provide(&s.rooms, &space, &device, ask).await {
-        Ok(Some((got, src, _))) => {
+        Ok(Some((got, src, retention))) => {
+            if retention == crate::transfer::Retention::StreamOnly
+                && !crate::transfer::accepts_stream(&headers, &p)
+            {
+                return crate::transfer::update_client();
+            }
             if let Some(t) = s.rooms.transfer.get() {
                 let name = match q(&p, "name") {
                     "" => path_name(&path).to_string(),
@@ -647,11 +657,17 @@ pub async fn sidecar(
     UrlPath((space, device, kind)): UrlPath<(String, String, String)>,
     State(s): State<Routes>,
     Query(p): Q,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    if !crate::transfer::accepts_stream(&headers, &p)
+        && s.rooms.restricted_provider(&space, &device, None).await
+    {
+        return crate::transfer::update_client();
+    }
     let Some(kind) = Kind::parse(&kind) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if kind == Kind::Thumb1024 && s.rooms.protected_source(&space, &device, None).await {
+    if kind == Kind::Thumb1024 && s.rooms.restricted_provider(&space, &device, None).await {
         return sidecars::state(
             StatusCode::NOT_FOUND,
             "no-generator",

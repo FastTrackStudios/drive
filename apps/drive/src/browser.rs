@@ -1392,9 +1392,14 @@ pub fn file_url(item: &Item, space: &str) -> Option<String> {
             .then(|| format!("/blobs/{hash}?name={}", enc(&item.name))),
         Src::Index { location, path, .. } => match &item.available {
             Some(h) => Some(format!("/blobs/{h}?name={}", enc(&item.name))),
-            None => item
-                .online
-                .then(|| format!("/fetch/{}/{}?path={}", enc(space), enc(location), enc(path))),
+            None => item.online.then(|| {
+                format!(
+                    "/fetch/{}/{}?path={}&cap=stay-home",
+                    enc(space),
+                    enc(location),
+                    enc(path)
+                )
+            }),
         },
         Src::Doc { .. } | Src::Logical { .. } => None,
         Src::Browse { device, root, path } => item
@@ -1423,7 +1428,7 @@ pub fn sidecar_url(item: &Item, space: &str, kind: drive_sidecars::Kind) -> Opti
             sampled,
         } if !sampled.is_empty() => {
             let mut u = format!(
-                "{}?name={name}&space={}&location={}&path={}",
+                "{}?name={name}&space={}&location={}&path={}&cap=stay-home",
                 drive_sidecars::url(&drive_sidecars::sampled_key(sampled), kind),
                 enc(space),
                 enc(location),

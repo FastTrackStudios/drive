@@ -198,7 +198,7 @@ pub async fn get(
     };
     // Only how the bytes are sent comes from the query, never what.
     let mut send: HashMap<String, String> = HashMap::new();
-    for k in ["name", "inline"] {
+    for k in ["name", "inline", "cap"] {
         if let Some(v) = q.get(k) {
             send.insert(k.to_string(), v.clone());
         }

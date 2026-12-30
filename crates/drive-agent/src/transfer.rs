@@ -396,7 +396,9 @@ fn is_mirror(folder: &Path, agent_dir: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mirrors = real(agent_dir).join("mirror");
     let folder = real(folder);
-    folder.starts_with(&mirrors) && folder != mirrors
+    folder.starts_with(&mirrors)
+        && folder != mirrors
+        && !folder.starts_with(mirrors.join(crate::placement::PARTS))
 }
 
 #[cfg(test)]

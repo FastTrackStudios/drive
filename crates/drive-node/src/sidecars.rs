@@ -633,7 +633,17 @@ pub async fn get(
     UrlPath((key, kind)): UrlPath<(String, String)>,
     State(s): State<Routes>,
     Query(q): Q,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    if let (Some(space), Some(location)) = (q.get("space"), q.get("location"))
+        && !crate::transfer::accepts_stream(&headers, &q)
+        && let Some(device) = crate::transfer::location_device(&s.rooms, space, location).await
+        && s.rooms
+            .restricted_provider(space, &device, Some(location))
+            .await
+    {
+        return crate::transfer::update_client();
+    }
     let (Some(kind), true) = (Kind::parse(&kind), valid_key(&key)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };

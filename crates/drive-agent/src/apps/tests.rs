@@ -1566,6 +1566,9 @@ async fn mirror_resumes(w: &World) -> Done {
     std::fs::create_dir_all(part.parent().unwrap()).unwrap();
     std::fs::write(&part, &take[..1_200_000]).unwrap();
     let mut done = crate::placement::Done::default();
+    w.b.a.mirror_with(&mut done, || 0).await;
+    assert_eq!(done.mirrored, 0);
+    assert_eq!(std::fs::read(&part).unwrap(), &take[..1_200_000]);
     // Whatever room this machine's temp folder has.
     w.b.a.mirror_with(&mut done, || u64::MAX).await;
     let mirror = w.b.a.dir.join("mirror").join(&w.loc.id);

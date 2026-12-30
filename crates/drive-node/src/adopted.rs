@@ -407,6 +407,7 @@ async fn from_working_copy(
             &name,
             inline,
             headers,
+            crate::transfer::accepts_stream(headers, query),
             KEEP_UP_TO,
         )
         .await

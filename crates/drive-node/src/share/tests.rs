@@ -2057,13 +2057,49 @@ async fn originals_stream_to_members_and_guests() {
         .json();
     let token = w.link_to(BASS, json!({})).await;
     let public = at(&token, &mix(BASS));
-    for url in [
+    for original in [
         fetch.as_str(),
         mirror_fetch.as_str(),
         browse.as_str(),
         media["url"].as_str().unwrap(),
         public.as_str(),
     ] {
+        // A guest follows the link without installing Drive. A member
+        // declares support on each request, even on a second range.
+        let mut current = original.to_string();
+        if original != public {
+            for url in [
+                original.to_string(),
+                format!(
+                    "{original}{}cap=old",
+                    if original.contains('?') { '&' } else { '?' }
+                ),
+            ] {
+                let denied = w
+                    .get_with(
+                        &url,
+                        &[("authorization", "Bearer sam"), ("range", "bytes=0-0")],
+                    )
+                    .await;
+                assert_eq!(denied.status, 403, "{url}");
+                assert!(denied.text().contains("Update Drive"));
+            }
+            let header = w
+                .get_with(
+                    original,
+                    &[
+                        ("authorization", "Bearer sam"),
+                        ("drive-capability", "stay-home"),
+                        ("range", "bytes=0-0"),
+                    ],
+                )
+                .await;
+            assert_eq!(header.status, 206);
+            assert_eq!(&header.body[..], &bytes[..1]);
+            current.push(if original.contains('?') { '&' } else { '?' });
+            current.push_str("cap=stay-home");
+        }
+        let url = current.as_str();
         let got = w
             .get_with(
                 url,
@@ -2093,6 +2129,28 @@ async fn originals_stream_to_members_and_guests() {
         .read_to_end(&mut original)
         .unwrap();
     assert_eq!(original, bytes);
+    // With no iroh endpoint the older chunk reader must enforce the same
+    // rule. Preview requests must be checked before looking in the cache.
+    w.rooms
+        .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            space::set_endpoint(d, "sams-tower", "", "").unwrap()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !w.rooms
+            .read(&drive_files::space_doc(SPACE), |d| space::endpoints(d)
+                .contains_key("sams-tower"))
+            .await
+    );
+    let preview = format!("/browse/{SPACE}/sams-tower/sidecar/peaks?root=/&path={path}&make=0");
+    let key = drive_sidecars::sampled_key(&"a".repeat(64));
+    let sidecar = format!("/sidecar/{key}/peaks?space={SPACE}&location=desk&path={path}&make=0");
+    for url in [&fetch, &browse, &preview, &sidecar] {
+        let denied = w.get_with(url, &[("authorization", "Bearer sam")]).await;
+        assert_eq!(denied.status, 403, "{url}");
+        assert!(denied.text().contains("Update Drive"), "{url}");
+    }
     let base = format!("/browse/{SPACE}/sams-tower");
     for action in ["keep", "index-home"] {
         let denied = w

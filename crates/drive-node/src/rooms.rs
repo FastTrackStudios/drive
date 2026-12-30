@@ -486,6 +486,19 @@ impl Rooms {
             .contains_key(&(space.to_string(), device.to_string()))
     }
 
+    pub(crate) async fn restricted_provider(
+        &self,
+        space: &str,
+        device: &str,
+        location: Option<&str>,
+    ) -> bool {
+        let restricted = self
+            .agent_speaks(space, device)
+            .await
+            .is_some_and(|s| s.can(drive_proto::cap::STAY_HOME_ONLY));
+        restricted || self.protected_source(space, device, location).await
+    }
+
     /// Check the registry as well as the connection. A provider can
     /// reconnect with an older build while its index is still published.
     pub(crate) async fn protected_source(
