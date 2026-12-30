@@ -275,7 +275,7 @@ async fn it_goes_on_after_the_line_drops_and_from_what_came_before() {
                 f.read_at(&mut b, last as u64, 20 * SEC).map(|_| b)
             });
             std::thread::sleep(Duration::from_millis(20));
-            for (_, conn) in apps.conns.lock().unwrap().iter() {
+            for conn in apps.conns.lock().unwrap().values() {
                 conn.close(0u32.into(), b"the line broke");
             }
             line.set_rate(50_000_000);

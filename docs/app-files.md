@@ -538,16 +538,23 @@ socket.
 | warm 40 × 2 MB files from the second agent | 0.27 s |
 | a watched file of the other computer changed | event within one 5 s poll |
 
-### A song that plays while it arrives (Airlock, 2026-12-29)
+### A song that plays while it arrives (Airlock, 2026-12-30)
 
 A song of 60 tracks of 100 MB each (5 min 47 s of stereo, 24-bit, 48 kHz;
 6 GB) on one agent, streamed by another with nothing of it here. Both and
 their node in one process over iroh, the line held at the given rate with
 30 ms there and back inside the test
-(`live::how_long_until_a_song_plays`, @@PROFILE@@). The song itself plays at
+(`live::how_long_until_a_song_plays`, a dev build). The song itself plays at
 138 Mbit/s.
 
-@@TABLE@@
+| Line | All 60 files there, full size | Headers read | First bar plays | Safe to play to the end |
+|---|---|---|---|---|
+| 200 Mbit/s | 0.12 s | 0.33 s | 2.0 s | at once (2.0 s, 44 MB of 6 GB here) |
+| 100 Mbit/s | 0.06 s | 0.47 s | 3.9 s | after about 3 min |
+| 50 Mbit/s | 0.06 s | 0.88 s | 7.1 s | after about 12 min |
+
+The last column's minutes are what Drive says (`wait_ms`) after 30 s, not
+waited for.
 
 The first bar is two seconds (4/4 at 120) of all 60 tracks, 35 MB. On a
 line slower than the song the first bar comes just as it should and then the

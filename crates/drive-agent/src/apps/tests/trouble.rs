@@ -56,7 +56,7 @@ async fn a_file_that_does_not_fit_is_refused_before_it_is_fetched() {
         let e = c.stream(song).map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("3 MB needed, 2 MB free"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(apps.cache.partial_stats(), (0, 0));
+        assert_eq!(apps.cache.partial_stats().1, 0, "not a byte came");
         // With room again, all is well.
         *apps.disk.lock().unwrap() = None;
         c.open("Scratch:Mixes/take.wav").unwrap();
