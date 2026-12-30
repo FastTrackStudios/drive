@@ -463,7 +463,7 @@ mod agent_tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use drive_files::space;
+    use drive_files::{projects, space};
 
     use super::PIECE;
     use crate::adopt::tests::{config, node};
@@ -563,11 +563,14 @@ mod agent_tests {
             .await
             .unwrap();
         assert!(r.status().is_success());
-        drive_files::projects::set_available(
+        let song = projects::add_project(&a.space, "Song A", "MusicRecording").unwrap();
+        let mixes = projects::add_part(&a.space, &song, "Mixes", "loc", "Mixes").unwrap();
+        projects::set_part_available(&a.space, &song, &mixes, true).unwrap();
+        projects::set_available(
             &a.space,
             "loc",
             "Mixes/final.wav",
-            Some(&drive_files::projects::Available {
+            Some(&projects::Available {
                 hash: h.clone(),
                 size: bytes.len() as i64,
                 mtime: 1,
@@ -589,5 +592,40 @@ mod agent_tests {
         no_temp_left(&dir.path().join("cache"));
         // Already there: nothing again.
         assert_eq!(a.publish_available().await, 0);
+    }
+
+    /// A public storage's copy has no expiry: a file on the node only for a
+    /// share link does not go there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_only_a_share_link_keeps_is_not_published() {
+        let (url, _node_dir) = node().await;
+        let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = with_storage(&url, dir.path(), root.path()).await;
+        let bytes = big();
+        let h = drive_files::hash::of_bytes(&bytes);
+        let r = reqwest::Client::new()
+            .put(format!("{url}/blobs/{h}"))
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let song = projects::add_project(&a.space, "Song A", "MusicRecording").unwrap();
+        let mixes = projects::add_part(&a.space, &song, "Mixes", "loc", "Mixes").unwrap();
+        let token = "11111111-1111-4111-8111-111111111111";
+        projects::add_share(&a.space, token, &song, &[], "t").unwrap();
+        projects::set_share_keep(&a.space, token, true).unwrap();
+        let kept = projects::Available {
+            hash: h.clone(),
+            size: bytes.len() as i64,
+            mtime: 1,
+        };
+        projects::set_available(&a.space, "loc", "Mixes/final.wav", Some(&kept)).unwrap();
+        space::set_public(&a.space, "bucket", "https://media.example.com").unwrap();
+        assert_eq!(a.publish_available().await, 0);
+
+        // Marked available for itself: published.
+        projects::set_part_available(&a.space, &song, &mixes, true).unwrap();
+        assert_eq!(a.publish_available().await, 1);
     }
 }

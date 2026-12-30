@@ -1,7 +1,8 @@
 //! Browsing this device's disks from elsewhere, live and read-only
 //! (docs/browse.md): the node asks ([`drive_proto::Browse`]) and this
 //! answers with a folder's entries, a file's bytes, its content key or its
-//! sidecars, or makes a folder a location.
+//! sidecars, makes a folder a location, or takes one into the Drive
+//! ([`crate::keep`]).
 //!
 //! Two rules hold everywhere in this module:
 //!
@@ -422,6 +423,13 @@ impl Agent {
                 }
                 let loc = self.add_location(&name, &folder)?;
                 Ok(Browsed::Key(loc.id))
+            }
+            Browse::Keep { root, path, at } => {
+                let folder = rules.resolve(&root, &path)?;
+                if !folder.is_dir() {
+                    return Err("not a folder".into());
+                }
+                self.ask_to_keep(&rules, folder, &at).map(Browsed::Key)
             }
         }
     }

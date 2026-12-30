@@ -114,6 +114,12 @@ pub fn token() -> Option<String> {
     load().map(|t| t.access_token)
 }
 
+/// Whether this device keeps a sign-in it can renew, with a good token or
+/// not.
+pub(crate) fn is_renewable() -> bool {
+    load().is_some_and(|t| t.refresh_token.is_some())
+}
+
 /// What [`fresh_token`] will give, when that is known without asking
 /// anyone: `Some(None)` with no token stored, `Some(Some(t))` with one good
 /// for `margin_ms` more, `None` when it would have to refresh.

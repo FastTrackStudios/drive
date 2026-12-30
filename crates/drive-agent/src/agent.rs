@@ -41,9 +41,14 @@ pub struct Config {
     /// only in this file (mode 600).
     #[serde(default)]
     pub token: Option<String>,
-    /// When that session runs out (RFC 3339), and whose it is.
+    /// When that session runs out (RFC 3339), and whose it is. With no
+    /// session: when it ended, and this device must sign in again.
     #[serde(default)]
     pub token_expires: Option<String>,
+    /// When it began, as the issuer said (RFC 3339): it is renewed once
+    /// half of its life is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_since: Option<String>,
     #[serde(default)]
     pub signed_in_as: Option<String>,
     /// The issuer that session is from (`drive sign-in` writes it): asked
@@ -138,6 +143,7 @@ impl Config {
     pub(crate) fn take_session(&mut self, saved: &Self) {
         self.token.clone_from(&saved.token);
         self.token_expires.clone_from(&saved.token_expires);
+        self.token_since.clone_from(&saved.token_since);
         self.signed_in_as.clone_from(&saved.signed_in_as);
         self.issuer.clone_from(&saved.issuer);
     }
@@ -205,6 +211,9 @@ pub enum State {
     Local,
     /// Always kept here.
     Pinned,
+    /// A plain file on this disk: in a folder this device has a working
+    /// copy of.
+    InPlace,
     /// Changed here; going to storage.
     Uploading,
     /// Made on another device; its bytes have not arrived anywhere yet.
@@ -219,6 +228,7 @@ impl State {
             State::Downloading => "downloading",
             State::Local => "local",
             State::Pinned => "pinned",
+            State::InPlace => "here",
             State::Uploading => "uploading",
             State::Waiting => "waiting",
             State::Folder => "folder",
@@ -231,6 +241,7 @@ impl State {
             State::Downloading => "↓",
             State::Local => "✓",
             State::Pinned => "●",
+            State::InPlace => "⌂",
             State::Uploading => "↑",
             State::Waiting => "…",
             State::Folder => " ",
@@ -250,6 +261,8 @@ pub struct Agent {
     pub space_id: String,
     pub(crate) stores: Vec<(String, BlobStore)>,
     pub(crate) http: Mutex<reqwest::Client>,
+    /// A renewed session the config does not have yet.
+    pub(crate) unsaved: crate::session::Unsaved,
     busy: Mutex<HashSet<(String, State)>>,
     /// One save of a tree file's content at a time: what it replaces is read
     /// and replaced in one go.
@@ -295,11 +308,20 @@ pub struct Agent {
     peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
     /// The working copies' files by hash, for peers ([`crate::working`]).
     pub(crate) working_files: crate::working::by_hash::ByHash,
+    /// When they were last looked through, for this device's presence.
+    pub(crate) looked: crate::working::status::Looked,
     pub(crate) working: crate::working::Memory,
     /// Woken when a working copy should be reconciled soon: a file of one
     /// changed before its upload, so the tree points at bytes nobody has
     /// until the next pass sends the new ones (the daemon listens).
     pub(crate) reconcile_soon: tokio::sync::Notify,
+    /// Folders asked to be kept in the Drive, not done yet.
+    pub(crate) keeping: crate::keep::Asked,
+    /// Woken when a share link is made or changed: what it shows is hashed
+    /// now, not at the next pass (the daemon listens).
+    pub(crate) hash_soon: tokio::sync::Notify,
+    /// Bytes the last placement pass had no room for.
+    pub(crate) no_room: std::sync::atomic::AtomicU64,
 }
 
 /// How long [`Agent::start`] waits for the node's copies before going on
@@ -389,6 +411,7 @@ impl Agent {
             space_id,
             stores,
             http: Mutex::new(http),
+            unsaved: Default::default(),
             busy: Mutex::new(HashSet::new()),
             saving: Mutex::new(()),
             provider: std::sync::OnceLock::new(),
@@ -405,8 +428,12 @@ impl Agent {
             in_flight: Default::default(),
             peers: Default::default(),
             working_files: Default::default(),
+            looked: Default::default(),
             working: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
+            keeping: Default::default(),
+            hash_soon: tokio::sync::Notify::new(),
+            no_room: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -433,8 +460,10 @@ impl Agent {
             &self.space_id,
             serde_json::json!({ "hue": 175, "data": {
                 "device": cfg.device_id, "agent": true,
+                "build": env!("CARGO_PKG_VERSION"),
                 // Protocol 4: what this agent speaks (MCP `devices`, the app).
-                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES
+                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES,
+                "working": self.looked.said()
             } })
             .to_string(),
         );
@@ -533,12 +562,22 @@ impl Agent {
         if self.is_busy(&e.hash, State::Downloading) {
             return State::Downloading;
         }
+        if self.is_in_place(e) {
+            return State::InPlace;
+        }
         match (self.is_cached(&e.hash), self.is_pinned(e)) {
             (true, true) => State::Pinned,
             (true, false) => State::Local,
             (false, _) if self.not_stored_yet(&e.hash) => State::Waiting,
             (false, _) => State::Cloud,
         }
+    }
+
+    /// Whether a file of the tree is in a folder on this disk
+    /// ([`Agent::in_place`]).
+    fn is_in_place(&self, e: &Entry) -> bool {
+        let at = tree::path_of(&self.files, e.id);
+        matches!(self.spot(&at), Some(crate::adopt::Spot::Here { path, .. }) if path.is_file())
     }
 
     /// Whether blob `hash` is held only on devices' own disks so far: saved
@@ -1363,6 +1402,7 @@ pub(crate) mod fetch_tests {
             pins: Vec::new(),
             token: None,
             token_expires: None,
+            token_since: None,
             signed_in_as: None,
             allow_evict: false,
             relay: None,

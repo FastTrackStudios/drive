@@ -52,6 +52,8 @@ async fn status(
     let reachable = bytes.is_some() && matches!(probe, Ok(Ok(())));
     let ok = reachable && blobs && free != Some(0);
     let tick = rooms.rules_tick_ms.load(Ordering::Relaxed);
+    let transfer = rooms.transfer.get();
+    let relay = transfer.and_then(|t| t.fetcher.relay());
     let body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol":drive_proto::VERSION,
@@ -59,7 +61,8 @@ async fn status(
         "store":{"reachable":reachable,"bytes":bytes},
         "blob_dir_reachable":blobs,
         "blob_free_bytes":free,
-        "iroh_endpoint":rooms.transfer.get().map(|t|t.id()),
+        "iroh_endpoint":transfer.map(|t|t.id()),
+        "relay":relay.map(|(url,connected)|json!({"url":url,"connected":connected})),
         "agents":agents,
         "rules_tick_ms":(tick!=0).then_some(tick),
     });
@@ -107,6 +110,7 @@ mod tests {
         assert_eq!(v["store"]["reachable"], true);
         assert!(v["store"]["bytes"].is_u64());
         assert_eq!(v["agents"], json!([]));
+        assert!(v["relay"].is_null(), "it has no endpoint: {v}");
         #[cfg(unix)]
         assert!(v["blob_free_bytes"].is_u64());
         assert_eq!(

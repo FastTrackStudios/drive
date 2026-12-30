@@ -280,6 +280,7 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
             | "/copies"
             | "/protection"
             | "/at-risk"
+            | "/only-on"
             | "/stats"
     ) {
         Some("space")
@@ -658,6 +659,7 @@ pub(crate) async fn build(
                 .route("/at-risk", get(catalog::at_risk))
                 .route("/stats", get(catalog::stats))
                 .route("/shared", get(catalog::shared))
+                .route("/only-on", get(share::only_on))
                 .route("/fetch/{space}/{location}", get(catalog::fetch))
                 .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
                 // `PUT /index` reads a location's whole index into memory
@@ -697,6 +699,10 @@ pub(crate) async fn build(
                     "/browse/{space}/{device}/index",
                     axum::routing::post(browse::index),
                 )
+                .route(
+                    "/browse/{space}/{device}/keep",
+                    axum::routing::post(browse::keep),
+                )
                 .layer(axum::middleware::from_fn_with_state(
                     rooms.clone(),
                     browse::guard,
@@ -708,6 +714,7 @@ pub(crate) async fn build(
             Router::new()
                 .route("/s/{space}/{token}", get(share::page))
                 .route("/s/{space}/{token}/file", get(share::file))
+                .route("/s/{space}/{token}/ready", get(share::ready))
                 .route("/s/{space}/{token}/zip", get(share::zip))
                 .route("/s/{space}/{token}/grant", get(share::grant))
                 .route(
