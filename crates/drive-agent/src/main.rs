@@ -184,6 +184,7 @@ mod synced;
 mod tagging;
 mod telemetry;
 mod transfer;
+mod trash;
 mod view;
 mod vouch;
 mod working;
@@ -1113,6 +1114,11 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     l.files,
                     human(l.bytes.max(0) as u64)
                 ));
+                let held = drive_files::trash::of(&a.space, &l.id);
+                if let Some(held) = trash::line(held, human, drive_files::now_ms()) {
+                    let folder = trash::folder(std::path::Path::new(&l.path));
+                    out(format!("{:<18} trash: {held}  {}", "", folder.display()));
+                }
             }
         }
         "volumes" => {
