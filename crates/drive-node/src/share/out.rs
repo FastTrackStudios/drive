@@ -298,7 +298,7 @@ async fn made(c: &Catalog, org: &str, w: Wanted) -> Result<String, No> {
     if scope == Scope::Project && !has_project(c, org, &w.project).await {
         return Err(No(StatusCode::NOT_FOUND, "There is no such project."));
     }
-    let link = Link {
+    let mut link = Link {
         token: gate::hex(&gate::random::<16>()),
         scope,
         project: match scope {
@@ -325,6 +325,9 @@ async fn made(c: &Catalog, org: &str, w: Wanted) -> Result<String, No> {
         limit: w.limit.max(0),
         ..Link::default()
     };
+    if let Some(id) = tree_id(c, org, &link.at).await? {
+        link.tree_ids.insert(link.at.path.clone(), id);
+    }
     c.rooms
         .edit(&links::links_doc(org), AUTHOR, |d| links::put(d, &link))
         .await
@@ -340,6 +343,20 @@ async fn has_project(c: &Catalog, org: &str, id: &str) -> bool {
             projects::projects(d).iter().any(|p| p.id == id)
         })
         .await
+}
+
+async fn tree_id(c: &Catalog, org: &str, spot: &Spot) -> Result<Option<String>, No> {
+    if !spot.in_tree() {
+        return Ok(None);
+    }
+    c.rooms
+        .peek(&drive_files::files_doc(org), |d| {
+            let e = tree::resolve(d, &spot.path).flatten()?;
+            (!tree::in_trash(d, e.id)).then(|| tree::id_string(e.id))
+        })
+        .await
+        .map(Some)
+        .ok_or_else(|| bad("That item is no longer available."))
 }
 
 /// A file or folder that can be sent: named without `..`, and there: in the
@@ -539,8 +556,15 @@ async fn added(c: &Catalog, org: &str, token: &str, v: &Version) -> Result<(), N
     if link.spots().contains(&&spot) {
         return Ok(());
     }
+    let id = tree_id(c, org, &spot).await?;
     c.rooms
         .edit(&links::links_doc(org), AUTHOR, |d| {
+            if let Some(id) = id
+                && let Some(mut l) = links::link(d, token)
+            {
+                l.tree_ids.insert(spot.path.clone(), id);
+                links::put(d, &l)?;
+            }
             links::add_version(d, token, &spot)
         })
         .await

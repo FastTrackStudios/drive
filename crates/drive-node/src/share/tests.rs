@@ -1110,3 +1110,25 @@ async fn a_large_folder_lists_notes_in_one_pass() {
         "large listing ready"
     );
 }
+
+#[tokio::test]
+async fn the_same_chart_after_a_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let token = w.link(json!({"scope":"tree","path":CHART})).await;
+    w.rooms
+        .edit(&drive_files::files_doc(SPACE), "t", |d| {
+            let id = tree::resolve(d, CHART).unwrap().unwrap().id;
+            tree::rename(d, id, None, "New name.txt").unwrap();
+            let parent = tree::resolve(d, "Songs/Night Drive").unwrap().unwrap().id;
+            let other = tree::create_file(d, Some(parent), "chart.txt").unwrap();
+            tree::set_content(d, other, 8, "other").unwrap();
+        })
+        .await
+        .unwrap();
+    assert_eq!(names(&w.shown(&token).await), ["New name.txt"]);
+    assert_eq!(
+        w.get(&at(&token, &mix("New name.txt"))).await.text(),
+        "Am F C G"
+    );
+}

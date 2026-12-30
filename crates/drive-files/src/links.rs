@@ -78,6 +78,8 @@ pub struct Link {
     /// Later versions of what was sent, oldest first: each a file sent on
     /// this same link after the first ("version 2").
     pub versions: Vec<Spot>,
+    /// The tree entry each path named when it was shared.
+    pub tree_ids: std::collections::BTreeMap<String, String>,
     /// What the recipient sees it called.
     pub title: String,
     /// Who it is for, in the sender's words ("Dana").
@@ -230,6 +232,12 @@ pub fn put(doc: &LoroDoc, l: &Link) -> loro::LoroResult<()> {
     m.insert("token", l.token.as_str())?;
     m.insert("scope", l.scope.as_str())?;
     m.insert("project", l.project.as_str())?;
+    m.insert(
+        "tree_ids",
+        serde_json::to_string(&l.tree_ids)
+            .unwrap_or_default()
+            .as_str(),
+    )?;
     m.insert("location", l.at.location.as_str())?;
     m.insert("path", l.at.path.trim_matches('/'))?;
     let versions = serde_json::to_string(&l.versions).unwrap_or_default();
@@ -261,6 +269,7 @@ fn read(m: &LoroMap) -> Link {
             location: s(m, "location"),
             path: s(m, "path"),
         },
+        tree_ids: serde_json::from_str(&s(m, "tree_ids")).unwrap_or_default(),
         versions: spots(&s(m, "versions")),
         title: s(m, "title"),
         to: s(m, "to"),

@@ -271,7 +271,8 @@ async fn list(c: &Catalog, r: &mut Resolved) -> Result<(), Shut> {
         if !r.spaces.contains_key(&theirs) {
             r.spaces.insert(theirs.clone(), view(c, &theirs).await);
         }
-        let found = found_in(c, &theirs, &r.parts[i]).await?;
+        let bound = r.link.tree_ids.get(&r.parts[i].path);
+        let found = found_in(c, &theirs, &mut r.parts[i], bound).await?;
         // A file sent by itself is in no folder of the link's.
         if r.project.is_none() && found.iter().any(|(f, _)| f.path == r.parts[i].path) {
             r.parts[i].label.clear();
@@ -296,10 +297,11 @@ async fn list(c: &Catalog, r: &mut Resolved) -> Result<(), Shut> {
 async fn found_in(
     c: &Catalog,
     org: &str,
-    part: &Part,
+    part: &mut Part,
+    bound: Option<&String>,
 ) -> Result<Vec<(Found, Option<TreeFile>)>, Shut> {
     if part.in_tree() {
-        let files = tree_part(c, org, part).await;
+        let files = tree_part(c, org, part, bound).await;
         return Ok(files.into_iter().map(|(f, t)| (f, Some(t))).collect());
     }
     let files = c.rooms.store.under(org, &part.location, &part.path).await;
@@ -315,9 +317,27 @@ async fn found_in(
 /// A tree part's files: what the link lists, and how to serve each. A
 /// file with no bytes yet (or a page, whose text is not a blob) is left
 /// out.
-async fn tree_part(c: &Catalog, org: &str, part: &Part) -> Vec<(Found, TreeFile)> {
+async fn tree_part(
+    c: &Catalog,
+    org: &str,
+    part: &mut Part,
+    bound: Option<&String>,
+) -> Vec<(Found, TreeFile)> {
     c.rooms
         .peek(&drive_files::files_doc(org), |d| {
+            if let Some(bound) = bound {
+                let Some(id) = tree::parse_id(bound) else {
+                    return Vec::new();
+                };
+                if tree::entry(d, id).is_none() || tree::in_trash(d, id) {
+                    return Vec::new();
+                }
+                let path = tree::path_of(d, id);
+                if tree::resolve(d, &path).flatten().is_none_or(|e| e.id != id) {
+                    return Vec::new();
+                }
+                part.path = path;
+            }
             tree::files_under(d, &part.path)
         })
         .await
@@ -426,10 +446,12 @@ impl Resolved {
         if spots.len() < 2 || part.path != f.path {
             return None;
         }
-        spots
-            .iter()
-            .position(|s| s.location == part.location && s.path.trim_matches('/') == part.path)
-            .map(|at| (at + 1, spots.len()))
+        let n = if part.id == "f" {
+            1
+        } else {
+            part.id.strip_prefix('f')?.parse::<usize>().ok()?
+        };
+        (n > 0 && n <= spots.len()).then_some((n, spots.len()))
     }
 
     fn view(&self, part: &Part) -> Option<&SpaceView> {
