@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc, use_docs};
-use drive_files::conflicts::Content;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
@@ -1541,7 +1540,7 @@ impl EditsHere {
     /// when the preview it came from is closed.
     fn send(self, file: String, files: Doc, reg: Doc) {
         let mut all = self.0;
-        spawn_forever(async move {
+        dioxus::core::spawn_forever(async move {
             loop {
                 // (On its own line: the look at the list ends before the wait.)
                 let next = all.peek().first(&file);
@@ -1573,7 +1572,7 @@ fn put_version(files: &Doc, reg: &Doc, file: &str, hash: &str, size: u64, base: 
     };
     let names = crate::saves::names(&reg.peek());
     files.edit(|d| {
-        let new = Content { hash, size };
+        let new = drive_files::conflicts::Content { hash, size };
         let by = crate::saves::writer(d);
         let _ = crate::saves::new_version(d, id, new, base, &by, &names);
     });
@@ -1674,7 +1673,7 @@ pub fn Preview(space: String) -> Element {
                 (files.clone(), reg.clone(), file.clone(), item.clone());
             let base = made_from();
             // (To its end, also when the preview is closed meanwhile.)
-            spawn_forever(async move {
+            dioxus::core::spawn_forever(async move {
                 let _ = status
                     .try_write()
                     .map(|mut s| *s = "Editing the PDF…".into());
