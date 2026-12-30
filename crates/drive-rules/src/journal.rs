@@ -473,20 +473,24 @@ pub struct Compacted {
 /// Forget old journal entries: an entry stays while it is younger than
 /// [`KEEP_MS`], or among the newest [`KEEP_PER`] of its rule and device,
 /// or still waiting (a copy for a device that is off), or asked to be
-/// undone and not yet answered. The latest dry run and counts of a rule
+/// undone and not yet answered. Its age is counted back from the newest
+/// entry, or from `now` when that is earlier: a clock that is a year ahead
+/// for a moment makes nothing old. The latest dry run and counts of a rule
 /// that is gone (`rules`: the ids of every rule there is) go too. Nothing
 /// on disk or in the tree is touched: it is only the record.
 pub fn compact(doc: &LoroDoc, rules: &[String], now: i64) -> loro::LoroResult<Compacted> {
     let mut out = Compacted::default();
     let mut by: std::collections::HashMap<(String, String), Vec<Entry>> = Default::default();
-    for e in entries(doc) {
+    let all = entries(doc);
+    // `entries` is newest first.
+    let now = all.first().map_or(now, |newest| now.min(newest.at));
+    for e in all {
         by.entry((e.rule.clone(), e.device.clone()))
             .or_default()
             .push(e);
     }
     let map = doc.get_map("entries");
     for (_, list) in by {
-        // `entries` is newest first.
         for (i, e) in list.iter().enumerate() {
             let keep = i < KEEP_PER
                 || now - e.at < KEEP_MS
@@ -608,5 +612,21 @@ mod tests {
             compact(&doc, &["r1".into()], now).unwrap(),
             Compacted::default()
         );
+    }
+
+    #[test]
+    fn a_clock_a_year_ahead_forgets_no_undo() {
+        let doc = LoroDoc::new();
+        let day = 24 * 3600 * 1000;
+        let now = 400 * day;
+        for i in 0..300 {
+            put(&doc, "r1", "laptop", now - day - i, Status::Done);
+        }
+        compact(&doc, &["r1".into()], now + 365 * day).unwrap();
+        assert_eq!(entries(&doc).len(), 300);
+        // An entry from a clock that was ahead does not make them old either.
+        put(&doc, "r1", "laptop", now + 365 * day, Status::Done);
+        compact(&doc, &["r1".into()], now).unwrap();
+        assert_eq!(entries(&doc).len(), 301);
     }
 }

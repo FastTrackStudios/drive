@@ -265,10 +265,14 @@ impl Pending {
     }
 
     /// The blobs due for a try now, and how long until the next one after
-    /// them is (none: nothing else waits).
+    /// them is (none: nothing else waits). A time further off than the
+    /// longest wait was written while the clock was ahead: due too.
     pub fn due(&self, now: i64) -> (Vec<Item>, Option<Duration>) {
-        let (due, later): (Vec<Item>, Vec<Item>) =
-            self.list().into_iter().partition(|i| i.next <= now);
+        let latest = now + MAX_WAIT.as_millis() as i64;
+        let (due, later): (Vec<Item>, Vec<Item>) = self
+            .list()
+            .into_iter()
+            .partition(|i| i.next <= now || i.next > latest);
         let next = later
             .iter()
             .map(|i| Duration::from_millis((i.next - now).max(0) as u64))
@@ -424,6 +428,24 @@ mod tests {
         q.add_in_place(&h(7), 1, at(&old)).unwrap();
         q.add_in_place(&h(7), 1, at(&new)).unwrap();
         assert_eq!(q.get(&h(7)).unwrap().in_place, Some(at(&new)));
+    }
+
+    #[test]
+    fn a_try_put_off_by_a_clock_that_was_ahead_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Pending::new(dir.path());
+        let now = drive_files::now_ms();
+        let half = MAX_WAIT.as_millis() as i64 / 2;
+        for (n, next) in [(1, now + 365 * 24 * 3600 * 1000), (2, now + half)] {
+            q.add(&h(n), 1).unwrap();
+            let mut item = q.get(&h(n)).unwrap();
+            item.next = next;
+            q.write(&item).unwrap();
+        }
+        let (due, wait) = q.due(now);
+        let due: Vec<String> = due.into_iter().map(|i| i.hash).collect();
+        assert_eq!(due, [h(1)]);
+        assert_eq!(wait, Some(Duration::from_millis(half as u64)));
     }
 
     #[test]

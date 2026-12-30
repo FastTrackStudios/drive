@@ -24,19 +24,46 @@ Much of what Drive holds exists once. So, in this version:
   path. It is never unlinked; the agent's indexer skips `.drive-trash`
   (a hidden folder). A move to another computer is not built yet (copy
   instead).
+- **What a person saves meanwhile wins.** A file (or anything in a bundle)
+  saved while it is copied for a move stays where it is and the copy is
+  dropped: the newer version never goes to `.drive-trash` in place of the
+  older one. It is taken again once it has been left alone for a minute.
+- **A copy is on the disk before its original moves**: its bytes, its name
+  and the folders made for it are synced first, so a power cut leaves the
+  file at one place or the other, never only in `.drive-trash`.
+- **Nothing is written to a disk that is not there.** Before a copy or a
+  move, the location it goes to must hold something of what its index says
+  it holds (one with an empty index: its disk must be mounted). The mount
+  point of an unplugged disk is an empty folder on another disk. Until it
+  is back the whole file waits, with the reason in the preview; the rule
+  runs again by itself when the disk is there. A copy sent by another
+  device waits the same way.
 - **Trash** is only offered for files of the Drive tree, where it is the
   Drive's Trash folder (not a deletion). For a computer's files it is not
   offered at all.
 - **Copies never overwrite.** A copy is written to a hidden temporary name
   beside its destination, checked, then given its name by a hard link that
-  fails if the name is taken; a taken name gets " (2)", " (3)", ….
+  fails if the name is taken; a taken name gets " (2)", " (3)", …. A copy
+  that is there already, by what it holds, is not made again. A bundle's
+  copy keeps its symbolic links, and every copy who may read, write and
+  run it (where the disk can say so).
+- **A file's age is only acted on when the clocks can be trusted**
+  ([Dates and clocks](#dates-and-clocks)).
+- **A lost memory is not an empty one.** When a runner's
+  `rules-state.json` does not read (it is kept as
+  `rules-state.json.unreadable`), every rule's next live run only learns
+  which files are there and leaves them alone, and says so; files that
+  come later are taken as ever. "Run now", or editing the rule, takes the
+  others too.
 - **Undo** is journalled for every reversible action. It refuses when the
   file changed since (its BLAKE3 differs), or when the rule is live and
   would do it again at once. Undoing a copy puts the copy in
   `.drive-trash` (or the Drive's Trash), it does not delete it.
 
-The only files the rules code ever unlinks are its own temporary names
-(the extra link once a copy has its name, a copy that failed its check).
+The only files the rules code ever unlinks are its own: its temporary
+names (the extra link once a copy has its name, a copy that failed its
+check), and, from `.drive-trash`, the copy in the middle of two moves in a
+row, once the original there is checked to hold the same bytes.
 
 Tests that hold these lines: `crates/drive-rules/src/tests.rs` (a new rule
 is off and a dry run; moves blocked unless allowed, including in the
@@ -45,9 +72,15 @@ climb out of their destination; the Drive tree's actions keep every entry;
 copies take free names; undo of tags and fields), `crates/drive-agent/src/rules_fs.rs`
 (a copy never overwrites and is verified; a bundle is checked whole; bytes
 must match their hash; trash is a rename and restore never overwrites, and
-every byte that was there is still somewhere), `crates/drive-rules/src/guard.rs`
-(loop protection) and `crates/drive-node/src/rules.rs` (a dry run over the
-Drive tree edits nothing; a live run moves, and undo puts it back).
+every byte that was there is still somewhere; a file saved while it is
+moved stays; a copy is synced, name and all, before its original moves; a
+bundle keeps its links), `crates/drive-agent/src/rules.rs` (an unplugged
+disk is waited for; a lost memory copies nothing twice; a wrong clock holds
+nothing up and makes nothing old), `crates/drive-rules/src/guard.rs`
+(loop protection), `crates/drive-rules/src/clock.rs` and
+`crates/drive-node/src/rules.rs` (a dry run over the Drive tree edits
+nothing; a live run moves, and undo puts it back; a file saved by a
+computer with a slow clock is not old).
 
 ## The model
 
@@ -119,9 +152,11 @@ node all decide with this.
   same computer, and is not tagged (it has no content hash) or kept
   available.
 - **Loop protection.** A file a rule just touched is left alone by every
-  rule for 10 minutes; a rule never takes what it made (by path or by
-  content); and a rule remembers what it handled (content, size and
-  time), leaving an unchanged file alone, so a copy rule copies once.
+  rule for 10 minutes; a rule never takes what it made (by content for 30
+  days, and at its path for as long as it is there unchanged, so a rename
+  rule names a file once); and a rule remembers what it handled (content,
+  size and time), leaving an unchanged file alone, so a copy rule copies
+  once. A disk that comes and goes makes it forget nothing.
 - **Handled again.** Editing a rule (or switching it on or live) and "Run
   now" make it take every file again, so an edited rule applies to what
   it handled before. A copy is still never made twice: each runner
@@ -137,13 +172,43 @@ node all decide with this.
   puts the original back and the last copy into `.drive-trash`.
 - **The journal is compacted** by the node once an hour: an entry is kept
   for 30 days (as long as a rule remembers what it made, so recent
-  actions can always be undone), and beyond that the newest 100 per rule
+  actions can always be undone; counted back from the newest entry, so a
+  wrong clock makes nothing old), and beyond that the newest 100 per rule
   and device; one waiting for a device or asked to be undone always
   stays. The dry runs and counts of removed rules go. (The document's
   history still holds what was removed; only its current state shrinks.)
 - **Offline.** A copy to a device that is off waits in the journal
   ("waiting for Voyager"), and the device fetches it when it comes on;
   an upload the node did not take is tried again every pass.
+
+## Dates and clocks
+
+A file's modified time is written by the computer that saved it, and any
+clock can be wrong for a while: an empty battery, a computer that has not
+reached a time server yet. "Not modified for 30 days: Trash" must not take
+a file saved a minute ago by a computer whose clock is behind, nor
+everything because the node's clock is a year ahead. So, for a rule with a
+condition on a date:
+
+- **The node counts from what it saw itself.** It remembers, by its own
+  clock, when it first saw a file as it is now, and a file is no older than
+  that. The files that were there at its first look (when the first such
+  rule runs) are taken at their recorded time, unless that lies before
+  2020.
+- **It waits while the acting clock is not steady.** When the clock of the
+  node or the computer jumps by more than a day between two looks (it was
+  set, or the machine was off that long: that looks the same), its live
+  rules by date do nothing until it has run on steadily, a day on the
+  node, an hour on a computer, and then run by themselves. The rule's page
+  says so meanwhile; dry runs and rules without dates go on.
+
+And for every rule:
+
+- **A file from the future is left alone** until that time has come (it
+  counts as modified in the last minute).
+- **A time written while the clock was ahead holds nothing up.** A last
+  scheduled run, an answered "Run now" or a touched file with a time ahead
+  of now does not make the rule wait for it.
 
 ## The app
 
