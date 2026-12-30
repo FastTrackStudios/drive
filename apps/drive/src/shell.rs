@@ -283,7 +283,8 @@ fn PlaceTab(pane: String, active: bool) -> Element {
                 if phone {
                     phone::Title { key: "{view}", space: view.clone() }
                 }
-                Content { key: "{view}", space: view.clone() }
+                // Another org is another page: made afresh, not changed under it.
+                {rsx! { Content { key: "{view}", space: view.clone() } }}
             }
             crate::together::PickBar { key: "{view}", space: view.clone() }
             if !phone {
@@ -716,7 +717,8 @@ fn DriveTopBar() -> Element {
     let lists = (lists_files(&place) || searching) && !(nav.preview)();
     let narrow = narrow(shell);
     let can_columns = columned(nav, narrow);
-    let grid = (nav.view)() == View::Grid;
+    let phone = shell.form() == FormFactor::Phone;
+    let grid = (nav.view)().is_grid(phone, || crate::items::mostly_pictures(&nav.visible.read()));
     let columns = can_columns && (nav.view)() == View::Columns;
     let inspecting = nav.inspecting(narrow);
     let (sort, desc) = (nav.sort)();
@@ -794,7 +796,8 @@ fn DriveTopBar() -> Element {
                 // apps (app-shell's own is an arrow).
                 BarButton { icon: phone::BACK, label: "Back", disabled: !can_back, on_press: move |()| nav.back_or_up() }
                 BarButton { icon: icons::CHEVRON_RIGHT, label: "Forward", disabled: !nav.can_step(true), on_press: move |()| nav.step(true) }
-                PlaceCrumbs { key: "{space}", space: space.clone() }
+                // Another org is another page: made afresh, not changed under it.
+                {rsx! { PlaceCrumbs { key: "{space}", space: space.clone() } }}
             },
             search: searches.then(|| rsx! {
                 SearchBox {}

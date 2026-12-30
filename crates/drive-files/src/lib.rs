@@ -49,6 +49,7 @@ pub mod space;
 pub mod standing;
 #[cfg(feature = "storage")]
 pub mod storage;
+pub mod trash;
 pub mod tree;
 pub mod versions;
 pub mod working;
