@@ -346,6 +346,13 @@ fn merge(path: &Path, ours: &[u8]) -> io::Result<Option<(Vec<u8>, VersionVector)
     Ok(Some((all, doc.oplog_vv())))
 }
 
+/// Take a copy that is not this document's out of the way, for a person to
+/// look at.
+pub fn put_aside(copy: &Path) -> io::Result<()> {
+    let _held = lock(copy)?;
+    set_aside(copy)
+}
+
 /// A copy that does not read, out of the way of the one that replaces it:
 /// `x.loro.unreadable`, with the edits made since (its log), for a person
 /// to look at. Never over an earlier one.

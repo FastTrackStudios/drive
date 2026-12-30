@@ -173,6 +173,15 @@ async fn nothing_else_of_either_org() {
         // Above the part, beside it, out of it, another location.
         ("tb", "/list?space=cody&location=laptop-music&path=AG"),
         ("tb", "/list?space=cody&location=laptop-music"),
+        // Named again, with nothing in it: the handler would answer that.
+        (
+            "tb",
+            "/list?space=cody&location=laptop-music&path=AG/Stems&path",
+        ),
+        (
+            "tb",
+            "/list?space=cody&location=laptop-music&path=AG/Stems&path=",
+        ),
         ("tb", "/fetch/cody/laptop-music?path=AG/Stems2/x.wav"),
         ("tb", "/fetch/cody/laptop-music?path=AG/Stems/../../secret"),
         ("tb", "/fetch/cody/private?path=diary.txt"),
@@ -351,6 +360,9 @@ async fn duplicate_or_mismatched_org_query_params_are_rejected() {
             "tb",
             "/sidecar/abc/waveform?org=band&location=private&path=diary.txt",
         ),
+        // One org in the path, their own in the query.
+        ("tb", "/fetch/cody/private?path=diary.txt&space=band"),
+        ("tb", "/fetch/cody/private?path=diary.txt&org=band"),
     ];
     for (t, url) in bad {
         assert_eq!(
@@ -405,6 +417,16 @@ async fn share_link_permissions_and_guest_name_dedup() {
         .await;
     w.rooms
         .edit("church/drive:space", "t", |d| {
+            projects::add_share_with(
+                d,
+                "3b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+                &p,
+                &[],
+                "t",
+                false,
+                true,
+            )
+            .unwrap();
             projects::add_share_with(d, comment_tok, &p, &[], "t", false, true).unwrap();
             projects::add_share_with(d, view_tok, &p, &[], "t", false, false).unwrap();
         })
@@ -518,6 +540,26 @@ async fn share_link_permissions_and_guest_name_dedup() {
     )
     .unwrap();
     assert_eq!(list["threads"][0]["by"], "Alice (guest)");
+
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(format!(
+                "/s/church/3b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f/comments?part={charts_part}&path=Charts/mix.wav"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let other: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(other["threads"], serde_json::json!([]));
 
     // View-only link (neither download nor comments): hides form and refuses comments API.
     let res = app
