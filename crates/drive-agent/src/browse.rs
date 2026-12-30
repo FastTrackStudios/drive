@@ -154,7 +154,7 @@ impl Rules {
         }
         let base = std::fs::canonicalize(root).map_err(|e| format!("{root}: {e}"))?;
         let full = std::fs::canonicalize(base.join(relp)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "no such file or folder".to_string(),
+            std::io::ErrorKind::NotFound => drive_proto::BROWSE_ENTRY_MISSING.to_string(),
             std::io::ErrorKind::PermissionDenied => "not readable here".to_string(),
             _ => e.to_string(),
         })?;
@@ -507,6 +507,21 @@ mod tests {
             ]
         );
         assert!(r[2].removable && r[0].home);
+    }
+
+    #[test]
+    fn a_missing_root_is_distinct_from_a_missing_entry() {
+        let (t, rules) = tree();
+        let root = root_of(&t);
+        assert_eq!(
+            rules.resolve(&root, "Songs/missing.wav").unwrap_err(),
+            drive_proto::BROWSE_ENTRY_MISSING
+        );
+        std::fs::rename(&root, t.path().join("away")).unwrap();
+        assert_ne!(
+            rules.resolve(&root, "Songs/a.wav").unwrap_err(),
+            drive_proto::BROWSE_ENTRY_MISSING
+        );
     }
 
     #[test]

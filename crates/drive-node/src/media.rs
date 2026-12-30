@@ -64,6 +64,10 @@ struct Claims {
 pub struct Signer(Arc<hmac::Key>);
 
 impl Signer {
+    pub(crate) fn review_key(&self) -> hmac::Key {
+        let seed = hmac::sign(&self.0, b"drive/review/session/v1");
+        hmac::Key::new(hmac::HMAC_SHA256, seed.as_ref())
+    }
     pub fn from_secret(secret: &[u8]) -> Signer {
         Signer(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret)))
     }

@@ -610,8 +610,10 @@ pub(crate) async fn build(
         ),
         quiet: browse::Quiet::default(),
     };
+    let signer = media::Signer::at(data).expect("the media key can be read or made");
+    let reviews = share::album::Store::new(data, signer.review_key());
     let media_routes = media::Routes {
-        signer: media::Signer::at(data).expect("the media key can be read or made"),
+        signer,
         catalog: catalog.clone(),
         store: opts.media.as_ref().map(|m| {
             tracing::info!(media.store = %m.public(), "media store");
@@ -732,6 +734,14 @@ pub(crate) async fn build(
         // Links carry their own permission: the token, and the password
         // where there is one.
         .merge(link_routes(catalog.clone(), previews))
+        .merge(
+            share::album::members()
+                .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
+                .merge(share::album::guests())
+                .layer(axum::Extension(reviews))
+                .layer(axum::middleware::map_response(share::album::answer))
+                .with_state(catalog.clone()),
+        )
         // The org's side of its links, and what was said on them.
         .merge(
             Router::new()
