@@ -65,6 +65,7 @@ impl IntoResponse for Without {
             "offline" | "outdated" => "The computer that has this file is off.",
             "no-generator" => "There is no preview of this kind of file.",
             "too-big" => "This PDF is too big to show here.",
+            "busy" => "Previews are busy. Try again in a moment.",
             "failed" => "This file could not be shown.",
             _ => "There is no preview of this file.",
         };
@@ -509,7 +510,7 @@ async fn drawing<T: Send + 'static>(
 ) -> Result<T, Without> {
     let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DRAWING.acquire())
         .await
-        .map_err(|_| FAILED)?
+        .map_err(|_| Without(StatusCode::SERVICE_UNAVAILABLE, "busy"))?
         .map_err(|_| FAILED)?;
     let done = tokio::task::spawn_blocking(move || {
         // Held until the work is done, whoever still waits for it.

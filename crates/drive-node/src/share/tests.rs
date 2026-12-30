@@ -1045,6 +1045,26 @@ async fn a_revision_belongs_to_one_link_and_resumes_there() {
         let first = w.get_with(&url, &[("range", "bytes=0-3")]).await;
         assert_eq!(first.status, StatusCode::PARTIAL_CONTENT);
         let tag = first.headers["etag"].to_str().unwrap();
+        let head = whole(
+            w.open(Request::head(&url).body(Body::empty()).unwrap())
+                .await,
+        )
+        .await;
+        assert_eq!(head.status, StatusCode::OK);
+        assert!(head.body.is_empty());
+        let beyond = w.get_with(&url, &[("range", "bytes=999999999-")]).await;
+        assert_eq!(beyond.status, StatusCode::RANGE_NOT_SATISFIABLE);
+        for response in [head, beyond] {
+            assert_eq!(response.headers["etag"], tag);
+            assert!(!format!("{:?}", response.headers).contains(&original));
+            assert!(!response.text().contains(&original));
+        }
+        let old = format!("\"{original}\"");
+        let whole_again = w
+            .get_with(&url, &[("range", "bytes=4-"), ("if-range", &old)])
+            .await;
+        assert_eq!(whole_again.status, StatusCode::OK);
+        assert_eq!(&whole_again.body[..], &bytes);
         let rest = w
             .get_with(&url, &[("range", "bytes=4-"), ("if-range", tag)])
             .await;
@@ -1102,13 +1122,53 @@ async fn a_large_folder_lists_notes_in_one_pass() {
     };
     w.rooms.store.put_index(SPACE, &index).await.unwrap();
     let token = w.link_to(MIXES, json!({"comments":true})).await;
+    use drive_spine::comments::{self, Anchor, New, Target};
+    let link = links::id_of(&token);
+    for n in 0..5 {
+        let target = Target::Indexed {
+            location: "desk".into(),
+            path: format!("{MIXES}/track-{n}.wav"),
+        };
+        let doc = drive_proto::qualify(SPACE, &target.doc_id());
+        w.rooms
+            .edit(&doc, "t", |d| {
+                comments::add_from(
+                    d,
+                    New {
+                        author: "guest:D#1#k",
+                        by: "Dana",
+                        body: "Good",
+                        anchor: Anchor::Whole,
+                        version: "v1",
+                        parent: None,
+                    },
+                    &link,
+                    1,
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
+    }
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::fmt().with_test_writer().finish());
+    super::notes::SUMMARY_READS.set(0);
     let start = std::time::Instant::now();
     let listing = w.shown(&token).await;
-    assert_eq!(listing["files"].as_array().unwrap().len(), 10_000);
-    tracing::info!(
-        elapsed_ms = start.elapsed().as_millis() as u64,
-        "large listing ready"
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let reads = super::notes::SUMMARY_READS.get();
+    assert_eq!(reads, 5);
+    assert_eq!(
+        listing["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["notes"] == 1)
+            .count(),
+        5
     );
+    assert_eq!(listing["files"].as_array().unwrap().len(), 10_000);
+    tracing::info!(elapsed_ms, reads, "large listing ready");
 }
 
 #[tokio::test]

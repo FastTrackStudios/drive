@@ -145,7 +145,9 @@ typed with a note, if they wrote one.
 - Opens by one browser within 30 minutes are one, and so are its plays of
   one file.
 - A download counts when it has arrived whole, a zip as one. One that was
-  cut short is listed, not counted.
+  cut short is listed and leaves the count unchanged. Treat this limit as
+  a courtesy. It cannot prevent someone from keeping partial copies.
+  Limited links allow resuming a transfer through the end of the file.
 - On a link with a download limit, files and ZIPs share the same allowance.
   Each transfer reserves a place on the serving node until it finishes or
   stops. If all remaining places are busy the node returns `429`. Recipients

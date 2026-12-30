@@ -426,6 +426,11 @@ pub(crate) struct Summary {
     pub review: Option<Standing>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SUMMARY_READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 /// How much is said of one of a link's files, on that link.
 pub(crate) async fn summary(c: &Catalog, r: &Resolved, part: &Part, f: &Found) -> Summary {
     let link = links::id_of(&r.link.token);
@@ -433,6 +438,8 @@ pub(crate) async fn summary(c: &Catalog, r: &Resolved, part: &Part, f: &Found) -
     let with_notes = r.link.comments;
     c.rooms
         .peek(&doc_of(r, part, f), |d| {
+            #[cfg(test)]
+            SUMMARY_READS.set(SUMMARY_READS.get() + 1);
             let threads = if with_notes {
                 shown(d, &link)
             } else {

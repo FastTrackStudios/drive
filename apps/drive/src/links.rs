@@ -13,7 +13,7 @@ use drive_dioxus::{Doc, Status, use_doc, use_drive};
 use drive_files::links::{self, Activity, Link, Scope, Spot, State, Visit, What, links_doc};
 use drive_files::projects::{self, Project};
 use drive_files::space::{self, Location};
-use drive_files::space_doc;
+use drive_files::{files_doc, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::comments::Target;
 use drive_spine::kinds::Kinds;
@@ -317,9 +317,28 @@ fn found(l: &Link, what: &str, query: &str) -> bool {
             .any(|s| s.to_lowercase().contains(&q))
 }
 
+fn current_spot(files: &LoroDoc, link: &Link, spot: &Spot) -> Option<Spot> {
+    if !spot.in_tree() {
+        return Some(spot.clone());
+    }
+    let Some(bound) = link.tree_ids.get(&spot.path) else {
+        return Some(spot.clone());
+    };
+    let id = tree::parse_id(bound)?;
+    if tree::in_trash(files, id) {
+        return None;
+    }
+    let path = tree::path_of(files, id);
+    let entry = tree::resolve(files, &path).flatten()?;
+    (entry.id == id).then(|| Spot {
+        location: spot.location.clone(),
+        path,
+    })
+}
+
 /// Whether a link offers this file or folder: itself, a folder it is in,
 /// or a project's part with it. `kind` is the file's kind and its parent's.
-fn offers(l: &Link, at: &Spot, kind: (&str, &str), projects: &[Project]) -> bool {
+fn offers(files: &LoroDoc, l: &Link, at: &Spot, kind: (&str, &str), projects: &[Project]) -> bool {
     if l.scope == Scope::Project {
         let of_kind = l.kinds.is_empty() || l.kinds.iter().any(|k| k == kind.0 || k == kind.1);
         return of_kind
@@ -329,13 +348,16 @@ fn offers(l: &Link, at: &Spot, kind: (&str, &str), projects: &[Project]) -> bool
                 .flat_map(|p| &p.parts)
                 .any(|part| part.location == at.location && part.contains(&at.path));
     }
-    l.spots().iter().any(|s| {
-        let same_place = s.location == at.location || (l.scope == Scope::Tree && at.in_tree());
-        same_place
-            && (s.path.is_empty()
-                || at.path == s.path
-                || at.path.starts_with(&format!("{}/", s.path)))
-    })
+    l.spots()
+        .into_iter()
+        .filter_map(|s| current_spot(files, l, s))
+        .any(|s| {
+            let same_place = s.location == at.location || (l.scope == Scope::Tree && at.in_tree());
+            same_place
+                && (s.path.is_empty()
+                    || at.path == s.path
+                    || at.path.starts_with(&format!("{}/", s.path)))
+        })
 }
 
 /// A link's address: where the org says its links open, else where this
@@ -782,6 +804,7 @@ pub fn ItemLinks(space: String, item: Item) -> Element {
 pub fn use_existing(offer: &Offer) -> Option<(Link, String, String)> {
     let doc = use_doc(links_doc(&offer.space));
     let reg = use_doc(space_doc(&offer.space));
+    let files = use_doc(files_doc(&offer.space));
     let (d, r, clock) = (doc.loro(), reg.loro(), Clock::here());
     let link = outgoing(&d, &r, &projects::projects(&r))
         .into_iter()
@@ -791,7 +814,9 @@ pub fn use_existing(offer: &Offer) -> Option<(Link, String, String)> {
                 && if offer.scope == Scope::Project {
                     l.project == offer.project
                 } else {
-                    l.at == offer.at
+                    l.spots()
+                        .into_iter()
+                        .any(|s| current_spot(&files.loro(), l, s).as_ref() == Some(&offer.at))
                 }
         })?;
     let url = url_of(&d, &offer.space, &link.token);
@@ -803,6 +828,7 @@ fn use_links_of(space: &str, item: &Item) -> Vec<Link> {
     let sender = use_sender(space);
     let doc = use_doc(links_doc(space));
     let reg = use_doc(space_doc(space));
+    let files = use_doc(files_doc(space));
     let Some(at) = sender.spot(item) else {
         return Vec::new();
     };
@@ -811,7 +837,7 @@ fn use_links_of(space: &str, item: &Item) -> Vec<Link> {
     let kind = (item.kind.id.as_str(), item.kind.parent.as_str());
     outgoing(&d, &r, &projects)
         .into_iter()
-        .filter(|l| offers(l, &at, kind, &projects) && works(&d, l, now))
+        .filter(|l| offers(&files.loro(), l, &at, kind, &projects) && works(&d, l, now))
         .collect()
 }
 
@@ -1070,24 +1096,24 @@ mod tests {
         let all = projects::projects(&reg);
         let at = mix().at;
         let audio = ("audio", "");
-        assert!(offers(&mix(), &at, audio, &all));
+        assert!(offers(&LoroDoc::new(), &mix(), &at, audio, &all));
         let mut folder = mix();
         folder.at.path = "Songs".into();
-        assert!(offers(&folder, &at, audio, &all));
+        assert!(offers(&LoroDoc::new(), &folder, &at, audio, &all));
         folder.at.path = "Song".into();
-        assert!(!offers(&folder, &at, audio, &all));
+        assert!(!offers(&LoroDoc::new(), &folder, &at, audio, &all));
         folder.at = Spot {
             location: "laptop".into(),
             path: "Songs".into(),
         };
-        assert!(!offers(&folder, &at, audio, &all));
+        assert!(!offers(&LoroDoc::new(), &folder, &at, audio, &all));
         let mut project = Link {
             project: p,
             ..Link::default()
         };
-        assert!(offers(&project, &at, audio, &all));
+        assert!(offers(&LoroDoc::new(), &project, &at, audio, &all));
         project.kinds = vec!["video".into()];
-        assert!(!offers(&project, &at, audio, &all));
+        assert!(!offers(&LoroDoc::new(), &project, &at, audio, &all));
     }
 
     #[test]
