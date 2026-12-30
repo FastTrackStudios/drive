@@ -154,9 +154,9 @@ fn said(row: &Row, of: usize, up: bool) -> String {
         words.push(format!("all {of} files here"));
     } else if of > 0 && (kept || row.here > 0) {
         words.push(format!("{} of {of} files here", row.here));
-        // It fetches the rest once it is on.
-        if kept && !up {
-            words.push("offline".into());
+        if kept {
+            // One that is off fetches the rest once it is on.
+            words.push(if up { "fetching" } else { "offline" }.into());
         }
     }
     words.extend(row.keeps.with());
@@ -323,7 +323,10 @@ mod tests {
         let lap = row(&reg, &f, "lap");
         assert_eq!(lap.keeps, Keeps::Above("Work".into()));
         assert!(!lap.keeps.can_change());
-        assert_eq!(said(&lap, 2, true), "0 of 2 files here · with Work");
+        assert_eq!(
+            said(&lap, 2, true),
+            "0 of 2 files here · fetching · with Work"
+        );
         assert_eq!(row(&reg, &f, "desk").keeps, Keeps::Above(String::new()));
         assert_eq!(row(&reg, &f, "nas").keeps, Keeps::Everything);
         // A folder below, or one whose name only starts the same, is none

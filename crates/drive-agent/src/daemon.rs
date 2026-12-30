@@ -210,6 +210,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     let mut last_full = tokio::time::Instant::now();
     let mut last_view = tokio::time::Instant::now();
     let mut last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
+    let mut to_keep = asked_to_keep(&a);
     // Sidecars: missing ones made in the background, a few files at a
     // time, starting a minute after the first indexing.
     let backfilling = Busy::default();
@@ -308,6 +309,13 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     if now_links != links {
                         links = now_links;
                         a.hash_soon.notify_one();
+                        last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
+                    }
+                    // A folder or file to be kept here (the app's "Keep
+                    // offline on"): fetched now, not at the next minute.
+                    let now_kept = asked_to_keep(&a);
+                    if now_kept != to_keep {
+                        to_keep = now_kept;
                         last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
                     }
                     // A location made here by another process (`drive
@@ -1024,6 +1032,12 @@ fn all_ignored(
                 .and_then(|r| r.to_str())
                 .is_some_and(|r| ignores.ignored(&r.replace('\\', "/"), p.is_dir()))
         })
+}
+
+/// The folders and files this device is to keep.
+fn asked_to_keep(a: &Agent) -> (Vec<String>, Vec<String>) {
+    let me = a.device_id();
+    (space::active(&a.space, &me), space::pins(&a.space, &me))
 }
 
 /// This device's locations' ignore lists, by location id.
