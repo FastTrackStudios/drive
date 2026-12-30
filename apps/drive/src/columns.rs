@@ -56,9 +56,8 @@ pub fn Above(space: String) -> Element {
         .cloned()
         .zip(steps.iter().skip(1).cloned())
         .collect();
-    if columns.is_empty() {
-        return rsx! {};
-    }
+    // At the top there are none: the empty box keeps their place in the
+    // tab's grid, or the files would land in it.
     rsx! {
         div { class: "above",
             for (i , (from , way)) in columns.into_iter().enumerate().rev() {
