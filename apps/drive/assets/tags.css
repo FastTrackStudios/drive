@@ -26,8 +26,6 @@ button.tagname:hover { text-decoration: underline; }
 .resultshead h1 { min-width: 0; overflow-wrap: anywhere; }
 .count { white-space: nowrap; }
 .kindtitle { flex-wrap: wrap; }
-.clearsearch { height: 32px; margin-left: auto; padding: 0 12px; border-radius: 10px; background: var(--surface-2); color: var(--ink); font-size: 13px; font-weight: 650; }
-.clearsearch:hover { background: var(--rule); }
 .searchparts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; }
 .searchparts .tagchip { height: 32px; border-radius: 16px; font-size: 14px; }
 .searchparts .tagname { line-height: 30px; padding-right: 11px; }
@@ -106,7 +104,7 @@ button.tagname:hover { text-decoration: underline; }
   .searchparts .tagchip { height: 38px; border-radius: 19px; }
   .searchparts .tagname { line-height: 36px; }
   .searchparts .tagx { width: 38px; height: 38px; }
-  .clearsearch, .taglink, .projectchip, .tagedit, .partial .primary.small, .tagedacts .primary { height: 44px; min-height: 44px; }
+  .taglink, .projectchip, .tagedit, .partial .primary.small, .tagedacts .primary { height: 44px; min-height: 44px; }
   .taglink { padding: 0 14px; font-size: 14px; }
   .tagedit { min-width: 52px; font-size: 14px; }
   .swatches { gap: 4px; }

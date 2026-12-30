@@ -41,7 +41,6 @@
   .settle .primary.small { height: 40px; flex: 1 1 auto; }
 }
 
-.rulehead .back { color: var(--ink-2); font-weight: 600; font-size: 14px; }
 .rulehead h1 { min-width: 0; overflow-wrap: anywhere; }
 .rulesays { margin: 0 0 14px; font-size: 16px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; max-width: 68ch; }
 .rulebar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
@@ -119,7 +118,6 @@
 /* A finger's size, and no zoom into a field on a phone. */
 @media (max-width: 599px), (pointer: coarse) {
   .rules .primary, .rules .primary.small, .redit .primary.small, .editorfoot .primary { min-height: 44px; }
-  .rulehead .back { min-height: 44px; }
   .segmented .mode-button { height: 44px; padding: 0 14px; }
   .rules select, .rules input:not([type=checkbox]), .redit select, .redit input:not([type=checkbox]) { height: 44px; font-size: 16px; }
   .redit label.check { min-height: 44px; }

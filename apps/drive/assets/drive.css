@@ -410,6 +410,13 @@ h2.sec { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter
 .fvsteps { flex: none; display: flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .fvbody { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px; display: flex; justify-content: center; }
 .fvbody > .dv { max-width: 1100px; }
+/* A viewer's tools: plain signs, white for what is active. */
+.fvbody .dv-btn { border: 0; background: none; color: var(--ink-2); }
+.fvbody .dv-btn:hover:not(:disabled) { background: var(--surface); }
+.fvbody .dv-btn.on { background: none; color: var(--ink); }
+.fvbody .dv-is-text .dv-btn:not(.on) { color: var(--ink-3); }
+.fvbody .dv-is-text .dv-btn:first-child { padding-left: 0; }
+.fvbody .dv-is-pdf .dv-btn { color: var(--ink); }
 .fvbody > :is(.dv-is-image, .dv-is-video) { max-width: none; }
 /* In place of a picture: what it is, or whose computer is off. */
 .fvcard { margin: auto; padding: 12px; min-width: 0; max-width: 480px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; }

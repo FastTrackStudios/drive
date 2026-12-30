@@ -26,6 +26,9 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 .fnext .primary { height: 36px; border-radius: 10px; }
 .fnext .primary:disabled { opacity: .5; }
 
+/* A name too long for its menu ends in "…". */
+.as-popup .as-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* A menu's rows, for a finger on a tablet (a phone has its sheet). */
 @media (pointer: coarse) {
   .as-popup .as-item { min-height: 44px; }

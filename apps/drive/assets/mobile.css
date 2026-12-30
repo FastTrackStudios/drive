@@ -113,7 +113,7 @@ body[data-zoomed] .fvswipe :is(.as-swipeable, .fvbody, .dv-stage, .dv-stage *) {
   .as-sidebar input.sidenew { height: 44px; }
 
   /* Buttons and pickers. */
-  .primary, .actions select, .sortpick, .fieldpick, .seg button, .tagadd, .mode-button, .toggle, .dcm button, .rulehead .back { min-height: 44px; }
+  .primary, .actions select, .sortpick, .fieldpick, .seg button, .tagadd, .mode-button, .toggle, .dcm button { min-height: 44px; }
   .part .x, .mini.x, .fullview .x { min-width: 44px; min-height: 44px; }
   .tagx { position: relative; }
   .tagx::after { content: ""; position: absolute; inset: -9px; }

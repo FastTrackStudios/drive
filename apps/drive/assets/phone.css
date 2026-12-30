@@ -56,7 +56,6 @@
   .pgplus > i { display: block; }
   .pgplus > span { display: none; }
   .machinehead { margin: 0 0 6px; }
-  .rulehead .back { display: none; }
   h2.sec, .pg h2, .projsec h2 { margin: 24px 0 4px; font-size: 13px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--second); }
 
   /* ── a list: the name, what it is under it, its menu ── */
@@ -166,7 +165,6 @@
   .as-action-list > div:not(.as-item)[style*="height: 1px"] { display: none; }
 
   /* ── what is over a search: how many; its words are in the field ── */
-  .resultshead .clearsearch { display: none; }
   .pgtiles.three .pgtile, .pgtiles.two .pgtile { height: auto; padding: 9px var(--edge); }
   .placerow { flex-wrap: nowrap; align-items: center; }
   .placerow .pmain { padding: 0; }
@@ -197,10 +195,8 @@
   .fvbody .dv-bar { gap: 0 4px; }
   .fvbody .dv-bar .dv-sep { flex: 1; height: 0; margin: 0; }
   .fvbody .dv-bar .dv-sep:has(+ .dv-find) { display: none; }
-  .fvbody .dv-btn { padding: 0 10px; border: 0; background: none; color: var(--ink-3); font-size: 16px; }
-  .fvbody .dv-btn.on { background: none; color: var(--ink); }
-  .fvbody .dv-is-text .dv-btn:first-child { padding-left: 0; }
-  .fvbody .dv-is-pdf .dv-btn { color: var(--ink); font-size: 19px; }
+  .fvbody .dv-btn { padding: 0 10px; font-size: 16px; }
+  .fvbody .dv-is-pdf .dv-btn { font-size: 19px; }
   .fvbody .dv-is-pdf .dv-btn.on { font-size: 15px; }
   .fvbody .dv-find { flex: 1 1 100%; width: auto; max-width: none; }
 
