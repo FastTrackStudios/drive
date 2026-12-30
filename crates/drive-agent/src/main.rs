@@ -296,8 +296,20 @@ fn raise_open_files() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().expect("start Drive runtime");
+    if runtime.block_on(run_cli()) {
+        finish_mount(runtime);
+    }
+}
+
+// FUSE workers have joined and documents are saved. A scan already
+// inside a filesystem call cannot be cancelled until that call returns.
+fn finish_mount(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+}
+
+async fn run_cli() -> bool {
     let _telemetry = telemetry::init("drive-agent");
     raise_open_files();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -313,6 +325,7 @@ async fn main() {
         let _ = writeln!(std::io::stderr(), "drive: {e}");
         std::process::exit(1);
     }
+    args.first().is_some_and(|cmd| cmd == "mount")
 }
 
 async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
@@ -892,15 +905,15 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 }
             })
             .await?;
-            // One stop for the whole process, within one deadline: the
-            // mount first (unmounting joins the FUSE workers: one stuck in
-            // a handler would keep it from stopping until systemd kills
-            // it), then the server, which saves its documents.
-            stop_within(UNMOUNT_WAIT);
+            // Unmount joins the FUSE handlers and publishes dirty handles.
+            let watchdog = stop_within(UNMOUNT_WAIT);
             drop(others);
             drop(main);
+            drop(watchdog);
             tracing::info!(mount.at = %at.display(), "unmounted");
+            let saved = a.drive.save_now().await;
             server::stop(server).await;
+            saved?;
             if let Some(why) = failed {
                 return Err(why);
             }
@@ -2029,18 +2042,20 @@ async fn site_command(dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Run until Ctrl-C or SIGTERM (systemd's stop).
 /// How long a stopping agent waits for its mount to come down.
 #[cfg(feature = "mount")]
 const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// End the process if it has not ended by itself within `wait`, saying why.
+/// Dropping the sender disarms the deadline once the mounts are down.
 #[cfg(feature = "mount")]
-fn stop_within(wait: std::time::Duration) {
+fn stop_within(wait: std::time::Duration) -> std::sync::mpsc::Sender<()> {
+    let (cancel, deadline) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("stop-within".into())
         .spawn(move || {
-            std::thread::sleep(wait);
+            if deadline.recv_timeout(wait) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
             tracing::error!(
                 stop.wait_s = wait.as_secs(),
                 "the mount did not come down in time (a FUSE worker is stuck); the agent exits anyway"
@@ -2050,8 +2065,30 @@ fn stop_within(wait: std::time::Duration) {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "the stop deadline could not start");
     }
+    cancel
 }
 
+#[cfg(all(test, feature = "mount"))]
+#[test]
+fn startup_stop_does_not_wait_for_a_blocked_scan() {
+    use std::{sync::mpsc, time::Duration};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (entered, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    runtime.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+        let _ = done.send(());
+    });
+    started.recv().unwrap();
+    drop(stop_within(Duration::from_millis(500)));
+    finish_mount(runtime);
+    resume.send(()).expect("shutdown waited for the scan");
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+/// Run until Ctrl-C or SIGTERM (systemd's stop).
 async fn run_until_stopped(work: impl std::future::Future<Output = ()>) -> Result<(), String> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;

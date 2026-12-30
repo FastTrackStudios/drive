@@ -122,10 +122,10 @@ impl Room {
 /// Read a room, or an empty document where there is none to read: a reader
 /// writes nothing, so it can do with nothing.
 fn read_room<T>(room: Result<&mut Room, Unreadable>, f: impl FnOnce(&LoroDoc) -> T) -> T {
-    match room {
+    crate::blocking_work(|| match room {
         Ok(room) => f(&room.doc),
         Err(_) => f(&LoroDoc::new()),
-    }
+    })
 }
 
 /// What a link hears about this device's own interest in documents.
@@ -263,7 +263,9 @@ impl Rooms {
     async fn load(&self, id: &str) -> Result<Room, Unreadable> {
         let snapshot = self.store.load(id).await;
         snapshot
-            .and_then(|s| Room::from_snapshot(s).map_err(|e| e.to_string()))
+            .and_then(|s| {
+                crate::blocking_work(|| Room::from_snapshot(s)).map_err(|e| e.to_string())
+            })
             .map_err(|e| {
                 tracing::warn!(doc.id = %id, error = %e, "a stored document could not be read");
                 Unreadable(id.to_string())
@@ -359,9 +361,7 @@ impl Rooms {
         let mut rooms = self.rooms.lock().await;
         let room = self.ensure(&mut rooms, id).await?;
         let theirs = VersionVector::decode(version_vector).unwrap_or_default();
-        let bytes = room
-            .doc
-            .export(ExportMode::updates(&theirs))
+        let bytes = crate::blocking_work(|| room.doc.export(ExportMode::updates(&theirs)))
             .unwrap_or_default();
         let _ = out.send(ToClient::Synced {
             doc: id.to_string(),
@@ -402,7 +402,7 @@ impl Rooms {
         if theirs.includes_vv(&room.doc.oplog_vv()) {
             return None;
         }
-        room.doc.export(ExportMode::updates(&theirs)).ok()
+        crate::blocking_work(|| room.doc.export(ExportMode::updates(&theirs))).ok()
     }
 
     /// Whether `p` is a window on this device (not another device's peer,
@@ -431,11 +431,9 @@ impl Rooms {
             }
         };
         let before = room.doc.oplog_vv();
-        match room.doc.import(bytes) {
+        match crate::blocking_work(|| room.doc.import(bytes)) {
             Ok(_) => {
-                let new = room
-                    .doc
-                    .export(ExportMode::updates(&before))
+                let new = crate::blocking_work(|| room.doc.export(ExportMode::updates(&before)))
                     .unwrap_or_default();
                 if room.doc.oplog_vv() == before {
                     return false;
@@ -829,11 +827,13 @@ impl Rooms {
                 .filter(|(id, r)| {
                     only.is_none_or(|wanted| wanted == id.as_str()) && r.dirty > r.saved
                 })
-                .filter_map(|(id, r)| match r.doc.export(ExportMode::Snapshot) {
-                    Ok(s) => Some((id.clone(), r.dirty, s)),
-                    Err(_) => {
-                        all = false;
-                        None
+                .filter_map(|(id, r)| {
+                    match crate::blocking_work(|| r.doc.export(ExportMode::Snapshot)) {
+                        Ok(s) => Some((id.clone(), r.dirty, s)),
+                        Err(_) => {
+                            all = false;
+                            None
+                        }
                     }
                 })
                 .collect()

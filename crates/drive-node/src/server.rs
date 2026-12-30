@@ -367,6 +367,49 @@ mod tests {
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn health_answers_during_a_synchronous_registry_read() {
+        let data = tempfile::tempdir().unwrap();
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (app, rooms) = crate::build(
+            data.path(),
+            Vec::new(),
+            Options {
+                no_backfill: true,
+                no_iroh: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let read = tokio::spawn(async move {
+            rooms
+                .read("fixture/drive:space", move |_| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(8)).is_ok()
+                })
+                .await
+        });
+        started.await.unwrap();
+        let response = reqwest::get(format!("http://{addr}/health")).await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        release
+            .send(())
+            .expect("health answered while the read was still blocked");
+        assert!(read.await.unwrap());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_node_answers_then_stops_when_asked() {
         let data = tempfile::tempdir().unwrap();

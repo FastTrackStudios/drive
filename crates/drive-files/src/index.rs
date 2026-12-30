@@ -178,7 +178,7 @@ impl AsyncPrevious for Tree {
 /// How many threads a walk uses: directories are listed and files hashed
 /// on several at once (as `dua` and ripgrep do), which is most of a big
 /// first index's time on an SSD or a network disk.
-fn walk_threads() -> usize {
+pub fn walk_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(2, 8)
@@ -248,6 +248,20 @@ pub fn walk_into(
     threads: usize,
     emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
 ) -> (WalkStats, Vec<String>) {
+    walk_until(root, previous, ignores, threads, emit, &|| false).expect("uncancelled walk")
+}
+
+/// Stop between entries when the consumer goes away. A cancelled walk
+/// has no final totals and must never replace the previous index.
+pub fn walk_until(
+    root: &Path,
+    previous: Option<&dyn Previous>,
+    ignores: &Ignores,
+    threads: usize,
+    emit: &(dyn Fn(Vec<IndexEntry>) + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<(WalkStats, Vec<String>)> {
+    let stopped = std::sync::atomic::AtomicBool::new(false);
     let total = std::sync::Mutex::new(WalkStats::default());
     let unread = std::sync::Mutex::new(Vec::<String>::new());
     walker(root, ignores, threads).run(|| {
@@ -259,7 +273,12 @@ pub fn walk_into(
         };
         let mut old = FolderCache::default();
         let unread = &unread;
+        let stopped = &stopped;
         Box::new(move |dent| {
+            if cancelled() {
+                stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
             let mut lookup = |path: &str| previous.and_then(|p| old.get(p, path));
             match dent.and_then(|d| seen(root, &d, &mut lookup)) {
                 Ok(Some(seen)) => out.push(hashed(root, seen)),
@@ -269,10 +288,13 @@ pub fn walk_into(
             ignore::WalkState::Continue
         })
     });
-    (
+    if stopped.into_inner() {
+        return None;
+    }
+    Some((
         total.into_inner().expect("walk"),
         unread.into_inner().expect("walk"),
-    )
+    ))
 }
 
 /// `path` as the index of `root` names it (`""`: the root itself); `None`
@@ -1365,4 +1387,19 @@ mod tests {
         sorted.iter().for_each(|e| sig.add(e));
         assert_eq!(sig.finish(), folder_signature(&old, "Presets/Warm"));
     }
+}
+
+#[test]
+fn startup_walk_does_not_return_partial_totals_after_stop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    for n in 0..20 {
+        std::fs::write(root.path().join(n.to_string()), b"fixture").unwrap();
+    }
+    let seen = AtomicUsize::new(0);
+    let result = walk_until(root.path(), None, &Ignores::default(), 1, &|_| {}, &|| {
+        seen.fetch_add(1, Ordering::Relaxed) >= 3
+    });
+    assert!(result.is_none());
+    assert_eq!(seen.into_inner(), 4);
 }

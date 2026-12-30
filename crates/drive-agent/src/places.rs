@@ -538,17 +538,18 @@ impl Agent {
         let moved = progress.clone();
         let walking = tokio::task::spawn_blocking(move || {
             let _running = running;
-            // A refused send (the database failed and stopped taking them)
-            // drops the batch: the walk runs on to its end, kept nowhere.
+            // Dropping fill_walk on shutdown closes the channel and stops the scan.
             let emit = |batch| {
                 moved.bump();
                 drop(found.blocking_send(batch));
             };
-            index::walk_streamed(
+            index::walk_until(
                 &root,
                 last.as_ref().map(|p| p as &dyn index::Previous),
                 &ignores,
+                index::walk_threads(),
                 &emit,
+                &|| found.is_closed(),
             )
         });
         let work = async {
@@ -574,8 +575,8 @@ impl Agent {
                 WALK_STALL.as_secs()
             ));
         };
-        let (stats, unread) = walked.map_err(|e| e.to_string())?;
         filled.map_err(|e| format!("the index database: {e}"))?;
+        let (stats, unread) = walked.map_err(|e| e.to_string())?.ok_or("walk cancelled")?;
         Ok(Walked {
             stats,
             unread,
