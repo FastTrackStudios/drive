@@ -156,6 +156,7 @@ pub fn Browser() -> Element {
     });
     let navs = use_context_provider(|| Navs::new(store));
     use_quick_look(navs);
+    crate::select::use_pick_keys(navs);
     // A phone's pill, round button and uploads (crate::mobile).
     let uploads = mobile::use_uploads_provider();
     let shell_slot = use_hook(|| CopyValue::new(None::<Shell>));
@@ -260,6 +261,8 @@ fn PlaceTab(pane: String, active: bool) -> Element {
     // The column beside a page with nothing to pick would stay empty.
     let details = picked || lists_files(&(nav.place)()) || !(nav.query)().is_empty();
     let columns = !phone && (nav.view)() == View::Columns && columned(nav, narrow(shell));
+    // While many are picked, a phone keeps the details of one away.
+    let one = picked && !crate::select::picking(nav);
     let class = format!(
         "tab{}{}{}",
         if columns { " columned" } else { "" },
@@ -278,11 +281,12 @@ fn PlaceTab(pane: String, active: bool) -> Element {
             crate::items::Scroller {
                 Content { key: "{view}", space: view.clone() }
             }
+            crate::together::PickBar { key: "{view}", space: view.clone() }
             if !phone {
                 Inspector { key: "{view}", space: view.clone() }
             }
             if phone && active {
-                mobile::InspectorSheet { nav, space: view.clone(), open: picked && (nav.info)() }
+                mobile::InspectorSheet { nav, space: view.clone(), open: one && (nav.info)() }
             }
             Preview { key: "{view}", space: view.clone() }
             TabTitle { key: "{view}", pane: pane.clone(), space: view.clone() }
@@ -725,16 +729,18 @@ fn DriveTopBar() -> Element {
             };
             MenuItem::call(label, Callback::new(move |()| nav.set_sort(next))).checked(by == sort)
         };
-        shell.menu(
-            (x - 150.0).max(4.0),
-            y + 16.0,
-            vec![
-                row("Name", Sort::Name, false),
-                row("Kind", Sort::Kind, false),
-                row("Size", Sort::Size, true),
-                row("Modified", Sort::Modified, true),
-            ],
-        );
+        let mut rows = vec![
+            row("Name", Sort::Name, false),
+            row("Kind", Sort::Kind, false),
+            row("Size", Sort::Size, true),
+            row("Modified", Sort::Modified, true),
+        ];
+        if !crate::select::listed(nav).is_empty() && !nav.picked.peek().choosing() {
+            let choose = Callback::new(move |()| crate::select::choose(nav, None));
+            rows.push(MenuItem::separator());
+            rows.push(MenuItem::call("Select", choose));
+        }
+        shell.menu((x - 150.0).max(4.0), y + 16.0, rows);
     };
     let up = (nav.up)().filter(|_| !searching);
     let field = searches.then(|| {

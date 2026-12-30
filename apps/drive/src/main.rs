@@ -35,11 +35,13 @@ mod results;
 mod rule_words;
 mod rules;
 mod saves;
+mod select;
 mod settle;
 mod share_keep;
 mod shell;
 mod sites;
 mod tags;
+mod together;
 mod uploads;
 mod working;
 
@@ -125,6 +127,7 @@ fn App() -> Element {
         }
         document::Stylesheet { href: page::STYLE }
         document::Stylesheet { href: day::STYLE }
+        document::Stylesheet { href: select::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }

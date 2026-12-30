@@ -49,7 +49,7 @@ pub fn view_kind(item: &Item) -> Option<ViewKind> {
 pub fn press(mut nav: Nav, shell: Shell, item: Item) {
     let phone = shell.form() == FormFactor::Phone;
     let opens = lookable(&item);
-    nav.selected.set(Some(item));
+    crate::select::pick_one(nav, &item);
     nav.preview.set(phone && opens);
     nav.info.set(phone && !opens);
 }
@@ -57,7 +57,7 @@ pub fn press(mut nav: Nav, shell: Shell, item: Item) {
 /// Open a file over the page.
 pub fn open(mut nav: Nav, item: Item) {
     if lookable(&item) {
-        nav.selected.set(Some(item));
+        crate::select::pick_one(nav, &item);
         nav.info.set(false);
         nav.preview.set(true);
     }

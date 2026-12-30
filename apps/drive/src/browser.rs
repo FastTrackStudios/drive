@@ -1173,6 +1173,11 @@ fn steps_to(at: &str) -> String {
 pub fn Inspector(space: String) -> Element {
     let mut nav = use_nav();
     let reg = use_doc(space_doc(&space));
+    if crate::select::marks(nav).count() > 1 {
+        return rsx! {
+            crate::together::Together { space }
+        };
+    }
     let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
     // Its own element id: several open tabs (or the phone sheet beside a
     // hidden pane) each have a player, and the comments must pin to and

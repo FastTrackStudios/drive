@@ -9,7 +9,7 @@ use app_shell::ui::{
     Destination, Icon, MenuItem, PrimaryAction, Sheet, Shell, ToastSpec, icons, use_shell,
 };
 use dioxus::prelude::*;
-use drive_dioxus::{DriveCtx, use_doc, use_drive};
+use drive_dioxus::{use_doc, use_drive};
 use drive_files::{files_doc, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::tags::{self, NewTag};
