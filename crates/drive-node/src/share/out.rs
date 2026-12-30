@@ -606,12 +606,37 @@ pub async fn take_back(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let forget = q.get("forget").is_some_and(|v| v == "1" || v == "true");
+    c.rooms
+        .endings
+        .begin(super::stream::Kind::File, &org, &token);
+    tokio::spawn(save_end(c, org, token, forget))
+        .await
+        .unwrap_or_else(|_| unsaved("could not store End").into_response())
+}
+
+async fn save_end(c: Catalog, org: String, token: String, forget: bool) -> Response {
+    let ends = &c.rooms.endings;
+    let kind = super::stream::Kind::File;
     match taken_back(&c, &org, &token, forget).await {
         Ok(()) => {
-            super::stream::changed();
+            if !c.rooms.sync.flush_document(&links::links_doc(&org)).await
+                || !c
+                    .rooms
+                    .sync
+                    .flush_document(&drive_files::space_doc(&org))
+                    .await
+            {
+                return unsaved("could not store End").into_response();
+            }
+            ends.finish(kind, &org, &token);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(no) => no.into_response(),
+        Err(no) => {
+            if no == NO_LINK {
+                ends.finish(kind, &org, &token);
+            }
+            no.into_response()
+        }
     }
 }
 

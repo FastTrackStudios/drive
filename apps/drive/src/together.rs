@@ -12,12 +12,13 @@ use dioxus::core::Runtime;
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::projects::{self, Project};
-use drive_files::{files_doc, space_doc, tree};
+use drive_files::{adopt, files_doc, space_doc, tree};
 use drive_spine::tags::{self, Library, NewTag, TagError, Target};
 use loro::{LoroDoc, TreeID};
 
 use crate::browser::{Item, KindIcon, Src, icon, project_icon, sidecar_url};
 use crate::common::{counted, human, number, undoable};
+use crate::move_to;
 use crate::nav::{Nav, use_nav};
 use crate::select;
 use crate::tags::target_of;
@@ -161,7 +162,11 @@ pub fn Acts(space: String) -> Element {
         .filter(|_| (nav.within)().is_none())
         .filter(|_| !projects::projects(&reg.loro()).is_empty())
         .map(Rc::new);
-    let tag_space = space.clone();
+    let (tag_space, move_space) = (space.clone(), space.clone());
+    // Where they go is chosen among this org's own folders.
+    let going = ids.clone().filter(|ids| {
+        (nav.within)().is_none() && move_to::movable(&f, &adopt::adoptions(&reg.loro()), ids)
+    });
     rsx! {
         if !targets.is_empty() {
             Act {
@@ -175,6 +180,13 @@ pub fn Acts(space: String) -> Element {
                 icon: icons::LAYERS,
                 word: "Add to project",
                 on_press: move |()| projects_sheet(shell, space.clone(), pieces.clone()),
+            }
+        }
+        if let Some(ids) = going {
+            Act {
+                icon: move_to::MOVE,
+                word: "Move to…",
+                on_press: move |()| move_to::ask(shell, nav, move_space.clone(), ids.clone()),
             }
         }
         if let Some(ids) = ids {

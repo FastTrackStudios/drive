@@ -10,8 +10,7 @@
 //! one (agents from before) keep the old paths: `/fetch` through a whole
 //! upload, browsing through 4 MiB reads over the agent's connection.
 //!
-//! What `/fetch`, share links and the zip used to keep on the node they
-//! still keep: a response that is the whole file is written to the blob
+//! Only a cacheable member fetch writes a whole response to the blob
 //! store as it streams (a blob only once its hash checks out), and a range
 //! starts a background fetch of the whole file, one per blob at a time.
 
@@ -130,6 +129,12 @@ pub async fn location_device(rooms: &Rooms, space: &str, location: &str) -> Opti
         .await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    Cacheable,
+    StreamOnly,
+}
+
 /// Ask `device` to serve a file over iroh. `Ok(None)`: it cannot (no
 /// endpoint in the registry: an agent from before, or its endpoint did
 /// not start); the caller takes the old path.
@@ -138,7 +143,7 @@ pub async fn provide(
     space: &str,
     device: &str,
     ask: Browse,
-) -> Result<Option<(Provided, Source)>, FetchError> {
+) -> Result<Option<(Provided, Source, Retention)>, FetchError> {
     provide_with_wait(rooms, space, device, ask, PROVIDE).await
 }
 
@@ -150,7 +155,7 @@ pub(crate) async fn provide_with_wait(
     device: &str,
     ask: Browse,
     wait: Duration,
-) -> Result<Option<(Provided, Source)>, FetchError> {
+) -> Result<Option<(Provided, Source, Retention)>, FetchError> {
     if rooms.transfer.get().is_none() {
         return Ok(None);
     }
@@ -162,10 +167,12 @@ pub(crate) async fn provide_with_wait(
     if !known {
         return Ok(None);
     }
-    let answer = match rooms.browse(space, device, ask.clone(), wait).await {
+    let first = rooms.browse(space, device, ask.clone(), wait).await;
+    let restricted = matches!(&first, Ok(Browsed::StreamOnly(_)));
+    let answer = match first {
         // Its last fetch failed verification: once, ask it to hash the file
         // again, if it can (protocol 4's `rehash`; never sent otherwise).
-        Ok(Browsed::Provided(p))
+        Ok(Browsed::Provided(p) | Browsed::StreamOnly(p))
             if rooms
                 .agent_speaks(space, device)
                 .await
@@ -178,8 +185,13 @@ pub(crate) async fn provide_with_wait(
         }
         other => other,
     };
+    let retention = if restricted || matches!(&answer, Ok(Browsed::StreamOnly(_))) {
+        Retention::StreamOnly
+    } else {
+        Retention::Cacheable
+    };
     match answer {
-        Ok(Browsed::Provided(p)) => {
+        Ok(Browsed::Provided(p) | Browsed::StreamOnly(p)) => {
             let addr = drive_transfer::addr_from_str(&p.endpoint).map_err(FetchError::Refused)?;
             let hash = p
                 .hash
@@ -190,7 +202,7 @@ pub(crate) async fn provide_with_wait(
                 hash,
                 size: p.size,
             };
-            Ok(Some((p, src)))
+            Ok(Some((p, src, retention)))
         }
         Ok(_) => Err(FetchError::Refused("an answer of the wrong kind".into())),
         Err(FetchError::Refused(why))
@@ -240,6 +252,7 @@ pub fn respond(
     };
     let len = if size == 0 { 0 } else { end - start + 1 };
     let whole = !partial;
+    let no_store = reply.cache.is_none();
     let body = if len == 0 {
         Body::empty()
     } else {
@@ -270,7 +283,11 @@ pub fn respond(
     crate::file_headers(h, &reply.name, reply.inline);
     h.insert(
         "cache-control",
-        HeaderValue::from_static("private, max-age=60"),
+        HeaderValue::from_static(if no_store {
+            "private, no-store"
+        } else {
+            "private, max-age=60"
+        }),
     );
     if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
         h.insert("content-length", v);

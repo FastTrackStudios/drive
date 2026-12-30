@@ -45,6 +45,7 @@ fn config(node: String, id: &str, server: ServerConfig) -> Config {
         apps: Default::default(),
         server,
         search: Default::default(),
+        stay_home: None,
     }
 }
 

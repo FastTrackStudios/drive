@@ -205,6 +205,13 @@ impl Agent {
             bytes: 0,
             built: 0,
         };
+        if let Some(home) = &self.home {
+            if !home.shows(&p) {
+                return Err(format!("{}: not a folder this computer shows", loc.path));
+            }
+            // First, so that nobody ever sees it without.
+            space::set_stay_home(&self.space, &loc.id).map_err(|e| e.to_string())?;
+        }
         space::add_location(&self.space, &loc).map_err(|e| e.to_string())?;
         self.commit_space();
         Ok(loc)
@@ -216,6 +223,7 @@ impl Agent {
         space::locations(&self.space)
             .into_iter()
             .filter(|l| l.device == me)
+            .filter(|l| self.home.as_ref().is_none_or(|h| h.serves(l)))
             .collect()
     }
 
@@ -454,6 +462,7 @@ impl Agent {
             .lock()
             .expect("unpublished")
             .insert(loc.id.clone(), Unpublished::after(failed, Instant::now()));
+        self.may_publish(&loc.id).await?;
         let (node, space_name) = {
             let c = self.cfg.lock().expect("cfg");
             (c.node_http(), c.space.clone())
@@ -724,6 +733,7 @@ impl Agent {
     /// bytes on the node and say their hash.
     #[tracing::instrument(name = "drive.fetch", skip_all, fields(fetch.bytes = tracing::field::Empty, process.rss_mb = tracing::field::Empty))]
     pub async fn answer_fetch(&self, location: &str, path: &str) -> Result<String, String> {
+        self.may_send()?;
         let loc = self
             .my_locations()
             .into_iter()

@@ -363,7 +363,7 @@ pub fn menu(shell: Shell, nav: Nav, hands: &Hands, item: &Item, space: &str, at:
 
 /// ⌘/Ctrl+A, Shift with an arrow and Escape, for the active tab's list:
 /// heard before anything else in the page, and left alone in a field and
-/// under a sheet, a menu or Quick Look. (The arrows alone are Quick
+/// under a sheet, a menu or Quick Look (whose Escape it only passes on). (The arrows alone are Quick
 /// Look's.)
 const KEYS_JS: &str = r#"
 const own = (t) => t && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName));
@@ -376,6 +376,16 @@ const columns = () => {
   return Math.max(n, 1);
 };
 const onKey = (e) => {
+  // What had the focus in a sheet or a menu can be gone (a button that
+  // became another one): the key is on the page then, where nobody hears it.
+  if (e.key === 'Escape' && e.target === document.body) {
+    const over = [...document.querySelectorAll('.as-sheet-layer, .as-popup-layer')].pop();
+    if (over) {
+      e.stopPropagation();
+      over.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return;
+    }
+  }
   if (e.altKey || own(e.target)) return;
   const mod = e.metaKey || e.ctrlKey;
   const all = mod && !e.shiftKey && e.key.toLowerCase() === 'a';

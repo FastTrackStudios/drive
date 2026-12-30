@@ -684,6 +684,35 @@ pub fn add_location(doc: &LoroDoc, l: &Location) -> loro::LoroResult<()> {
     Ok(())
 }
 
+/// Mark a location before publishing it. Index updates and renames
+/// preserve this flag. The provider also checks its own local policy.
+pub fn set_stay_home(doc: &LoroDoc, location: &str) -> loro::LoroResult<()> {
+    let m = doc.get_map("locations").ensure_mergeable_map(location)?;
+    m.insert("stay_home", true)
+}
+
+/// Original bytes from this location may only be streamed.
+pub fn stays_home(doc: &LoroDoc, location: &str) -> bool {
+    let mut id = location.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    while !id.is_empty() {
+        if !seen.insert(id.clone()) {
+            return true; // A cycle has no trustworthy origin.
+        }
+        let Some(m) = location_map(doc, &id) else {
+            return false; // Ordinary mirrors can outlive their source.
+        };
+        if m.get("stay_home")
+            .and_then(|v| v.into_value().ok())
+            .is_some_and(|v| matches!(v, loro::LoroValue::Bool(true)))
+        {
+            return true;
+        }
+        id = s(&m, "mirror_of");
+    }
+    false
+}
+
 /// Record a location's new index. A location no longer in the registry
 /// (removed while it was indexed) is left out, not brought back empty.
 pub fn set_index(
@@ -762,6 +791,11 @@ pub fn location_online(doc: &LoroDoc, location: &Location, online: &[String]) ->
 }
 
 pub fn remove_location(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
+    if stays_home(doc, id) {
+        for mirror in locations(doc).into_iter().filter(|l| l.mirror_of == id) {
+            set_stay_home(doc, &mirror.id)?;
+        }
+    }
     doc.get_map("locations").delete(id)
 }
 
@@ -1047,6 +1081,54 @@ pub fn held_by(doc: &LoroDoc, holder: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removing_the_source_preserves_only_its_own_policy() {
+        for protected in [false, true] {
+            let d = loro::LoroDoc::new();
+            for (id, parent) in [("source", ""), ("mirror", "source"), ("other", "")] {
+                let m = d.get_map("locations").ensure_mergeable_map(id).unwrap();
+                m.insert("id", id).unwrap();
+                m.insert("mirror_of", parent).unwrap();
+            }
+            if protected {
+                super::set_stay_home(&d, "source").unwrap();
+            }
+            super::remove_location(&d, "source").unwrap();
+            assert_eq!(super::stays_home(&d, "mirror"), protected);
+            assert!(!super::stays_home(&d, "other"));
+        }
+    }
+
+    #[test]
+    fn mirrors_follow_the_origin_and_stop_at_cycles() {
+        let d = loro::LoroDoc::new();
+        let mirror = |id: &str, parent: &str| {
+            d.get_map("locations")
+                .ensure_mergeable_map(id)
+                .unwrap()
+                .insert("mirror_of", parent)
+                .unwrap();
+        };
+        mirror("a", "b");
+        mirror("b", "c");
+        mirror("c", "");
+        assert!(!super::stays_home(&d, "a"));
+        super::set_stay_home(&d, "c").unwrap();
+        assert!(super::stays_home(&d, "a"));
+        mirror("b", "a");
+        assert!(super::stays_home(&d, "a"));
+    }
+
+    #[test]
+    fn stream_policy_survives_index_updates() {
+        let doc = loro::LoroDoc::new();
+        assert!(!super::stays_home(&doc, "old"));
+        super::set_stay_home(&doc, "mix").unwrap();
+        super::set_index(&doc, "mix", "index", 1, 32).unwrap();
+        assert!(super::stays_home(&doc, "mix"));
+        assert!(!super::stays_home(&doc, "old"));
+    }
+
     use super::*;
 
     fn dev(id: &str) -> Device {

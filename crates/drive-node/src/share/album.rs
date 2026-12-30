@@ -303,6 +303,9 @@ fn grant(d: &LoroDoc, id: &str) -> Result<Grant> {
     read(d, GRANTS, id).ok_or(MISSING)
 }
 async fn load(c: &Catalog, space: &str, id: &str) -> Result<Grant> {
+    if c.rooms.endings.blocked(stream::Kind::Review, space, id) {
+        return Err(Error(Code::GONE, "ended"));
+    }
     c.rooms.peek(&links_doc(space), |d| grant(d, id)).await
 }
 type Pair = Path<(String, String)>;
@@ -408,15 +411,33 @@ async fn update(
     Ok(empty())
 }
 async fn end(State(c): State<Catalog>, Path((space, id)): Pair) -> Result<Response> {
-    c.rooms
-        .edit(&links_doc(&space), "review", |d| {
+    c.rooms.endings.begin(stream::Kind::Review, &space, &id);
+    // Once requested, finish saving even if the phone disconnects.
+    tokio::spawn(save_end(c, space, id))
+        .await
+        .map_err(|_| SAVE)?
+}
+
+async fn save_end(c: Catalog, space: String, id: String) -> Result<Response> {
+    let doc = links_doc(&space);
+    let ends = &c.rooms.endings;
+    let result = c
+        .rooms
+        .edit(&doc, "review", |d| {
             let mut g = grant(d, &id)?;
             g.ended = true;
             write(d, GRANTS, &id, &g)
         })
         .await
-        .map_err(|_| SAVE)??;
-    stream::changed();
+        .map_err(|_| SAVE)?;
+    if matches!(result, Err(Error(Code::NOT_FOUND, _))) {
+        ends.finish(stream::Kind::Review, &space, &id);
+    }
+    result?;
+    if !c.rooms.sync.flush_document(&doc).await {
+        return Err(SAVE);
+    }
+    ends.finish(stream::Kind::Review, &space, &id);
     Ok(empty())
 }
 
@@ -660,6 +681,9 @@ async fn manifest(
         .rooms
         .peek(&links_doc(&space), |d| {
             let g = grant(d, &id)?;
+            if c.rooms.endings.blocked(stream::Kind::Review, &space, &id) {
+                return Err(Error(Code::GONE, "ended"));
+            }
             let nonce = authorized(&store, &space, &id, &g, &h)?;
             let data = snapshot(d, &id, &g, &h, Some(&locations))?;
             Ok::<_, Error>((g, nonce, data))
@@ -764,7 +788,7 @@ async fn audio(
         match transfer::provide_with_wait(&c.rooms, &space, &device, ask, Duration::from_secs(6))
             .await
         {
-            Ok(Some((p, source)))
+            Ok(Some((p, source, _)))
                 if p.size == src.size && p.hash.eq_ignore_ascii_case(&src.hash) =>
             {
                 Some((p, source))
@@ -883,6 +907,9 @@ async fn post_note(
         .edit(&links_doc(space), "review", |d| {
             let g = grant(d, id)?;
             if let Some((store, headers)) = h {
+                if c.rooms.endings.blocked(stream::Kind::Review, space, id) {
+                    return Err(Error(Code::GONE, "ended"));
+                }
                 let key = authorized(store, space, id, &g, headers)?;
                 if !g.selection.comments {
                     return Err(DENIED);

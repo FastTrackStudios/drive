@@ -54,6 +54,7 @@ pub(crate) fn config(url: &str, id: &str, name: &str) -> Config {
         apps: Default::default(),
         server: Default::default(),
         search: Default::default(),
+        stay_home: None,
     }
 }
 

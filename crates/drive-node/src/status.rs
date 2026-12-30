@@ -26,7 +26,28 @@ async fn status(
     State((rooms, data)): State<(Arc<Rooms>, PathBuf)>,
     uri: Uri,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
-    let agents = match crate::org_of_request(&uri)? {
+    let org = crate::org_of_request(&uri)?;
+    let query = crate::query_map(&uri);
+    let protected = match (&org, query.get("location")) {
+        (Some(space), Some(id)) if !id.is_empty() => {
+            rooms
+                .read(&drive_files::space_doc(space), |d| {
+                    drive_files::space::locations(d)
+                        .into_iter()
+                        .find(|l| {
+                            l.id == *id
+                                && !l.device.is_empty()
+                                && l.storage.is_empty()
+                                && l.mirror_of.is_empty()
+                                && drive_files::space::stays_home(d, id)
+                        })
+                        .map(|l| json!({"id":l.id, "device":l.device}))
+                })
+                .await
+        }
+        _ => None,
+    };
+    let agents = match org {
         Some(space) => rooms.agent_status(&space).await,
         None => Vec::new(),
     };
@@ -69,6 +90,7 @@ async fn status(
         "iroh_endpoint":transfer.map(|t|t.id()),
         "relay":relay.map(|(url,connected)|json!({"url":url,"connected":connected})),
         "agents":agents,
+        "protected_location":protected,
         "open_reads":open_reads,
         "rules_tick_ms":(tick!=0).then_some(tick),
     });

@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use crate::agent::Agent;
 use crate::view::View;
 
+pub mod home;
+
 /// Devices whose agent is connected now (from the registry's presence),
 /// this one included.
 pub fn online_devices(a: &Agent) -> HashSet<String> {

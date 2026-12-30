@@ -26,15 +26,24 @@ where
         Instant::now(),
         valid,
     );
-    let pieces =
-        futures::stream::try_unfold(state, |(mut data, mut rx, mut next, valid)| async move {
-            loop {
+    let pieces = futures::stream::try_unfold(
+        state,
+        |(mut data, mut rx, mut next, valid)| async move {
+            'check: loop {
                 if Instant::now() >= next || rx.has_changed().unwrap_or(true) {
                     rx.borrow_and_update();
                     // A busy store can delay the answer. Pause the stream
                     // throughout the wait, and stop on the first refusal.
                     for attempt in 1..=3 {
-                        match tokio::time::timeout(Duration::from_secs(3), valid()).await {
+                        let checked = tokio::select! {
+                            biased;
+                            _ = rx.changed() => {
+                                next = Instant::now();
+                                continue 'check;
+                            }
+                            result = tokio::time::timeout(Duration::from_secs(3), valid()) => result,
+                        };
+                        match checked {
                             Ok(true) => break,
                             Err(_) if attempt < 3 => continue,
                             _ => {
@@ -58,6 +67,49 @@ where
                     }
                 }
             }
-        });
+        },
+    );
     Response::from_parts(head, Body::from_stream(pieces))
+}
+
+/// Node-local refusals cover the interval before the edit reaches its
+/// document and remain in force if the store fails. Separate namespaces
+/// prevent a file token and a review id from interfering.
+#[derive(Default)]
+pub(crate) struct Endings {
+    files: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    reviews: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    File,
+    Review,
+}
+
+impl Endings {
+    fn set(
+        &self,
+        kind: Kind,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<(String, String)>> {
+        match kind {
+            Kind::File => &self.files,
+            Kind::Review => &self.reviews,
+        }
+        .lock()
+        .expect("ending links")
+    }
+
+    pub(super) fn begin(&self, kind: Kind, space: &str, id: &str) {
+        self.set(kind).insert((space.into(), id.into()));
+        changed();
+    }
+
+    pub(super) fn blocked(&self, kind: Kind, space: &str, id: &str) -> bool {
+        self.set(kind).contains(&(space.into(), id.into()))
+    }
+
+    pub(super) fn finish(&self, kind: Kind, space: &str, id: &str) {
+        self.set(kind).remove(&(space.into(), id.into()));
+    }
 }

@@ -9,7 +9,8 @@ use app_shell::ui::{
 use dioxus::prelude::*;
 use drive_dioxus::tags::{TagsPanel, Thing};
 use drive_dioxus::{Doc, use_doc, use_drive};
-use drive_files::{adopt, files_doc, projects as proj, space, space_doc, tree};
+use drive_files::adopt::{self, Adoption};
+use drive_files::{files_doc, projects as proj, space, space_doc, tree};
 use drive_spine::tags::Target;
 use loro::{LoroDoc, TreeID};
 
@@ -309,11 +310,14 @@ impl Hands {
         if matches!(adopt::place(&adoptions, &path), adopt::Place::Above) {
             return Vec::new();
         }
-        let (naming, trashing) = (self.clone(), self.clone());
+        let (naming, moving, trashing) = (self.clone(), self.clone(), self.clone());
         let (name, dir) = (item.name.clone(), item.dir);
         vec![
             row("Rename…", PENCIL, move || {
                 naming.open_rename(id, name.clone(), dir);
+            }),
+            row("Move to…", crate::move_to::MOVE, move || {
+                crate::move_to::ask(moving.shell, moving.nav, moving.space.clone(), vec![id]);
             }),
             row("Move to trash", TRASH, move || trashing.trash(id)).danger(),
         ]
@@ -521,10 +525,16 @@ fn TagSheet(space: String, target: Target) -> Element {
 
 /// Whether something else in its folder has that name. At the top of the
 /// Drive the trash's name is kept for the trash, there yet or not.
-fn taken(files: &LoroDoc, id: TreeID, name: &str) -> bool {
+/// A folder kept on a computer has its name at its place too.
+fn taken(files: &LoroDoc, adoptions: &[Adoption], id: TreeID, name: &str) -> bool {
     let within = tree::parent_of(files, id);
     let trash = within.is_none() && name == tree::TRASH;
-    trash || tree::lookup(files, within, name).is_some_and(|e| e.id != id)
+    let at = within.map(|f| tree::path_of(files, f)).unwrap_or_default();
+    let kept = adopt::names_in(adoptions, &at);
+    // (A folder on the way to one shares the name with that one's.)
+    let own = tree::entry(files, id).is_some_and(|e| e.name == name);
+    let kept = !own && kept.iter().any(|(n, _)| n == name);
+    trash || kept || tree::lookup(files, within, name).is_some_and(|e| e.id != id)
 }
 
 /// Give a file or folder of the Drive another name. The projects a folder is
@@ -561,12 +571,12 @@ fn RenameForm(nav: Nav, space: String, id: TreeID, name: String, dir: bool) -> E
     let clean = clean_name(&typed.read());
     let in_use = clean
         .as_deref()
-        .is_some_and(|n| taken(&files.loro(), id, n));
+        .is_some_and(|n| taken(&files.loro(), &adopt::adoptions(&reg.loro()), id, n));
     let save = use_callback(move |()| {
         let Some(n) = clean_name(&typed.peek()) else {
             return;
         };
-        if !taken(&files.peek(), id, &n) {
+        if !taken(&files.peek(), &adopt::adoptions(&reg.peek()), id, &n) {
             shell.close_top_sheet();
             rename(&files, &reg, id, &n);
             // Its details, if they are on screen, say the new name.
@@ -637,12 +647,23 @@ mod tests {
         let d = LoroDoc::new();
         let a = tree::mkdir(&d, None, "Takes").unwrap();
         let b = tree::mkdir(&d, None, "Mixes").unwrap();
-        assert!(taken(&d, b, "Takes"));
-        assert!(!taken(&d, a, "Takes"));
+        assert!(taken(&d, &[], b, "Takes"));
+        assert!(!taken(&d, &[], a, "Takes"));
         let inside = tree::mkdir(&d, Some(a), "Takes").unwrap();
-        assert!(!taken(&d, inside, "Mixes"));
+        assert!(!taken(&d, &[], inside, "Mixes"));
         // A folder called that at the top would be the trash.
-        assert!(taken(&d, a, "Trash"));
-        assert!(!taken(&d, inside, "Trash"));
+        assert!(taken(&d, &[], a, "Trash"));
+        assert!(!taken(&d, &[], inside, "Trash"));
+        // One kept on a computer is shown there, and hides what is called so.
+        let kept = [Adoption {
+            at: "Takes/Old".into(),
+            location: "l1".into(),
+            sub: String::new(),
+            by: "d1".into(),
+            added: 1,
+        }];
+        assert!(taken(&d, &kept, inside, "Old"));
+        assert!(!taken(&d, &kept, b, "Old"));
+        assert!(!taken(&d, &kept, a, "Takes"));
     }
 }
