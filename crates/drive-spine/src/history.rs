@@ -249,43 +249,71 @@ impl History {
     pub fn look(&self, doc: &LoroDoc, sitting: usize) -> Option<Look> {
         let s = self.sittings.get(sitting)?;
         let runs = &s.runs[..s.runs.len().min(look::MAX_RUNS)];
-        let mut vv = self.without(runs.first()?.start);
-        // Newest first: where each run ended and where it began.
-        let mut spans = Vec::with_capacity(runs.len());
         let mut at = runs.first()?.start;
+        let mut vv = self.without(at);
+        let mut heads = doc.try_vv_to_frontiers(&vv).ok()?;
+        // Newest first: where each run began and where it ended.
+        let mut spans = Vec::with_capacity(runs.len());
         for run in runs {
-            for id in &self.read[at..run.start] {
-                vv.set_end(*id);
-            }
-            let to = doc.try_vv_to_frontiers(&vv).ok()?;
-            for id in &self.read[run.clone()] {
-                vv.set_end(*id);
-            }
-            let from = doc.try_vv_to_frontiers(&vv).ok()?;
+            let to = back(doc, &heads, &mut vv, &self.read[at..run.start]).ok()?;
+            heads = back(doc, &to, &mut vv, &self.read[run.clone()]).ok()?;
             at = run.end;
-            spans.push((from, to));
+            spans.push((heads.clone(), to));
         }
         spans.reverse();
-        let lines = look::between(&doc.fork(), &spans).ok()?;
+        let mut lines = look::between(&doc.fork(), &spans).ok()?;
+        let more = lines.len().saturating_sub(look::MAX_LINES);
+        lines.truncate(look::MAX_LINES);
         Some(Look {
             lines,
+            more,
             whole: runs.len() == s.runs.len(),
         })
     }
 }
 
+/// A version without its newest changes (`gone`): takes them off `vv` and
+/// gives its heads, `heads` being those it had. Only what those changes were
+/// made on can have become a head, so this looks no further back, however
+/// long the history and however many clients ever wrote.
+fn back(
+    doc: &LoroDoc,
+    heads: &Frontiers,
+    vv: &mut VersionVector,
+    gone: &[ID],
+) -> LoroResult<Frontiers> {
+    if gone.is_empty() {
+        return Ok(heads.clone());
+    }
+    for id in gone {
+        vv.set_end(*id);
+    }
+    let under = gone
+        .iter()
+        .filter_map(|id| doc.get_change(*id))
+        .flat_map(|c| c.deps.to_vec());
+    let left: Frontiers = heads
+        .iter()
+        .chain(under)
+        .filter(|id| vv.includes_id(*id))
+        .collect();
+    doc.try_minimize_frontiers(&left)
+}
+
 /// Whether one person may put a whole document back to an earlier version.
 /// Not the ones everybody in an org writes in at once (the Drive tree, the
-/// registry, tags, links, rules, the inbox and calendar): that would undo
-/// everyone's work. `doc_id`: with or without its org.
+/// registry, tags, the inbox and calendar, an app's `studio:library`): that
+/// would undo everyone's work. One of many can be (`studio:song:x`, a note,
+/// a page). `doc_id`: with or without its org.
 pub fn restorable(doc_id: &str) -> bool {
     let id = match doc_id.split_once('/') {
         Some((org, rest)) if !org.contains(':') => rest,
         _ => doc_id,
     };
-    !id.starts_with("drive:")
-        || id.starts_with("drive:note:")
-        || id.starts_with(crate::pages::PAGE_PREFIX)
+    if id.starts_with("drive:") {
+        return id.starts_with("drive:note:") || id.starts_with(crate::pages::PAGE_PREFIX);
+    }
+    id.split(':').count() > 2
 }
 
 /// Make the document read as it did at `version`: an edit like any other,
@@ -489,6 +517,38 @@ mod tests {
     }
 
     #[test]
+    fn going_back_finds_the_same_versions_as_the_whole_history_does() {
+        let docs = [LoroDoc::new(), LoroDoc::new(), LoroDoc::new()];
+        for (peer, d) in (1..).zip(&docs) {
+            d.set_peer_id(peer).unwrap();
+            d.set_change_merge_interval(0);
+        }
+        // Three people writing, each meeting another only now and then.
+        for i in 0..60_usize {
+            let (at, with) = (i % 3, (i * 7 + i / 5) % 3);
+            let body = docs[at].get_text("body");
+            let who = ["mia@example.com", "Voyager", "sam@example.com"][at];
+            change(&docs[at], who, i as i64 * MIN, |_| {
+                body.insert(0, "x").unwrap();
+            });
+            if at != with {
+                sync(&docs[at], &docs[with]);
+            }
+        }
+        sync(&docs[0], &docs[1]);
+        sync(&docs[0], &docs[2]);
+        let d = &docs[0];
+        let h = whole(d);
+        assert_eq!(h.read.len(), 60);
+        let (mut vv, mut heads) = (h.top.clone(), d.oplog_frontiers());
+        for n in 0..60 {
+            heads = back(d, &heads, &mut vv, &h.read[n..=n]).unwrap();
+            let same = d.try_vv_to_frontiers(&h.without(n + 1)).unwrap();
+            assert_eq!(heads, same, "without the newest {}", n + 1);
+        }
+    }
+
+    #[test]
     fn a_restore_is_an_edit_and_so_is_its_undo() {
         let (a, b) = (LoroDoc::new(), LoroDoc::new());
         let (ta, tb) = (a.get_text("body"), b.get_text("body"));
@@ -619,6 +679,7 @@ mod tests {
             "home/drive:files",
             "drive:space",
             "home/drive:rules:journal",
+            "home/studio:library",
         ] {
             assert!(!restorable(id), "{id}");
         }

@@ -49,13 +49,11 @@ fn Opened(id: String) -> Element {
     }
 }
 
-/// "Restored yesterday 14:10", with an Undo that works when the document is
-/// closed meanwhile: it belongs to the app, not to the panel.
+/// "Back to yesterday 14:10", with an Undo that works when the document is
+/// closed meanwhile.
 fn tell(shell: Shell, restored: Restored) {
     let Restored { words, undo } = restored;
-    dioxus::core::Runtime::current().in_scope(ScopeId::ROOT, move || {
-        undoable(shell, words, move |()| undo());
-    });
+    undoable(shell, words, move |()| undo());
 }
 
 /// Away from a project for longer than this (ms) is having been away.
@@ -66,6 +64,10 @@ const BEAT_MS: u32 = 30_000;
 
 /// While files keep coming, the list is read again once they pause.
 const SETTLE_MS: u32 = 2_000;
+
+/// What was done in more goes than this is shown when asked for: after a
+/// month away it would push the project off the screen.
+const GOES: usize = 6;
 
 /// More files than this are counted, not listed.
 const NAMES: usize = 100;
@@ -151,12 +153,16 @@ fn Since(space: String, project: String) -> Element {
     let members = use_members(space.clone());
     let before = use_visit(format!("drive.seen.{space}.{project}"));
     let mut open = use_signal(|| None::<(String, i64)>);
+    let mut all = use_signal(|| false);
     let looked = use_hook(|| Rc::new(Cell::new(false)));
     let tree_doc = files.clone();
     let happened = use_resource(move || {
         let _ = (reg.rev(), files.rev());
         let since = before();
-        let settle = if looked.replace(true) { SETTLE_MS } else { 0 };
+        // At once until all there is has come, so the page does not move
+        // under somebody who began to read.
+        let settle = if looked.get() { SETTLE_MS } else { 0 };
+        looked.set(reg.synced() && files.synced());
         let (reg, files) = (reg.peek(), files.peek());
         let (space, project) = (space.clone(), project.clone());
         async move {
@@ -191,47 +197,68 @@ fn Since(space: String, project: String) -> Element {
     if others.is_empty() {
         return rsx! {};
     }
+    let rest = if all() {
+        0
+    } else {
+        others.len().saturating_sub(GOES)
+    };
+    let listed = others.len() - rest;
     rsx! {
         h2 { class: "sec", "Since you were here" }
         div { class: "hs-since",
-            for a in others {
+            for a in others.into_iter().take(listed) {
                 {
                     let this = (a.who.clone(), a.from);
                     let shown = open.read().as_ref() == Some(&this);
                     let (who, time, did) = (person(&a.who, &me, known), when(a.to), said(a));
                     rsx! {
-                        button {
-                            class: if shown { "hs-go on" } else { "hs-go" },
-                            "aria-expanded": if shown { "true" } else { "false" },
-                            onclick: move |_| open.set((!shown).then(|| this.clone())),
-                            b { "{who}" }
-                            span { class: "hs-when", "{time}" }
-                            span { class: "hs-did", "{did}" }
-                        }
-                        if shown {
-                            Names { doc: tree_doc.clone(), touched: a.files.clone() }
+                        div { key: "{a.from}-{a.who}",
+                            button {
+                                class: if shown { "hs-go on" } else { "hs-go" },
+                                "aria-expanded": if shown { "true" } else { "false" },
+                                onclick: move |_| open.set((!shown).then(|| this.clone())),
+                                b { "{who}" }
+                                span { class: "hs-when", "{time}" }
+                                span { class: "hs-did", "{did}" }
+                            }
+                            if shown {
+                                Names {
+                                    doc: tree_doc.clone(),
+                                    touched: a.files.iter().take(NAMES).cloned().collect::<Vec<_>>(),
+                                    rest: a.files.len().saturating_sub(NAMES),
+                                }
+                            }
                         }
                     }
+                }
+            }
+            if rest > 0 {
+                button { class: "hs-go", onclick: move |_| all.set(true),
+                    span { class: "hs-when", "Show {number(rest)} more" }
                 }
             }
         }
     }
 }
 
-/// "6 files changed, 2 added, 1 conflict".
+/// "6 files changed, 2 added, 1 folder moved to Trash, 1 conflict".
 fn said(a: &Activity) -> String {
     let mut parts: Vec<String> = Vec::new();
+    // What they are is said where it is not what the part before said.
+    let mut before = "";
     for did in [Did::Changed, Did::Added, Did::Moved, Did::Trashed] {
-        let n = a.count(did);
-        if n == 0 {
-            continue;
+        for (n, of) in [(a.count(did), "file"), (a.folders(did), "folder")] {
+            if n == 0 {
+                continue;
+            }
+            let many = if of == before {
+                number(n)
+            } else {
+                counted(n, of)
+            };
+            before = of;
+            parts.push(format!("{many} {}", word(did)));
         }
-        let of = if parts.is_empty() {
-            counted(n, "file")
-        } else {
-            number(n)
-        };
-        parts.push(format!("{of} {}", word(did)));
     }
     if a.conflicts() > 0 {
         parts.push(counted(a.conflicts(), "conflict"));
@@ -257,14 +284,14 @@ fn what(file: &Touched) -> &'static str {
     }
 }
 
-/// The files somebody did something to; one still there opens its folder.
+/// The files somebody did something to, and how many more there are; one
+/// still there opens its folder.
 #[component]
-fn Names(doc: Doc, touched: Vec<Touched>) -> Element {
+fn Names(doc: Doc, touched: Vec<Touched>, rest: usize) -> Element {
     let nav = use_nav();
-    let rest = touched.len().saturating_sub(NAMES);
     rsx! {
         div { class: "hs-names",
-            for file in touched.into_iter().take(NAMES) {
+            for file in touched {
                 if file.did == Did::Trashed {
                     div { class: "hs-name",
                         span { class: "hs-file", "{file.name}" }
@@ -317,6 +344,7 @@ mod tests {
         let file = |n: i32, name: &str, did| Touched {
             id: TreeID::new(1, n),
             name: name.into(),
+            dir: false,
             did,
         };
         let mut a = Activity {
@@ -332,6 +360,15 @@ mod tests {
             more: false,
         };
         assert_eq!(said(&a), "2 files changed, 1 added, 1 conflict");
+        a.files.push(Touched {
+            dir: true,
+            ..file(5, "Old Stems", Did::Trashed)
+        });
+        a.files.push(file(6, "old mix.wav", Did::Trashed));
+        assert_eq!(
+            said(&a),
+            "2 files changed, 1 added, 1 moved to Trash, 1 folder moved to Trash, 1 conflict"
+        );
         a.files.truncate(1);
         assert_eq!(said(&a), "1 file changed");
         a.more = true;
