@@ -48,7 +48,10 @@ async fn a_copy_on_disk_opens_and_syncs_later() {
     let d = offline.open("test:doc").await;
     d.get_map("m").insert("k", "made offline").unwrap();
     offline.commit("test:doc");
-    let copy = dir.path().join(drive_native::file_name("test:doc"));
+    let copy = dir
+        .path()
+        .join("docs")
+        .join(drive_native::file_name("test:doc"));
     eventually(|| {
         let saved = loro::LoroDoc::new();
         drive_native::copies::import(&saved, &copy) && saved.get_map("m").get("k").is_some()

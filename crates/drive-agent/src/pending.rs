@@ -268,7 +268,7 @@ impl Pending {
     /// them is (none: nothing else waits). A time further off than the
     /// longest wait was written while the clock was ahead: due too.
     pub fn due(&self, now: i64) -> (Vec<Item>, Option<Duration>) {
-        let latest = now + MAX_WAIT.as_millis() as i64;
+        let latest = now.saturating_add(MAX_WAIT.as_millis() as i64);
         let (due, later): (Vec<Item>, Vec<Item>) = self
             .list()
             .into_iter()

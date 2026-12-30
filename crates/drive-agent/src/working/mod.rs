@@ -1335,7 +1335,7 @@ fn is_another_disk(disk: &Disk, in_tree: &InDrive, last: &View, now: Option<u64>
 /// Which folder is at `path`, whatever its files: the number its disk gives
 /// it (`None`: this system has none). A mount point and the disk mounted on
 /// it differ, and a disk connected again has the same one as before.
-fn folder_id(path: &Path) -> Option<u64> {
+pub(crate) fn folder_id(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
