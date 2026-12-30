@@ -1,0 +1,248 @@
+/* The Drive dialogs. The Drive app's own colours, sizes and list, under
+   names of their own, so they look the same in an app with other tokens or
+   with none. Every rule starts at .dfd to win over an app's resets. */
+
+.dfd {
+  --dfd-sheet: #0e0e11;
+  --dfd-edge: #232328;
+  --dfd-surface: #141417;
+  --dfd-surface-2: #1f1f23;
+  --dfd-rule: #2b2b31;
+  --dfd-ink: #f4f4f5;
+  --dfd-ink-2: #a1a1aa;
+  --dfd-ink-3: #8b8b94;
+  --dfd-accent: #2dd4bf;
+  --dfd-accent-ink: #042f2a;
+  --dfd-ring: rgba(45, 212, 191, .45);
+  --dfd-row: 40px;
+  --dfd-kb: 0px;
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center;
+  padding-bottom: var(--dfd-kb);
+  font: 400 15px/1.45 "Instrument Sans", -apple-system, system-ui, sans-serif;
+  letter-spacing: normal; text-align: left; text-transform: none;
+  color: var(--dfd-ink); color-scheme: dark;
+}
+.dfd, .dfd * { box-sizing: border-box; }
+.dfd div:focus { outline: none; }
+.dfd button {
+  flex: none; display: flex; align-items: center; justify-content: center;
+  margin: 0; padding: 0; border: 0; background: none;
+  font: inherit; color: inherit; white-space: nowrap; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+.dfd button:focus-visible { outline: 2px solid var(--dfd-ring); outline-offset: 1px; }
+.dfd input {
+  min-width: 0; margin: 0; border: 0; outline: none; background: none;
+  font: inherit; color: var(--dfd-ink);
+}
+.dfd input::placeholder { color: var(--dfd-ink-3); opacity: 1; }
+
+.dfd .dfd-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, .6); }
+.dfd .dfd-panel {
+  position: relative; display: flex; flex-direction: column;
+  width: 760px; height: 560px;
+  max-width: calc(100% - 48px); max-height: calc(100% - 48px);
+  overflow: hidden;
+  background: var(--dfd-sheet); border: 1px solid var(--dfd-edge); border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .55);
+}
+
+/* The top: title, way, search. */
+.dfd .dfd-grab, .dfd .dfd-back, .dfd .dfd-here, .dfd .dfd-shut { display: none; }
+.dfd .dfd-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 16px 0; }
+.dfd .dfd-title, .dfd .dfd-here {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 17px; font-weight: 700; line-height: 24px;
+}
+.dfd .dfd-pill {
+  flex: none; padding: 2px 8px; border-radius: 9px;
+  background: rgba(240, 194, 75, .14); color: #f5d68a;
+  font-size: 11.5px; font-weight: 650; line-height: 16px;
+}
+.dfd .dfd-tools {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px; border-bottom: 1px solid var(--dfd-rule);
+}
+.dfd .dfd-way { flex: 1 1 0px; min-width: 0; display: flex; align-items: center; margin-left: -6px; overflow: hidden; }
+.dfd .dfd-step { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }
+.dfd .dfd-sep { flex: none; color: var(--dfd-ink-3); }
+.dfd .dfd-crumb {
+  flex: 0 1 auto; display: block; min-width: 0; max-width: 200px; padding: 3px 6px; border-radius: 6px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13.5px; font-weight: 600; line-height: 20px; color: var(--dfd-ink-2);
+}
+.dfd button.dfd-crumb:focus-visible { outline-offset: -2px; }
+.dfd .dfd-crumb.now { font-weight: 650; color: var(--dfd-ink); }
+.dfd .dfd-new {
+  gap: 6px; height: 28px; padding: 0 10px; border-radius: 8px;
+  background: var(--dfd-surface-2); font-size: 13px; font-weight: 600;
+}
+.dfd .dfd-search {
+  flex: 0 1 200px; min-width: 120px; display: flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 8px; border-radius: 8px;
+  background: rgba(255, 255, 255, .05); color: var(--dfd-ink-3);
+}
+.dfd .dfd-search:focus-within { box-shadow: inset 0 0 0 1px var(--dfd-ring); }
+.dfd .dfd-search input { flex: 1 1 0px; height: 100%; padding: 0; font-size: 13px; }
+.dfd .dfd-clear { width: 20px; height: 20px; margin-right: -4px; border-radius: 6px; }
+
+/* A new folder, named in place. */
+.dfd .dfd-make {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 8px 16px; border-bottom: 1px solid var(--dfd-rule);
+}
+.dfd .dfd-make .dfd-input { flex: 1 1 0px; }
+
+/* The list. */
+.dfd .dfd-list {
+  position: relative; flex: 1 1 0px; min-height: 0; padding: 0 6px 8px;
+  overflow-x: hidden; overflow-y: scroll; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--dfd-rule) transparent;
+}
+.dfd .dfd-ruler { position: absolute; left: 0; top: 0; width: 1px; height: var(--dfd-row); visibility: hidden; }
+.dfd .dfd-row {
+  display: grid; grid-template-columns: 24px minmax(0, 1fr) 190px 96px; align-items: center; gap: 0 10px;
+  height: var(--dfd-row); padding: 0 10px; border-radius: 8px;
+  font-size: 13.5px; cursor: default;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+.dfd .dfd-row.alt { background: rgba(255, 255, 255, .018); }
+.dfd .dfd-row.on { background: rgba(45, 212, 191, .12); }
+.dfd .dfd-row.at { box-shadow: inset 0 0 0 1px var(--dfd-ring); }
+.dfd .dfd-icon { width: 24px; height: 24px; max-width: none; pointer-events: none; }
+.dfd .dfd-name { display: flex; align-items: baseline; min-width: 0; font-weight: 600; }
+.dfd .dfd-start { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.dfd .dfd-end { flex: none; white-space: pre; }
+.dfd .dfd-in {
+  flex: 0 1 auto; min-width: 0; max-width: 60%; margin-left: 10px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 400; color: var(--dfd-ink-3);
+}
+.dfd .dfd-where {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12.5px; color: var(--dfd-ink-2);
+}
+.dfd .dfd-when {
+  overflow: hidden; white-space: nowrap; text-align: right;
+  font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--dfd-ink-3);
+}
+.dfd .dfd-row.away .dfd-icon { opacity: .45; filter: grayscale(.6); }
+.dfd .dfd-row.away .dfd-name, .dfd .dfd-row.away .dfd-where { color: var(--dfd-ink-3); }
+.dfd .dfd-none { padding: 72px 16px; text-align: center; font-size: 13.5px; color: var(--dfd-ink-3); }
+.dfd .dfd-bone { height: 10px; border-radius: 5px; background: var(--dfd-surface-2); }
+.dfd .dfd-bone:first-child { width: 24px; height: 24px; border-radius: 6px; }
+
+/* The foot. */
+.dfd .dfd-foot {
+  flex: none; display: flex; align-items: flex-start; gap: 8px;
+  padding: 12px 16px; border-top: 1px solid var(--dfd-rule);
+}
+.dfd .dfd-count { flex: 1 1 0px; min-width: 0; font-size: 13px; line-height: 36px; color: var(--dfd-ink-2); }
+.dfd .dfd-as { flex: 1 1 0px; min-width: 0; margin-bottom: -6px; }
+.dfd .dfd-input {
+  display: block; width: 100%; height: 36px; padding: 0 12px;
+  border: 1px solid var(--dfd-rule); border-radius: 10px; background: var(--dfd-surface);
+  font-size: 13.5px;
+}
+.dfd .dfd-input:focus { border-color: var(--dfd-accent); }
+.dfd .dfd-input.bad { border-color: #ef4444; }
+.dfd .dfd-note { height: 20px; padding: 3px 12px 0; font-size: 12px; line-height: 17px; color: #f5d68a; }
+.dfd .dfd-cancel, .dfd .dfd-act { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 13.5px; font-weight: 650; }
+.dfd .dfd-cancel { background: var(--dfd-surface-2); }
+.dfd .dfd-act { min-width: 88px; background: var(--dfd-accent); color: var(--dfd-accent-ink); }
+.dfd .dfd-act.off { opacity: .45; cursor: default; }
+
+@media (hover: hover) {
+  .dfd .dfd-row:not(.on):not(.away):hover { background: rgba(255, 255, 255, .04); }
+  .dfd button.dfd-crumb:hover, .dfd .dfd-clear:hover { color: var(--dfd-ink); }
+  .dfd button.dfd-crumb:hover { background: rgba(255, 255, 255, .06); }
+  .dfd .dfd-new:hover, .dfd .dfd-cancel:hover { background: #2a2a30; }
+}
+
+/* A finger needs taller rows, also on a wide tablet. */
+@media (pointer: coarse) {
+  .dfd { --dfd-row: 48px; }
+}
+
+/* Tablet. */
+@media (max-width: 899px) {
+  .dfd { --dfd-row: 48px; }
+  .dfd .dfd-panel { width: 88%; height: 72%; max-width: none; max-height: 800px; }
+  .dfd .dfd-row { grid-template-columns: 28px minmax(0, 1fr) 180px 96px; font-size: 14.5px; }
+  .dfd .dfd-icon { width: 28px; height: 28px; }
+  .dfd .dfd-new, .dfd .dfd-search { height: 36px; }
+  .dfd .dfd-search input { font-size: 16px; }
+  .dfd .dfd-clear { width: 32px; height: 32px; margin-right: -6px; }
+  .dfd .dfd-crumb { padding: 8px 6px; }
+  .dfd .dfd-input { height: 40px; font-size: 16px; }
+  .dfd .dfd-cancel, .dfd .dfd-act { height: 40px; }
+  .dfd .dfd-count { line-height: 40px; }
+}
+
+/* A screen too low for a margin: a phone on its side, a keyboard up. */
+@media (max-height: 560px) {
+  .dfd .dfd-panel { height: calc(100% - 16px); max-height: none; }
+}
+
+/* Phone: a sheet from the bottom. */
+@media (max-width: 599px) {
+  .dfd { --dfd-row: 56px; align-items: stretch; }
+  .dfd .dfd-panel {
+    width: 100%; height: auto; max-height: none;
+    margin-top: 12px; margin-top: max(12px, env(safe-area-inset-top, 0px));
+    border-width: 1px 0 0; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -16px 48px rgba(0, 0, 0, .5);
+  }
+  .dfd .dfd-grab { flex: none; display: flex; justify-content: center; padding: 8px 0; touch-action: none; }
+  .dfd .dfd-grab div { width: 36px; height: 5px; border-radius: 3px; background: var(--dfd-rule); }
+  .dfd .dfd-head { gap: 8px; min-height: 40px; padding: 0 8px 0 16px; }
+  .dfd .deep .dfd-head { gap: 4px; padding-left: 6px; }
+  .dfd .deep .dfd-title { display: none; }
+  .dfd .dfd-here { display: block; }
+  .dfd .dfd-back, .dfd .dfd-shut { display: flex; width: 40px; height: 40px; }
+  .dfd .dfd-shut { margin-left: auto; color: var(--dfd-ink-2); }
+  .dfd .dfd-tools { padding: 4px 16px 10px; }
+  .dfd .dfd-way, .dfd .dfd-new span { display: none; }
+  .dfd .dfd-search { order: 1; flex: 1 1 0px; height: 40px; padding: 0 10px; border-radius: 10px; }
+  .dfd .dfd-new { order: 2; width: 40px; height: 40px; padding: 0; border-radius: 10px; }
+  .dfd .dfd-row {
+    grid-template-columns: 32px minmax(0, 1fr); grid-template-rows: auto auto; align-content: center;
+    gap: 1px 12px; font-size: 15px;
+  }
+  .dfd .dfd-icon { width: 32px; height: 32px; }
+  .dfd .dfd-row .dfd-icon { grid-row: 1 / 3; }
+  .dfd .dfd-name { grid-column: 2; line-height: 20px; }
+  .dfd .dfd-where { grid-column: 2; line-height: 17px; }
+  .dfd .dfd-row.bare .dfd-name { grid-row: 1 / 3; }
+  .dfd .dfd-row.bare .dfd-where, .dfd .dfd-when { display: none; }
+  .dfd .dfd-foot {
+    flex-wrap: wrap; gap: 0;
+    padding: 10px 16px 14px; padding-bottom: max(14px, env(safe-area-inset-bottom, 0px));
+  }
+  .dfd .dfd-foot .dfd-cancel, .dfd .dfd-count:empty { display: none; }
+  .dfd .dfd-foot .dfd-act { flex: 1 1 100%; height: 48px; border-radius: 12px; font-size: 16px; }
+  .dfd .dfd-count { flex: 1 1 100%; padding-bottom: 8px; line-height: 20px; text-align: center; }
+  .dfd .dfd-as { flex: 1 1 100%; margin-bottom: 6px; }
+  .dfd .dfd-as .dfd-input { height: 46px; }
+}
+
+/* There a tap on a file has already opened it. */
+@media (max-width: 599px) and (pointer: coarse) {
+  .dfd.taps .dfd-foot { display: none; }
+  .dfd.taps .dfd-list { padding-bottom: 14px; padding-bottom: max(14px, env(safe-area-inset-bottom, 0px)); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dfd .dfd-scrim { animation: dfd-in .16s ease-out; }
+  .dfd .dfd-panel { animation: dfd-in .16s ease-out; transition: transform .2s ease-out; }
+  .dfd .dfd-bone { animation: dfd-wait 1.4s ease-in-out infinite; }
+}
+@media (max-width: 599px) and (prefers-reduced-motion: no-preference) {
+  .dfd .dfd-panel { animation: dfd-rise .26s cubic-bezier(.2, .8, .2, 1); }
+}
+@keyframes dfd-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes dfd-rise { from { transform: translateY(100%); } to { transform: translateY(0); } }
+@keyframes dfd-wait { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }

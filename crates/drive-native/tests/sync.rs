@@ -15,7 +15,7 @@ async fn node() -> (String, tempfile::TempDir) {
 }
 
 async fn eventually(mut f: impl FnMut() -> bool) {
-    for _ in 0..100 {
+    for _ in 0..500 {
         if f() {
             return;
         }
@@ -48,7 +48,12 @@ async fn a_copy_on_disk_opens_and_syncs_later() {
     let d = offline.open("test:doc").await;
     d.get_map("m").insert("k", "made offline").unwrap();
     offline.commit("test:doc");
-    tokio::time::sleep(Duration::from_millis(700)).await; // saved to disk
+    let copy = dir.path().join(drive_native::file_name("test:doc"));
+    eventually(|| {
+        let saved = loro::LoroDoc::new();
+        drive_native::copies::import(&saved, &copy) && saved.get_map("m").get("k").is_some()
+    })
+    .await;
     // Later, connected, the same folder: the copy opens, and reaches others.
     let a = Drive::connect(&url, "a", dir.path()).await;
     let da = a.open("test:doc").await;
