@@ -1756,7 +1756,7 @@ async fn a_file_moved_out_of_the_copy_during_its_upload_arrives_whole() {
         .unwrap()
         .id;
     a.cfg.lock().unwrap().node = node;
-    let ((), done) = tokio::join!(a.drain_pending(true), async {
+    let (_, done) = tokio::join!(a.drain_pending(true), async {
         tree::move_all(&a.files, &[id], Some(mixes)).unwrap();
         a.reconcile(&w).await.unwrap()
     });
