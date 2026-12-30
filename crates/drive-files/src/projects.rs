@@ -26,6 +26,10 @@
 //! hash, size, mtime }; `lent`: "org/project/part" → { org, project, part,
 //! location, path }.
 
+mod undo;
+
+pub use undo::{Taken, put_back, take_part, take_project, take_share};
+
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 use serde::{Deserialize, Serialize};
 

@@ -21,8 +21,10 @@ mod keep_here;
 mod look;
 mod mobile;
 mod nav;
+mod newest;
 mod notes;
 mod orgs;
+mod project_list;
 mod projects;
 mod rules;
 mod saves;
@@ -103,6 +105,7 @@ fn App() -> Element {
         document::Stylesheet { href: common::STYLE }
         document::Stylesheet { href: tags::STYLE }
         document::Stylesheet { href: rules::STYLE }
+        document::Stylesheet { href: project_list::STYLE }
         document::Stylesheet { href: mobile::STYLE }
         document::Stylesheet { href: folder::STYLE }
         // The icons nearly every page draws, there before their rows are.

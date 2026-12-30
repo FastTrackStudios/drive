@@ -46,6 +46,8 @@ pub enum Place {
     App(String),
     /// The files a policy finds short of copies.
     AtRisk(String),
+    /// Every project, this org's and those shared with it.
+    Projects,
     /// A project: its parts, wherever they are, and its documents.
     Project(String),
     /// Every org you are in, at a glance.
@@ -280,9 +282,12 @@ impl Nav {
         self.remember();
     }
 
-    /// Go somewhere in the org the tab is in.
+    /// Go somewhere in the org the tab is in. The list of projects is this
+    /// org's own, with what others share in it: there is none inside another
+    /// org's project.
     pub fn go(self, p: Place) {
         let within = self.within.peek().clone();
+        let within = within.filter(|_| p != Place::Projects);
         self.arrive(At { place: p, within });
     }
 
