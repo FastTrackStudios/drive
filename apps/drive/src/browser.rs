@@ -2081,13 +2081,40 @@ fn Opened(
     // then what an edited PDF came to.
     let mut shown = use_signal(|| item.clone());
     let item = shown();
-    let Some(url) = file_url(&item, &space) else {
-        return rsx! {};
-    };
     let file = match &item.src {
         Src::Tree { id, .. } if !phone => Some(id.clone()),
         _ => None,
     };
+    // Opened again while an edit of it is on its way: this is the version
+    // before that one, and nothing is made from it. Then the newest is here.
+    let waits = {
+        let file = file.clone();
+        move || file.as_ref().is_some_and(|f| edits.state(f).is_some())
+    };
+    let mut held = use_signal(waits.clone());
+    use_effect({
+        let (files, file) = (files.clone(), file.clone());
+        move || {
+            if !held() || waits() {
+                return;
+            }
+            let id = file.as_deref().and_then(tree::parse_id);
+            if let Some(e) = id.and_then(|id| tree::entry(&files.peek(), id)) {
+                shown.with_mut(|item| {
+                    item.size = e.size;
+                    if let Src::Tree { hash, .. } = &mut item.src {
+                        hash.clone_from(&e.hash);
+                    }
+                });
+                made_from.set(e.hash);
+            }
+            held.set(false);
+        }
+    });
+    let Some(url) = file_url(&item, &space) else {
+        return rsx! {};
+    };
+    let file = file.filter(|_| !held());
     let on_save = file.clone().map(|file| {
         let (files, reg, space, item) = (files.clone(), reg.clone(), space.clone(), item.clone());
         EventHandler::new(move |bytes: Vec<u8>| {

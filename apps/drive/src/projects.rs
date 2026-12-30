@@ -599,7 +599,7 @@ fn NewestFiles(items: Vec<Item>, space: String) -> Element {
                                 crate::look::press(nav, shell, press.clone());
                             },
                             ondoubleclick: move |_| crate::look::open(nav, look.clone()),
-                            KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(i, &space, drive_sidecars::Kind::Thumb256) }
+                            KindIcon { icon: icon(&i.kind.icon), thumb: crate::items::row_thumb(i, &space) }
                             span { class: "lname",
                                 span { class: "nm", title: "{i.name}", "{i.name}" }
                                 span { class: "cat", "{ago(i.mtime)} · {i.at}" }

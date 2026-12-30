@@ -2,6 +2,7 @@
 //! whether it is on or when it was last seen, how much room it has, and its
 //! folders. Adding a computer or a phone starts here.
 
+use app_shell::ui::{IconView, icons};
 use dioxus::prelude::*;
 use drive_dioxus::comments::ago;
 use drive_dioxus::{Doc, use_doc, use_drive};
@@ -47,10 +48,13 @@ pub fn DevicesPage(space: String) -> Element {
             Head { title: "Devices & storage", note,
                 if known {
                     button {
-                        class: if adding() { "primary ghost" } else { "primary" },
+                        class: if adding() { "primary ghost pgplus" } else { "primary pgplus" },
                         "aria-expanded": adding(),
+                        "aria-label": if adding() { "Close" } else { "Add a computer or phone" },
                         onclick: move |_| adding.set(!adding()),
-                        if adding() { "Close" } else { "Add a computer or phone" }
+                        // A phone has the sign alone, others the words.
+                        i { IconView { icon: if adding() { icons::X } else { icons::PLUS }, size: 24.0 } }
+                        span { if adding() { "Close" } else { "Add a computer or phone" } }
                     }
                 }
             }
