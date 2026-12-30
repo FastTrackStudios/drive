@@ -651,10 +651,14 @@ fn folder_item(
         },
         at: format!(
             "{} · {} · /{folder}",
-            device.map_or_else(|| l.device.clone(), |d| d.name),
+            match device {
+                Some(d) => d.name,
+                None if l.device.is_empty() => "The owner's computer".to_string(),
+                None => l.device.clone(),
+            },
             l.name
         ),
-        online: up.contains(&l.device),
+        online: space::location_online(reg, &l, up),
         copies: 1,
         kept: None,
         available: None,
