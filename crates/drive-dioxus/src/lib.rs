@@ -35,6 +35,8 @@ use serde::Serialize;
 pub mod auth;
 pub mod comments;
 pub mod env;
+#[cfg(feature = "files")]
+pub mod files;
 mod keyed;
 pub mod mount;
 mod nesting;
@@ -42,6 +44,7 @@ mod nesting;
 pub mod p2p;
 #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
 pub use p2p::{peer_to_peer, peers};
+pub mod tags;
 pub mod text;
 pub mod ui;
 
@@ -854,3 +857,6 @@ mod nested_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod status_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tags_tests;

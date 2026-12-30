@@ -473,13 +473,19 @@ mod tests {
     #[test]
     fn many_files_thrown_away_at_once_are_one_look() {
         let a = LoroDoc::new();
-        let all: Vec<TreeID> = (0..3000)
-            .map(|n| file(&a, None, &format!("{n}.wav"), "h"))
-            .collect();
+        let mut all = Vec::new();
+        for folder in 0..60 {
+            let folder = tree::mkdir(&a, None, &format!("Take {folder}")).unwrap();
+            all.extend((0..50).map(|n| file(&a, Some(folder), &format!("{n}.wav"), "h")));
+        }
         a.commit();
         let b = other(&a);
-        for id in &all {
-            tree::trash(&a, *id).unwrap();
+        // As `tree::trash` does, less its look for a free name.
+        tree::trash(&a, all[0]).unwrap();
+        let bin = tree::parent_of(&a, all[0]);
+        for (n, id) in all.iter().enumerate().skip(1) {
+            note(&a, *id, &format!("{n}.wav")).unwrap();
+            a.get_tree("files").mov(*id, bin).unwrap();
         }
         tree::set_content(&b, all[7], 2, "edited").unwrap();
         meet(&a, &b);
