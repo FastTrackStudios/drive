@@ -1,6 +1,7 @@
 //! The pieces every Drive app shows the same way: who is here, whether
 //! you are connected, whether a document's edits are saved, and other
-//! people's cursors. Inline styles, so they look the same in any app.
+//! people's cursors. Inline styles, so they look the same in any app
+//! ([`AddPick`] alone wears the class it is given).
 
 use dioxus::prelude::*;
 
@@ -165,4 +166,37 @@ pub fn Cursors(doc: Doc) -> Element {
 pub fn cursor_of(data: &serde_json::Value) -> Option<[f64; 2]> {
     let c = data.get("cursor")?.as_array()?;
     Some([c.first()?.as_f64()?, c.get(1)?.as_f64()?])
+}
+
+/// A "+ Add…" `<select>`: `prompt` first, then `children` (its options).
+/// Picking one hands its value to `on_pick` and puts the prompt back, so
+/// the same option can be picked twice in a row. The browser keeps a
+/// select's live value whatever its `selected` attribute says, so the
+/// select is drawn afresh (a new key) after each pick.
+#[component]
+pub fn AddPick(
+    #[props(into, default)] class: String,
+    #[props(into)] prompt: String,
+    on_pick: EventHandler<String>,
+    children: Element,
+) -> Element {
+    let mut picks = use_signal(|| 0u64);
+    let n = picks();
+    rsx! {
+        for n in [n] {
+            select {
+                key: "{n}",
+                class: "{class}",
+                onchange: move |e: FormEvent| {
+                    let v = e.value();
+                    picks += 1;
+                    if !v.is_empty() {
+                        on_pick.call(v);
+                    }
+                },
+                option { value: "", selected: true, "{prompt}" }
+                {children.clone()}
+            }
+        }
+    }
 }
