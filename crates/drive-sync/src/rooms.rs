@@ -741,11 +741,12 @@ impl Rooms {
     }
 
     /// Save every changed document now (before a backup, before quitting).
-    pub async fn flush_now(&self) {
-        self.flush().await;
+    /// Whether all of them are on the disk.
+    pub async fn flush_now(&self) -> bool {
+        self.flush().await
     }
 
-    async fn flush(&self) {
+    async fn flush(&self) -> bool {
         let _guard = self.flushing.lock().await;
         let dirty: Vec<(DocId, u64, Vec<u8>)> = {
             let rooms = self.rooms.lock().await;
@@ -760,6 +761,7 @@ impl Rooms {
                 })
                 .collect()
         };
+        let mut all = true;
         for (id, rev, snapshot) in dirty {
             let size = snapshot.len() as u64;
             match self.store.save(&id, snapshot).await {
@@ -772,9 +774,11 @@ impl Rooms {
                     }
                 }
                 Err(e) => {
+                    all = false;
                     tracing::warn!(doc.id = %id, error = %e, "a document did not save");
                 }
             }
         }
+        all
     }
 }

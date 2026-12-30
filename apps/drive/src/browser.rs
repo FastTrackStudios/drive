@@ -1497,6 +1497,126 @@ async fn edit_pdf(hash: &str, edits: &[drive_view::PageEdit]) -> Result<(String,
     Ok((s(&v, "hash"), v["size"].as_u64().unwrap_or(0)))
 }
 
+/// The version of a tree file an item stands for; empty for another file.
+fn item_hash(item: &Item) -> String {
+    match &item.src {
+        Src::Tree { hash, .. } => hash.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The edits on their way, in context for the whole app.
+#[derive(Clone, Copy)]
+pub struct EditsHere(Signal<crate::saves::Edits>);
+
+pub fn use_edits_provider() -> EditsHere {
+    use_context_provider(|| EditsHere(Signal::new(crate::saves::Edits::default())))
+}
+
+fn use_edits() -> EditsHere {
+    use_context::<EditsHere>()
+}
+
+impl EditsHere {
+    fn state(self, file: &str) -> Option<Result<(), String>> {
+        self.0.read().state(file)
+    }
+
+    fn save(self, edit: crate::saves::Edit, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        let file = edit.file.clone();
+        if all.with_mut(|e| e.add(edit)) {
+            self.send(file, files, reg);
+        }
+    }
+
+    fn again(self, file: &str, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        if all.with_mut(|e| e.start(file)) {
+            self.send(file.to_string(), files, reg);
+        }
+    }
+
+    /// Send `file`'s edits one after another. The app's own task: it goes on
+    /// when the preview it came from is closed.
+    fn send(self, file: String, files: Doc, reg: Doc) {
+        let mut all = self.0;
+        spawn_forever(async move {
+            loop {
+                // (On its own line: the look at the list ends before the wait.)
+                let next = all.peek().first(&file);
+                let Some(edit) = next else {
+                    break;
+                };
+                match put_blob(&edit.bytes).await {
+                    Ok(hash) => {
+                        let size = edit.bytes.len() as u64;
+                        put_version(&files, &reg, &file, &hash, size, &edit.base);
+                        all.with_mut(|e| e.sent(&file));
+                    }
+                    Err(why) => {
+                        if !all.with_mut(|e| e.refused(&file, why)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// A new version of a tree file, made here from `base`: point its entry at
+/// `hash`.
+fn put_version(files: &Doc, reg: &Doc, file: &str, hash: &str, size: u64, base: &str) {
+    let Some(id) = tree::parse_id(file) else {
+        return;
+    };
+    let names = crate::saves::names(&reg.peek());
+    files.edit(|d| {
+        let new = Content { hash, size };
+        let by = crate::saves::writer(d);
+        let _ = crate::saves::new_version(d, id, new, base, &by, &names);
+    });
+    reg.edit(|d| {
+        let _ = space::set_held(d, "node", hash, Some("stored"));
+    });
+}
+
+/// Whether an edit did not reach the Drive.
+pub fn any_not_saved(edits: EditsHere) -> bool {
+    !edits.0.read().not_saved().is_empty()
+}
+
+/// Edits that did not reach the Drive, wherever the app is by now.
+#[component]
+pub fn NotSaved() -> Element {
+    let left = use_edits().0.read().not_saved();
+    rsx! {
+        for (space, file, name) in left {
+            NotSavedOne { key: "{file}", space, file, name }
+        }
+    }
+}
+
+#[component]
+fn NotSavedOne(space: String, file: String, name: String) -> Element {
+    let edits = use_edits();
+    let files = use_doc(files_doc(&space));
+    let reg = use_doc(space_doc(&space));
+    rsx! {
+        div { class: "uploads",
+            div { class: "upmid",
+                span { class: "upline", "Not saved: {name}" }
+            }
+            button {
+                class: "primary",
+                onclick: move |_| edits.again(&file, files.clone(), reg.clone()),
+                "Try again"
+            }
+        }
+    }
+}
+
 /// The picked file, full screen: its viewer, with quick edits for files of
 /// the space's own tree (a new version of the file, as an upload makes).
 #[component]
@@ -1505,93 +1625,85 @@ pub fn Preview(space: String) -> Element {
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
     let mut status = use_signal(String::new);
-    // An edit the node did not take: kept here until it does.
-    let mut unsaved = use_signal(|| None::<(Item, Vec<u8>)>);
     let mut anchor = use_signal(|| None::<drive_view::Anchor>);
-    // A new version of a tree file: point its entry at `hash`.
-    let commit = {
-        let files = files.clone();
-        let reg = reg.clone();
-        move |item: Item, hash: String, size: u64| {
-            let Src::Tree { id, hash: base } = &item.src else {
-                return;
-            };
-            let Some(tid) = tree::parse_id(id) else {
-                return;
-            };
-            let names = crate::saves::names(&reg.peek());
-            files.edit(|d| {
-                let new = Content { hash: &hash, size };
-                let by = crate::saves::device();
-                let _ = crate::saves::new_version(d, tid, new, base, &by, &names);
-            });
-            reg.edit(|d| {
-                let _ = space::set_held(d, "node", &hash, Some("stored"));
-            });
-            let mut next = item.clone();
-            next.size = size;
-            next.src = Src::Tree {
-                id: id.clone(),
-                hash,
-            };
-            let mut sel = nav.selected;
-            sel.set(Some(next));
-        }
+    let edits = use_edits();
+    // The version what is typed here is made from: the one that was opened,
+    // then the one saved last.
+    let mut made_from = use_signal(|| match (nav.selected.peek()).as_ref().map(|i| &i.src) {
+        Some(Src::Tree { hash, .. }) => hash.clone(),
+        _ => String::new(),
+    });
+    // What the viewer shows: as it was opened (an edit saved from here is on
+    // the screen already), then what an edited PDF came to.
+    let mut shown = use_signal(|| nav.selected.peek().clone());
+    let mut picked = nav.selected;
+    let mut show = move |item: Item| {
+        shown.set(Some(item.clone()));
+        picked.set(Some(item));
     };
-    let save = {
-        let commit = commit.clone();
-        use_callback(move |(item, bytes): (Item, Vec<u8>)| {
-            let commit = commit.clone();
-            spawn(async move {
-                status.set("Saving…".into());
-                match put_blob(&bytes).await {
-                    Ok(hash) => {
-                        commit(item, hash, bytes.len() as u64);
-                        unsaved.set(None);
-                        status.set("Saved".into());
-                    }
-                    Err(e) => {
-                        unsaved.set(Some((item, bytes)));
-                        status.set(format!("Not saved: {e}"));
-                    }
-                }
-            });
-        })
-    };
-    let Some(item) = (nav.selected)() else {
+    let Some(item) = shown() else {
         return rsx! {};
     };
     let Some(url) = file_url(&item, &space) else {
         return rsx! {};
     };
-    let editable = matches!(item.src, Src::Tree { .. });
-    let on_save = editable.then(|| {
-        let item = item.clone();
-        EventHandler::new(move |bytes: Vec<u8>| save.call((item.clone(), bytes)))
-    });
-    let on_pdf_edit = match &item.src {
-        Src::Tree { hash, .. } if editable => {
-            let item = item.clone();
-            let hash = hash.clone();
-            Some(EventHandler::new(
-                move |edits: Vec<drive_view::PageEdit>| {
-                    let item = item.clone();
-                    let hash = hash.clone();
-                    let commit = commit.clone();
-                    spawn(async move {
-                        status.set("Editing the PDF…".into());
-                        match edit_pdf(&hash, &edits).await {
-                            Ok((new, size)) => {
-                                commit(item, new, size);
-                                status.set("Saved".into());
-                            }
-                            Err(e) => status.set(format!("Not edited: {e}")),
-                        }
-                    });
-                },
-            ))
-        }
+    let file = match &item.src {
+        Src::Tree { id, .. } => Some(id.clone()),
         _ => None,
+    };
+    let on_save = file.clone().map(|file| {
+        let (files, reg, space, name) =
+            (files.clone(), reg.clone(), space.clone(), item.name.clone());
+        EventHandler::new(move |bytes: Vec<u8>| {
+            let base = made_from.replace(drive_files::hash::of_bytes(&bytes));
+            let edit = crate::saves::Edit {
+                space: space.clone(),
+                file: file.clone(),
+                name: name.clone(),
+                bytes,
+                base,
+            };
+            status.set(String::new());
+            edits.save(edit, files.clone(), reg.clone());
+        })
+    });
+    let on_pdf_edit = file.clone().map(|file| {
+        let (files, reg, item) = (files.clone(), reg.clone(), item.clone());
+        EventHandler::new(move |pages: Vec<drive_view::PageEdit>| {
+            let (files, reg, file, mut item) =
+                (files.clone(), reg.clone(), file.clone(), item.clone());
+            let base = made_from();
+            // (To its end, also when the preview is closed meanwhile.)
+            spawn_forever(async move {
+                let _ = status
+                    .try_write()
+                    .map(|mut s| *s = "Editing the PDF…".into());
+                let said = match edit_pdf(&base, &pages).await {
+                    Ok((hash, size)) => {
+                        put_version(&files, &reg, &file, &hash, size, &base);
+                        item.size = size;
+                        item.src = Src::Tree {
+                            id: file,
+                            hash: hash.clone(),
+                        };
+                        if let Ok(mut from) = made_from.try_write() {
+                            *from = hash;
+                            show(item);
+                        }
+                        "Saved".to_string()
+                    }
+                    Err(e) => format!("Not edited: {e}"),
+                };
+                let _ = status.try_write().map(|mut s| *s = said);
+            });
+        })
+    });
+    let saving = file.as_ref().and_then(|f| edits.state(f));
+    let said = match &saving {
+        Some(Ok(())) => "Saving…".to_string(),
+        Some(Err(why)) => format!("Not saved: {why}"),
+        None if made_from() != item_hash(&item) => "Saved".to_string(),
+        None => status(),
     };
     let close = move |_| nav.preview.set(false);
     let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
@@ -1602,13 +1714,16 @@ pub fn Preview(space: String) -> Element {
                 b { "{item.name}" }
                 span { class: "ikind", "{item.kind.name} · {human(item.size)}" }
             }
-            if !status().is_empty() {
-                span { class: "fvstatus", "{status}" }
+            if !said.is_empty() {
+                span { class: "fvstatus", "{said}" }
             }
-            if let Some(edit) = unsaved() {
+            if let (Some(Err(_)), Some(file)) = (&saving, &file) {
                 button {
                     class: "primary",
-                    onclick: move |_| save.call(edit.clone()),
+                    onclick: {
+                        let (files, reg, file) = (files.clone(), reg.clone(), file.clone());
+                        move |_| edits.again(&file, files.clone(), reg.clone())
+                    },
                     "Try again"
                 }
             }

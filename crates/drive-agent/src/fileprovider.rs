@@ -295,6 +295,8 @@ impl Agent {
             Some(src) if !dir => Some(self.upload(p, src).await?),
             _ => None,
         };
+        // (Thrown away elsewhere meanwhile: a folder of its name again.)
+        let p = drive_files::rescue::home_for(&self.files, p).map_err(|e| e.to_string())?;
         if tree::lookup(&self.files, p, name).is_some() {
             return Err(format!("exists: {name}"));
         }

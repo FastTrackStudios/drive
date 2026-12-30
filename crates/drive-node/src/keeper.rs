@@ -39,7 +39,12 @@ pub async fn run_loop(rooms: Arc<Rooms>, data: PathBuf) {
     loop {
         tick.tick().await;
         if pass(&rooms, &mut seen).await {
-            save(&path, &seen);
+            // The trees first: "looked at" written down before what was put
+            // back is on the disk would, after a power cut, never be looked
+            // at again.
+            if rooms.sync.flush_now().await {
+                save(&path, &seen);
+            }
         }
     }
 }
@@ -62,19 +67,25 @@ struct Lost {
     thrown_away: Vec<TreeID>,
 }
 
+/// What the document says was written since `seen` (nothing for a tree that
+/// was never looked at: its records say enough).
+fn history_since(doc: &LoroDoc, seen: Option<&VersionVector>) -> conflicts::History {
+    seen.map_or_else(conflicts::History::default, |vv| {
+        conflicts::History::since(doc, vv)
+    })
+}
+
 /// What was lost since version `seen`; `None`: this tree was never looked at.
 fn lost_since(doc: &LoroDoc, seen: Option<&VersionVector>) -> Lost {
+    let history = history_since(doc, seen);
     let (mut displaced, thrown_away) = match seen {
-        Some(vv) => (
-            conflicts::saved_since(doc, vv),
-            rescue::unknown_to_the_trash(doc, vv),
-        ),
+        Some(vv) => (history.files(), rescue::unknown_to_the_trash(doc, vv)),
         None => (
             conflicts::all_saved(doc),
             rescue::all_unknown_to_the_trash(doc),
         ),
     };
-    displaced.retain(|id| conflicts::has_displaced(doc, *id));
+    displaced.retain(|id| conflicts::has_displaced(doc, *id, &history));
     Lost {
         displaced,
         thrown_away,
@@ -100,7 +111,7 @@ async fn pass(rooms: &Rooms, seen: &mut Seen) -> bool {
             continue;
         };
         if lost != Lost::default()
-            && let Err(e) = put_back(rooms, &id, &lost).await
+            && let Err(e) = put_back(rooms, &id, &lost, before.as_ref()).await
         {
             tracing::warn!(doc.id = %id, error = %e, "a displaced change was not put back; tried again");
             continue;
@@ -113,14 +124,22 @@ async fn pass(rooms: &Rooms, seen: &mut Seen) -> bool {
     any
 }
 
-async fn put_back(rooms: &Rooms, id: &str, lost: &Lost) -> Result<(), String> {
+async fn put_back(
+    rooms: &Rooms,
+    id: &str,
+    lost: &Lost,
+    since: Option<&VersionVector>,
+) -> Result<(), String> {
     let space = id.strip_suffix(&drive_files::files_doc("")).unwrap_or(id);
     let registry = drive_files::space_doc(space);
     let names = rooms.read(&registry, conflicts::device_names).await;
     let (copies, back) = rooms
         .edit(id, "drive (node)", |d| {
-            let copies = conflicts::keep_displaced(d, lost.displaced.iter().copied(), &names)?;
+            // Out of the Trash first: a copy is made beside its file.
+            let history = history_since(d, since);
             let back = rescue::put_back(d, &lost.thrown_away)?;
+            let copies =
+                conflicts::keep_displaced(d, lost.displaced.iter().copied(), &history, &names)?;
             Ok::<_, loro::LoroError>((copies.len(), back.len()))
         })
         .await

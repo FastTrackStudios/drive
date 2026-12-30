@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use loro::{
-    ContainerID, ID, JsonMapOp, JsonOpContent, JsonTreeOp, LoroDoc, LoroResult, LoroValue, TreeID,
-    VersionVector,
+    ContainerID, ID, JsonMapOp, JsonOpContent, JsonTreeOp, LoroDoc, LoroResult, LoroValue, PeerID,
+    TreeID, VersionVector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -74,31 +74,30 @@ fn top_in_trash(doc: &LoroDoc, id: TreeID) -> Option<TreeID> {
 /// What changes did to an entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Did {
-    /// Gave it content, or put it in the Trash.
+    /// Gave it content.
     wrote: bool,
     /// Put it in another folder.
     moved: bool,
+    /// Put it in the Trash.
+    threw_away: bool,
 }
 
-/// The entries of `doc` that changes since `from` wrote or moved, without
-/// the changes that knew of `unaware_of`.
-fn touched_since(
-    doc: &LoroDoc,
-    from: &VersionVector,
-    unaware_of: Option<ID>,
-) -> BTreeMap<TreeID, Did> {
-    let mut out: BTreeMap<TreeID, Did> = BTreeMap::new();
+/// One change to the document: who made it, knowing what, and what it did.
+struct Change {
+    peer: PeerID,
+    knew: VersionVector,
+    did: BTreeMap<TreeID, Did>,
+}
+
+/// What the changes to `doc` since version `from` did, in the order the
+/// document has them.
+fn changes_since(doc: &LoroDoc, from: &VersionVector) -> Vec<Change> {
     let Ok(new) = doc.export_json_updates_without_peer_compression(from, &doc.oplog_vv()) else {
-        return out;
+        return Vec::new();
     };
+    let mut out = Vec::new();
     for c in &new.changes {
-        let knew = unaware_of.is_some_and(|at| {
-            let before = doc.frontiers_to_vv(&c.deps.as_slice().into());
-            c.id.peer == at.peer || before.is_some_and(|vv| vv.includes_id(at))
-        });
-        if knew {
-            continue;
-        }
+        let mut did: BTreeMap<TreeID, Did> = BTreeMap::new();
         for op in &c.ops {
             match (&op.content, &op.container) {
                 (
@@ -107,13 +106,26 @@ fn touched_since(
                 ) if matches!(key.as_str(), "hash" | "page" | WENT)
                     && !matches!(value, LoroValue::String(s) if s.is_empty()) =>
                 {
-                    out.entry(TreeID::new(*peer, *counter)).or_default().wrote = true;
+                    let to = did.entry(TreeID::new(*peer, *counter)).or_default();
+                    if key == WENT {
+                        to.threw_away = true;
+                    } else {
+                        to.wrote = true;
+                    }
                 }
                 (JsonOpContent::Tree(JsonTreeOp::Move { target, .. }), _) => {
-                    out.entry(*target).or_default().moved = true;
+                    did.entry(*target).or_default().moved = true;
                 }
                 _ => {}
             }
+        }
+        if !did.is_empty() {
+            let deps = c.deps.as_slice().into();
+            out.push(Change {
+                peer: c.id.peer,
+                knew: doc.frontiers_to_vv(&deps).unwrap_or_default(),
+                did,
+            });
         }
     }
     out
@@ -123,8 +135,12 @@ fn touched_since(
 /// document, and was made, saved or put there by somebody who did not know
 /// that it (or the folder it is in) had been thrown away.
 pub fn unknown_to_the_trash(doc: &LoroDoc, from: &VersionVector) -> Vec<TreeID> {
-    let tops: BTreeSet<TreeID> = touched_since(doc, from, None)
-        .into_keys()
+    let touched: BTreeSet<TreeID> = changes_since(doc, from)
+        .into_iter()
+        .flat_map(|c| c.did.into_keys())
+        .collect();
+    let tops: BTreeSet<TreeID> = touched
+        .into_iter()
         .filter_map(|id| top_in_trash(doc, id))
         .collect();
     unknown_in(doc, tops)
@@ -140,25 +156,67 @@ pub fn all_unknown_to_the_trash(doc: &LoroDoc) -> Vec<TreeID> {
 }
 
 fn unknown_in(doc: &LoroDoc, tops: impl IntoIterator<Item = TreeID>) -> Vec<TreeID> {
-    let mut out = Vec::new();
+    // What one device threw away is looked at together, from the first of
+    // it on and without its own changes, which knew: a thousand files
+    // thrown away at once are one look at the history, not a thousand.
+    let mut by_who: BTreeMap<PeerID, Vec<(TreeID, ID)>> = BTreeMap::new();
     for top in tops {
-        let Some(at) = went(doc, top).and_then(|w| ID::try_from(w.at.as_str()).ok()) else {
+        if let Some(at) = went(doc, top).and_then(|w| ID::try_from(w.at.as_str()).ok()) {
+            by_who.entry(at.peer).or_default().push((top, at));
+        }
+    }
+    let mut out = Vec::new();
+    for (who, tops) in by_who {
+        let first = tops.iter().map(|(_, at)| *at).min_by_key(|at| at.counter);
+        let Some(mut then) = first.and_then(|at| doc.frontiers_to_vv(&at.into())) else {
             continue;
         };
-        let Some(then) = doc.frontiers_to_vv(&at.into()) else {
-            continue;
-        };
+        if let Some(all) = doc.oplog_vv().get(&who) {
+            then.insert(who, *all);
+        }
+        let tops: BTreeMap<TreeID, ID> = tops.into_iter().collect();
+        let mut found: BTreeMap<TreeID, Did> = BTreeMap::new();
+        for c in changes_since(doc, &then) {
+            let knew = |at: &ID| c.peer == at.peer || c.knew.includes_id(*at);
+            // Whoever made this change threw it away too: with what they had
+            // put in it before.
+            let too: BTreeSet<TreeID> = c
+                .did
+                .iter()
+                .filter(|(id, did)| did.threw_away && tops.get(id).is_some_and(|at| !knew(at)))
+                .map(|(id, _)| *id)
+                .collect();
+            if !too.is_empty() {
+                found.retain(|id, _| !top_in_trash(doc, *id).is_some_and(|t| too.contains(&t)));
+            }
+            for (id, did) in &c.did {
+                let top = top_in_trash(doc, *id).filter(|t| !too.contains(t));
+                if top.and_then(|t| tops.get(&t)).is_none_or(knew) {
+                    continue;
+                }
+                let all = found.entry(*id).or_default();
+                all.wrote |= did.wrote;
+                all.moved |= did.moved;
+            }
+        }
+        // (That it was moved elsewhere at the same time is not work to save:
+        // one of the two wins, and it was thrown away.)
         out.extend(
-            touched_since(doc, &then, Some(at))
+            found
                 .into_iter()
-                .filter(|(id, _)| top_in_trash(doc, *id) == Some(top))
-                // (That it was moved elsewhere at the same time is not work
-                // to save: one of the two wins, and it was thrown away.)
-                .filter(|(id, did)| did.wrote || (did.moved && *id != top))
+                .filter(|(id, did)| did.wrote || (did.moved && !tops.contains_key(id)))
                 .map(|(id, _)| id),
         );
     }
     out
+}
+
+/// The folder to put something new in that was meant for `parent`: that
+/// one, or, when somebody threw it (or a folder around it) away meanwhile,
+/// one of its name where it was. What a person puts in a folder is never
+/// found in the Trash afterwards.
+pub fn home_for(doc: &LoroDoc, parent: Option<TreeID>) -> LoroResult<Option<TreeID>> {
+    place(doc, parent, &mut HashSet::new())
 }
 
 /// Put `ids` back where they were before they, or the folders they are in,
@@ -395,5 +453,50 @@ mod tests {
         let lost = unknown_to_the_trash(&a, &VersionVector::default());
         let at = put_back(&a, &lost).unwrap();
         assert_eq!(at, ["Studio/Song A/Audio/two.wav"]);
+    }
+
+    #[test]
+    fn what_two_people_both_threw_away_stays_there() {
+        for saved_before in [false, true] {
+            let (a, b, song, audio) = two();
+            if saved_before {
+                file(&b, Some(audio), "two.wav", "h2");
+            }
+            tree::trash(&a, song).unwrap();
+            tree::trash(&b, song).unwrap();
+            meet(&a, &b);
+            assert!(all_unknown_to_the_trash(&a).is_empty(), "{saved_before}");
+            assert!(all_unknown_to_the_trash(&b).is_empty());
+        }
+    }
+
+    #[test]
+    fn many_files_thrown_away_at_once_are_one_look() {
+        let a = LoroDoc::new();
+        let all: Vec<TreeID> = (0..3000)
+            .map(|n| file(&a, None, &format!("{n}.wav"), "h"))
+            .collect();
+        a.commit();
+        let b = other(&a);
+        for id in &all {
+            tree::trash(&a, *id).unwrap();
+        }
+        tree::set_content(&b, all[7], 2, "edited").unwrap();
+        meet(&a, &b);
+        let start = std::time::Instant::now();
+        assert_eq!(all_unknown_to_the_trash(&a), [all[7]]);
+        // (A look for each took minutes.)
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn something_new_for_a_folder_in_the_trash_goes_where_it_was() {
+        let (a, _, song, audio) = two();
+        assert_eq!(home_for(&a, Some(audio)).unwrap(), Some(audio));
+        assert_eq!(home_for(&a, None).unwrap(), None);
+        tree::trash(&a, song).unwrap();
+        let there = home_for(&a, Some(audio)).unwrap().unwrap();
+        assert_eq!(tree::path_of(&a, there), "Studio/Song A/Audio");
+        assert_eq!(home_for(&a, Some(audio)).unwrap(), Some(there));
     }
 }

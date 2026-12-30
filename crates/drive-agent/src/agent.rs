@@ -251,6 +251,9 @@ pub struct Agent {
     pub(crate) stores: Vec<(String, BlobStore)>,
     pub(crate) http: Mutex<reqwest::Client>,
     busy: Mutex<HashSet<(String, State)>>,
+    /// One save of a tree file's content at a time: what it replaces is read
+    /// and replaced in one go.
+    saving: Mutex<()>,
     /// This device's iroh endpoint serving its files (docs/transfer.md),
     /// once the daemon has started it.
     pub provider: std::sync::OnceLock<drive_transfer::Provider>,
@@ -387,6 +390,7 @@ impl Agent {
             stores,
             http: Mutex::new(http),
             busy: Mutex::new(HashSet::new()),
+            saving: Mutex::new(()),
             provider: std::sync::OnceLock::new(),
             door: std::sync::OnceLock::new(),
             server_rooms: std::sync::OnceLock::new(),
@@ -1085,8 +1089,19 @@ impl Agent {
         let (h, size) = self.upload(busy, src).await?;
         let id = match tree::lookup(&self.files, parent, name) {
             Some(e) => Self::takes_bytes(&e).map(|()| e.id)?,
-            None => tree::create_file(&self.files, parent, name).map_err(|e| e.to_string())?,
+            None => {
+                // (Thrown away elsewhere while the bytes went: the folder is
+                // made again, nothing new goes into the Trash.)
+                let parent = drive_files::rescue::home_for(&self.files, parent)
+                    .map_err(|e| e.to_string())?;
+                let taken = |n: &str| tree::lookup(&self.files, parent, n).is_some();
+                let name = tree::unused_name(name, taken);
+                tree::create_file(&self.files, parent, &name).map_err(|e| e.to_string())?
+            }
         };
+        if tree::in_trash(&self.files, id) {
+            drive_files::rescue::put_back(&self.files, &[id]).map_err(|e| e.to_string())?;
+        }
         let base = there
             .filter(|e| e.id == id)
             .map_or(String::new(), |e| e.hash);
@@ -1109,6 +1124,18 @@ impl Agent {
         }
     }
 
+    /// Who saves here: this device, when this process is its agent (the one
+    /// that serves its files); any other process on it is a writer of its
+    /// own ([`drive_files::conflicts::writer`]).
+    fn writer(&self) -> String {
+        let device = self.device_id();
+        if self.provider.get().is_some() {
+            device
+        } else {
+            drive_files::conflicts::writer(&device, &self.files)
+        }
+    }
+
     /// A tree file's new content, saved on this device by a program that had
     /// the version `base` (its hash; `None`: it replaces whatever is there).
     /// A version it did not know of is kept beside the file
@@ -1121,7 +1148,8 @@ impl Agent {
         base: Option<&str>,
     ) -> Result<(), String> {
         use drive_files::conflicts::{Content, Saver, device_names, save};
-        let (device, names) = (self.device_id(), device_names(&self.space));
+        let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (device, names) = (self.writer(), device_names(&self.space));
         let by = Saver {
             device: &device,
             names: &names,
@@ -1148,7 +1176,8 @@ impl Agent {
         base: Option<&str>,
     ) -> Result<(), String> {
         use drive_files::conflicts::{Saver, device_names, replace};
-        let (device, names) = (self.device_id(), device_names(&self.space));
+        let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (device, names) = (self.writer(), device_names(&self.space));
         let by = Saver {
             device: &device,
             names: &names,
