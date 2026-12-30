@@ -65,6 +65,33 @@ MOUNTPOINT/
   folder, and from another device's browsing. The check is by name,
   before anything on disk is looked at.
 
+## Saving
+
+What a program writes goes to a scratch file on this disk
+(`<agent dir>/scratch`), and becomes the file's content when the program
+closes it (`drive-agent/src/writing.rs`):
+
+- **One scratch file per file**, however many programs have it open: they see
+  one another's writes, as on any disk.
+- **Order:** the bytes into this device's cache, the tree, and only when the
+  tree is on this disk is the scratch file removed.
+- **`fsync`** puts the scratch file on the disk. After a crash or a power cut
+  the next start finds what was being written: a file that had nothing in it
+  yet gets it as its content; over a file that had, it is put beside it as
+  `name (recovered DATE).ext`.
+- **A full disk** is told to the program as such. The version that was there
+  stays; what was written so far is kept and tried again every 30 s.
+- **A newer version** that arrived from another computer after the program
+  read the file is kept beside it ([working-copies.md](working-copies.md),
+  *Two saves of one file*).
+- **Renaming a new file over an old one** (how most editors save) leaves the
+  old one the file it is, with its tags and links. The version it replaced
+  goes to the Trash.
+- **Pages** (`.md` files whose text is a live document) can't be written
+  through the mount yet: `EACCES`.
+- A `close` that takes longer than 5 minutes (a huge file on a slow disk)
+  returns, and the save goes on without the program.
+
 ## The two sides
 
 The tree and `Devices/` are two file systems in one inode space:

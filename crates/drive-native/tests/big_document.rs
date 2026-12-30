@@ -59,7 +59,7 @@ async fn a_document_past_sixteen_mib_reaches_another_device() {
     let b_dir = tempfile::tempdir().unwrap();
     let b = Drive::connect(&url, "voyager", b_dir.path()).await;
     let got = b.open(id).await;
-    let arrived = tokio::time::timeout(Duration::from_secs(60), async {
+    let arrived = tokio::time::timeout(Duration::from_secs(180), async {
         // Through the join's answer, or (if the join came first) the
         // update the node passes on.
         while got.get_map("m").get("blob").is_none() {

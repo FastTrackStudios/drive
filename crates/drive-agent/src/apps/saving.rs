@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use drive_files::adopt::{self, Place};
-use drive_files::tree;
+use drive_files::{conflicts, tree};
 use drive_local::proto::Op;
 use drive_local::{Kept, SaveAs, SaveState, Saved};
 use drive_rules::names::clean_piece;
@@ -28,7 +28,7 @@ use super::state::plain_file;
 use super::{Apps, ConnCtx, json};
 use crate::pending::sync_dir;
 use crate::rules_fs::{self, TRASH_DIR};
-use crate::working::{chrono_date, disk_now, plan};
+use crate::working::disk_now;
 
 /// The folders of the agent's own whose files an app can have been given.
 const GIVEN_OUT: [&str; 4] = ["cache", "app-cache", "mirror", "remote"];
@@ -293,7 +293,10 @@ impl Apps {
                     return Ok((e.id, None));
                 }
                 if seen == Some(e.hash.as_str()) {
-                    tree::set_content(files, e.id, size, hash).map(|()| (e.id, None))
+                    // (With a record of it: of two saves made apart on two
+                    // computers, neither goes without a word.)
+                    self.a.save_content(e.id, size, hash, seen)?;
+                    Ok((e.id, None))
                 } else {
                     let parent = tree::parent_of(files, e.id);
                     let name = self.beside(&e.name, |n| tree::lookup(files, parent, n).is_some());
@@ -395,14 +398,8 @@ impl Apps {
     /// A free name beside `name`, for a version that did not take its place.
     fn beside(&self, name: &str, taken: impl Fn(&str) -> bool) -> String {
         let device = clean_piece(&self.this_computer());
-        let date = chrono_date(drive_files::now_ms());
-        (1..)
-            .map(|n| match n {
-                1 => plan::conflict_name(name, &device, &date),
-                _ => plan::conflict_name(name, &device, &format!("{date} {n}")),
-            })
-            .find(|n| !taken(n))
-            .expect("some number is free")
+        let date = conflicts::date(drive_files::now_ms());
+        conflicts::free_name(name, &device, &date, taken)
     }
 
     /// Remove an app's file it has no more use for; never the saved one,
