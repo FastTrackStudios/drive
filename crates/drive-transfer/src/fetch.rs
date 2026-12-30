@@ -162,7 +162,13 @@ impl Fetcher {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(BUFFER);
         let me = self.clone();
         tokio::spawn(async move {
-            me.run(src, start, end, tx).await;
+            // Stop an outstanding dial or retry as soon as the HTTP body
+            // is dropped, even while the source is unreachable.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                _ = me.run(src, start, end, tx.clone()) => {}
+            }
         });
         futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
     }

@@ -278,7 +278,7 @@ impl Agent {
         let mut on_disk = self.my_locations();
         on_disk.retain(|l| l.storage.is_empty());
         let kinds = Kinds::load(&self.spine);
-        let linked = Linked::at(drive_files::now_ms(), &self.space, &kinds);
+        let linked = Linked::with_links(drive_files::now_ms(), &self.space, &self.outgoing, &kinds);
         for loc in on_disk.iter().filter(|l| linked.shows_some_of(&l.id)) {
             let shown = |e: &IndexEntry| linked.shows(&kinds, &loc.id, &e.path);
             self.hash_those(loc, shown, usize::MAX, &mut ahead).await;

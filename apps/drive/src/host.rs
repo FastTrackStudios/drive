@@ -171,7 +171,6 @@ pub async fn share_file(url: &str, name: &str) -> Result<(), String> {
 }
 
 /// [`request`]'s answer as text.
-#[cfg(not(feature = "mobile"))]
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

@@ -14,7 +14,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 
-use super::{bring, media_of, resolve};
+use super::{enter, media_of, send::bring};
 use crate::catalog::Catalog;
 
 /// How long one request waits before it answers "not yet"; the page asks
@@ -75,10 +75,11 @@ pub async fn ready(
     UrlPath((space_id, token)): UrlPath<(String, String)>,
     State(c): State<Catalog>,
     Query(q): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let r = match resolve(&c, &space_id, &token).await {
+    let r = match enter(&c, &space_id, &token, &headers).await {
         Ok(r) => r,
-        Err(s) => return s.into_response(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let Some((part, f)) = r.find(
         q.get("part").map_or("", String::as_str),
@@ -86,7 +87,7 @@ pub async fn ready(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !r.share.download && media_of(&f.name).is_none() {
+    if !r.link.download && (r.link.limit > 0 || media_of(&f.name) == "other") {
         return (StatusCode::FORBIDDEN, "downloads are off on this link").into_response();
     }
     let (part, f) = (part.clone(), f.clone());
@@ -106,34 +107,6 @@ pub async fn ready(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
-
-/// The page's script for files on a computer: a click waits, saying so in
-/// the file's line, until its download starts at once; a player says so
-/// until it has the start of its file.
-pub(super) const READY_JS: &str = r#"
-document.querySelectorAll('.line .state').forEach(tag=>{
-  const li=tag.closest('li'),a=li.querySelector('a[data-ready]'),au=li.querySelector('audio,video');
-  let slow,busy=false;
-  const say=t=>{clearTimeout(slow);tag.textContent=t;tag.hidden=!t};
-  const wait=()=>{clearTimeout(slow);slow=setTimeout(()=>say('Preparing…'),400)};
-  if(a)a.onclick=async e=>{
-    if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
-    e.preventDefault();
-    if(busy)return;
-    busy=true;say('');wait();
-    let st=0;
-    try{do st=(await fetch(a.dataset.ready)).status;while(st===202)}catch{}
-    busy=false;
-    say(st===200?'':st===503?'computer off':'not available');
-    if(st===200)location.href=a.href;
-  };
-  if(au){
-    au.addEventListener('play',()=>{if(!au.readyState)wait()});
-    au.addEventListener('loadedmetadata',()=>say(''));
-    au.addEventListener('error',()=>say('not available'));
-  }
-});
-"#;
 
 #[cfg(test)]
 mod tests {

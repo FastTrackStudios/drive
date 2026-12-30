@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::ctx::Ctx;
-use super::{graph, plan, read, write};
+use super::{graph, links, plan, read, write};
 
 /// What the server tells the client about itself (`initialize`).
 pub const INSTRUCTIONS: &str = "Drive: the owner's files on every computer (each computer's indexed folders, its disks, the Drive tree), with tags, fields, projects and file rules. Read freely; organise only through these tools, which never delete, trash or overwrite anything. Rules you propose stay off and a dry run until a person switches them on and live in the Drive app or CLI; say so when you propose one. Start with the `organize` prompt for the workflow. Name things as drive:PATH (the Drive tree), LOCATION:PATH (a computer's indexed folder), project:NAME, doc:ID or content:HASH. The graph_* tools follow links between notes, tags, tasks and projects.";
@@ -18,6 +18,7 @@ pub const SAFETY: &str = "\
 - Moves inside the Drive tree only change where an entry is listed; every file stays.
 - A computer's files are moved and copied only by rules. A rule an agent proposes is created OFF and as a DRY RUN; its preview shows what it would do. No tool can switch a rule on or make it live: a person does that, in the Drive app (Rules) or with `drive rules on NAME` and `drive rules live NAME`.
 - Even a live rule moves a computer's files only on devices whose owner set `allow_rule_moves`, and a move is a verified copy with the original kept in the location's `.drive-trash`.
+- `share_link` lets whoever holds the link see that one file, folder or project: show the person what it offers and ask first. No tool takes a link back; a person does, in the Drive app or with `drive share rm TOKEN`.
 - Every write tool takes `dry_run: true` to show what it would do without doing it.
 - A session has a cap on writes; listings are paged; calls time out.
 - Every change records `agent: <client> on <device>` as its author in the documents' history.
@@ -152,6 +153,18 @@ pub fn defs() -> Vec<Def> {
             description: "Every project: its parts (folders on whichever computer has them), its documents, the orgs it is shared with, and its tags.",
             write: false,
             schema: props(paged(json!({})), &[]),
+        },
+        Def {
+            name: "links",
+            title: "Links out",
+            description: "Every link sent out to someone (docs/links.md), newest first: its title, who it is for, whether it works, how often it was opened and downloaded, when it ends. `all` adds the ones that ended (expired, used, taken back). Links' addresses are not shown.",
+            write: false,
+            schema: props(
+                paged(
+                    json!({ "all": { "type": "boolean", "description": "The ended ones too." } }),
+                ),
+                &[],
+            ),
         },
         Def {
             name: "tags",
@@ -451,6 +464,27 @@ pub fn defs() -> Vec<Def> {
             ),
         },
         Def {
+            name: "share_link",
+            title: "Share a link",
+            description: "Make a link (docs/links.md) to one file, folder or project that opens in any browser with nothing installed, and return its address. Whoever holds it sees what it offers: ask the person first, with a dry run. Notes and approvals on it come back to Drive. Only a person takes it back, in the Drive app or with `drive share rm TOKEN`.",
+            write: true,
+            schema: props(
+                json!({
+                    "thing": { "type": "string", "description": "What to send: drive:PATH, LOCATION:PATH, project:NAME, or an absolute path on this computer inside an indexed folder." },
+                    "title": { "type": "string", "description": "What the recipient sees it called (default: its own name)." },
+                    "for": { "type": "string", "description": "Who it is for (\"Dana\")." },
+                    "note": { "type": "string", "description": "A line to the recipient." },
+                    "expires": { "type": "string", "description": "When it stops working: 12h, 7d, 2w, a date (2027-01-31) or never (default 30d)." },
+                    "password": { "type": "string", "description": "A password it asks for." },
+                    "limit": { "type": "integer", "minimum": 0, "description": "How many finished downloads it is good for (default 0: any number)." },
+                    "download": { "type": "boolean", "description": "Whether files may be downloaded (default true)." },
+                    "comments": { "type": "boolean", "description": "Whether notes may be written on it (default false)." },
+                    "approve": { "type": "boolean", "description": "Whether it can be approved or sent back for changes (default false; needs comments)." }
+                }),
+                &["thing"],
+            ),
+        },
+        Def {
             name: "propose_rule",
             title: "Propose a file rule",
             description: "Make a file rule (docs/rules.md's JSON: name, scope, trigger, when, actions; locations, devices, tags and projects by name). It is ALWAYS created off and as a dry run, and its dry run is returned. Only a person can switch it on and live, in the Drive app or with `drive rules on|live NAME`: ask them to. Trash actions are refused.",
@@ -552,6 +586,7 @@ pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "folder_summary" => read::folder_summary(ctx, args).await,
         "duplicates" => read::duplicates(ctx, args).await,
         "projects" => read::projects(ctx, args).await,
+        "links" => links::list(ctx, args).await,
         "tags" => read::tags(ctx, args).await,
         "rules" => read::rules(ctx, args).await,
         "rule_preview" => read::rule_preview(ctx, args).await,
@@ -575,6 +610,7 @@ pub async fn run(ctx: &Ctx, name: &str, args: &Value) -> Result<Value, String> {
         "create_project" => write::create_project(ctx, args).await,
         "index_folder" => write::index_folder(ctx, args).await,
         "ignore_folder" => write::ignore_folder(ctx, args).await,
+        "share_link" => links::send(ctx, args).await,
         "propose_rule" => write::propose_rule(ctx, args).await,
         "plan" => plan::plan(ctx, args).await,
         "apply_plan" => plan::apply(ctx, args).await,

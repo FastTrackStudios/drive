@@ -21,6 +21,7 @@ mod inbox;
 mod item_menu;
 mod items;
 mod keep_here;
+mod links;
 // In a phone's web view a file opens in the system's Quick Look.
 #[cfg_attr(feature = "mobile", allow(dead_code, unused_imports))]
 mod look;
@@ -37,10 +38,12 @@ mod pictures;
 mod project_list;
 mod projects;
 mod results;
+mod review;
 mod rule_words;
 mod rules;
 mod saves;
 mod select;
+mod send;
 mod settle;
 mod share_keep;
 mod shell;
@@ -135,6 +138,7 @@ fn App() -> Element {
         document::Stylesheet { href: select::STYLE }
         document::Stylesheet { href: history::STYLE }
         document::Stylesheet { href: phone::STYLE }
+        document::Stylesheet { href: links::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }
