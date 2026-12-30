@@ -441,9 +441,14 @@ fn name_parts(name: &str) -> (&str, &str) {
     name.split_at(from + word.unwrap_or(0))
 }
 
-/// An item's name, its end always in sight.
+/// An item's name, its end always in sight; what was looked for is marked.
 #[component]
 fn Name(class: String, name: String) -> Element {
+    if crate::results::hits(&name) {
+        return rsx! {
+            span { class: "{class}", title: "{name}", crate::results::Marked { text: name.clone() } }
+        };
+    }
     let (start, end) = name_parts(&name);
     if end.is_empty() {
         return rsx! {
@@ -485,7 +490,7 @@ fn ItemCell(
         if on { " on" } else { "" },
         if away { " away" } else { "" }
     );
-    let at = (show_at || tells_where(&i)).then(|| i.at.clone());
+    let at = (show_at || tells_where(&i)).then(|| crate::results::place_line(&i));
     // A folder in a new tab (⌘/Ctrl-click; its menu has it too).
     let in_tab = move |i: &Item| {
         if let Some(place) = folder_place(i) {
@@ -541,13 +546,13 @@ fn ItemCell(
                 Name { class: "cname", name: i.name.clone() }
                 span { class: "csub", "{size}" }
                 if let Some(at) = at {
-                    span { class: "cat", "{at}" }
+                    span { class: "cat", title: "{i.at}", "{at}" }
                 }
             } else {
                 span { class: "lname",
                     Name { class: "nm", name: i.name.clone() }
                     if let Some(at) = at {
-                        span { class: "cat", "{at}" }
+                        span { class: "cat", title: "{i.at}", "{at}" }
                     }
                 }
                 span { class: "lkind", "{i.kind.name}" }
