@@ -81,7 +81,7 @@ fn Devices(space: String) -> Element {
                         .and_then(|v| v.into_container().ok())
                         .and_then(|c| c.into_map().ok())
                         .map_or(0, |m| m.len());
-                    let by = devices.iter().find(|x| x.id == d.approved_by).map_or(d.approved_by.clone(), |x| x.name.clone());
+                    let by = approver(&devices, &d.approved_by);
                     let build = speaks
                         .get(&d.id)
                         .and_then(|s| s.build.as_ref())
@@ -100,7 +100,7 @@ fn Devices(space: String) -> Element {
                             span { class: if live { "dot on" } else { "dot" } }
                             div { class: "dmain",
                                 b { "{d.name}" }
-                                span { class: "s1", "{d.kind} · {d.os}{build} · approved by {by}" }
+                                span { class: "s1", "{d.kind} · {d.os}{build}{by}" }
                                 span { class: if server { "s1 role server" } else { "s1 role" }, "{keeps}" }
                                 if let Some(words) = &signed {
                                     span { class: "note", "{words}" }
@@ -109,7 +109,7 @@ fn Devices(space: String) -> Element {
                                     span { class: "s1", "Update Drive on {d.name}: {why}." }
                                 }
                             }
-                            span { class: "count", "{held} blobs here" }
+                            span { class: "count", "{files_said(held)} here" }
                             if let Some(why) = &update {
                                 span { class: "badge warn", title: "{why}", "update Drive" }
                             }
@@ -164,6 +164,27 @@ fn node_state(answer: Option<&(u16, Value)>) -> (String, Option<&'static str>) {
     }
 }
 
+/// ` · approved by NAME`, as it follows in a device's line. The first device
+/// approved itself: it made the space.
+fn approver(devices: &[space::Device], by: &str) -> String {
+    match by {
+        "" => String::new(),
+        "created the space" => " · made this Drive".into(),
+        by => {
+            let name = devices.iter().find(|d| d.id == by).map(|d| &d.name);
+            format!(" · approved by {}", name.map_or(by, |n| n))
+        }
+    }
+}
+
+fn files_said(n: usize) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+
 /// The node's own row; what it says is asked again as the space changes.
 #[component]
 fn NodeRow(space: String, blobs: usize) -> Element {
@@ -180,9 +201,9 @@ fn NodeRow(space: String, blobs: usize) -> Element {
         div { class: "device",
             span { class: if well { "dot on" } else { "dot" } }
             div { class: "dmain",
-                b { "The node" }
+                b { "The server" }
             }
-            span { class: "count", "{blobs} blobs" }
+            span { class: "count", "{files_said(blobs)}" }
             span { class: if well { "badge on" } else { "badge warn" }, "{word}" }
             p { class: if well { "stands" } else { "stands warn" }, "{line}" }
         }
@@ -216,7 +237,7 @@ fn Storage(space: String) -> Element {
                                 b { "{s.name}" }
                                 span { class: "s1", "{s.scheme} · {s.location} · run by {by}" }
                             }
-                            span { class: "count", "{count(&s.id)} blobs" }
+                            span { class: "count", "{files_said(count(&s.id))}" }
                             span { class: if live { "badge on" } else { "badge" },
                                 if live { "reachable" } else { "its device is offline" }
                             }
