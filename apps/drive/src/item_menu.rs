@@ -185,7 +185,13 @@ impl Hands {
         let mut rows = Vec::new();
         if let Some(url) = file_url(item, &self.space) {
             let name = item.name.clone();
-            rows.push(row("Download", DOWNLOAD, move || download(&url, &name)));
+            let shell = self.shell;
+            let what = if cfg!(feature = "mobile") {
+                "Share"
+            } else {
+                "Download"
+            };
+            rows.push(row(what, DOWNLOAD, move || download(shell, &url, &name)));
         }
         if let Some(hash) = &item.available {
             let shell = self.shell;
@@ -427,10 +433,18 @@ fn copy(shell: Shell, text: &str, done: &str) {
     });
 }
 
-/// Save a file from the node: the browser's download, or (outside one) the
-/// system's browser.
-fn download(url: &str, name: &str) {
-    if cfg!(target_arch = "wasm32") {
+/// Save a file from the node: the browser's download, the phone's share
+/// sheet, or (outside both) the system's browser.
+fn download(shell: Shell, url: &str, name: &str) {
+    if cfg!(feature = "mobile") {
+        shell.toast("Getting the file…");
+        let (url, name) = (url.to_string(), name.to_string());
+        dioxus::core::spawn_forever(async move {
+            if let Err(why) = crate::host::share_file(&url, &name).await {
+                shell.toast(why);
+            }
+        });
+    } else if cfg!(target_arch = "wasm32") {
         if let (Ok(url), Ok(name)) = (serde_json::to_string(url), serde_json::to_string(name)) {
             crate::host::eval(&format!(
                 "const a = document.createElement('a'); a.href = {url}; a.download = {name}; document.body.append(a); a.click(); a.remove();"

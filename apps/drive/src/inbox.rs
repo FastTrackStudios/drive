@@ -322,7 +322,7 @@ fn TaskRow(
         || "none".to_string(),
         |p| format!("inset 3px 0 0 oklch(.62 .16 {})", p.hue),
     );
-    let link = safe_href(task.link.clone());
+    let link = safe_href(task.link.clone()).map(crate::host::linked);
     let elsewhere = task.app != "drive" && !task.app.is_empty();
     rsx! {
         li { class: if task.done { "dayrow done" } else { "dayrow" }, style: "box-shadow: {ring};",

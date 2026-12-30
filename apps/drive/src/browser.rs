@@ -1455,6 +1455,9 @@ fn no_thumb(url: &str) -> bool {
 /// icon stays.
 #[component]
 pub fn KindIcon(icon: String, thumb: Option<String>, #[props(default)] class: String) -> Element {
+    // A phone's web view reaches no node: the picture itself, once it is here.
+    #[cfg(feature = "mobile")]
+    let thumb = crate::pictures::use_picture(thumb);
     let mut loaded = use_signal(|| false);
     let mut failed = use_signal(|| false);
     // Another item in this place (a list re-sorted): start over.

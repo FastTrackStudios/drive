@@ -23,6 +23,7 @@ app-shell = { git = "https://github.com/FastTrackStudios/app-shell", rev = "d09f
 app-shell-native = { git = "https://github.com/FastTrackStudios/app-shell", rev = "d09fdfef17b645d5aabb927053a879c6e742caf5", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+base64 = { version = "0.22.1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 
 [features]
@@ -32,10 +33,14 @@ web = ["dioxus/web"]
 # --no-default-features --features mobile`, scripts/bundle/ios.sh). A phone
 # runs no node and no agent, so it reaches the hosted node and signs in
 # with the issuer; the viewers are the system's Quick Look and share sheet.
-mobile = ["dioxus/mobile"]
+mobile = ["dioxus/mobile", "dep:base64"]
 # The same app drawn by Blitz on a desktop or a phone:
 # `dx build --platform linux --renderer native --features native --no-default-features`.
 native = ["dioxus/native", "dep:app-shell-native", "dep:tokio"]
 # The desktop app: `native` in the menu bar / system tray (app-shell's tray),
 # its window a click away (src/desktop.rs).
 desktop = ["native", "app-shell-native/tray"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+base64 = "0.22.1"
+tempfile = "3"
