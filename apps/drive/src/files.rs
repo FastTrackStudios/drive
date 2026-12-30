@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use drive_dioxus::comments::ago;
 use drive_dioxus::{Doc, use_doc, use_drive};
 use drive_files::space::{self, Device, Location, Volume};
-use drive_files::{files_doc, space_doc};
+use drive_files::{files_doc, space_doc, trash};
 use serde_json::Value;
 
 use crate::browse::get_any;
@@ -117,6 +117,7 @@ fn Devices(reg: Doc, files: Doc, connected: bool) -> Element {
                     let signed = sign_in(&reg, status, &up, &d.id).map(sign_in_words);
                     let seen = last_seen(&d.id, &volumes, &locations);
                     let room = room(&d.id, &volumes);
+                    let trash = u64::try_from(trash::to_empty(&r, &d.id)).unwrap_or(0);
                     let folders: Vec<Location> =
                         locations.iter().filter(|l| l.device == d.id && l.storage.is_empty()).cloned().collect();
                     rsx! {
@@ -136,6 +137,9 @@ fn Devices(reg: Doc, files: Doc, connected: bool) -> Element {
                                 }
                                 if let Some(why) = update {
                                     span { class: "pgunder pgwarn", title: "{why}", "Its Drive needs an update" }
+                                }
+                                if trash > 0 {
+                                    span { class: "pgunder pgwarn", "{human(trash)} in its trash" }
                                 }
                                 crate::working::DeviceState { files: files.clone(), reg: reg.clone(), device: d.id.clone() }
                             }
