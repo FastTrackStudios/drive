@@ -8,6 +8,7 @@ use app_shell::ui::{Icon, IconView, SheetSpec, Shell, icons, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::adopt::{self, Adoption};
+use drive_files::working::{self, WorkingCopy};
 use drive_files::{files_doc, projects, space_doc, tree};
 use loro::{LoroDoc, TreeID};
 
@@ -51,17 +52,37 @@ pub fn movable(files: &LoroDoc, adoptions: &[Adoption], ids: &[TreeID]) -> bool 
         })
 }
 
+/// The folders `ids` stay out of because both are in a folder of their own
+/// on one computer's disk: there everything would be on it twice.
+fn twice(files: &LoroDoc, copies: &[WorkingCopy], ids: &[TreeID]) -> Vec<TreeID> {
+    let roots: Vec<(TreeID, &str)> = copies
+        .iter()
+        .filter_map(|w| Some((tree::parse_id(&w.root)?, w.device.as_str())))
+        .collect();
+    let goes = |root: TreeID| ids.iter().any(|&id| tree::is_within(files, root, id));
+    let on: Vec<&str> = (roots.iter())
+        .filter(|(root, _)| goes(*root))
+        .map(|(_, device)| *device)
+        .collect();
+    (roots.iter())
+        .filter(|(root, device)| !goes(*root) && on.contains(device))
+        .map(|(root, _)| *root)
+        .collect()
+}
+
 /// The folders in `at` that `ids` could go into, or through.
 fn folders(
     files: &LoroDoc,
     adoptions: &[Adoption],
+    copies: &[WorkingCopy],
     ids: &[TreeID],
     at: Option<TreeID>,
 ) -> Vec<(TreeID, String)> {
+    let twice = twice(files, copies, ids);
     let within = at.map(|id| tree::path_of(files, id)).unwrap_or_default();
     let mut found: Vec<(TreeID, String)> = tree::children(files, at)
         .into_iter()
-        .filter(|e| e.dir && !ids.contains(&e.id))
+        .filter(|e| e.dir && !ids.contains(&e.id) && !twice.contains(&e.id))
         .filter(|e| at.is_some() || e.name != tree::TRASH)
         // A folder kept on a computer is that computer's to fill.
         .filter(|e| {
@@ -92,7 +113,11 @@ fn MoveTo(nav: Nav, space: String, ids: Rc<Vec<TreeID>>) -> Element {
     let doc = files.loro();
     // Thrown away meanwhile, by somebody else: back at the top.
     let here = at().filter(|&id| tree::entry(&doc, id).is_some() && !tree::in_trash(&doc, id));
-    let list = folders(&doc, &adopt::adoptions(&reg.loro()), &ids, here);
+    let list = {
+        let r = reg.loro();
+        let copies = working::working_copies(&r);
+        folders(&doc, &adopt::adoptions(&r), &copies, &ids, here)
+    };
     let name = name_of(&doc, here);
     let there = ids.iter().all(|&id| tree::parent_of(&doc, id) == here);
     let up = here.map(|id| tree::parent_of(&doc, id));
@@ -165,8 +190,9 @@ fn follow(files: &Doc, reg: &Doc, was: &[(TreeID, String)]) {
 
 fn go(shell: Shell, nav: Nav, files: &Doc, reg: &Doc, ids: &[TreeID], to: Option<TreeID>) {
     let was = paths(&files.peek(), ids);
+    let kept = adopt::adoptions(&reg.peek());
     let moved = files
-        .edit(|d| tree::move_all(d, ids, to))
+        .edit(|d| tree::move_all(d, ids, to, &kept))
         .unwrap_or_default();
     if moved.is_empty() {
         shell.toast("That could not be moved");
@@ -188,7 +214,8 @@ fn go(shell: Shell, nav: Nav, files: &Doc, reg: &Doc, ids: &[TreeID], to: Option
     undoable(shell, words, move |()| {
         let ids: Vec<TreeID> = moved.iter().map(|m| m.id).collect();
         let was = paths(&files.peek(), &ids);
-        if files.edit(|d| tree::move_back(d, &moved)).is_err() {
+        let kept = adopt::adoptions(&reg.peek());
+        if files.edit(|d| tree::move_back(d, &moved, &kept)).is_err() {
             shell.toast("Some could not be put back.");
         }
         follow(&files, &reg, &was);
@@ -220,7 +247,7 @@ mod tests {
         tree::trash(&d, old).unwrap();
         let kept = kept_at("Archive");
         let names = |ids: &[TreeID], at| -> Vec<String> {
-            folders(&d, std::slice::from_ref(&kept), ids, at)
+            folders(&d, std::slice::from_ref(&kept), &[], ids, at)
                 .into_iter()
                 .map(|(_, name)| name)
                 .collect()
@@ -231,6 +258,31 @@ mod tests {
         assert!(names(&[songs], Some(takes)).is_empty());
         assert_eq!(name_of(&d, None), "Drive");
         assert_eq!(name_of(&d, Some(takes)), "Take 10");
+    }
+
+    #[test]
+    fn a_folder_with_a_copy_stays_out_of_another_copy_on_that_disk() {
+        let d = LoroDoc::new();
+        let [songs, films, notes] =
+            ["Songs", "Films", "Notes"].map(|name| tree::mkdir(&d, None, name).unwrap());
+        let demo = tree::mkdir(&d, Some(songs), "Demo").unwrap();
+        let copy = |root: TreeID, device: &str| WorkingCopy {
+            root: tree::id_string(root),
+            device: device.into(),
+            location: "l1".into(),
+            sub: String::new(),
+            added: 1,
+        };
+        let offered = |copies: &[WorkingCopy], ids: &[TreeID]| -> Vec<String> {
+            let all = folders(&d, &[], copies, ids, None).into_iter();
+            all.map(|(_, name)| name).collect()
+        };
+        let one = [copy(demo, "studio"), copy(films, "studio")];
+        assert_eq!(offered(&one, &[songs]), ["Notes"]);
+        assert_eq!(offered(&one, &[notes]), ["Films", "Songs"]);
+        // On two computers each has it once.
+        let two = [copy(demo, "studio"), copy(films, "laptop")];
+        assert_eq!(offered(&two, &[songs]), ["Films", "Notes"]);
     }
 
     #[test]

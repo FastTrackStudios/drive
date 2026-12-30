@@ -451,11 +451,36 @@ impl Agent {
         for a in &back {
             self.act_or_say(a, p).await;
         }
+        let (moved, trash): (Vec<Action>, Vec<Action>) =
+            trash.into_iter().partition(|a| self.is_elsewhere(a, p));
+        for a in &moved {
+            self.act_or_say(a, p).await;
+        }
         let limit = (p.disk.len().max(p.tree.len()) / 20).max(20);
         let trash = self.let_through(trash, limit, answer, state_file, p).await;
         for a in &trash {
             self.act_or_say(a, p).await;
         }
+    }
+
+    /// Whether this file is gone from the folder only because somebody moved
+    /// it to another one of the Drive: it is there, not in the Trash, with
+    /// the bytes that are on this disk, and the node has them. That is no
+    /// deletion, however many they are.
+    fn is_elsewhere(&self, a: &Action, p: &Pass<'_>) -> bool {
+        let Action::TrashOnDisk { rel } = a else {
+            return false;
+        };
+        let Some(was) = p.last.files.get(rel) else {
+            return false;
+        };
+        let there = tree::parse_id(&was.id)
+            .filter(|&id| !tree::in_trash(&self.files, id))
+            .and_then(|id| tree::entry(&self.files, id));
+        there.is_some_and(|e| !e.hash.is_empty() && e.hash == was.hash)
+            && drive_files::space::holders(&self.space, &was.hash)
+                .iter()
+                .any(|(who, how)| who == "node" && how == "stored")
     }
 
     async fn act_or_say(&self, a: &Action, p: &mut Pass<'_>) {

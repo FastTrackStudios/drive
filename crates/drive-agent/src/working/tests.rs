@@ -1717,7 +1717,7 @@ async fn a_file_moved_out_of_the_copy_before_its_upload_is_still_sent() {
     let take = id("Studio/Songs/Song B/take.wav");
     let mixes = tree::mkdir(&a.files, None, "Mixes").unwrap();
     assert_eq!(
-        tree::move_all(&a.files, &[take], Some(mixes))
+        tree::move_all(&a.files, &[take], Some(mixes), &[])
             .unwrap()
             .len(),
         1
@@ -1757,7 +1757,7 @@ async fn a_file_moved_out_of_the_copy_during_its_upload_arrives_whole() {
         .id;
     a.cfg.lock().unwrap().node = node;
     let (_, done) = tokio::join!(a.drain_pending(true), async {
-        tree::move_all(&a.files, &[id], Some(mixes)).unwrap();
+        tree::move_all(&a.files, &[id], Some(mixes), &[]).unwrap();
         a.reconcile(&w).await.unwrap()
     });
     assert!(done.errors.is_empty(), "{done:?}");
@@ -1782,21 +1782,60 @@ async fn a_move_out_of_the_copy_undone_leaves_one_file() {
         .id;
     let mixes = tree::mkdir(&a.files, None, "Mixes").unwrap();
 
-    let moved = tree::move_all(&a.files, &[id], Some(mixes)).unwrap();
+    let moved = tree::move_all(&a.files, &[id], Some(mixes), &[]).unwrap();
     a.drain_pending(true).await;
-    tree::move_back(&a.files, &moved).unwrap();
+    tree::move_back(&a.files, &moved, &[]).unwrap();
     let done = a.reconcile(&w).await.unwrap();
     assert_eq!(done, crate::working::Reconciled::default());
     assert_eq!(read(&file), b"a new take");
 
-    let moved = tree::move_all(&a.files, &[id], Some(mixes)).unwrap();
+    let moved = tree::move_all(&a.files, &[id], Some(mixes), &[]).unwrap();
     a.reconcile(&w).await.unwrap();
     assert!(!file.exists());
-    tree::move_back(&a.files, &moved).unwrap();
+    tree::move_back(&a.files, &moved, &[]).unwrap();
     a.cfg.lock().unwrap().node = node;
     a.drain_pending(true).await;
     a.reconcile(&w).await.unwrap();
     assert_eq!(read(&file), b"a new take");
     assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
     whole_and_once(&b, "Studio/Songs/Song B/take.wav", b"a new take").await;
+}
+
+/// More than a few files moved out by a person: once the node has them they
+/// are no deletion to ask about. Until then, and for those that are in the
+/// Trash, it is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_files_moved_out_of_the_copy_are_not_held_back() {
+    let (a, b, folder, _keep) = owned().await;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+    let node = node_down(&a);
+    record_takes(&folder, 0..50);
+    a.reconcile(&w).await.unwrap();
+    let id = |i: usize| {
+        let e = tree::resolve(&a.files, &format!("Studio/Songs/{}", take(i)));
+        e.flatten().unwrap().id
+    };
+    let mixes = tree::mkdir(&a.files, None, "Mixes").unwrap();
+    let going: Vec<_> = (0..25).map(id).collect();
+    let moved = tree::move_all(&a.files, &going, Some(mixes), &[]).unwrap();
+    assert_eq!(moved.len(), 25);
+    a.commit_files();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.trashed, done.held_back.count()), (0, 25), "{done:?}");
+    assert_eq!(read(&folder.join(take(7))), b"take 7");
+
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    for i in 25..50 {
+        tree::trash(&a.files, id(i)).unwrap();
+    }
+    a.commit_files();
+    let done = a.reconcile(&w).await.unwrap();
+    assert_eq!((done.trashed, done.held_back.count()), (25, 25), "{done:?}");
+    assert!(!folder.join(take(7)).exists());
+    assert!(folder.join(take(30)).exists());
+    for i in [0, 7, 24] {
+        let name = format!("Mixes/take-{i:02}.wav");
+        whole_and_once(&b, &name, format!("take {i}").as_bytes()).await;
+    }
 }
