@@ -1,5 +1,5 @@
 //! Sending: a link to a file, a folder or a project, made in one sheet
-//! ("Share…", then "Create link", everything filled in already). The same
+//! ("Share…", then "Copy link", everything filled in already). The same
 //! sheet changes a link and sends a later version on it. The links
 //! themselves, and what came of them, are `crate::links`.
 
@@ -19,7 +19,7 @@ use crate::browser::{Item, Src, enc, human, s};
 use crate::links::Clock;
 use crate::nav::use_nav;
 
-const SEND: Icon = Icon(&["m22 2-7 20-4-9-9-4Z", "M22 2 11 13"]);
+const SEND: Icon = Icon(&["M12 15V2m-5 5 5-5 5 5", "M6 10H4v11h16V10h-2"]);
 
 // ── what is sent ────────────────────────────────────────────────────────
 
@@ -521,7 +521,7 @@ pub fn SendHost() -> Element {
     let title = match &ask {
         Some(Ask::Change { .. }) => "Change link",
         Some(Ask::Version { .. }) => "New version",
-        _ => "Send",
+        _ => "Share",
     };
     let render = Callback::new(move |()| rsx! { SendSheet {} });
     rsx! {
@@ -539,9 +539,7 @@ pub fn SendHost() -> Element {
 #[component]
 fn SendSheet() -> Element {
     let sending = use_sending();
-    // What it was opened for: closing empties the signal while it is still
-    // on its way out.
-    let ask = use_hook(|| sending.ask.peek().clone());
+    let ask = (sending.ask)();
     match ask {
         Some(Ask::New(offer)) => rsx! {
             NewLink { offer }
@@ -560,12 +558,24 @@ fn SendSheet() -> Element {
 #[component]
 fn NewLink(offer: Offer) -> Element {
     let me = use_drive().me;
-    let draft = use_signal(|| Draft::new(&offer.title));
+    let mut draft = use_signal(|| Draft::new(&offer.title));
     let mut made = use_signal(|| None::<Made>);
     let mut busy = use_signal(|| false);
     let mut failed = use_signal(String::new);
     let project = offer.scope == Scope::Project;
-    let create = use_callback(move |()| {
+    let file = if project || offer.at.path.is_empty() {
+        offer.title.clone()
+    } else {
+        offer.at.name().to_string()
+    };
+    let existing = crate::links::use_existing(&offer);
+    let mut fresh = use_signal(|| false);
+    let mut more = use_signal(|| false);
+    let mut dates = use_signal(|| false);
+
+    let mut copied = use_sending().copied;
+    let owner = offer.space.clone();
+    let create = use_callback(move |share: bool| {
         let (d, clock) = (draft.peek().clone(), Clock::here());
         if *busy.peek() {
             return;
@@ -574,44 +584,141 @@ fn NewLink(offer: Offer) -> Element {
             failed.set(why.into());
             return;
         }
-
         let url = format!("/links/{}", enc(&offer.space));
         let body = wanted(&offer, &d, &me.peek().name, clock);
+        let copy = (!share).then(drive_dioxus::env::prepare_copy);
         busy.set(true);
         failed.set(String::new());
         spawn(async move {
             match post(&url, &body).await.and_then(|v| made_of(&v)) {
-                Ok(m) => made.set(Some(m)),
-                Err(why) => failed.set(why),
+                Ok(m) => {
+                    if let Some(copy) = copy {
+                        if copy(Some(m.url.clone())).await {
+                            copied.set(Some(m.url.clone()));
+                        }
+                    } else {
+                        drive_dioxus::env::share_url(&m.url);
+                    }
+                    made.set(Some(m));
+                }
+                Err(why) => {
+                    if let Some(copy) = copy {
+                        copy(None).await;
+                    }
+                    failed.set(why);
+                }
             }
             busy.set(false);
         });
     });
     if let Some(made) = made() {
+        return rsx! { MadeLink { made } };
+    }
+    if !fresh()
+        && !busy()
+        && let Some((link, url, info)) = existing
+    {
         return rsx! {
-            MadeLink { made, title: draft.peek().title.clone() }
+            Existing { file, space: owner, link, url, info, another: move |_| fresh.set(true) }
         };
     }
+    let d = draft();
+    let clock = Clock::here();
+    let date = match d.until.expires(clock) {
+        0 => "Never expires".to_string(),
+        at => format!("Until {}", clock.date(at)),
+    };
     rsx! {
-        div { class: "send",
-            Fields { draft, project, locked: false, on_go: create }
-            Foot { label: "Create link", doing: "Creating…", busy: busy(), failed: failed(), on_go: create }
+        div { class: "send compact",
+            strong { class: "sharefile", title: "{file}", "{file}" }
+            div { class: "shareaccess",
+                span { "Anyone with the link can" }
+                button { class: "sharechoice", role: "switch", "aria-label": "Allow downloads",
+                    "aria-checked": "{d.download}",
+                    onclick: move |_| draft.with_mut(|d| d.download = !d.download),
+                    span { class: if d.download { "" } else { "active" }, "View" }
+                    span { class: if d.download { "active" } else { "" }, "Download" }
+                }
+            }
+            button { class: "sendmore", "aria-expanded": "{dates}", onclick: move |_| dates.toggle(),
+                "{date}" IconView { icon: if dates() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, size: 16.0 }
+            }
+            if dates() { UntilField { draft } }
+            button { class: "sendmore", "aria-expanded": "{more}", onclick: move |_| more.toggle(),
+                "More" IconView { icon: if more() { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, size: 16.0 }
+            }
+            if more() {
+                div { class: "sendrules",
+                    Fields { draft, project, locked: false, compact: true, on_go: move |_| create.call(false) }
+                    PasswordField { draft, locked: false }
+                    if d.download { LimitField { draft } }
+                }
+            }
+            if !failed().is_empty() { p { class: "senderr", role: "alert", "{failed}" } }
+            div { class: "sendfoot",
+                button { class: "primary", disabled: busy(), onclick: move |_| create.call(false),
+                    if busy() { "Creating…" } else { "Copy link" }
+                }
+                if drive_dioxus::env::can_share_url() {
+                    button { class: "primary ghost shareicon", "aria-label": "Share link", disabled: busy(),
+                        onclick: move |_| create.call(true), IconView { icon: SEND, size: 22.0 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Existing(
+    file: String,
+    space: String,
+    link: Link,
+    url: String,
+    info: String,
+    another: EventHandler<()>,
+) -> Element {
+    let mut confirm = use_signal(|| false);
+    let mut failed = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let sending = use_sending();
+    let (sp, tok) = (space.clone(), link.token.clone());
+    rsx! {
+        div { class: "send compact",
+            strong { class: "sharefile", "{file}" }
+            span { class: "shareactivity", "{info}" }
+            if !link.old {
+                button { class: "sendmore", onclick: move |_| sending.open(Ask::Change {space:space.clone(),link:link.clone()}), "Change link" }
+            }
+            button { class: "sendmore", onclick: move |_| another.call(()), "New link" }
+            if !failed().is_empty() { p { class: "senderr", role: "alert", "{failed}" } }
+            div { class: "sendfoot",
+                CopyLink { url: url.clone(), strong: true, label: "Copy" }
+                button { class: "primary ghost bad", disabled: busy(), onclick: move |_| {
+                    if !confirm() { confirm.set(true); return; }
+                    let (space,token)=(sp.clone(),tok.clone());
+                    busy.set(true);
+                    spawn(async move {
+                        if let Err(why) = crate::links::end(&space,&token,false).await { failed.set(why); }
+                        else { sending.close(); }
+                        busy.set(false);
+                    });
+                }, if confirm() { "End now?" } else { "End link" } }
+                if drive_dioxus::env::can_share_url() {
+                    button { class: "primary ghost shareicon", "aria-label": "Share link", onclick: move |_| { drive_dioxus::env::share_url(&url); },
+                        IconView { icon: SEND, size: 22.0 }
+                    }
+                }
+            }
         }
     }
 }
 
 /// The address of a link just made, to copy or hand to another app.
 #[component]
-fn MadeLink(made: Made, title: String) -> Element {
+fn MadeLink(made: Made) -> Element {
     let sending = use_sending();
-    let can_share = use_hook(|| {
-        drive_dioxus::env::eval_f64("navigator.share ? 1 : 0").is_some_and(|yes| yes > 0.0)
-    });
-    let share = format!(
-        "navigator.share({{ title: {}, url: {} }}).catch(() => {{}})",
-        json!(title),
-        json!(made.url)
-    );
+    let can_share = drive_dioxus::env::can_share_url();
     rsx! {
         div { class: "send",
             input {
@@ -627,7 +734,7 @@ fn MadeLink(made: Made, title: String) -> Element {
             div { class: "sendfoot",
                 CopyLink { url: made.url.clone(), strong: true }
                 if can_share {
-                    button { class: "primary ghost", onclick: move |_| crate::host::eval(&share), "Share…" }
+                    button { class: "primary ghost", "aria-label": "Share link", onclick: move |_| { drive_dioxus::env::share_url(&made.url); }, IconView { icon: SEND, size: 22.0 } }
                 }
                 button { class: "primary ghost", onclick: move |_| sending.close(), "Done" }
             }
@@ -700,7 +807,13 @@ fn Foot(label: String, doing: String, busy: bool, failed: String, on_go: Callbac
 /// What a link says and allows. `project`: it offers a project, all of it
 /// or its audio; `locked`: it has a password now.
 #[component]
-fn Fields(draft: Signal<Draft>, project: bool, locked: bool, on_go: Callback<()>) -> Element {
+fn Fields(
+    draft: Signal<Draft>,
+    project: bool,
+    locked: bool,
+    #[props(default)] compact: bool,
+    on_go: Callback<()>,
+) -> Element {
     let d = draft();
     let enter = move |e: KeyboardEvent| {
         if e.key().to_string() == "Enter" {
@@ -728,11 +841,11 @@ fn Fields(draft: Signal<Draft>, project: bool, locked: bool, on_go: Callback<()>
             textarea { rows: "2", value: "{d.note}", oninput: move |e| draft.with_mut(|d| d.note = e.value()) }
         }
         div { class: "sallow",
-            Allow { label: "Download", on: d.download, on_press: move |()| draft.with_mut(|d| d.download = !d.download) }
+            if !compact { Allow { label: "Download", on: d.download, on_press: move |()| draft.with_mut(|d| d.download = !d.download) } }
             Allow { label: "Comments", on: d.comments, on_press: move |()| draft.with_mut(|d| d.comments = !d.comments) }
             Allow { label: "Approval", on: d.approve, on_press: move |()| draft.with_mut(|d| d.approve = !d.approve) }
         }
-        Delivery { draft, locked }
+        if !compact { Delivery { draft, locked } }
     }
 }
 
@@ -1100,7 +1213,7 @@ fn NearList(files: Vec<Near>, busy: Option<String>, on_send: Callback<Near>) -> 
                     span { class: "lnkname", "{f.name}" }
                     span { class: "lnkwhen",
                         if busy.as_deref() == Some(f.path.as_str()) {
-                            "Sending…"
+                            "Sharing…"
                         } else {
                             "{clock.at(f.mtime)} · {human(f.size)}"
                         }

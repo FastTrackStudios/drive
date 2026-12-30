@@ -554,3 +554,24 @@ mod share_tests {
         *super::RESTART.lock().expect("not poisoned") = None;
     }
 }
+
+/// A link copied when the node answers.
+pub fn prepare_copy() -> impl FnOnce(Option<String>) -> std::future::Ready<bool> {
+    |text| std::future::ready(text.as_deref().is_some_and(copy_text))
+}
+
+pub fn can_share_url() -> bool {
+    cfg!(target_os = "ios")
+}
+
+pub fn share_url(url: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::share_url(url).is_ok()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = url;
+        false
+    }
+}

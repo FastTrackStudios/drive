@@ -218,10 +218,20 @@ pub(crate) fn share_file(path: &Path) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("the share sheet opens on the main thread")?;
     let path = path.to_str().ok_or("the file's path is not text")?;
     let file = NSURL::fileURLWithPath(&NSString::from_str(path));
+    share_item(mtm, file)
+}
+
+pub(crate) fn share_url(address: &str) -> Result<(), String> {
+    let mtm = MainThreadMarker::new().ok_or("the share sheet opens on the main thread")?;
+    let url = NSURL::URLWithString(&NSString::from_str(address)).ok_or("invalid link")?;
+    share_item(mtm, url)
+}
+
+fn share_item(mtm: MainThreadMarker, file: Retained<NSURL>) -> Result<(), String> {
     // An `NSURL` is an `NSObject`, which is all the sheet asks of an item.
     let item: Retained<AnyObject> = unsafe { Retained::cast_unchecked(file) };
     let items = NSArray::from_retained_slice(&[item]);
-    // SAFETY: the items are file URLs, which the sheet takes.
+    // SAFETY: the items are URLs, which the sheet takes.
     let sheet = unsafe {
         UIActivityViewController::initWithActivityItems_applicationActivities(
             UIActivityViewController::alloc(mtm),

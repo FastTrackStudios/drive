@@ -366,7 +366,7 @@ fn whole_address(raw: &str) -> Option<String> {
 }
 
 /// Ask the node to take a link back, or to forget one that ended.
-async fn end(space: &str, token: &str, forget: bool) -> Result<(), String> {
+pub(crate) async fn end(space: &str, token: &str, forget: bool) -> Result<(), String> {
     let query = if forget { "?forget=1" } else { "" };
     let url = format!("/links/{}/{}{query}", enc(space), enc(token));
     crate::send::answer(crate::host::request("DELETE", &url, None, None).await).map(|_| ())
@@ -550,7 +550,7 @@ fn AddressLine(doc: Doc) -> Element {
     }
 }
 
-/// A project's links, with "Send…".
+/// A project's links, with "Share…".
 #[component]
 pub fn ProjectLinks(space: String, project: String) -> Element {
     let doc = use_doc(links_doc(&space));
@@ -720,11 +720,11 @@ fn LinkMore(space: String, link: Link, url: String, on: bool) -> Element {
                 }
             }
             if on && !asking() {
-                button { class: "primary ghost bad", onclick: move |_| asking.set(true), "Take back" }
+                button { class: "primary ghost bad", onclick: move |_| asking.set(true), "End link" }
             }
             if on && asking() {
-                span { class: "lnkask", "Take back?" }
-                button { class: "primary ghost bad", disabled: busy(), onclick: take_back, "Take back" }
+                span { class: "lnkask", "End link?" }
+                button { class: "primary ghost bad", disabled: busy(), onclick: take_back, "End link" }
                 button { class: "primary ghost", onclick: move |_| asking.set(false), "Keep" }
             }
             if !failed().is_empty() {
@@ -777,6 +777,28 @@ pub fn ItemLinks(space: String, item: Item) -> Element {
 }
 
 /// The working links an item is out on, newest first.
+/// Only a link made for this item can stand in for a new one. A parent
+/// folder may offer other files too.
+pub fn use_existing(offer: &Offer) -> Option<(Link, String, String)> {
+    let doc = use_doc(links_doc(&offer.space));
+    let reg = use_doc(space_doc(&offer.space));
+    let (d, r, clock) = (doc.loro(), reg.loro(), Clock::here());
+    let link = outgoing(&d, &r, &projects::projects(&r))
+        .into_iter()
+        .find(|l| {
+            l.scope == offer.scope
+                && works(&d, l, clock.now)
+                && if offer.scope == Scope::Project {
+                    l.project == offer.project
+                } else {
+                    l.at == offer.at
+                }
+        })?;
+    let url = url_of(&d, &offer.space, &link.token);
+    let info = came_of(&links::activity(&d, &link.token), clock).join(" · ");
+    Some((link, url, info))
+}
+
 fn use_links_of(space: &str, item: &Item) -> Vec<Link> {
     let sender = use_sender(space);
     let doc = use_doc(links_doc(space));

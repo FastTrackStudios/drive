@@ -230,13 +230,14 @@ unless it is said otherwise, and `comments` and `approve` are off.
 
 ### The app
 
-- **Share…**, on a file, a folder or a project, opens a sheet with the title
-  filled in; **Create link** makes it and shows its address to copy. In the
-  sheet: who it is for, a note, Download, Comments and Approval, and behind
-  the line below them how long it works, a password and the number of
-  downloads.
+- **Share…** on a file, folder or project opens the link sheet. Choose
+  View or Download and the end date. **Copy link** makes the link and
+  copies its address. On a phone the share button opens the system sheet.
+  **More** holds the title, recipient, note, comments, approval, password
+  and download limit. An existing link shows who opened it, **Copy**,
+  **End link** and the option to make another.
 - **Links** lists every link of the org, live: opened, downloaded, and
-  where each stands. Opened up, a link has Change…, New version…, Take back
+  where each stands. Opened up, a link has Change…, New version…, End link
   and what its holders did; one that has ended can be forgotten. A
   project's page lists its own.
 - While links open only here, Links asks for the address they open at.
@@ -288,7 +289,7 @@ registry's project links.
 
 Drive's MCP server ([agents.md](agents.md)) has two tools:
 
-- `send_link` makes a link to one file, folder or project, with the
+- `share_link` makes a link to one file, folder or project, with the
   options above, and answers its address. `dry_run` says what would be sent
   and makes nothing.
 - `links` lists them, without tokens and addresses.

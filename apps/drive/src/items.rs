@@ -393,7 +393,7 @@ fn ItemCell(
     on: bool,
     grid: bool,
     show_at: bool,
-    /// "Send…" for its menu.
+    /// "Share…" for its menu.
     send: Callback<Item, Option<MenuItem>>,
     /// Its height as drawn.
     on_height: EventHandler<f64>,
