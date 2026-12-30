@@ -7,7 +7,8 @@ page is the API Drive proposes; the two pages are kept in step.
 
 **Status:** signed media URLs, the media store and share-link grants are
 built (`crates/drive-node/src/media.rs`, `share.rs` `grant`,
-`drive_files::projects::{Level, Grant}`). Drive on the VPS is a proposal
+`drive_files::projects::{Level, Grant}`). Links in general, and all their
+routes, are in [links.md](links.md). Drive on the VPS is a proposal
 for infra (its `web/studio-web` branch: the `drive-peer` service at
 `next.fasttrackstudio.app/studio/api`). Items marked **(next)** are not
 built.
@@ -41,10 +42,10 @@ Studio, Drive takes the parts that fit:
 | Architect (`features/spaces/src/share.rs`) | Drive |
 |---|---|
 | Access: read-only or comments | `level`: `view`, `comment` and also **`edit`** (band leaders) |
-| Expiry, then `404` | `expires`, then the same `404` as an unknown link |
+| Expiry, then `404` | `expires`, then `410` and the day it ended ([links.md](links.md), "Where a link stands") |
 | Audience slices: one link per named slice of the scope | one link per **`person`**: the app shows that person's parts (the lineup name). Empty: everyone's |
-| Audience `org`, `invited:<emails>` | **(next)**: today a Drive link is "anyone with the link" |
-| Scope: a vault folder, a tag, notes | a project's parts (folders). **(next)**: Drive-tree folders (`drive:Studio/…`), which links skip today (`share.rs`, "not offered by share links yet") |
+| Audience `org`, `invited:<emails>` | **(next)**: today a Drive link is "anyone with the link", with a password if its sender set one |
+| Scope: a vault folder, a tag, notes | a project's parts, of a location or of the Drive tree (`drive:Studio/…`), or one file or folder of either |
 
 ## Drive on the VPS, as a peer
 
@@ -144,24 +145,16 @@ need CORS and CORP on the bucket for a COEP page.
 
 | | |
 |---|---|
-| `GET /s/{space}/{token}/grant` | `{space, project:{id,name}, level, person, kinds, download, comments, expires, files:[{part,label,path,name,size,mtime}]}`, `no-store`. Unknown or expired: `404` |
+| `GET /s/{space}/{token}/grant` | `{space, project:{id,name}, level, person, kinds, download, comments, expires, meets, files:[{part,label,path,name,size,mtime}]}`, `no-store`. For a link to one file or folder `project` is `{"id":"","name":<the link's title>}`. Unknown: `404`; ended or taken back: `410`; a password not given yet: `401` |
 | `GET /s/{space}/{token}/file?part=&path=` | one of the link's files, `Range` honoured (`inline=1` streams media even with downloads off) |
-| `GET /s/{space}/{token}/ready?part=&path=` | whether that file's download would start now: `200`; `202`: its computer is still hashing it, ask again; `503`: every computer that has it is off |
-| `GET/POST /s/{space}/{token}/comments` | when the level is `comment` or `edit` |
+| `GET/POST /s/{space}/{token}/comments` | when the link has `comments` |
 | `GET /s/{space}/{token}` | the plain page (a browser with no app) |
 
-A link's files travel from the computers that have them when they are
-asked for, so they download only while those are on. Its maker sees whose
-(`GET /only-on?space=&project=&kinds=`, members only: per computer, the
-files it alone has), and can tick "Keep on the server"
-(`projects::set_share_keep`; off unless ticked): the agents then keep the
-link's files on the node until it runs out or is taken back, never in a
-public storage. The blobs stay on the node after that, as any blob does;
-the link's files are no longer listed as kept.
-
-A link is made in the org's registry with `projects::add_share_grant`
-(level, person, expiry, downloads). Studio's "Share" dialog writes it
-through `drive-client`, as the Drive app does.
+Studio's "Share" dialog makes its links in the org's registry, with
+`projects::add_share_grant` (level, person, expiry, downloads), through
+`drive-client`. The Drive app, the CLI and the MCP server make theirs
+through the node, `POST /links/{space}`, in the org's `drive:sent`
+([links.md](links.md)). Both sorts open at `/s/{space}/{token}`.
 
 **Meeting the others.** A link's holder may also join `/sync`, with the
 token `link:{org}:{token}` in its `Hello` (`drive_proto::link_token`). It
@@ -177,6 +170,8 @@ that are in the tree and that the link shares, eight at a time, and only to
   are off.
 - A link that is taken back, runs out or changes level ends its connections
   within two seconds.
+- It is for a link to a whole project: one with `kinds`, with a password, or
+  to a single file or folder does not meet.
 - One link has at most 32 connections, which together say about 1 MiB a
   second; past that they are made to wait.
 

@@ -20,6 +20,55 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A path with its ids folded (`/fetch/{space}/{location}`), so the
+/// traces of one route group together.
+pub fn route_of(path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = path
+        .split_once("://")
+        .map_or(path, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..]));
+    let parts: Vec<&str> = path.split('/').collect();
+    let keep = |p: &str| {
+        matches!(
+            p,
+            "" | "api"
+                | "studio"
+                | "search"
+                | "list"
+                | "fetch"
+                | "orgs"
+                | "shared"
+                | "blobs"
+                | "browse"
+                | "sidecar"
+                | "sidecars"
+                | "copies"
+                | "sync"
+                | "health"
+                | "members"
+                | "index"
+                | "s"
+                | "m"
+                | "links"
+                | "sites"
+                | "otlp"
+                | "v1"
+                | "traces"
+        )
+    };
+    parts
+        .iter()
+        .map(|p| {
+            if keep(p) {
+                (*p).to_string()
+            } else {
+                "{}".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The protocol's version: what this build speaks.
 ///
 /// 3 added [`ToNode::ListSubscribe`], [`ToNode::ListUnsubscribe`] and

@@ -314,8 +314,8 @@ are on a member's own computer, registered in their personal org.
   location inside a part (never a listing), and share links. Nothing else
   of that org: its search, stats, other locations and folders above the
   part stay its members'.
-- An org's registry is readable by the orgs it shares projects with, but
-  only its members change it.
+- An org's registry is readable by the orgs it shares projects with, all
+  but its links, and only its members change it.
 - `drive warm --project ORG/NAME` warms another org's project's parts that
   are in this device's org (a project of the device's own org by `NAME`).
 

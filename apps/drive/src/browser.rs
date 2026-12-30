@@ -467,6 +467,7 @@ pub fn Content(space: String) -> Element {
         Place::Protection => rsx! {
             crate::catalog::Protection { space }
         },
+        Place::Links => rsx! { crate::links::LinksPage { space } },
         Place::Devices => rsx! {
             crate::files::DevicesPage { space }
         },
@@ -1301,14 +1302,13 @@ pub fn Inspector(space: String) -> Element {
                 if let Some(url) = download.clone() {
                     look::Download { url, name: item.name.clone() }
                 }
-                if let Some(hash) = &item.available {
-                    ShareLink { hash: hash.clone(), name: item.name.clone() }
-                }
+                crate::send::SendButton { space: space.clone(), item: item.clone() }
                 if away {
                     look::IsOff { keeper: look::keeper(&item, &reg) }
                 }
                 crate::item_menu::ItemMore { space: space.clone(), item: item.clone() }
             }
+            crate::links::ItemLinks { space: space.clone(), item: item.clone() }
             section { class: "isec",
                 h4 { "Details" }
                 if !place.is_empty() {
@@ -2153,31 +2153,6 @@ fn Opened(
             poster: sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024),
             on_editing: Some(EventHandler::new(move |on: bool| editing.set(on.then(|| url.clone())))),
             player: Some(look_player_id(nav)),
-        }
-    }
-}
-
-/// Copies a link to a file kept on the node, to send.
-#[component]
-fn ShareLink(hash: String, name: String) -> Element {
-    let origin = crate::host::origin();
-    let url = format!("{origin}/blobs/{hash}?name={}", enc(&name));
-    // The link copied, not just "something was": the same panel showing
-    // another file's link says "Copy link" again (drive#64).
-    let mut copied = use_signal(|| None::<String>);
-    let shell = app_shell::ui::use_shell();
-    let done = copied().as_deref() == Some(url.as_str());
-    rsx! {
-        button {
-            class: "primary ghost",
-            onclick: move |_| {
-                if crate::host::copy_text(&url) {
-                    copied.set(Some(url.clone()));
-                } else {
-                    shell.toast("The link could not be copied");
-                }
-            },
-            if done { "Copied" } else { "Copy link" }
         }
     }
 }

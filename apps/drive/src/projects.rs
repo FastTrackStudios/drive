@@ -260,7 +260,11 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
                         with: p.shared_with.clone(),
                     }
                 }
-                ShareLinks { reg: reg.clone(), space: space.clone(), project: p.id.clone(), mine }
+                if mine {
+                    crate::review::ReviewList { space: space.clone(), project: p.id.clone() }
+                    h2 { class: "sec", "Links" }
+                    crate::links::ProjectLinks { space: space.clone(), project: p.id.clone() }
+                }
             }
             if mine && shows(Section::Details) {
                 button { class: "primary ghost projdelete", onclick: delete, "Delete project" }
@@ -781,153 +785,8 @@ pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
 
 // ── who else sees it ────────────────────────────────────────────────────
 
-/// What a share link lets its holder have and do, in words.
-fn link_words(l: &proj::Share) -> String {
-    let what = if l.kinds.is_empty() {
-        "All files".to_string()
-    } else {
-        format!("Only {}", l.kinds.join(", "))
-    };
-    let may = match (l.download, l.comments) {
-        (true, true) => "download and comment",
-        (true, false) => "download",
-        (false, true) => "comment",
-        (false, false) => "look only",
-    };
-    format!("{what} · {may}")
-}
-
-/// Who made a share link and when, and whether it has run out.
-fn link_made(l: &proj::Share, when: &str, now: i64) -> String {
-    let by = if l.by.is_empty() {
-        format!("Made {when}")
-    } else {
-        format!("Made {when} by {}", l.by)
-    };
-    if l.expired(now) {
-        format!("Ran out · {by}")
-    } else {
-        by
-    }
-}
-
-/// A project's share links: anyone holding one sees its files, and can
-/// download and comment as the link says.
-#[component]
-fn ShareLinks(reg: Doc, space: String, project: String, mine: bool) -> Element {
-    let ctx = drive_dioxus::use_drive();
-    let shell = use_shell();
-    let links = proj::shares(&reg.loro(), &project);
-    let origin = crate::host::origin();
-    let mut allow_download = use_signal(|| true);
-    let mut allow_comments = use_signal(|| true);
-    let terms = use_signal(crate::share_keep::Terms::default);
-    if links.is_empty() && !mine {
-        return rsx! {};
-    }
-    let make = {
-        let (reg, origin, space) = (reg.clone(), origin.clone(), space.clone());
-        let project = project.clone();
-        move |kinds: Vec<String>| {
-            let token = crate::host::uuid();
-            let by = ctx.me.peek().name.clone();
-            let allow = (*allow_download.peek(), *allow_comments.peek());
-            let terms = *terms.peek();
-            let made = token.len() >= 16
-                && reg.edit(|d| {
-                    crate::share_keep::make(d, &token, &project, &kinds, &by, allow, terms).is_ok()
-                });
-            shell.toast(if !made {
-                "The link could not be made"
-            } else if crate::host::copy_text(&link_url(&origin, &space, &token)) {
-                "Link copied"
-            } else {
-                "The link is made"
-            });
-        }
-    };
-    let (all, audio) = (make.clone(), make);
-    let now = crate::host::now_ms() as i64;
-    rsx! {
-        h2 { class: "sec", "Share links" }
-        for l in links {
-            {
-                let url = link_url(&origin, &space, &l.token);
-                let (copy, keep, reg, token) = (url.clone(), reg.clone(), reg.clone(), l.token.clone());
-                rsx! {
-                    div { key: "{l.token}", class: "sharelink",
-                        div { class: "pmain",
-                            a { class: "pmain", href: "{url}", target: "_blank",
-                                b { "{link_words(&l)}" }
-                                span { class: "s1", "{link_made(&l, &ago(l.created), now)}" }
-                            }
-                            if mine {
-                                crate::share_keep::KeepLink { reg: keep, link: l.clone() }
-                            }
-                        }
-                        button {
-                            class: "primary ghost",
-                            onclick: move |_| {
-                                let done = crate::host::copy_text(&copy);
-                                shell.toast(if done { "Link copied" } else { "The link could not be copied" });
-                            },
-                            "Copy"
-                        }
-                        if mine {
-                            button {
-                                class: "x",
-                                title: "Stop this link",
-                                "aria-label": "Stop this link",
-                                onclick: move |_| {
-                                    let Some(taken) = reg.edit(|d| proj::take_share(d, &token)) else {
-                                        shell.toast("The link could not be stopped");
-                                        return;
-                                    };
-                                    let reg = reg.clone();
-                                    undoable(shell, "The link no longer works", move |()| {
-                                        put_back(&reg, &taken);
-                                    });
-                                },
-                                "✕"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if mine {
-            div { class: "sharebar",
-                button { class: "primary ghost", onclick: move |_| all(Vec::new()), "Link to all files" }
-                button { class: "primary ghost", onclick: move |_| audio(vec!["audio".to_string()]), "Link to the audio" }
-                label { class: "pin",
-                    input {
-                        r#type: "checkbox",
-                        checked: allow_download(),
-                        onchange: move |e: FormEvent| allow_download.set(e.checked()),
-                    }
-                    span { "Downloads" }
-                }
-                label { class: "pin",
-                    input {
-                        r#type: "checkbox",
-                        checked: allow_comments(),
-                        onchange: move |e: FormEvent| allow_comments.set(e.checked()),
-                    }
-                    span { "Comments" }
-                }
-                crate::share_keep::LinkTerms { terms }
-            }
-        }
-        crate::share_keep::OnlyOnNotes { space, project }
-    }
-}
-
-fn link_url(origin: &str, space: &str, token: &str) -> String {
-    format!("{origin}/s/{space}/{token}")
-}
-
 /// Which other orgs see this project. It stays this org's; their members
-/// see its folders, documents and share links. Nothing, not even a heading,
+/// see its folders and documents. Nothing, not even a heading,
 /// when there is no other org.
 #[component]
 fn SharedWith(
@@ -1017,24 +876,5 @@ mod tests {
                 path: "Paper Boats".into(),
             })
         );
-    }
-
-    #[test]
-    fn a_share_link_says_what_it_is_for() {
-        let d = LoroDoc::new();
-        let token = "0b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f";
-        let p = proj::add_project(&d, "Paper Boats", "MusicAlbum").unwrap();
-        let audio = ["audio".to_string()];
-        proj::add_share_with(&d, token, &p, &audio, "Mia", false, true).unwrap();
-        d.commit();
-        let mut link = proj::share(&d, token).unwrap();
-        assert_eq!(link_words(&link), "Only audio · comment");
-        assert_eq!(link_made(&link, "yesterday", 5), "Made yesterday by Mia");
-        link.kinds.clear();
-        link.download = true;
-        link.by.clear();
-        link.expires = 4;
-        assert_eq!(link_words(&link), "All files · download and comment");
-        assert_eq!(link_made(&link, "yesterday", 5), "Ran out · Made yesterday");
     }
 }

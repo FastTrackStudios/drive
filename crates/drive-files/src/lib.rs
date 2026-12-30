@@ -12,6 +12,8 @@
 //!   (a blob's name, checked before anything is trusted).
 //! - [`index`]: a location's index (every file in a folder a device
 //!   keeps, where it is), built by walking it and published as one blob.
+//! - [`links`]: links out (a file, folder or project sent to someone) and
+//!   what came of each.
 //! - [`node`]: what the node says of itself, in words.
 //! - [`projects`]: projects whose parts are folders on any computer, and
 //!   what of them is kept on the node to be had from anywhere.
@@ -36,6 +38,7 @@ pub mod conflicts;
 pub mod hash;
 #[cfg(feature = "storage")]
 pub mod index;
+pub mod links;
 pub mod node;
 pub mod placement;
 pub mod projects;

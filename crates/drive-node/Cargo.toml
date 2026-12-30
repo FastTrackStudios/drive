@@ -13,7 +13,9 @@ drive-net = { path = "../drive-net" }
 drive-sync = { path = "../drive-sync" }
 drive-spine.workspace = true
 drive-rules.workspace = true
-drive-view = { workspace = true, features = ["edit"] }
+# A PDF's edits, and its pages drawn for a link's holder (share/preview.rs).
+drive-view = { workspace = true, features = ["edit", "pdf"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 drive-sidecars = { workspace = true, features = ["produce"] }
 # CRC-32 of each file of a share's zip, as it streams (zipstream.rs).
 crc32fast = "1"

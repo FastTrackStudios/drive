@@ -520,3 +520,44 @@ fn dragged(v: &JsValue) -> Dragged {
     let missed = (pairs.length() as usize).saturating_sub(files.len());
     Dragged::Dropped { files, missed }
 }
+/// Ask from inside the click. Safari requires the clipboard request to
+/// start before the network round trip. A failed request never writes.
+pub fn prepare_copy()
+-> impl FnOnce(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>> {
+    use wasm_bindgen::{JsCast, JsValue};
+    let finish = js_sys::eval(r#"(() => {
+      if (!navigator.clipboard) return;
+      if (!window.ClipboardItem || !navigator.clipboard.write)
+        return async value => value != null && navigator.clipboard.writeText(value).then(()=>true,()=>false);
+      let ok, fail;
+      const data = new Promise((resolve,reject)=>{ok=resolve;fail=reject});
+      const done = navigator.clipboard.write([new ClipboardItem({'text/plain': data})]).then(()=>true,()=>false);
+      return value => {
+        if (value == null) fail(); else ok(new Blob([value], {type:'text/plain'}));
+        return done;
+      };
+    })()"#).ok().and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+    move |text| {
+        Box::pin(async move {
+            let Some(finish) = finish else { return false };
+            let value = text.map(JsValue::from).unwrap_or(JsValue::NULL);
+            let Ok(result) = finish.call1(&JsValue::NULL, &value) else {
+                return false;
+            };
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result))
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+    }
+}
+
+pub fn can_share_url() -> bool {
+    eval_f64("navigator.share ? 1 : 0").is_some_and(|yes| yes > 0.0)
+}
+
+pub fn share_url(url: &str) -> bool {
+    let url = serde_json::json!(url);
+    js_sys::eval(&format!("navigator.share({{url:{url}}}).catch(()=>{{}})")).is_ok()
+}

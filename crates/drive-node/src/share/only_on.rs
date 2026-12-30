@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, HashSet};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use drive_files::projects::{self, Level, Part, Share};
+use drive_files::projects::{Level, Part, Share};
 use serde::Serialize;
 
-use super::{Resolved, offered};
+use super::{Resolved, resolve};
 use crate::catalog::{Catalog, Q, fail, q};
 use crate::store::Found;
 
@@ -33,16 +33,11 @@ pub async fn only_on(
     Query(p): Q,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let (space_id, id) = (q(&p, "space"), q(&p, "project"));
-    let project = c
-        .rooms
-        .peek(&drive_files::space_doc(space_id), projects::projects)
-        .await
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or(StatusCode::NOT_FOUND)?;
     let kinds = q(&p, "kinds").split(',').filter(|k| !k.is_empty());
     let link = link_of(id, kinds.map(str::to_string).collect());
-    let r = offered(&c, space_id, link, project).await?;
+    let r = resolve(&c, space_id, link.into(), 0)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
     let mut by_device: BTreeMap<(String, String), OnlyOn> = BTreeMap::new();
     for (part, f) in &r.files {
         if part.in_tree() || r.kept(part, f).is_some() {
@@ -60,7 +55,16 @@ pub async fn only_on(
         if on.files == 1 {
             on.online = r.view(part).is_some_and(|v| v.online.contains(&device));
             on.lent = org != space_id;
-            on.name = device_name(&r, part, &device);
+            on.name = c
+                .rooms
+                .peek(&drive_files::space_doc(org), |d| {
+                    drive_files::space::devices(d)
+                        .into_iter()
+                        .find(|x| x.id == device)
+                        .map(|x| x.name)
+                        .unwrap_or_else(|| device.clone())
+                })
+                .await;
         }
     }
     let mut only: Vec<OnlyOn> = by_device.into_values().collect();
@@ -106,24 +110,10 @@ async fn only_holder(
             .map_err(fail)?;
         at.extend(copies.into_iter().map(|x| x.location));
     }
-    let devices: HashSet<&String> = at
-        .iter()
-        .filter_map(|l| v.locations.get(l))
-        .map(|(device, _, _)| device)
-        .collect();
+    let devices: HashSet<&String> = at.iter().filter_map(|l| v.locations.get(l)).collect();
     let mut devices = devices.into_iter();
     Ok(match (devices.next(), devices.next()) {
         (Some(one), None) if !v.servers.contains(one) => Some(one.clone()),
         _ => None,
     })
-}
-
-/// The name of a computer with a location of the part's org; its id when
-/// it has none.
-fn device_name(r: &Resolved, part: &Part, device: &str) -> String {
-    r.view(part)
-        .and_then(|v| v.locations.values().find(|(d, _, _)| d == device))
-        .map(|(_, _, name)| name.clone())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| device.to_string())
 }
