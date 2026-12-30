@@ -15,6 +15,7 @@ mod documents;
 mod files;
 mod folder;
 mod folder_keep;
+mod history;
 mod host;
 mod inbox;
 mod item_menu;
@@ -128,6 +129,7 @@ fn App() -> Element {
         document::Stylesheet { href: page::STYLE }
         document::Stylesheet { href: day::STYLE }
         document::Stylesheet { href: select::STYLE }
+        document::Stylesheet { href: history::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }

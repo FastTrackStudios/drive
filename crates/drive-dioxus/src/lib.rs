@@ -37,6 +37,7 @@ pub mod comments;
 pub mod env;
 #[cfg(feature = "files")]
 pub mod files;
+pub mod history;
 #[cfg(target_os = "ios")]
 mod ios;
 mod keyed;
