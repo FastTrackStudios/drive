@@ -7,15 +7,16 @@
 //! This crate is pure (no file system, no network) and builds for the
 //! browser: the rules document ([`doc`]), the journal ([`journal`]), the
 //! evaluator ([`eval`]: a file's facts and a rule in, a plan out),
-//! templates, names, loop protection ([`guard`]) and the Drive tree's own
-//! actions ([`tree`], Loro edits only). The app's dry run and the agents'
-//! runs decide with the same code.
+//! templates, names, loop protection ([`guard`]), clocks that were wrong
+//! ([`clock`]) and the Drive tree's own actions ([`tree`], Loro edits
+//! only). The app's dry run and the agents' runs decide with the same code.
 //!
 //! **Safety** (docs/rules.md): nothing here deletes or overwrites. A new
 //! rule is off and a dry run; moves of a computer's files are blocked
 //! unless that device allows them; Trash is only offered for the Drive
 //! tree (where it is a folder, never a deletion); copies take a free name.
 
+pub mod clock;
 pub mod doc;
 pub mod eval;
 pub mod guard;

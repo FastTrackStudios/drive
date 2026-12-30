@@ -9,6 +9,7 @@ pub mod backup;
 pub mod browse;
 pub mod catalog;
 mod holdings;
+mod keeper;
 pub mod media;
 pub mod migrate;
 pub mod rooms;
@@ -544,6 +545,7 @@ pub(crate) async fn build(
         data.join("backups"),
         opts.backup_to.clone(),
     ));
+    tokio::spawn(keeper::run_loop(rooms.clone(), data.to_path_buf()));
     // File rules over each org's Drive tree (docs/rules.md).
     tokio::spawn(rules::run_loop(rooms.clone(), data.to_path_buf()));
     let default_org = opts.org.clone().unwrap_or_default();

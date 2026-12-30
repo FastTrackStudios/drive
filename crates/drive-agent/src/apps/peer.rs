@@ -399,7 +399,7 @@ pub(crate) fn blob_file(a: &Agent, apps: Option<&Apps>, hash: &str) -> Result<Pa
         return Ok(p);
     }
     if let Some(f) = a.pending.get(hash).and_then(|i| i.in_place)
-        && f.unchanged()
+        && f.is_there()
     {
         return Ok(f.path);
     }

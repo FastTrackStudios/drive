@@ -23,6 +23,7 @@ pub mod pdf;
 pub mod peaks;
 #[cfg(feature = "sign")]
 pub mod sign;
+pub mod text_file;
 #[cfg(feature = "ui")]
 mod ui;
 
