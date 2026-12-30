@@ -430,6 +430,21 @@ async fn open(dir: &Path) -> Result<Agent, String> {
     Ok(a)
 }
 
+/// The other locations in the registry whose folder is, holds or lies in
+/// this one, if they are on this computer (which the registry does not
+/// tell): what an ordinary Drive shares of it does not stay here.
+fn overlapping(all: &[Location], added: &Location) -> Vec<String> {
+    let folder = Path::new(&added.path);
+    all.iter()
+        .filter(|l| l.id != added.id && l.storage.is_empty() && !l.path.is_empty())
+        .filter(|l| {
+            let other = Path::new(&l.path);
+            other.starts_with(folder) || folder.starts_with(other)
+        })
+        .map(|l| format!("{} ({})", l.name, l.path))
+        .collect()
+}
+
 /// Remember a folder as one this device shows.
 fn add_root(dir: &Path, folder: &Path) -> Result<(), String> {
     let mut cfg = Config::load(dir)?;
@@ -522,6 +537,15 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<bool, String> {
                 "{} is shown from here and stays here. The running `drive serve` lists it.",
                 l.name
             ));
+            let others: Vec<Location> = space::locations(&a.space)
+                .into_iter()
+                .filter(|o| !space::stays_home(&a.space, &o.id))
+                .collect();
+            for other in overlapping(&others, &l) {
+                crate::out(format!(
+                    "Careful: {other} is shared by an ordinary Drive. If that is on this computer, the same files leave it that way: `drive location rm` it there."
+                ));
+            }
             Ok(true)
         }
         Command::Serve => {

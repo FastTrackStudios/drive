@@ -389,3 +389,39 @@ fn it_says_what_it_is() {
         assert!(!caps.contains(&cap::KEEP));
     });
 }
+
+#[test]
+fn a_folder_an_ordinary_drive_shares_too_is_told_of() {
+    let at = |id: &str, path: &str| Location {
+        id: id.into(),
+        name: id.into(),
+        device: "studio".into(),
+        path: path.into(),
+        volume: String::new(),
+        storage: String::new(),
+        mirror_of: String::new(),
+        index: String::new(),
+        files: 0,
+        bytes: 0,
+        built: 0,
+    };
+    let mut bucket = at("bucket", "/mnt/audio");
+    bucket.storage = "s3".into();
+    let all = [
+        at("audio", "/mnt/audio"),
+        at("mixes", "/mnt/audio/Mixes"),
+        at("same", "/mnt/audio/Mixes"),
+        at("old", "/mnt/audio/Mixes/Old"),
+        at("beside", "/mnt/audio/Mixes 2"),
+        bucket,
+    ];
+    let said = overlapping(&all, &all[1]);
+    assert_eq!(
+        said,
+        [
+            "audio (/mnt/audio)",
+            "same (/mnt/audio/Mixes)",
+            "old (/mnt/audio/Mixes/Old)"
+        ]
+    );
+}
