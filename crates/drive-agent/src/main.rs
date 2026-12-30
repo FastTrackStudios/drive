@@ -317,6 +317,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 pins: Vec::new(),
                 token: None,
                 token_expires: None,
+                token_since: None,
                 signed_in_as: None,
                 allow_evict: false,
                 relay: None,
@@ -355,6 +356,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     pins: Vec::new(),
                     token: None,
                     token_expires: None,
+                    token_since: None,
                     signed_in_as: None,
                     allow_evict: false,
                     relay: None,
@@ -422,6 +424,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 let token = bundle["token"].as_str().ok_or("the issuer sent no session")?.to_string();
                 cfg.token = Some(token);
                 cfg.token_expires = bundle["session"]["expires_at"].as_str().map(str::to_string);
+                cfg.token_since = bundle["session"]["created_at"].as_str().map(str::to_string);
                 cfg.signed_in_as = bundle["user"]["email"].as_str().or(bundle["user"]["name"].as_str()).map(str::to_string);
                 cfg.issuer = Some(issuer.trim_end_matches('/').to_string());
                 cfg.save_session(dir)?;
@@ -437,6 +440,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let mut cfg = Config::load(dir)?;
             cfg.token = None;
             cfg.token_expires = None;
+            cfg.token_since = None;
             cfg.signed_in_as = None;
             cfg.save_session(dir)?;
             // Its device statement too: it stops presenting it (peers that
@@ -485,6 +489,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 pins: Vec::new(),
                 token: prior.as_ref().and_then(|c| c.token.clone()),
                 token_expires: prior.as_ref().and_then(|c| c.token_expires.clone()),
+                token_since: prior.as_ref().and_then(|c| c.token_since.clone()),
                 signed_in_as: prior.as_ref().and_then(|c| c.signed_in_as.clone()),
                 allow_evict: false,
                 relay: prior.as_ref().and_then(|c| c.relay.clone()),
@@ -585,8 +590,12 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let me = a.device_id();
             for d in space::devices(&a.space) {
                 let you = if d.id == me { "  ← this device" } else { "" };
+                let signed_out = a
+                    .signed_out_since(&d.id)
+                    .map(|at| format!("  signed out since {}", drive_files::conflicts::date(at)))
+                    .unwrap_or_default();
                 out(format!(
-                    "{:<20} {:<9} {:<8} {}{you}",
+                    "{:<20} {:<9} {:<8} {}{you}{signed_out}",
                     d.name, d.kind, d.os, d.id
                 ));
             }
@@ -2156,8 +2165,8 @@ async fn app_status(dir: &Path) -> Result<(), String> {
         let is_cut_off = |st: &drive_local::Status| !st.version.is_empty() && !st.online;
         let cut_off = node.is_err() || agent.as_ref().is_ok_and(is_cut_off);
         working::status::print(dir, &cfg, cut_off);
-        if session::ended(&cfg, (apps::now_ms() / 1000) as i64) {
-            out("Session ended: run `drive sign-in` on this device.");
+        if let Some(line) = session::line(&cfg, (apps::now_ms() / 1000) as i64) {
+            out(line);
         }
     }
     let st = agent?;

@@ -48,6 +48,7 @@ pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
             json!({
                 "id": d.id, "name": d.name, "kind": d.kind, "os": d.os, "roles": d.roles,
                 "online": ctx.online_of(&on, &d.id), "this_device": d.id == me,
+                "signed_out_since": ctx.a.signed_out_since(&d.id),
                 "protocol": sp.as_ref().map(|s| s.version),
                 "capabilities": sp.as_ref().and_then(|s| s.capabilities.clone()),
                 "update": sp.as_ref().filter(|s| s.outdated()).map(|_| format!("update Drive on {}", d.name)),
@@ -59,6 +60,7 @@ pub async fn devices(ctx: &Ctx) -> Result<Value, String> {
     Ok(
         json!({ "devices": out, "online_means": "its Drive agent is connected now",
         "connected": ctx.connected(), "note": not_connected(ctx),
+        "signed_out_since_means": "when its sign-in ended (ms): it stays offline until someone runs `drive sign-in` on it",
         "protocol_means": "the sync protocol its agent speaks (3: an agent from before it said; `update` then suggests updating it)" }),
     )
 }

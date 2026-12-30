@@ -41,9 +41,14 @@ pub struct Config {
     /// only in this file (mode 600).
     #[serde(default)]
     pub token: Option<String>,
-    /// When that session runs out (RFC 3339), and whose it is.
+    /// When that session runs out (RFC 3339), and whose it is. With no
+    /// session: when it ended, and this device must sign in again.
     #[serde(default)]
     pub token_expires: Option<String>,
+    /// When it began, as the issuer said (RFC 3339): it is renewed once
+    /// half of its life is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_since: Option<String>,
     #[serde(default)]
     pub signed_in_as: Option<String>,
     /// The issuer that session is from (`drive sign-in` writes it): asked
@@ -138,6 +143,7 @@ impl Config {
     pub(crate) fn take_session(&mut self, saved: &Self) {
         self.token.clone_from(&saved.token);
         self.token_expires.clone_from(&saved.token_expires);
+        self.token_since.clone_from(&saved.token_since);
         self.signed_in_as.clone_from(&saved.signed_in_as);
         self.issuer.clone_from(&saved.issuer);
     }
@@ -255,6 +261,8 @@ pub struct Agent {
     pub space_id: String,
     pub(crate) stores: Vec<(String, BlobStore)>,
     pub(crate) http: Mutex<reqwest::Client>,
+    /// A renewed session the config does not have yet.
+    pub(crate) unsaved: crate::session::Unsaved,
     busy: Mutex<HashSet<(String, State)>>,
     /// One save of a tree file's content at a time: what it replaces is read
     /// and replaced in one go.
@@ -396,6 +404,7 @@ impl Agent {
             space_id,
             stores,
             http: Mutex::new(http),
+            unsaved: Default::default(),
             busy: Mutex::new(HashSet::new()),
             saving: Mutex::new(()),
             provider: std::sync::OnceLock::new(),
@@ -1383,6 +1392,7 @@ pub(crate) mod fetch_tests {
             pins: Vec::new(),
             token: None,
             token_expires: None,
+            token_since: None,
             signed_in_as: None,
             allow_evict: false,
             relay: None,

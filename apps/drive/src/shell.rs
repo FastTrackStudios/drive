@@ -15,13 +15,14 @@ use app_shell::{PaneId, Target, Theme, Workspace};
 use dioxus::prelude::*;
 use drive_dioxus::ui::{Avatars, ConnectionStatus};
 use drive_dioxus::{use_doc, use_docs, use_drive};
+use drive_files::space::SignIn;
 use drive_files::{files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::Kinds;
 
 use crate::browser::{
     Content, Inspector, NotSaved, Preview, any_not_saved, app_label, device_icon, get, online,
-    plural, project_icon, s, use_edits_provider, use_quick_look,
+    plural, project_icon, s, sign_in, sign_in_words, use_edits_provider, use_quick_look,
 };
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
@@ -794,6 +795,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
     let locations = space::locations(&r);
     let storages = space::storages(&r);
     let up = online(&reg);
+    let status = (use_drive().status)();
     let kinds = Kinds::load(&spine_doc.loro());
     let projects = drive_files::projects::projects(&r);
     let mut new_project = use_signal(String::new);
@@ -889,9 +891,17 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                         {
                             let locs: Vec<&space::Location> = locations.iter().filter(|l| l.device == d.id && l.storage.is_empty()).collect();
                             let first = locs.first().map_or(Place::Devices, |l| Place::Location { loc: l.id.clone(), path: String::new() });
+                            let out = sign_in(&reg, status, &up, &d.id).filter(|s| matches!(s, SignIn::Ended(_)));
                             rsx! {
                                 Fragment { key: "{d.id}",
-                                    PlaceRow { at: here(first), label: d.name.clone(), icon: device_icon(d), live: up.contains(&d.id) }
+                                    PlaceRow {
+                                        at: here(first),
+                                        label: d.name.clone(),
+                                        icon: device_icon(d),
+                                        note: out.map(|_| "signed out".to_string()),
+                                        title: out.map(sign_in_words),
+                                        live: up.contains(&d.id),
+                                    }
                                     for l in locs {
                                         PlaceRow {
                                             key: "{l.id}",
