@@ -122,13 +122,11 @@ impl Opening {
             match self.next(Duration::from_millis(250)) {
                 Some(Step::Ready(f)) => return Ok(f),
                 Some(Step::Failed(why)) => return Err(Error::Failed(why)),
-                Some(step) => {
-                    if !on(&step) {
-                        self.cancel()?;
-                        return Err(Error::Failed("cancelled".into()));
-                    }
+                Some(step) if !on(&step) => {
+                    self.cancel()?;
+                    return Err(Error::Failed("cancelled".into()));
                 }
-                None => {}
+                Some(_) | None => {}
             }
         }
     }

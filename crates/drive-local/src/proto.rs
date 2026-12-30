@@ -24,7 +24,11 @@
 //! (whose id is the watch request's id). A job's answer always comes
 //! before its first event.
 
+mod saving;
+
 use serde::{Deserialize, Serialize};
+
+pub use saving::{Kept, SaveAs, SaveState, SaveStatus, Saved};
 
 /// A request: the app's id for it and what it asks.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -133,6 +137,22 @@ pub enum Op {
     /// beside the agent asks it, so that only the running agent opens its
     /// index database.
     Index(IndexOp),
+    /// Save a file the app has written ([`Saved`]). Saves on one connection
+    /// go one after another, in the order they came.
+    Save(SaveAs),
+    /// Make a folder of this computer's disk part of the Drive, at `at`,
+    /// without moving it ([`Kept`]).
+    Keep {
+        folder: std::path::PathBuf,
+        at: String,
+    },
+    /// Where a file is saved ([`SaveStatus`]); with `watch`, also
+    /// [`Event::State`] each time that changes, until `unwatch`.
+    State {
+        target: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        watch: bool,
+    },
 }
 
 /// A question to (or a change of) the running agent's location indexes.
@@ -280,7 +300,8 @@ fn is_false(b: &bool) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     /// The file itself, on this computer: one of its locations or disks.
-    /// Read it; never write to it (it is the owner's file, not a copy).
+    /// Read it; never write to it (it is the owner's file, not a copy): a
+    /// new version goes through [`Op::Save`].
     Local,
     /// A copy already in this device's cache.
     Cached,
@@ -355,6 +376,10 @@ pub mod can {
     /// It answers every request that carries an id, also one it does not
     /// know (with an error).
     pub const ANSWERS_ALL: &str = "answers_all";
+    /// `save` and `keep`.
+    pub const SAVE: &str = "save";
+    /// `state`.
+    pub const STATE: &str = "state";
 }
 
 /// What the agent says to a request it does not know (a newer app's).
@@ -525,6 +550,8 @@ pub struct Status {
 }
 
 /// What the agent sends: an answer or an event.
+// (One at a time, read and handed on: its size is no matter.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum Message {
@@ -570,6 +597,11 @@ pub enum Event {
         watch: u64,
         target: String,
         device: String,
+    },
+    /// Where a file is saved changed ([`Op::State`] with `watch`).
+    State {
+        watch: u64,
+        now: SaveStatus,
     },
 }
 
