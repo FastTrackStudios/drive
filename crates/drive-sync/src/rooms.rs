@@ -359,10 +359,18 @@ impl Rooms {
         let mut rooms = self.rooms.lock().await;
         let room = self.ensure(&mut rooms, id).await?;
         let theirs = VersionVector::decode(version_vector).unwrap_or_default();
+        // A full registry snapshot includes history and is already understood
+        // by installed clients. Encoding all changes as updates can be much
+        // larger. Keep incremental joins on the ordinary delta path.
+        let mode = if id.ends_with("/drive:space") && theirs.is_empty() {
+            ExportMode::Snapshot
+        } else {
+            ExportMode::updates(&theirs)
+        };
         let bytes = room
             .doc
-            .export(ExportMode::updates(&theirs))
-            .unwrap_or_default();
+            .export(mode)
+            .map_err(|_| Unreadable(id.to_string()))?;
         let _ = out.send(ToClient::Synced {
             doc: id.to_string(),
             bytes,

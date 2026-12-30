@@ -834,3 +834,54 @@ async fn a_title_that_cannot_be_read_now_is_read_later() {
     let told = Lister::open(&r, all()).told().await;
     assert_eq!(told, titled(PLAN, "This week"));
 }
+
+#[tokio::test]
+async fn registry_first_join_and_returning_peer_exchange_history() {
+    let r = rooms();
+    let id = "fixture/drive:space";
+    let base = doc_with("base", "shared");
+    let common = base.oplog_vv();
+    let offline = base.fork();
+    offline.get_map("m").insert("local", "unsent").unwrap();
+    base.get_map("m").insert("remote", "later").unwrap();
+    let peer = r.new_peer(None);
+    assert!(
+        r.update(
+            peer,
+            None,
+            id,
+            &base.export(ExportMode::all_updates()).unwrap()
+        )
+        .await
+    );
+    let (out, mut rx) = mpsc::unbounded_channel();
+    let empty = LoroDoc::new();
+    r.join(peer, &out, id, &empty.oplog_vv().encode()).await;
+    let ToClient::Synced { bytes, .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        LoroDoc::decode_import_blob_meta(&bytes, true).unwrap().mode,
+        loro::EncodedBlobMode::Snapshot
+    );
+    empty.import(&bytes).unwrap();
+    assert_eq!(empty.get_deep_value(), base.get_deep_value());
+    assert_eq!(empty.oplog_vv(), base.oplog_vv());
+    assert!(empty.shallow_since_frontiers().is_empty());
+    let back = r.new_peer(None);
+    r.join(back, &out, id, &offline.oplog_vv().encode()).await;
+    let ToClient::Synced { bytes, .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        LoroDoc::decode_import_blob_meta(&bytes, true).unwrap().mode,
+        loro::EncodedBlobMode::Updates
+    );
+    offline.import(&bytes).unwrap();
+    empty
+        .import(&offline.export(ExportMode::updates(&common)).unwrap())
+        .unwrap();
+    assert_eq!(empty.get_deep_value(), offline.get_deep_value());
+    assert_eq!(value(&empty, "local").as_deref(), Some("unsent"));
+    assert_eq!(value(&empty, "remote").as_deref(), Some("later"));
+}
