@@ -236,6 +236,16 @@ impl Writer {
     /// files, a failing disk) is an error, and stays: it may be the only
     /// place that has what is in it.
     pub fn snapshot(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let written = self.merge_or_replace(bytes);
+        // Not written: the copy lacks what this snapshot held, so nothing
+        // may be appended to it until a snapshot is.
+        if written.is_err() {
+            self.log_len = None;
+        }
+        written
+    }
+
+    fn merge_or_replace(&mut self, bytes: &[u8]) -> io::Result<()> {
         let _held = lock(&self.path)?;
         if self.ahead.is_some() || Stamp::of(&self.path) != self.base {
             if let Some((all, version)) = merge(&self.path, bytes)? {
@@ -248,12 +258,7 @@ impl Writer {
     }
 
     fn replace(&mut self, bytes: &[u8]) -> io::Result<()> {
-        // Not written: the copy lacks what this snapshot held, so nothing
-        // may be appended to it until a snapshot is.
-        if let Err(e) = write_whole(&self.path, bytes) {
-            self.log_len = None;
-            return Err(e);
-        }
+        write_whole(&self.path, bytes)?;
         match std::fs::remove_file(log_path(&self.path)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -262,7 +267,6 @@ impl Writer {
                 // what is appended now must not follow them. Truncate it.
                 let f = OpenOptions::new().write(true).open(log_path(&self.path));
                 if f.and_then(|f| f.set_len(0)).is_err() {
-                    self.log_len = None;
                     return Err(e);
                 }
             }
@@ -545,8 +549,11 @@ mod tests {
         same(&reloaded, &back);
     }
 
+    /// What a half-done write left after the last whole update is not told
+    /// from another process's: nothing follows it, and the next snapshot
+    /// has everything.
     #[test]
-    fn an_append_that_fails_part_way_is_written_over() {
+    fn nothing_is_appended_after_a_half_written_update() {
         let t = tempfile::tempdir().unwrap();
         let (doc, path, mut w) = saved(t.path(), 3);
         // Garbage after the last whole frame, as a half-done write leaves.
@@ -558,7 +565,12 @@ mod tests {
         drop(f);
         let vv = doc.oplog_vv();
         edit(&doc, 4);
-        w.append(&doc.export(ExportMode::updates(&vv)).unwrap())
+        assert!(
+            w.append(&doc.export(ExportMode::updates(&vv)).unwrap())
+                .is_err()
+        );
+        assert!(w.wants_snapshot());
+        w.snapshot(&doc.export(ExportMode::Snapshot).unwrap())
             .unwrap();
         let back = LoroDoc::new();
         assert!(import(&back, &path));

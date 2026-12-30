@@ -1102,7 +1102,7 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
                 for (ai , a) in r.actions.iter().enumerate() {
                     ActionRow { key: "{ai}-{a.kind()}", draft, ai, action: a.clone(), lists: lists.clone() }
                 }
-                crate::shell::AddPick {
+                drive_dioxus::ui::AddPick {
                     class: "add",
                     prompt: "+ Action…",
                     on_pick: move |v: String| draft.write().actions.push(new_action(&v)),
@@ -1260,7 +1260,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
                     }
                 }
             }
-            crate::shell::AddPick {
+            drive_dioxus::ui::AddPick {
                 class: "add",
                 prompt: "+ Place…",
                 on_pick: move |v: String| {
@@ -1621,7 +1621,7 @@ fn tag_picker(
                 }
             }
         }
-        crate::shell::AddPick {
+        drive_dioxus::ui::AddPick {
             prompt: "+ tag…",
             on_pick: move |v: String| {
                 if !t2.contains(&v) {
