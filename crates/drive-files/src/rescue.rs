@@ -372,6 +372,20 @@ mod tests {
     }
 
     #[test]
+    fn what_was_thrown_away_with_others_is_looked_after_as_well() {
+        let (a, b, song, audio) = two();
+        let other_song = tree::mkdir(&a, None, "Song B").unwrap();
+        tree::trash_all(&a, &[other_song, song]).unwrap();
+        file(&b, Some(audio), "two.wav", "h2");
+        meet(&a, &b);
+        let lost = all_unknown_to_the_trash(&a);
+        assert_eq!(
+            put_back(&a, &lost).unwrap(),
+            ["Studio/Song A/Audio/two.wav"]
+        );
+    }
+
+    #[test]
     fn a_file_saved_while_it_was_thrown_away_elsewhere_comes_back() {
         let (a, b, song, _) = two();
         let one = tree::resolve(&a, "Studio/Song A/Audio/one.wav")

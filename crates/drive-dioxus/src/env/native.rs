@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use dioxus::html::FileData;
+
+use super::Dragged;
+
 pub fn now_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -22,7 +26,8 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     super::date_parts_utc(ms)
 }
 
-/// (hour, minute): not known here (no time zone database).
+/// (hour, minute): not known here, where the time zone is not, and a clock
+/// hours off is worse than none.
 pub fn clock(_ms: f64) -> Option<(u32, u32)> {
     None
 }
@@ -456,6 +461,65 @@ pub async fn http(
     let (status, bytes) =
         http_bytes(method, url, headers, body.map(|b| b.as_bytes().to_vec())).await?;
     Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// A file a person picked, read from the disk a piece at a time.
+#[derive(Clone)]
+pub struct LocalFile(FileData);
+
+impl LocalFile {
+    pub fn of(file: &FileData) -> Option<Self> {
+        Some(Self(file.clone()))
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    /// Its bytes `from..to` (`None`: it could not be read).
+    pub async fn piece(&self, from: u64, to: u64) -> Option<Vec<u8>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = std::fs::File::open(self.0.path()).ok()?;
+        file.seek(SeekFrom::Start(from)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(to.saturating_sub(from))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(bytes)
+    }
+}
+
+/// PUT `file` at `url`: the answer's status, `None` when none came.
+/// `on_sent` hears of the whole file once it is through (Blitz picks no
+/// files yet, so nobody watches a bar here).
+pub async fn put_file(
+    url: &str,
+    headers: &[(&str, &str)],
+    file: &LocalFile,
+    mut on_sent: impl FnMut(u64),
+) -> Option<u16> {
+    let bytes = file.0.read_bytes().await.ok()?.to_vec();
+    let size = bytes.len() as u64;
+    let (status, _) = http_bytes("PUT", url, headers, Some(bytes)).await?;
+    on_sent(size);
+    Some(status)
+}
+
+/// No page to hold: closing the window leaves the app running.
+pub fn hold_page(_on: bool) {}
+
+/// Blitz tells of no files dragged over its window.
+pub struct Drags;
+
+impl Drags {
+    pub fn listen() -> Self {
+        Self
+    }
+
+    /// What happens next: nothing, here.
+    pub async fn next(&self) -> Dragged {
+        std::future::pending().await
+    }
 }
 
 #[cfg(test)]

@@ -8,8 +8,21 @@
 }
 .insheet .inspector .ihead { display: none; }
 
-/* Quick Look full screen on a phone, over the pill and the bar. */
-.fullview.phone { position: fixed; inset: 0; z-index: 80; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+/* An open file fills a phone: over the pill and the bar, under the sheet with
+   its details and the toasts. */
+.fullview.phone { position: fixed; inset: 0; z-index: 58; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+.fullview.phone .fvhead { flex: 1; min-width: 0; }
+.fullview.phone .fvicon, .fullview.phone .fvhead .download span { display: none; }
+.fullview.phone .fvname { padding-left: 6px; }
+.fullview.phone .fvhead .download { width: 44px; padding: 0; background: none; color: var(--ink-2); }
+.fullview.phone > .fvsteps { justify-content: space-between; padding: 2px 8px; border-top: 1px solid var(--rule); background: var(--sheet); }
+/* One finger takes the picture along, two are the browser's zoom; zoomed in,
+   one finger moves the picture about (QUICK_LOOK_JS says when). */
+.fvswipe .fvbody { overflow: hidden; }
+.fvswipe :is(.as-swipeable, .fvbody), .fvswipe .dv-stage:not(.actual), .fvswipe .dv-stage:not(.actual) * { touch-action: pinch-zoom !important; }
+body[data-zoomed] .fvswipe :is(.as-swipeable, .fvbody, .dv-stage, .dv-stage *) { touch-action: auto !important; }
+
+/* The system's Quick Look, being fetched or refused. */
 .fullview.phone .x { align-self: flex-end; margin: 6px 10px 0; border-radius: 22px; background: var(--surface); font-size: 15px; }
 .fvsay { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 0 28px 88px; text-align: center; overflow-wrap: anywhere; }
 .fvsay b { font-size: 17px; }
@@ -20,24 +33,54 @@
 .noconn { display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-size: 14px; }
 .noconn i { width: 8px; height: 8px; border-radius: 4px; background: var(--ink-3); flex: none; }
 
-/* The uploads' accessory. */
-.uploads { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
-.uploads .upicon { width: 22px; height: 22px; flex: none; }
-.uploads .upmid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
-.uploads .upline { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.uploads .upbar { height: 4px; border-radius: 2px; background: var(--as-border); overflow: hidden; }
-.uploads .upbar i { display: block; height: 100%; background: var(--as-accent); transition: width .2s; }
+/* The details' own rows show in the half-open sheet, not only a picture. */
+.insheet .kbox.ibox { height: 96px; }
+.insheet .kbox.ibox .kicon { width: 64px; height: 64px; }
+
+/* The uploads (crate::uploads): their line over the pill or under the
+   page, the list of a batch's files, and files held over the window. */
+.uploads { display: flex; align-items: center; gap: 2px; padding: 4px 4px 4px 14px; }
+.upopen { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 12px; text-align: left; }
+.upmid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.upline { font-size: 13px; line-height: 1.35; font-weight: 600; font-variant-numeric: tabular-nums; }
+.upbar { display: block; height: 4px; border-radius: 2px; background: var(--as-border); overflow: hidden; }
+.upbar i { display: block; height: 100%; border-radius: 2px; background: var(--as-accent); transition: width .25s linear; }
+.upx { flex: none; min-width: 44px; height: 44px; padding: 0 12px; display: flex; align-items: center; justify-content: center; border-radius: 12px; color: var(--as-muted); font-size: 14px; font-weight: 650; white-space: nowrap; }
+.upx.again { color: var(--as-accent); }
+.upx:active { background: var(--as-selected); }
+@media (hover: hover) { .upx:hover { background: var(--as-raised); color: var(--as-text); } .upx.again:hover { color: var(--as-accent); } }
+.uplist { display: flex; flex-direction: column; padding: 0 4px 8px; }
+.uphead { display: flex; align-items: center; gap: 8px; min-height: 44px; border-bottom: 1px solid var(--as-border); margin-bottom: 4px; }
+.uphead .upline { flex: 1; min-width: 0; color: var(--as-muted); }
+.uprow { display: flex; align-items: center; gap: 8px; min-height: 56px; padding: 4px 0; }
+.uprow .upmid { gap: 3px; }
+.upname { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upsays { font-size: 13px; color: var(--as-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upsays.bad { color: #fca5a5; }
+.updone { flex: none; width: 44px; display: flex; justify-content: center; }
+.upmore { margin: 0; padding: 10px 0; font-size: 13px; color: var(--as-muted); }
+.dropover { position: fixed; inset: 0; z-index: 95; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(11, 11, 14, .7); pointer-events: none; }
+.dropinto { display: flex; align-items: center; gap: 14px; min-width: 0; max-width: 100%; padding: 24px 32px; border: 2px dashed var(--accent); border-radius: 18px; background: var(--surface); font-size: 18px; font-weight: 650; }
+.dropinto span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* The naming and projects sheets. */
 .nameform { display: flex; flex-direction: column; gap: 12px; padding: 4px 4px 12px; }
 .nameinput { height: 44px; border-radius: 10px; border: 1px solid var(--as-border); background: var(--as-bg); color: var(--as-text); padding: 0 12px; font: inherit; font-size: 16px; outline: none; }
 .nameinput:focus { border-color: var(--as-accent); }
 .nameform .primary.wide { height: 44px; justify-content: center; }
+.nameform .primary:disabled { opacity: .45; }
+.namewhen { display: flex; gap: 8px; }
+.namewhen .nameinput { flex: 1 1 0px; min-width: 0; color-scheme: dark; }
 .sheetlist { display: flex; flex-direction: column; padding-bottom: 8px; }
 .sheetrow { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 10px; border-radius: 12px; font-size: 16px; color: var(--as-text); background: none; border: 0; text-align: left; }
 .sheetrow:active { background: var(--as-selected); }
 .sheetrow .sicon { width: 22px; height: 22px; }
 .sheetlist .hint { color: var(--as-muted); padding: 8px 10px; }
+
+/* A menu's row lights under a finger, not where the last press happened to
+   leave the pointer. */
+@media (hover: none) { .app-shell .as-item:hover { background-color: transparent; } }
+.app-shell .as-item:active { background-color: var(--as-selected); }
 
 /* Fields of 16 pixels where there is no mouse: iOS zooms the whole page in on
    a smaller one, and leaves it zoomed. */
@@ -79,4 +122,25 @@
   .projhead { flex-wrap: wrap; }
   .projhead .pmain { flex: 1 1 60%; min-width: 0; }
   .projhead .pname { width: 100%; font-size: 22px !important; text-overflow: ellipsis; }
+}
+
+/* app-shell's closed drawer lies just off the left edge: its shadow would
+   still fall on the page. */
+.as-drawer[data-open=false] .as-sidebar { box-shadow: none !important; }
+/* The labels under the pill's icons keep their g and j. */
+.as-pill-tab > span:not(.as-pill-badge) { line-height: 1.35 !important; }
+
+/* A finger needs 44 points: the bar's buttons, the sidebar's rows, the search. */
+@media (max-width: 599px), (pointer: coarse) {
+  .as-topbar [role=button] { min-width: 44px !important; height: 44px !important; }
+  .as-tool-group { padding: 0 !important; }
+  .as-search { height: 40px !important; border-radius: 10px !important; }
+  .as-search input { font-size: 16px !important; }
+  .clear { width: 44px; height: 44px; right: 0; }
+  .crumbs button { min-height: 44px; }
+  .drive-row { height: 44px; gap: 12px; font-size: 15px; }
+  .drive-row .sicon { width: 22px; height: 22px; }
+  .drive-row.rail { height: 44px; }
+  .as-section-heading { height: 40px !important; }
+  .sidenew { height: 44px; font-size: 16px; }
 }

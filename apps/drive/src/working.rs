@@ -3,6 +3,7 @@
 //! and how it stands, live: whether everything changed in it is anywhere
 //! else yet.
 
+use app_shell::ui::{FormFactor, use_shell};
 use dioxus::prelude::*;
 use drive_dioxus::{Doc, use_doc};
 use drive_files::projects::Part;
@@ -300,7 +301,7 @@ pub fn DeviceState(files: Doc, reg: Doc, device: String) -> Element {
     let around = around_now(&reg, &device, &two.read());
     rsx! {
         if let Some(line) = stands(standing::of_device(&r, &device), &around) {
-            p { class: line.class("s1"), "{line.text}" }
+            span { class: line.class("pgunder"), "{line.text}" }
         }
     }
 }
@@ -337,12 +338,13 @@ pub fn PartState(
         let line = copy_stands(&reg, &d.copy, &two.read())?;
         Some((format!("{} · {}", d.device, line.text), line.class("s1")))
     });
+    let phone = use_shell().form() == FormFactor::Phone;
     let live = match &on_disk {
         Some(d) => Some(online(&reg).contains(&d.copy.device)),
         None => live,
     };
     rsx! {
-        div { class: "pmain",
+        span { class: "pmain",
             b { "{label}" }
             if let Some((text, class)) = line {
                 span { class: "{class}", title: "{at}", "{text}" }
@@ -350,8 +352,12 @@ pub fn PartState(
                 span { class: "s1", "{at}" }
             }
         }
-        if let Some(live) = live {
-            span { class: if live { "dot on" } else { "dot" }, title: if live { "online" } else { "offline" } }
+        // On a phone, that it is on is said over them all.
+        if let Some(live) = live.filter(|on| !phone || !on) {
+            span { class: "reach",
+                span { class: if live { "dot on" } else { "dot" } }
+                if live { "On" } else { "Off" }
+            }
         }
     }
 }

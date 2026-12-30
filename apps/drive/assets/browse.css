@@ -5,12 +5,3 @@
 .vbar { display: block; height: 3px; border-radius: 2px; background: var(--surface-2); overflow: hidden; width: 100%; max-width: 120px; }
 .vbar .vfill { display: block; height: 100%; background: var(--ink-3); border-radius: 2px; }
 .vbar.full .vfill { background: #f0c24b; }
-.hidetoggle { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-3); font-size: 13px; cursor: pointer; user-select: none; }
-.hidetoggle input { accent-color: var(--ink-2); }
-.more { display: flex; justify-content: center; padding: 14px 0 24px; }
-.ihint { color: var(--ink-3); font-size: 13px; margin: 4px 0 8px; }
-.actions .primary:disabled { opacity: .45; cursor: not-allowed; }
-@media (max-width: 599px) {
-  .viewhead .actions { width: 100%; gap: 8px; }
-  .viewhead .actions .primary { height: 32px; padding: 0 12px; font-size: 13px; }
-}

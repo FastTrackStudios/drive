@@ -1,0 +1,28 @@
+/* History (crate::history): a document's, folded under it, and what others
+   did in a project since you were here. */
+.hs { border-top: 1px solid var(--rule); }
+.hs-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 10px 6px; color: var(--ink-2); font-size: 13.5px; font-weight: 600; text-align: left; }
+.hs-head:hover { color: var(--ink); }
+.hs-turn { color: var(--ink-3); font-size: 18px; line-height: 1; }
+.hs-head[aria-expanded=true] .hs-turn { transform: rotate(90deg); }
+.hs > .dhs { padding-bottom: 8px; }
+.editor .hs { padding: 0 10px; border-color: #1d1d22; }
+.inspector .hs { margin-top: 12px; }
+
+.hs-since { display: flex; flex-direction: column; }
+.hs-go { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; width: 100%; padding: 8px; border-radius: 9px; text-align: left; }
+.hs-go:hover, .hs-go.on { background: var(--surface); }
+.hs-go b { overflow-wrap: anywhere; }
+.hs-when { color: var(--ink-3); font-size: 13px; }
+.hs-did { color: var(--ink-2); font-size: 13.5px; }
+.hs-names { display: flex; flex-direction: column; padding: 2px 0 10px 8px; }
+.hs-name { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 5px 8px; border-radius: 8px; text-align: left; font-size: 14px; }
+button.hs-name:hover { background: var(--surface); }
+.hs-file { min-width: 0; overflow-wrap: anywhere; }
+.hs-name .hs-did { flex: none; color: var(--ink-3); font-size: 12.5px; }
+.hs-rest { padding: 5px 8px; color: var(--ink-3); font-size: 13px; }
+
+@media (max-width: 599px), (pointer: coarse) {
+  .hs-head, .hs-go, .hs-name { min-height: 44px; align-items: center; }
+  .hs-names { padding-left: 0; }
+}

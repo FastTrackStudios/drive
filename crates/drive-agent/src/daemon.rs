@@ -441,6 +441,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                                 let _ = fresh.send(loc.id.clone());
                             }
                         }
+                        a.report_trash().await;
                     });
                 }
                 // Placement reads every index (millions of entries on a big

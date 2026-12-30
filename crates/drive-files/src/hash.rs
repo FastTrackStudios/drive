@@ -12,6 +12,23 @@ pub fn of_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+/// The full BLAKE3 hash of bytes that come a piece at a time (a file a
+/// page reads in slices, never whole in memory).
+#[derive(Default)]
+pub struct Pieces(blake3::Hasher);
+
+impl Pieces {
+    /// The next piece, in order.
+    pub fn add(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of every piece so far, as hex: [`of_bytes`]'s of them all.
+    pub fn hex(&self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
+}
+
 /// The full BLAKE3 hash of a file, read in a stream, as hex.
 pub fn of_file(path: &Path) -> std::io::Result<String> {
     let mut h = blake3::Hasher::new();
@@ -72,6 +89,17 @@ mod tests {
         let path = dir.path().join("empty");
         std::fs::write(&path, []).unwrap();
         assert_eq!(sampled(&path).unwrap(), sampled_of(0, &[]));
+    }
+
+    #[test]
+    fn pieces_come_to_the_hash_of_the_whole() {
+        let whole: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let mut pieces = Pieces::default();
+        for piece in whole.chunks(4096) {
+            pieces.add(piece);
+        }
+        assert_eq!(pieces.hex(), of_bytes(&whole));
+        assert_eq!(Pieces::default().hex(), of_bytes(&[]));
     }
 
     #[test]

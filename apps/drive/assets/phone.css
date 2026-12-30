@@ -1,0 +1,188 @@
+/* A phone (below 600 points): plain symbols, big words, a line between two
+   rows in place of boxes round them, white for what is active, and one
+   bright thing on a page. Loaded last: it lays out what the other style
+   sheets draw. */
+
+/* A field under 16 pixels makes iOS zoom the whole page in, and stay there. */
+@media (pointer: coarse) {
+  :where(input:not([type=checkbox], [type=radio], [type=color], [type=range]), select, textarea) { font-size: max(16px, 1em) !important; }
+}
+
+@media (max-width: 599px) {
+  :root { --glass: rgba(255,255,255,.09); --hair: rgba(255,255,255,.08); --second: rgba(255,255,255,.56); --faint: rgba(255,255,255,.42); --edge: 20px; }
+
+  /* ── the bar (crate::phone) ── */
+  .pbar { flex: none; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top, 0px); background: var(--desk); }
+  .pbarrow { display: flex; align-items: center; gap: 10px; height: 60px; padding: 0 12px; min-width: 0; }
+  .pround { flex: none; position: relative; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--glass); color: var(--ink); }
+  .pround::after { content: ""; position: absolute; inset: -4px; }
+  .pround:active { background: rgba(255,255,255,.18); }
+  .ptools { flex: none; display: flex; align-items: center; height: 40px; padding: 0 4px; border-radius: 20px; background: var(--glass); }
+  .ptools:empty { display: none; }
+  .ptool { display: grid; place-items: center; width: 42px; height: 44px; color: var(--ink); }
+  .ptool:active { opacity: .5; }
+  .ptool svg, .pround svg, .lmore svg { pointer-events: none; }
+  .ptabs { display: grid; place-items: center; min-width: 21px; height: 21px; padding: 0 4px; border: 1.75px solid var(--ink); border-radius: 6px; font-size: 11.5px; font-weight: 700; line-height: 1; }
+  .pwas, .pnow { display: block; max-width: 100%; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; text-align: left; }
+  .pwas { color: var(--second); }
+  .pnow { color: var(--ink); font-weight: 600; }
+  .pbar .searchbox { flex: 1; max-width: none; }
+  .pbar .as-search { flex: 1; height: 48px !important; border-radius: 24px !important; border: 0 !important; background: var(--glass) !important; padding: 0 16px !important; gap: 12px !important; }
+  .pbar .as-search input { font-size: 17px !important; }
+  .pbar .clear { width: 48px; height: 48px; right: 0; }
+  .phonetop { display: flex; padding: 0 var(--edge) 8px; }
+
+  /* ── the page and its name ── */
+  .content { position: relative; padding-bottom: 104px; }
+  .app-shell:has(.as-accessory) .content { padding-bottom: 176px; }
+  .bigname { margin: 0; padding: 4px var(--edge) 0; font-size: 28px; line-height: 1.18; font-weight: 700; letter-spacing: -.02em; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .bigname:has(+ .fhead .fmore) { padding-right: 64px; }
+  .fhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; height: auto; min-height: 0; padding: 4px var(--edge) 14px; }
+  .famount { font-size: 15px; color: var(--second); }
+  .famount:empty { display: none; }
+  .fbadges { flex: 0 1 auto; height: auto; gap: 4px 10px; }
+  .fbadge, button.fbadge:hover { height: auto; padding: 0; background: none; font-size: 15px; font-weight: 400; color: var(--second); }
+  .fbadge.warn { background: none; color: #f5d68a; }
+  .fmore { position: absolute; top: 0; right: 8px; width: 44px; height: 44px; color: var(--second); }
+
+  /* The other pages' own heads: their name is over them, what they hold and
+     what is done there stays. */
+  .panehead h1, .projects-head h1, .pghead:not(.keep) h1, .machinehead h1, .machinehead > img { display: none; }
+  .panehead, .projects-head, .pghead { min-height: 0 !important; margin: 0 0 12px; }
+  .panehead:not(:has(> :not(h1))), .pghead:not(.keep):not(:has(> :not(h1))) { display: none; }
+  .panehead .count, .projects-head .count, .pgnote { font-size: 15px; color: var(--second); }
+  .pane, .pg { max-width: none; padding: 4px var(--edge) 20px; }
+  .machinehead { margin: 0 0 6px; }
+  .rulehead .back { display: none; }
+  h2.sec, .pg h2, .projsec h2 { margin: 24px 0 4px; font-size: 13px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--second); }
+
+  /* ── a list: the name, what it is under it, its menu ── */
+  .list { padding: 0; }
+  .row, .wheres > .row, .newest .row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 44px; align-items: center; gap: 0 14px; height: 66px; padding: 0 6px 0 var(--edge); border-radius: 0; }
+  .newest .row { grid-template-columns: 40px minmax(0, 1fr); padding-right: 16px; }
+  .row .lsize { display: none; }
+  .row:hover { background: none; }
+  .row:active, .row.on { background: rgba(255,255,255,.06); }
+  .row::after { content: ""; position: absolute; left: calc(var(--edge) + 54px); right: 0; bottom: 0; height: 1px; background: var(--hair); }
+  .row .kbox { position: relative; left: 0; top: 0; transform: none; width: 40px; height: 40px; }
+  .row .kbox .kicon { width: 36px; height: 36px; }
+  .row .kbox .thumb { border-radius: 6px; object-fit: cover; }
+  .row .lname { padding-left: 0; gap: 3px; }
+  .row .nm { font-size: 17px; line-height: 1.25; font-weight: 500; letter-spacing: -.012em; }
+  .lsub { font-size: 13px; line-height: 1.3; color: var(--second); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .lmore { display: grid; place-items: center; width: 44px; height: 56px; color: var(--faint); }
+  .list.choosing > .row { padding-left: var(--edge); }
+  .list.choosing > .row .kbox { left: 0; }
+  .row > .tick { left: auto; right: 16px; }
+
+  /* ── a grid: no boxes ── */
+  .grid { gap: 12px; padding: 4px var(--edge) 20px; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+  .cell, .wheres > .cell { height: 142px; padding: 6px 0 0; border-radius: 10px; gap: 3px; }
+  .wheres > .cell { height: 160px; }
+  .cell:hover { background: none; }
+  .cell:active { background: rgba(255,255,255,.06); }
+  .cell .kbox { width: 100%; height: 76px; }
+  .cell .kbox .kicon { width: 68px; height: 68px; }
+  .cname { font-weight: 500; }
+  .csub, .cat { font-size: 12px; color: var(--second); }
+
+  /* Photos: edge to edge, looked at. */
+  .grid.photos { gap: 2px; padding: 4px 0 20px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .photos > .cell { position: relative; height: auto; aspect-ratio: 1; padding: 0; border-radius: 0; background: var(--surface); overflow: hidden; }
+  .photos > .cell > .kbox { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; }
+  .photos > .cell .thumb { object-fit: cover; filter: none; }
+  .photos > .cell:has(> .cname) > .kbox { bottom: 30px; height: auto; }
+  .photos > .cell > .cname { position: absolute; left: 6px; right: 6px; bottom: 8px; width: auto; font-size: 12px; -webkit-line-clamp: 1; }
+  .photos > .cell.on { box-shadow: none; }
+  .photos > .cell.on > .kbox { inset: 8px; width: auto; height: auto; }
+  .photos > .cell > .tick { left: auto; right: 8px; top: 8px; }
+
+  /* ── what other pages list: the same rows, no boxes ── */
+  .pgtiles, .pgtiles.three, .placerows, .parts, .projcards { display: flex; flex-direction: column; gap: 0; margin: 0 calc(-1 * var(--edge)); }
+  .pgrows { margin: 0 calc(-1 * var(--edge)); background: none; border: 0; border-radius: 0; overflow: visible; }
+  .pgrows > * + * { border-top: 0; }
+  .pgtile, .placerow, .part, .projcard, .pgrow, .pgnew, .pgplace, .sharelink {
+    position: relative; min-height: 66px; height: auto; margin: 0; padding: 9px var(--edge); gap: 0 14px; background: none; border: 0; border-radius: 0; }
+  :is(.pgtile, .placerow, .part, .projcard, .pgrow, .pgnew, .pgplace, .sharelink)::after { content: ""; position: absolute; left: calc(var(--edge) + 54px); right: 0; bottom: 0; height: 1px; background: var(--hair); }
+  :is(.pgtile, .placerow, .projcard, .pgnew, .pgplace, .partmain):hover { background: none !important; }
+  :is(.pgtile, .placerow, .projcard, .pgnew, .pgplace):active { background: rgba(255,255,255,.06) !important; }
+  .part { padding: 0 6px 0 0; }
+  .partmain { min-height: 66px; padding: 9px 6px 9px var(--edge); gap: 14px; }
+  :is(.pgtile, .placerow, .projcard, .pgrow, .pgnew, .pgplace) > img, .partmain img { width: 40px; height: 40px; flex: none; }
+  .pgplace { grid-template-columns: 40px minmax(0, 1fr) auto; }
+  .projcard { align-items: center; }
+  .projcard b, .placerow b, .partmain b, .pgsays b, .pgtiles.three .pgsays b, .pgnew .pgsays b, .pgrow .pgsays b, .pgplace .pgsays b { font-size: 17px; line-height: 1.25; font-weight: 500; letter-spacing: -.012em; }
+  .projcard .s1, .placerow .s1, .partmain .s1, .pgunder, .pgwhen, .projcard .projin { font-size: 13px; color: var(--second); }
+  .projnew { display: none; }
+
+  /* ── a project: its cover, its name, one thing at a time ── */
+  .projhead { flex-direction: column; align-items: center; gap: 16px; margin: 8px 0 14px; text-align: center; }
+  .projhead > img { width: 112px; height: 112px; }
+  .projhead .cover { width: 184px; height: 184px; }
+  .projhead .cover .thumb { border-radius: 14px; object-fit: cover; }
+  .projhead .cover .kicon { width: 112px; height: 112px; }
+  .projhead .pmain { align-items: center; gap: 4px; max-width: 100%; }
+  .pname { font-size: 28px; line-height: 1.18; font-weight: 700; letter-spacing: -.02em; text-align: center; }
+  .projhead .pname { font-size: 28px !important; }
+  .pname button { min-height: 0; text-align: center; }
+  /* As wide as its word, not as its longest choice. */
+  .dtg select.dtg-add { width: 84px; }
+  .pname button svg { display: none; }
+  .projfacts { justify-content: center; gap: 0 10px; font-size: 15px; color: var(--second); }
+  .projfacts .s1, .reach { font-size: 15px; color: var(--second); }
+  .projfacts select { min-height: 44px; padding: 0; border: 0; background: none; color: var(--second); font-size: 15px; text-align: center; appearance: none; -webkit-appearance: none; }
+  .projtabs { justify-content: flex-start; gap: 22px; margin: 0 calc(-1 * var(--edge)) 4px; padding: 0 var(--edge); overflow-x: auto; scrollbar-width: none; }
+  .projtabs button { flex: none; }
+  .project .list.newest { margin: 0 calc(-1 * var(--edge)); }
+
+  /* ── buttons: white says do it, glass says you may ── */
+  .content .primary { height: 44px; border-radius: 22px; padding: 0 20px; font-size: 15px; font-weight: 600; }
+  .content .primary.ghost, .panehead .primary, .projects-head .newproj { background: var(--glass); color: var(--ink); border: 0; }
+  .seg { background: none; padding: 0; gap: 18px; margin-left: 0; }
+  .seg button { height: 44px; padding: 0; font-size: 16px; font-weight: 500; color: var(--second); }
+  .seg button.on { background: none; color: var(--ink); font-weight: 600; }
+
+  /* ── the foot: over the page, white is where you are ── */
+  .as-foot { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; padding-top: 22px; pointer-events: none; background: linear-gradient(rgba(11,11,14,0), var(--desk) 62%) !important; }
+  .as-foot > * { pointer-events: auto; }
+  .as-foot > .as-tabrow { pointer-events: none; }
+  .as-tabrow > * { pointer-events: auto; }
+  .as-pill { background: rgba(38,38,43,.86) !important; -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); border: 0 !important; box-shadow: none !important; }
+  .as-pill-tab { background: none !important; color: var(--second) !important; }
+  .as-pill-tab[aria-selected=true] { color: #fff !important; }
+  .as-round { border: 0 !important; box-shadow: none !important; color: var(--accent-ink) !important; }
+  /* Picking many: their bar is in its place. */
+  .app-shell:has([data-active-tab="1"] > .pickbar) .as-foot { display: none; }
+  .pickbar { border: 0; background: rgba(38,38,43,.92); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); border-radius: 27px; box-shadow: none; }
+
+  /* ── sheets: a line between two rows ── */
+  .as-sheet { border-top: 0 !important; background-color: #1a1a1f !important; }
+  .as-sheet-title > span { font-size: 17px !important; font-weight: 600 !important; text-overflow: ellipsis; }
+  .as-action-list .as-item { position: relative; min-height: 52px !important; font-size: 17px !important; border-radius: 0 !important; padding: 0 8px !important; gap: 16px !important; }
+  .as-action-list .as-item::after { content: ""; position: absolute; left: 44px; right: -12px; bottom: 0; height: 1px; background: var(--hair); }
+  .as-action-list > div:not(.as-item)[style*="height: 1px"] { display: none; }
+
+  /* ── what is over a search: how many; its words are in the field ── */
+  .resultshead .clearsearch { display: none; }
+  .pgtiles.three .pgtile, .pgtiles.two .pgtile { height: auto; padding: 9px var(--edge); }
+  .placerow { flex-wrap: nowrap; align-items: center; }
+  .placerow .pmain { padding: 0; }
+  .projtabs button { padding: 0; }
+  .as-action-list .as-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── said once ── the page's big name and the open section already say it ── */
+  .resultshead .kindtitle > :not(.count):not(.searchparts) { display: none; }
+  .projsec > .dcm > .dcm-head > b { display: none; }
+  .projsec > .dcm > .dcm-head:not(:has(> :not(b))) { display: none; }
+
+  /* ── a photo: edge to edge, one plain word for its other size ── */
+  .dv-is-image { padding: 0; }
+  .dv-is-image .dv-bar { padding: 0 var(--edge); min-height: 44px; justify-content: space-between; flex-direction: row-reverse; }
+  .dv-is-image .dv-btn { min-height: 44px; padding: 0; border: 0; background: none; color: var(--ink); font-size: 15px; font-weight: 500; }
+  .dv-is-image .dv-btn.on { display: none; }
+  .dv-is-image .dv-stage { border: 0; border-radius: 0; }
+  .fvbody:has(> .dv-is-image) { padding-left: 0; padding-right: 0; }
+  .dv-is-image .dv-stage { padding: 0; }
+  .resultshead { padding-left: var(--edge); padding-right: var(--edge); }
+  .projfacts select { field-sizing: content; }
+}

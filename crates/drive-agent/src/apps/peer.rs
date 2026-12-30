@@ -9,6 +9,10 @@
 //! {"provide_path":{"path":"/Volumes/Samples/kick.wav"}}
 //! {"blob":"<blake3>"}
 //!   -> {"hash":"<blake3>","size":N,"mtime":MS} | {"err":"…"}
+//! {"stat":{"provide_location":{…}}}
+//!   -> {"size":N,"mtime":MS} (and "hash", when it is known already)
+//! {"read":{"of":{"provide_location":{…}},"start":A,"end":B,"size":N,"mtime":MS}}
+//!   -> {"size":N,"mtime":MS}\n and the bytes | {"err":"…"}
 //! ```
 //!
 //! An answer means the file is fetchable from that device now as an
@@ -17,6 +21,10 @@
 //! a location's file inside its folder, a browsed file inside one of the
 //! device's roots (never `/proc`, `/sys`, `/dev` or the agent's folder), a
 //! blob only from the agent's own caches or its working copies' files.
+//!
+//! `stat` and `read` never hash the file: a song read while it arrives
+//! must not wait until the other computer has read all of it. What came is
+//! checked against the file's hash once it is whole (`live`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -36,10 +44,38 @@ const MAX_REQUEST: usize = 64 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Ask {
-    ProvideLocation { location: String, path: String },
-    ProvidePath { path: String },
+    ProvideLocation {
+        location: String,
+        path: String,
+    },
+    ProvidePath {
+        path: String,
+    },
     Blob(String),
+    /// What a file is, without reading it.
+    Stat(Box<Ask>),
+    /// Bytes `start..end` of a file that is still `size` bytes of `mtime`.
+    Read {
+        of: Box<Ask>,
+        start: u64,
+        end: u64,
+        size: u64,
+        mtime: i64,
+        /// The higher, the sooner, among what is being read now.
+        #[serde(default)]
+        rank: i32,
+    },
 }
+
+/// What an agent says to an ask it does not know (`stat` and `read` are
+/// newer than the rest).
+pub const UNKNOWN: &str = "a request this agent does not understand";
+/// The most one `read` gives.
+const READ_MOST: u64 = 64 << 20;
+/// A `read` goes from the disk to the line in pieces of this size.
+const PIECE: u64 = 1 << 20;
+/// And onto the line in pieces of this one.
+const SENT: usize = 64 << 10;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Answer {
@@ -83,10 +119,36 @@ impl ProtocolHandler for Handler {
                 let Ok(req) = recv.read_to_end(MAX_REQUEST).await else {
                     return;
                 };
-                let answer = match (serde_json::from_slice::<Ask>(&req), a.upgrade()) {
-                    (Ok(ask), Some(a)) => answer(&a, apps.upgrade().as_deref(), ask).await,
-                    (Err(_), _) => Answer {
-                        err: Some("a request this agent does not understand".into()),
+                let ask = serde_json::from_slice::<Ask>(&req)
+                    .ok()
+                    .filter(|ask| knows(&apps, ask));
+                let answer = match (ask, a.upgrade()) {
+                    (
+                        Some(Ask::Read {
+                            of,
+                            start,
+                            end,
+                            size,
+                            mtime,
+                            rank,
+                        }),
+                        Some(a),
+                    ) => {
+                        let _ = send.set_priority(rank);
+                        // (A content is the same whatever its file's time.)
+                        let mtime = (!matches!(*of, Ask::Blob(_))).then_some(mtime);
+                        let near = apps.upgrade();
+                        let file = blocking(move || file_of(&a, near.as_deref(), &of)).await;
+                        pace(&apps, rank, 0).await;
+                        read_out(&mut send, file, start..end, size, mtime, |n| {
+                            pace(&apps, rank, n)
+                        })
+                        .await;
+                        return;
+                    }
+                    (Some(ask), Some(a)) => answer(&a, apps.upgrade().as_deref(), ask).await,
+                    (None, _) => Answer {
+                        err: Some(UNKNOWN.into()),
                         ..Default::default()
                     },
                     (_, None) => Answer {
@@ -103,11 +165,176 @@ impl ProtocolHandler for Handler {
     }
 }
 
+/// Whether this agent knows `ask`: always, but for a test's older agent.
+fn knows(_apps: &Weak<Apps>, _ask: &Ask) -> bool {
+    #[cfg(test)]
+    if let Some(apps) = _apps.upgrade()
+        && apps.old.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return !matches!(_ask, Ask::Stat(_) | Ask::Read { .. });
+    }
+    true
+}
+
+/// Wait until `bytes` more may go out (0: for the way there and back):
+/// at once, but over a test's line.
+async fn pace(_apps: &Weak<Apps>, _rank: i32, _bytes: usize) {
+    #[cfg(test)]
+    {
+        let line = _apps
+            .upgrade()
+            .and_then(|a| a.line.lock().expect("line").clone());
+        match line {
+            Some(l) if _bytes == 0 => l.trip().await,
+            Some(l) => l.send(_rank, _bytes).await,
+            None => {}
+        }
+    }
+}
+
+/// The file an ask is for, confined as when it is made fetchable.
+fn file_of(a: &Agent, apps: Option<&Apps>, ask: &Ask) -> Result<PathBuf, String> {
+    match ask {
+        Ask::ProvideLocation { location, path } => a.location_file(location, path),
+        Ask::ProvidePath { path } => {
+            let (root, rel) = browsed(a, path)?;
+            a.browse_rules().resolve(&root, &rel)
+        }
+        Ask::Blob(hash) => blob_file(a, apps, hash),
+        Ask::Stat(_) | Ask::Read { .. } => Err(UNKNOWN.into()),
+    }
+}
+
+/// Size and time (ms) of a plain file.
+fn size_and_time(m: &std::fs::Metadata) -> Result<(u64, i64), String> {
+    if !m.is_file() {
+        return Err("not a file".into());
+    }
+    let ms = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    Ok((m.len(), ms))
+}
+
+async fn stat(
+    a: &Agent,
+    apps: Option<&Apps>,
+    ask: &Ask,
+) -> Result<drive_transfer::Provided, String> {
+    let file = file_of(a, apps, ask)?;
+    let meta = tokio::fs::metadata(&file)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (size, mtime) = size_and_time(&meta)?;
+    // Its hash, when saying it costs no reading.
+    let hash = match (ask, a.provider.get()) {
+        (Ask::Blob(hash), _) => hash.clone(),
+        (_, Some(p)) if p.hashed(&file).await => p.provide(&file).await?.hash,
+        _ => String::new(),
+    };
+    Ok(drive_transfer::Provided { hash, size, mtime })
+}
+
+/// Answer a `read`: a line that says what follows, then the bytes. A file
+/// that is not what the asker thinks it is gives none.
+async fn read_out<P: Future<Output = ()>>(
+    send: &mut iroh::endpoint::SendStream,
+    file: Result<PathBuf, String>,
+    range: std::ops::Range<u64>,
+    size: u64,
+    mtime: Option<i64>,
+    pace: impl Fn(usize) -> P,
+) {
+    let same = move |f: &std::fs::File| -> Result<(), String> {
+        let is = size_and_time(&f.metadata().map_err(|e| e.to_string())?)?;
+        if is.0 != size || mtime.is_some_and(|t| t != is.1) {
+            return Err("the file changed on its computer".into());
+        }
+        Ok(())
+    };
+    let opened = async {
+        let file = file?;
+        if range.start >= range.end || range.end > size || range.end - range.start > READ_MOST {
+            return Err("not a range of that file".to_string());
+        }
+        blocking(move || {
+            let f = crate::browse::open_read_only(&file).map_err(|e| e.to_string())?;
+            same(&f)?;
+            Ok(Arc::new(f))
+        })
+        .await
+    }
+    .await;
+    let head = Answer {
+        size,
+        mtime: mtime.unwrap_or(0),
+        err: opened.as_ref().err().cloned(),
+        ..Default::default()
+    };
+    let mut line = serde_json::to_vec(&head).expect("an answer serializes");
+    line.push(b'\n');
+    if send.write_all(&line).await.is_err() {
+        return;
+    }
+    let mut at = range.start;
+    if let Ok(f) = opened {
+        while at < range.end {
+            let n = PIECE.min(range.end - at);
+            let f = f.clone();
+            let piece = blocking(move || {
+                let mut buf = vec![0; n as usize];
+                super::live::read_at(&f, &mut buf, at).map_err(|e| e.to_string())?;
+                // (Written to while it was read: of no one version.)
+                same(&f)?;
+                Ok(buf)
+            });
+            let Ok(piece) = piece.await else {
+                // Cut short, not ended.
+                let _ = send.reset(1u32.into());
+                return;
+            };
+            for p in piece.chunks(SENT) {
+                pace(p.len()).await;
+                if send.write_all(p).await.is_err() {
+                    return;
+                }
+            }
+            at += n;
+        }
+    }
+    let _ = send.finish();
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 async fn answer(a: &Agent, apps: Option<&Apps>, ask: Ask) -> Answer {
+    if let Ask::Stat(of) = &ask {
+        return match stat(a, apps, of).await {
+            Ok(s) => Answer {
+                hash: (!s.hash.is_empty()).then_some(s.hash),
+                size: s.size,
+                mtime: s.mtime,
+                err: None,
+            },
+            Err(e) => Answer {
+                err: Some(e),
+                ..Default::default()
+            },
+        };
+    }
     let r = match &ask {
         Ask::ProvideLocation { location, path } => a.provide_location(location, path, false).await,
         Ask::ProvidePath { path } => provide_path(a, path).await,
         Ask::Blob(hash) => provide_blob(a, apps, hash).await,
+        Ask::Stat(_) | Ask::Read { .. } => Err(UNKNOWN.into()),
     };
     match r {
         Ok(p) => Answer {
@@ -129,6 +356,13 @@ async fn answer(a: &Agent, apps: Option<&Apps>, ask: Ask) -> Answer {
 /// A file of one of this device's disks, by its absolute path: confined to
 /// the root it is under, as browsing is.
 async fn provide_path(a: &Agent, path: &str) -> Result<drive_proto::Provided, String> {
+    let (root, rel) = browsed(a, path)?;
+    a.provide_browsed(&a.browse_rules(), &root, &rel, false)
+        .await
+}
+
+/// The disk an absolute path is on, and the path on it.
+fn browsed(a: &Agent, path: &str) -> Result<(String, String), String> {
     let p = Path::new(path);
     if !p.is_absolute() {
         return Err("not an absolute path".into());
@@ -144,8 +378,7 @@ async fn provide_path(a: &Agent, path: &str) -> Result<drive_proto::Provided, St
         .map_err(|_| "not under that disk")?
         .to_string_lossy()
         .into_owned();
-    a.provide_browsed(&a.browse_rules(), &root.mount, &rel, false)
-        .await
+    Ok((root.mount, rel))
 }
 
 /// Where this device keeps blob `hash`: its caches (the Drive tree's, or
@@ -166,7 +399,7 @@ pub(crate) fn blob_file(a: &Agent, apps: Option<&Apps>, hash: &str) -> Result<Pa
         return Ok(p);
     }
     if let Some(f) = a.pending.get(hash).and_then(|i| i.in_place)
-        && f.path.is_file()
+        && f.is_there()
     {
         return Ok(f.path);
     }
@@ -198,12 +431,49 @@ async fn provide_blob(
 }
 
 impl Apps {
-    async fn peer_conn(&self, addr: &drive_transfer::EndpointAddr) -> Result<Connection, String> {
-        if let Some(c) = self.conns.lock().expect("conns").get(&addr.id)
-            && c.close_reason().is_none()
-        {
-            return Ok(c.clone());
+    pub(super) async fn peer_conn(
+        &self,
+        addr: &drive_transfer::EndpointAddr,
+    ) -> Result<Connection, String> {
+        let known = || {
+            let conns = self.conns.lock().expect("conns");
+            conns
+                .get(&addr.id)
+                .filter(|c| c.close_reason().is_none())
+                .cloned()
+        };
+        if let Some(c) = known() {
+            return Ok(c);
         }
+        // Many asks at once (a song's files): one of them dials, and when
+        // that fails it failed for all of them.
+        let asked = std::time::Instant::now();
+        let dial = self.lock(&format!("dial:{}", addr.id));
+        let _one = dial.lock().await;
+        if let Some(c) = known() {
+            return Ok(c);
+        }
+        let failed = self
+            .undialled
+            .lock()
+            .expect("undialled")
+            .get(&addr.id)
+            .cloned();
+        if let Some((when, why)) = failed
+            && when > asked
+        {
+            return Err(why);
+        }
+        let dialled = self.dial(addr).await;
+        let mut undialled = self.undialled.lock().expect("undialled");
+        match &dialled {
+            Ok(_) => undialled.remove(&addr.id),
+            Err(e) => undialled.insert(addr.id, (std::time::Instant::now(), e.clone())),
+        };
+        dialled
+    }
+
+    async fn dial(&self, addr: &drive_transfer::EndpointAddr) -> Result<Connection, String> {
         let ep = self
             .a
             .provider
@@ -247,10 +517,15 @@ impl Apps {
         match r {
             Ok(ans) => Ok((addr, ans)),
             Err(e) => {
-                self.conns.lock().expect("conns").remove(&addr.id);
+                self.hang_up(&addr.id);
                 Err(e)
             }
         }
+    }
+
+    /// The connection to a device is no good: the next ask dials again.
+    pub(super) fn hang_up(&self, id: &drive_transfer::EndpointId) {
+        self.conns.lock().expect("conns").remove(id);
     }
 
     /// Where a device's endpoint is (the registry's last word).

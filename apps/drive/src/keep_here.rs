@@ -78,7 +78,7 @@ fn sending(reg: &LoroDoc, root: &str) -> Option<(u64, u64)> {
     else {
         return None;
     };
-    let status: Value = serde_json::from_str(&status.to_string()).ok()?;
+    let status: Value = serde_json::from_str(status.as_ref()).ok()?;
     let left = &status["sending"];
     let files = left["files"].as_u64().filter(|n| *n > 0)?;
     Some((files, left["bytes"].as_u64().unwrap_or(0)))
