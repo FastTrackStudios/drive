@@ -3,6 +3,7 @@
 use dioxus::prelude::*;
 
 use super::{Src, element, js_str};
+use crate::text_file::TextFile;
 use crate::{Anchor, ViewKind};
 
 /// Lines shown in the compact form.
@@ -19,7 +20,7 @@ pub fn TextView(
     on_save: Option<EventHandler<Vec<u8>>>,
 ) -> Element {
     let id = use_hook(super::fresh_id);
-    let mut text = use_signal(|| None::<Result<String, String>>);
+    let mut text = use_signal(|| None::<Result<TextFile, String>>);
     let mut editing = use_signal(|| false);
     let mut draft = use_signal(String::new);
     let mut rendered = use_signal(|| true);
@@ -27,15 +28,12 @@ pub fn TextView(
         let src = src.clone();
         move || {
             spawn(async move {
-                let t = src
-                    .bytes()
-                    .await
-                    .map(|b| String::from_utf8_lossy(&b).into_owned());
-                text.set(Some(t));
+                let t = src.bytes().await;
+                text.set(Some(t.map(|b| TextFile::read(&b))));
             });
         }
     });
-    let body = match text() {
+    let file = match text() {
         None => return rsx! { p { class: "dv-wait", "Loading…" } },
         Some(Err(e)) => return rsx! { p { class: "dv-err", "{e}" } },
         Some(Ok(t)) => t,
@@ -52,11 +50,11 @@ pub fn TextView(
 
     if editing() {
         let save = move |_| {
-            let t = draft();
+            let bytes = file.with(&draft());
+            text.set(Some(Ok(TextFile::read(&bytes))));
             if let Some(h) = on_save {
-                h.call(t.clone().into_bytes());
+                h.call(bytes);
             }
-            text.set(Some(Ok(t)));
             editing.set(false);
         };
         return rsx! {
@@ -81,6 +79,9 @@ pub fn TextView(
         };
     }
 
+    // What cannot be shown whole cannot be saved whole: it is read only.
+    let on_save = on_save.filter(|_| file.exact);
+    let body = file.text;
     let limit = if compact { COMPACT_LINES } else { MAX_LINES };
     let total = body.lines().count();
     let shown: String = if total > limit {

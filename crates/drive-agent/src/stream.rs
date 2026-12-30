@@ -92,6 +92,21 @@ pub(crate) async fn object_to_file(
     out.done().await
 }
 
+/// Wait until a file just written is on the disk; its length. Before it is
+/// renamed over anything: a power cut after the rename could otherwise
+/// leave an empty file where a whole one was.
+pub(crate) async fn on_disk(file: &Path) -> Result<u64, String> {
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(path)?;
+        crate::pending::sync_file(&f)?;
+        f.metadata().map(|m| m.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{}: {e}", file.display()))
+}
+
 /// A file on disk into `tmp`, a piece at a time, checked against `hash`
 /// (a cached blob into a working copy's folder).
 pub(crate) async fn file_to_file(src: &Path, hash: &str, tmp: &Path) -> Result<(), String> {
@@ -147,20 +162,35 @@ pub(crate) async fn response_to_file(
     out.finish(hash).await
 }
 
-/// Fill `dest` whole or not at all: `fill` writes a temp file beside it,
-/// renamed over `dest` only when `fill` succeeded.
+/// Whether `file` can be the blob `hash`: there, and not the empty file a
+/// power cut leaves of one that was being written.
+pub(crate) fn is_whole(file: &Path, hash: &str) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+        || (file.is_file() && hash == drive_files::hash::of_bytes(b""))
+}
+
+/// Fill `dest` whole or not at all, a power cut included: `fill` writes a
+/// temp file beside it, renamed over `dest` only when `fill` succeeded and
+/// its bytes are on the disk.
 pub(crate) async fn into_place<F, Fut>(dest: &Path, fill: F) -> Result<(), String>
 where
     F: FnOnce(PathBuf) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let tmp = tmp_beside(dest);
-    let done = match fill(tmp.clone()).await {
-        Ok(()) => tokio::fs::rename(&tmp, dest)
+    let done = async {
+        fill(tmp.clone()).await?;
+        on_disk(&tmp).await?;
+        tokio::fs::rename(&tmp, dest)
             .await
-            .map_err(|e| format!("{}: {e}", dest.display())),
-        Err(e) => Err(e),
-    };
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
+        let at = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::pending::sync_dir(&at))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{}: {e}", dest.display()))
+    }
+    .await;
     if done.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
@@ -336,6 +366,24 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left.len(), 1, "only the blob, no temp file: {left:?}");
+    }
+
+    /// What a power cut leaves of a file that was being written: there, and
+    /// empty.
+    #[test]
+    fn an_empty_file_is_not_the_blob_it_is_named_after() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("blob");
+        let (some, none) = (
+            drive_files::hash::of_bytes(b"take"),
+            drive_files::hash::of_bytes(b""),
+        );
+        assert!(!is_whole(&file, &some) && !is_whole(&file, &none));
+        std::fs::write(&file, b"").unwrap();
+        assert!(!is_whole(&file, &some));
+        assert!(is_whole(&file, &none), "a file that is empty");
+        std::fs::write(&file, b"take").unwrap();
+        assert!(is_whole(&file, &some));
     }
 
     /// A whole file `PUT` as a stream, and a body read back into a file:

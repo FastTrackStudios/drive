@@ -143,7 +143,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func modifyItem(_ item: NSFileProviderItem,
-                    baseVersion _: NSFileProviderItemVersion,
+                    baseVersion base: NSFileProviderItemVersion,
                     changedFields: NSFileProviderItemFields,
                     contents url: URL?,
                     options _: NSFileProviderModifyItemOptions = [],
@@ -160,7 +160,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 let moved = changedFields.contains(.parentItemIdentifier)
                     ? driveID(item.parentItemIdentifier) : nil
                 let now = try Agent.modify(driveID(item.itemIdentifier), name: renamed,
-                                           parent: moved, from: staged?.path)
+                                           parent: moved, from: staged?.path,
+                                           base: String(data: base.contentVersion, encoding: .utf8))
                 progress.completedUnitCount = 1
                 // Nothing is left pending: fields this provider does not
                 // keep (tags, dates set by hand) are taken as done.

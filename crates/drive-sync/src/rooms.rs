@@ -694,6 +694,17 @@ impl Rooms {
         read_room(self.ensure(&mut rooms, id).await, f)
     }
 
+    /// The version of each document open here now whose id ends in
+    /// `suffix`. It loads none and keeps none loaded.
+    pub async fn versions(&self, suffix: &str) -> Vec<(DocId, VersionVector)> {
+        let rooms = self.rooms.lock().await;
+        rooms
+            .iter()
+            .filter(|(id, _)| id.ends_with(suffix))
+            .map(|(id, r)| (id.clone(), r.doc.oplog_vv()))
+            .collect()
+    }
+
     /// Read a document without opening a room for it: its room if it has
     /// one open, else its stored snapshot (empty when there is none).
     pub async fn inspect<T>(&self, id: &str, f: impl FnOnce(&LoroDoc) -> T) -> T {
@@ -786,11 +797,12 @@ impl Rooms {
     }
 
     /// Save every changed document now (before a backup, before quitting).
-    pub async fn flush_now(&self) {
-        self.flush().await;
+    /// Whether all of them are on the disk.
+    pub async fn flush_now(&self) -> bool {
+        self.flush().await
     }
 
-    async fn flush(&self) {
+    async fn flush(&self) -> bool {
         let _guard = self.flushing.lock().await;
         let dirty: Vec<(DocId, u64, Vec<u8>)> = {
             let rooms = self.rooms.lock().await;
@@ -805,6 +817,7 @@ impl Rooms {
                 })
                 .collect()
         };
+        let mut all = true;
         for (id, rev, snapshot) in dirty {
             let size = snapshot.len() as u64;
             match self.store.save(&id, snapshot).await {
@@ -818,9 +831,11 @@ impl Rooms {
                     }
                 }
                 Err(e) => {
+                    all = false;
                     tracing::warn!(doc.id = %id, error = %e, "a document did not save");
                 }
             }
         }
+        all
     }
 }
