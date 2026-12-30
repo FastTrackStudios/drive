@@ -389,7 +389,10 @@ pub fn tee(
 pub fn fill(t: Arc<Transfer>, src: Source, blobs: BlobStore) {
     tokio::spawn(async move {
         let hash = src.hash.to_hex().to_string();
-        if blobs.has(&hash).await.unwrap_or(false) || !t.filling.lock().await.insert(hash.clone()) {
+        // One of another length was cut short here: fetched again.
+        if matches!(blobs.size(&hash).await, Ok(Some(n)) if n == src.size)
+            || !t.filling.lock().await.insert(hash.clone())
+        {
             return;
         }
         let result = async {
