@@ -134,10 +134,14 @@ pub fn Browser() -> Element {
     let destination = mobile::destination_of(&(navs.active().place)());
     let projects_space = space.clone();
     let edits = use_edits_provider();
-    let accessory = (mobile::uploads_showing(uploads) || any_not_saved(edits)).then(|| {
+    let offline = mobile::use_no_connection() && cfg!(feature = "mobile");
+    let uploading = mobile::uploads_showing(uploads);
+    let accessory = (uploading || offline || any_not_saved(edits)).then(|| {
         rsx! {
-            if mobile::uploads_showing(uploads) {
+            if uploading {
                 mobile::UploadAccessory {}
+            } else if offline {
+                mobile::NoConnection {}
             }
             NotSaved {}
         }
@@ -519,6 +523,16 @@ fn DriveTopBar() -> Element {
     let files = browsable(&place) || place == Place::Overview || !(nav.query)().is_empty();
     let grid = (nav.view)() == View::Grid;
     let inspecting = (nav.inspector)();
+    // A phone's only way up: an app opened again in the folder it was left in
+    // has no way back yet, so the arrow leads to the folder above.
+    let phone = shell.form() == app_shell::ui::FormFactor::Phone;
+    let above = use_crumbs(&space, &place)
+        .into_iter()
+        .rev()
+        .nth(1)
+        .and_then(|(_, up)| up)
+        .filter(|_| phone);
+    let can_back = nav.can_step(false) || above.is_some();
     let (sort, _) = (nav.sort)();
     let sort_menu = move |x: f64, y: f64| {
         let row = |label: &str, s: (Sort, bool)| {
@@ -602,9 +616,12 @@ fn DriveTopBar() -> Element {
                     }
                 }
             },
-            on_back: move |()| nav.step(false),
+            on_back: move |()| match &above {
+                Some(up) if !nav.can_step(false) => nav.go(up.clone()),
+                _ => nav.step(false),
+            },
             on_forward: move |()| nav.step(true),
-            can_back: nav.can_step(false),
+            can_back,
             can_forward: nav.can_step(true),
         }
     }
