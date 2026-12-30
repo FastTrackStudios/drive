@@ -943,6 +943,19 @@ async fn until(end: Option<tokio::time::Instant>) {
     }
 }
 
+/// The issuer being asked whether a connection's sign-in still holds.
+type Asking = std::pin::Pin<Box<dyn Future<Output = crate::auth::Recheck> + Send>>;
+
+/// The issuer's answer, once, when it is being asked; never otherwise.
+async fn answer(asking: &mut Option<Asking>) -> crate::auth::Recheck {
+    let still = match asking {
+        Some(asked) => asked.await,
+        None => std::future::pending().await,
+    };
+    *asking = None;
+    still
+}
+
 /// One client's connection, from its first message to its last.
 pub async fn serve(rooms: Arc<Rooms>, socket: WebSocket, local: bool) {
     serve_with(rooms, socket, local, None).await;
@@ -1248,6 +1261,9 @@ async fn session_for(
     let mut listings = drive_sync::Listings::default();
     let mut every = tokio::time::interval_at(tokio::time::Instant::now() + recheck, recheck);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The issuer being asked again. An issuer that is slow or gone is waited
+    // for beside the connection: it never holds up what comes in on it.
+    let mut asking: Option<Asking> = None;
     let ended = loop {
         let msg = tokio::select! {
             m = incoming.next() => match m {
@@ -1295,7 +1311,17 @@ async fn session_for(
                     let _ = out.send(ToClient::Error { message: "access changed: reconnect".into() });
                     break Ended::AccessNarrowed;
                 }
-                match rooms.auth.recheck(token.as_deref(), local).await {
+                if asking.is_none() {
+                    let (rooms, token) = (rooms.clone(), token.clone());
+                    asking = Some(Box::pin(async move {
+                        rooms.auth.recheck(token.as_deref(), local).await
+                    }));
+                }
+                continue;
+            }
+            still = answer(&mut asking) => {
+                let Some(old) = &who else { continue };
+                match still {
                     crate::auth::Recheck::Still(p) => {
                         // Gaining an org is fine; losing one (or everything)
                         // ends the connection, which may hold its documents.
