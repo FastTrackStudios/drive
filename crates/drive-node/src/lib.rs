@@ -261,7 +261,10 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
     // Named in the path, as its handler reads it (`Path`: a `+` is a plus):
     // the query may say the same, and nothing else.
     let mut parts = path.trim_start_matches('/').split('/');
-    if matches!(parts.next(), Some("index" | "fetch" | "browse")) {
+    if matches!(
+        parts.next(),
+        Some("index" | "fetch" | "browse" | "links" | "review" | "reviews")
+    ) {
         let named = parts.next().map(path_segment).transpose()?;
         return match (&named, found) {
             (Some(a), Some((_, b))) if *a != b => Err(StatusCode::BAD_REQUEST),
@@ -601,6 +604,10 @@ pub(crate) async fn build(
             m.blobs().expect("the media store opens")
         }),
     };
+    let previews = share::preview::Previews {
+        catalog: catalog.clone(),
+        sc: sidecar_store.clone(),
+    };
     let sidecar_routes = sidecars::Routes {
         sc: sidecar_store,
         rooms: rooms.clone(),
@@ -701,17 +708,27 @@ pub(crate) async fn build(
                 ))
                 .with_state(browse_routes),
         )
-        // Share links carry their own permission (the token).
+        // Links carry their own permission: the token, and the password
+        // where there is one.
+        .merge(link_routes(catalog.clone(), previews))
+        // The org's side of its links, and what was said on them.
         .merge(
             Router::new()
-                .route("/s/{space}/{token}", get(share::page))
-                .route("/s/{space}/{token}/file", get(share::file))
-                .route("/s/{space}/{token}/zip", get(share::zip))
-                .route("/s/{space}/{token}/grant", get(share::grant))
                 .route(
-                    "/s/{space}/{token}/comments",
-                    get(share::comments).post(share::comment),
+                    "/links/{space}",
+                    get(share::out::list).post(share::out::make),
                 )
+                .route(
+                    "/links/{space}/{token}",
+                    axum::routing::post(share::out::change).delete(share::out::take_back),
+                )
+                .route(
+                    "/links/{space}/{token}/version",
+                    axum::routing::post(share::out::version),
+                )
+                .route("/review/{space}/{project}", get(share::notes::project))
+                .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
+                .layer(axum::extract::DefaultBodyLimit::max(LINK_BODY_MAX))
                 .with_state(catalog.clone()),
         )
         // Built sites: public, like share links, and sandboxed: they are on
@@ -765,6 +782,41 @@ pub(crate) async fn build(
             sandbox::gate,
         ));
     (mount(api, apps, &opts.api_at), rooms)
+}
+
+/// The most a request about a link says: a note, a password, a name.
+const LINK_BODY_MAX: usize = 64 << 10;
+
+/// What a link's holder reaches (`/s/{space}/{token}`, share.rs): its page,
+/// its files and what they look and sound like, and what is said on them.
+fn link_routes(catalog: catalog::Catalog, previews: share::preview::Previews) -> Router {
+    use axum::routing::post;
+    use share::{notes, preview};
+    let files = Router::new()
+        .route("/s/{space}/{token}", get(share::page))
+        .route("/s/{space}/{token}/unlock", post(share::unlock))
+        .route("/s/{space}/{token}/data", get(share::poll))
+        .route("/s/{space}/{token}/file", get(share::file))
+        .route("/s/{space}/{token}/zip", get(share::zip))
+        .route("/s/{space}/{token}/grant", get(share::grant))
+        .route(
+            "/s/{space}/{token}/comments",
+            get(notes::comments).post(notes::comment),
+        )
+        .route("/s/{space}/{token}/comments/edit", post(notes::edit))
+        .route("/s/{space}/{token}/comments/delete", post(notes::delete))
+        .route("/s/{space}/{token}/comments/done", post(notes::done))
+        .route("/s/{space}/{token}/review", post(notes::review))
+        .with_state(catalog);
+    let looks = Router::new()
+        .route("/s/{space}/{token}/peaks", get(preview::peaks))
+        .route("/s/{space}/{token}/thumb", get(preview::thumb))
+        .route("/s/{space}/{token}/pages", get(preview::pages))
+        .route("/s/{space}/{token}/page", get(preview::page))
+        .with_state(previews);
+    files
+        .merge(looks)
+        .layer(axum::extract::DefaultBodyLimit::max(LINK_BODY_MAX))
 }
 
 /// The node's routes with each app mounted: its web build under its
@@ -1757,7 +1809,17 @@ mod query_tests {
         );
         assert_eq!(of("/stats?space=a%20b"), Ok(Some("a b".into())));
         assert_eq!(of("/shared?org=a"), Ok(Some("a".into())));
-        assert_eq!(of("/fetch/a/loc?path=x"), Ok(Some("a".into())));
+        for uri in [
+            "/fetch/a/loc?path=x",
+            "/index/a/loc",
+            "/links/a",
+            "/links/%61/0123456789abcdef/version",
+            "/links/a/0123456789abcdef?forget=1&space=a",
+            "/review/a/night-drive",
+        ] {
+            assert_eq!(of(uri), Ok(Some("a".into())), "{uri}");
+        }
+        assert_eq!(of("/links/a+b"), Ok(Some("a+b".into())));
         assert_eq!(of("/health"), Ok(None));
     }
 
@@ -1800,6 +1862,9 @@ mod query_tests {
             "/search?org=a",
             "/tree",
             "/tree?space=",
+            "/links/a?space=b",
+            "/review/a/night-drive?org=b",
+            "/fetch/a/loc?path=x&space=b",
         ] {
             assert_eq!(of(uri), Err(StatusCode::BAD_REQUEST), "{uri}");
         }

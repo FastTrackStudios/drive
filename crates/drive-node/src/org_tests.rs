@@ -22,6 +22,16 @@ struct Ask {
 /// Routes that are about no org, or carry their own permission: what they
 /// answer has nothing of an org without its token, hash or signature.
 const NO_ORG: &[&str] = &[
+    "/s/{space}/{token}/unlock",
+    "/s/{space}/{token}/data",
+    "/s/{space}/{token}/comments/edit",
+    "/s/{space}/{token}/comments/delete",
+    "/s/{space}/{token}/comments/done",
+    "/s/{space}/{token}/review",
+    "/s/{space}/{token}/peaks",
+    "/s/{space}/{token}/thumb",
+    "/s/{space}/{token}/pages",
+    "/s/{space}/{token}/page",
     "/sync",
     "/health",
     "/sandbox/status",
@@ -88,6 +98,20 @@ fn asks() -> Vec<Ask> {
             "/index/{space}/{location}",
             "/index/a/gone".into(),
             Vec::new(),
+        ),
+        get("/links/{space}", "/links/a".into()),
+        get("/review/{space}/{project}", "/review/a/missing".into()),
+        ask(
+            Method::DELETE,
+            "/links/{space}/{token}",
+            "/links/a/missing".into(),
+            vec![],
+        ),
+        ask(
+            Method::POST,
+            "/links/{space}/{token}/version",
+            "/links/a/missing/version".into(),
+            json(serde_json::json!({"location":"desk","path":"missing"})),
         ),
         in_query("/search", &format!("&q={SECRET}")),
         ask(

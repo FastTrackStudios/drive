@@ -751,9 +751,14 @@ impl Sandbox {
         drive_proto::org_of(id) == Some(self.cfg.space.as_str())
     }
 
-    /// Whether a guest sees `id` in a listing: a document of `S`, not its registry.
+    /// Whether a guest sees `id` in a listing: a document of `S`, not its
+    /// registry nor its links.
     pub fn shows(&self, id: &str) -> bool {
-        self.owns(id) && id != drive_files::space_doc(&self.cfg.space) && id.len() <= MAX_ID
+        let space = &self.cfg.space;
+        self.owns(id)
+            && id != drive_files::space_doc(space)
+            && id != drive_files::links::links_doc(space)
+            && id.len() <= MAX_ID
     }
 
     /// Whether a guest may open or change `id`: one it may see, and one of

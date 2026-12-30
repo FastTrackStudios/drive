@@ -190,11 +190,14 @@ what a node keeps: "every document in org X", "all media of record Y",
   without an issuer lists nobody.
 - **Removing someone** takes effect on every node that hears of it; what
   they already synced, they keep; keys for new data rotate.
-- **Share links** carry a capability: a document (and what it references,
-  read-only), a level (view, comment, edit) and an expiry. The cloud serves
-  the web app limited to that scope; a guest gets a temporary key tied to
-  the link; their edits are accepted only within it. "Save to my account"
-  turns a guest into a user and keeps their work.
+- **Share links** carry a capability. Built for files: one file, a folder
+  or a project's files, with what the recipient may do (download, notes,
+  approval), an expiry, a password and a number of downloads, in any
+  browser ([links.md](links.md)). Next, for a document: it (and what it
+  references, read-only), a level (view, comment, edit) and an expiry. The
+  cloud serves the web app limited to that scope; a guest gets a temporary
+  key tied to the link; their edits are accepted only within it. "Save to
+  my account" turns a guest into a user and keeps their work.
 - **End-to-end encryption** per org, optional: keys in the URL fragment for
   links; no server search or server-rendered share pages for that org.
 
@@ -211,10 +214,11 @@ presence, as in Google Docs); only identity and rights differ.
 | Account | signed-in users | device keys vouched for by the account |
 | Org role | members | account plus a signed membership |
 
-- A **link** carries scope (a document and what it references read-only,
-  a folder or a project), level (view, comment, suggest, edit), audience
-  (anyone, an org, named emails), and options (expiry, password,
-  downloads, presence); revoking it ends it everywhere at once.
+- A **link** carries scope (a file, a folder or a project; next: a document
+  and what it references read-only), level (view, comment, edit; next:
+  suggest), audience (anyone who has it; next: an org, named emails), and
+  options (expiry, password, downloads); taking it back ends it everywhere
+  at once. What is built is in [links.md](links.md).
 - Guests' edits are signed with the link's key; **signing up attaches that
   key to the new account**, so their work and access carry over.
 - **Public edit links** have rate limits, size caps and an owner's lock;
