@@ -292,19 +292,22 @@ pub async fn put_index(
         return Err(StatusCode::INSUFFICIENT_STORAGE);
     }
     let _one = c.rooms.store.one_index().await;
-    let index = drive_files::index::decode(&body).ok_or(StatusCode::BAD_REQUEST)?;
+    let index = drive_sync::blocking_work(|| drive_files::index::decode(&body))
+        .ok_or(StatusCode::BAD_REQUEST)?;
     if index.location != location {
         return Err(StatusCode::BAD_REQUEST);
     }
     let store = &c.rooms.store;
     let n = store.put_index(&space_id, &index).await.map_err(fail)?;
-    drop(index);
-    let hash = drive_files::hash::of_bytes(&body);
+    let (hash, body) = drive_sync::blocking_work(|| {
+        drop(index);
+        (drive_files::hash::of_bytes(&body), body.to_vec())
+    });
     store
         .note_index_blob(&space_id, &location, &hash)
         .await
         .map_err(fail)?;
-    c.blobs.put(body.to_vec()).await.map_err(fail)?;
+    c.blobs.put(body).await.map_err(fail)?;
     release_indexes(&c, &space_id, &location, INDEXES_KEPT).await;
     tracing::info!(index.space = %space_id, index.location = %location, index.entries = n, "an index came in");
     Ok(Json(serde_json::json!({ "hash": hash, "entries": n })))

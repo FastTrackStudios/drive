@@ -784,11 +784,14 @@ impl Store {
         space: &str,
         index: &LocationIndex,
     ) -> turso::Result<Vec<Change>> {
-        let mut order: Vec<u32> = (0..index.entries.len() as u32).collect();
-        order.sort_by(|a, b| {
-            index.entries[*a as usize]
-                .path
-                .cmp(&index.entries[*b as usize].path)
+        let order = drive_sync::blocking_work(|| {
+            let mut order: Vec<u32> = (0..index.entries.len() as u32).collect();
+            order.sort_by(|a, b| {
+                index.entries[*a as usize]
+                    .path
+                    .cmp(&index.entries[*b as usize].path)
+            });
+            order
         });
         let mut changes = Vec::new();
         let conn = self.reader().await;
@@ -803,7 +806,13 @@ impl Store {
             )
             .await?;
         let mut next = order.iter().copied().peekable();
+        // A cached database can return every row without yielding once.
+        let mut scanned = 0usize;
         while let Some(row) = rows.next().await? {
+            scanned += 1;
+            if scanned.is_multiple_of(512) {
+                tokio::task::yield_now().await;
+            }
             let rowid = int(row.get_value(0)?);
             let path = text(row.get_value(1)?);
             while let Some(i) =
@@ -877,7 +886,10 @@ impl Store {
                 )
                 .await?;
             let ext = |e: &IndexEntry| if e.dir { String::new() } else { ext_of(e.name()) };
-            for change in batch {
+            for (i, change) in batch.iter().enumerate() {
+                if i > 0 && i.is_multiple_of(512) {
+                    tokio::task::yield_now().await;
+                }
                 match *change {
                     Change::Gone(rowid) => {
                         delete.execute(vec![Value::Integer(rowid)]).await?;
@@ -924,12 +936,15 @@ impl Store {
     /// A location's files and bytes by extension, and its latest files, as
     /// `index` has them.
     async fn write_totals(&self, space: &str, index: &LocationIndex) -> turso::Result<()> {
-        let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
-        for e in index.entries.iter().filter(|e| !e.dir) {
-            let t = totals.entry(ext_of(e.name())).or_default();
-            t.0 += 1;
-            t.1 += e.size;
-        }
+        let (totals, newest) = drive_sync::blocking_work(|| {
+            let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+            for e in index.entries.iter().filter(|e| !e.dir) {
+                let t = totals.entry(ext_of(e.name())).or_default();
+                t.0 += 1;
+                t.1 += e.size;
+            }
+            (totals, latest(index, drive_files::now_ms()))
+        });
         let conn = self.begin().await?;
         let done = async {
             conn.execute(
@@ -963,7 +978,7 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .await?;
-            for e in latest(index, drive_files::now_ms()) {
+            for e in newest {
                 stmt.execute(vec![
                     Value::Text(space.into()),
                     Value::Text(index.location.clone()),

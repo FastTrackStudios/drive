@@ -44,3 +44,16 @@ pub use titles::Titled;
 
 #[cfg(test)]
 mod tests;
+
+/// A first join can open and export a large snapshot. Keep the room lock
+/// for consistency, but let Tokio replace this worker to drive sockets.
+/// Single-threaded embedders cannot hand off their worker.
+pub fn blocking_work<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
