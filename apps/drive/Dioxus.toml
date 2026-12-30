@@ -1,3 +1,13 @@
+# Drive's app build: one package, a window by feature (Cargo.toml):
+#
+#   web      the browser build the node serves
+#   desktop  `dx bundle --platform macos|linux --renderer native` (Blitz)
+#   iPhone   `just bundle-ios sim|device` (scripts/bundle/ios.sh), which is
+#            `dx bundle --platform ios --package-types ios --no-default-features --features mobile`:
+#            the same app in a web view, on the hosted node
+#
+# Paths are from apps/drive (dx runs here).
+
 [application]
 name = "drive-app"
 
@@ -28,3 +38,47 @@ minimum_system_version = "12.0"
 # The launcher entry: "Drive", and the window class the tray app sets.
 [bundle.deb]
 desktop_template = "linux/drive.desktop"
+
+# The iPhone build (feature `mobile`). Its identifier is the one the App Store
+# Connect record carries (TestFlight), and the one the issuer has the sign-in
+# redirect `app.fasttrackstudio.drive://auth/callback` registered for. The
+# icon and the launch colour are the asset catalog bundle/ios/Assets.xcassets,
+# which scripts/bundle/ios.sh compiles into the .app.
+[ios]
+deployment_target = "16.0"
+
+[ios.plist]
+# What iOS shows under the icon.
+CFBundleDisplayName = "Drive"
+CFBundleName = "Drive"
+# App Store Connect needs it; dx omits it.
+CFBundlePackageType = "APPL"
+MinimumOSVersion = "16.0"
+# The system's launch screen, on the app's own background (LaunchBackground in
+# the catalog), so opening it is not a white flash before a dark app.
+UILaunchScreen = { UIColorName = "LaunchBackground" }
+UIUserInterfaceStyle = "Dark"
+# ProMotion: without it an iPhone holds the webview to 60 Hz.
+CADisableMinimumFrameDurationOnPhone = true
+# A phone is upright (one column, a bottom tab pill); an iPad keeps every
+# orientation, so it keeps multitasking (App Store Connect 90474).
+"UISupportedInterfaceOrientations~iphone" = ["UIInterfaceOrientationPortrait"]
+"UISupportedInterfaceOrientations~ipad" = ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+UISupportedInterfaceOrientations = ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+# Files opened from Drive are kept in the app's own folder and handed to the
+# system's Quick Look and share sheet; nothing is asked of the photo library.
+ITSAppUsesNonExemptEncryption = false
+
+# The UIScene lifecycle (iOS 27 stops an app without it at launch). tao, the
+# window under Dioxus's webview, supplies its own scene delegate when multiple
+# scenes are supported, so none is named.
+[ios.plist.UIApplicationSceneManifest]
+UIApplicationSupportsMultipleScenes = true
+
+# Sign-in comes back on `<bundle id>://auth/callback` (crates/drive-dioxus
+# src/auth/sheet.rs): the scheme is the bundle id, so the system hands that
+# URL to this app alone.
+[[ios.plist.CFBundleURLTypes]]
+CFBundleURLName = "app.fasttrackstudio.drive"
+CFBundleTypeRole = "Editor"
+CFBundleURLSchemes = ["app.fasttrackstudio.drive"]

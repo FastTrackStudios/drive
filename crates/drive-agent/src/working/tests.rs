@@ -735,22 +735,37 @@ async fn a_save_overwritten_before_the_node_is_back_gives_way_to_the_newer_one()
     let first = drive_files::hash::of_bytes(b"first offline save");
     assert!(a.pending.has(&first));
     std::fs::write(&notes, b"second offline save, longer").unwrap();
-    a.reconcile(&w).await.unwrap();
-    let second = drive_files::hash::of_bytes(b"second offline save, longer");
-    assert!(a.pending.has(&second));
 
-    a.cfg.lock().unwrap().node = node;
+    // The bytes of the first are gone: letting it go asks for the working
+    // copy's next pass at once (the tree points at bytes no one holds until
+    // it runs).
+    a.cfg.lock().unwrap().node = node.clone();
     a.drain_pending(true).await;
-    assert!(on_node(&a, &second));
     assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
-    // Letting the first go asked for the working copy's next pass at once
-    // (the tree may point at bytes no one holds until it runs).
-    tokio::time::timeout(
+    let asked = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         a.reconcile_soon.notified(),
-    )
-    .await
-    .expect("a reconcile was asked for");
+    );
+    asked.await.expect("a reconcile was asked for");
+    a.reconcile(&w).await.unwrap();
+    let second = drive_files::hash::of_bytes(b"second offline save, longer");
+    a.drain_pending(true).await;
+    assert!(on_node(&a, &second));
+
+    // A pass that comes before the sender lets the older save go itself.
+    let _ = node_down(&a);
+    let third = drive_files::hash::of_bytes(b"third");
+    std::fs::write(&notes, b"third").unwrap();
+    a.reconcile(&w).await.unwrap();
+    assert!(a.pending.has(&third));
+    std::fs::write(&notes, b"the fourth save").unwrap();
+    a.reconcile(&w).await.unwrap();
+    let fourth = drive_files::hash::of_bytes(b"the fourth save");
+    assert!(a.pending.has(&fourth) && !a.pending.has(&third));
+    a.cfg.lock().unwrap().node = node;
+    a.drain_pending(true).await;
+    assert!(on_node(&a, &fourth));
+    assert!(a.pending.list().is_empty(), "{:?}", a.pending.list());
 }
 
 /// A working copy's file that already reached the node, and that this
@@ -1603,13 +1618,16 @@ async fn a_page_whose_last_version_is_lost_goes_on_with_both_texts() {
     let (a, _b, folder, _keep) = owned().await;
     let (w, _) = a.own("Studio/Songs").await.unwrap();
     let at = "Studio/Songs/Song B/Ideas.md";
-    crate::pages::create(&a, at, "In the Drive.\n")
+    let page = crate::pages::create(&a, at, "In the Drive.\n")
         .await
         .unwrap();
+    // (Nothing is lost before the node has answered.)
+    a.drive.synced(&page.doc_id).await;
     a.reconcile(&w).await.unwrap();
     // The view names a version nobody has.
     let other = loro::LoroDoc::new();
-    drive_spine::pages::write(&other, "On disk.\n").unwrap();
+    let synced = "What was synced last.\n";
+    drive_spine::pages::write(&other, synced).unwrap();
     other.commit();
     let file = folder.join("Song B/Ideas.md");
     std::fs::write(&file, b"On disk.\n").unwrap();
@@ -1617,6 +1635,7 @@ async fn a_page_whose_last_version_is_lost_goes_on_with_both_texts() {
     let mut view = super::state::View::load(&state);
     let s = view.files.get_mut("Song B/Ideas.md").unwrap();
     s.page_at = drive_spine::pages::version(&other);
+    s.hash = drive_files::hash::of_bytes(synced.as_bytes());
     view.save(&state).unwrap();
 
     a.reconcile(&w).await.unwrap();

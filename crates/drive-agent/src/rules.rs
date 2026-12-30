@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
 use crate::rules_fs::{self, TRASH_DIR};
+use crate::working::folder_id;
 use crate::{out, settle, start};
 
 /// A file modified this recently may still be being written: rules wait.
@@ -123,6 +124,10 @@ pub struct Engine {
     pub journal: LoroDoc,
     pub tags: LoroDoc,
     state: tokio::sync::Mutex<State>,
+    /// Location → its folder, seen to be the one with its files. A rule
+    /// that moves those away leaves nothing to know it by until it is
+    /// indexed again.
+    seen_there: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 /// What one run of one rule here came to.
@@ -247,6 +252,7 @@ impl Engine {
             journal,
             tags,
             state: tokio::sync::Mutex::new(state),
+            seen_there: Default::default(),
         }
     }
 
@@ -1046,8 +1052,16 @@ impl Engine {
             .into_iter()
             .find(|l| l.id == location && l.storage.is_empty())
             .ok_or_else(|| format!("{location} is not a folder of this device"))?;
-        a.still_there(&loc).await?;
-        Ok(PathBuf::from(loc.path))
+        let root = PathBuf::from(&loc.path);
+        let folder = folder_id(&root);
+        let seen = || self.seen_there.lock().expect("seen there");
+        if folder.is_none() || seen().get(location).copied() != folder {
+            a.still_there(&loc).await?;
+            if let Some(id) = folder {
+                seen().insert(location.to_string(), id);
+            }
+        }
+        Ok(root)
     }
 
     async fn copy(&self, a: &Agent, src: &Path, to: &Spot, e: &mut Entry) -> Result<Item, String> {
