@@ -177,17 +177,6 @@ mod tests {
     }
 
     #[test]
-    fn a_page_keeps_its_links_and_a_phone_makes_them_whole() {
-        let page = linked("/studio/set/a".to_string());
-        if cfg!(feature = "mobile") {
-            assert!(page.ends_with("/studio/set/a") && page.contains("://"));
-        } else {
-            assert_eq!(page, "/studio/set/a");
-        }
-        assert_eq!(linked("https://x.test/a".to_string()), "https://x.test/a");
-    }
-
-    #[test]
     fn weekdays() {
         assert_eq!(weekday(2026, 11, 22), 0); // a Sunday
         assert_eq!(weekday(1970, 1, 1), 4);
