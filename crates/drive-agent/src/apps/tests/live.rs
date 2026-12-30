@@ -221,16 +221,20 @@ async fn what_has_been_played_by_comes_last() {
             })
             .unwrap();
         s.plan(from_the_start(&s), Duration::ZERO).unwrap();
-        s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
+        let before = s.until_ready(SEC, 10 * SEC, |_| true).unwrap().bytes_done;
         line.set_rate(200_000);
         for at in 1..=20 {
             s.play_from(at * 3 * SEC / 2).unwrap();
         }
         line.set_rate(6_000_000);
-        let t = Instant::now();
-        let p = s.until_ready(SEC, 10 * SEC, |_| true).unwrap();
+        // By bytes, not by the clock, which a busy machine stretches: a
+        // second of the four tracks and what was on its way already, of the
+        // 34 MB it played by.
+        let p = s.until_ready(SEC, 30 * SEC, |_| true).unwrap();
         assert_eq!(p.at_ms, 30_000);
-        assert!(t.elapsed() < 4 * SEC, "{:?}", t.elapsed());
+        let came = p.bytes_done - before;
+        assert!(came < 10_000_000, "{came} bytes came first");
+        eprintln!("what_has_been_played_by: {came} bytes");
         let from = 44 + 20 * AUDIO;
         assert!(!s.file(0).unwrap().is_here(from, from + 5 * AUDIO));
     })
