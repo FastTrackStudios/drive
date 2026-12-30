@@ -304,7 +304,7 @@ fn for_one_connected(status: &Status, around: &Around, quiet: bool) -> Vec<Strin
         parts.push("checking a change");
     }
     if around.cut_off {
-        parts.push("not connected to the node");
+        parts.push("not connected to the server");
     }
     if status.sending.files > 0 {
         parts.push("don't shut down yet");
@@ -314,9 +314,9 @@ fn for_one_connected(status: &Status, around: &Around, quiet: bool) -> Vec<Strin
             parts.push("up to date");
         }
         parts.push(match (status.own_node, around.here) {
-            (false, _) => "every change is on the node",
-            (true, true) => "on this computer's own node",
-            (true, false) => "on its own node",
+            (false, _) => "safe to shut down",
+            (true, true) => "the server runs on this computer",
+            (true, false) => "the server runs on it",
         });
     }
     let mut parts: Vec<String> = parts.into_iter().map(String::from).collect();
@@ -497,21 +497,18 @@ mod tests {
             ..Default::default()
         };
         let level = Status::default();
-        assert_eq!(
-            words(&level, &here),
-            "Up to date · every change is on the node"
-        );
+        assert_eq!(words(&level, &here), "Up to date · safe to shut down");
         let own = Status {
             own_node: true,
             ..Default::default()
         };
         assert_eq!(
             words(&own, &here),
-            "Up to date · on this computer's own node"
+            "Up to date · the server runs on this computer"
         );
         assert_eq!(
             words(&own, &Around::default()),
-            "Up to date · on its own node"
+            "Up to date · the server runs on it"
         );
         assert_eq!(
             words(&sending(3, 0), &here),
@@ -542,7 +539,7 @@ mod tests {
         };
         assert_eq!(
             words(&level, &around),
-            "2 files changed on two computers · every change is on the node · checked 3 min ago"
+            "2 files changed on two computers · safe to shut down · checked 3 min ago"
         );
         // A change seen and not looked at yet: nothing is promised.
         let changed = Around {
@@ -555,10 +552,10 @@ mod tests {
             here: true,
             ..Default::default()
         };
-        assert_eq!(words(&level, &cut_off), "Not connected to the node");
+        assert_eq!(words(&level, &cut_off), "Not connected to the server");
         assert_eq!(
             words(&sending(2, 0), &cut_off),
-            "Waiting to send 2 files (2000 B) · not connected to the node · don't shut down yet"
+            "Waiting to send 2 files (2000 B) · not connected to the server · don't shut down yet"
         );
     }
 

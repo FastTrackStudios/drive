@@ -114,9 +114,9 @@ went away, the node writes (`devices.<id>.seen`).
 The Drive app shows it as one line on the folder, on a project part and on
 the Devices page, `drive status` on the device itself:
 
-- *Up to date · every change is on the node*. With the node on that same
-  computer it says *on its own node* instead: turned off, it takes the node
-  with it.
+- *Up to date · safe to shut down*: every change is on the server (the
+  node). With the node on that same computer it says *the server runs on it*
+  instead: turned off, it takes the node with it.
 - *Sending 3 files (1.2 GB) · don't shut down yet*
 - *Went offline with 2 files only on its disk · last seen 14:02*
 
