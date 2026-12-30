@@ -27,6 +27,11 @@ just release-notes v26.11.0  # a tag's notes
 - A commit not on `origin/main`.
 - A commit that is already released.
 - A commit older than the latest release.
+- A commit the iPhone app does not compile from. Only a Mac with Xcode can
+  say: run it on one, or set `DRIVE_MAC=user@host:/folder` to have one asked
+  over ssh (the folder keeps the build for the next time). `just ci-ios [sha]`
+  is this check alone; `just release --no-ios` leaves it out, when no Mac can
+  be reached.
 
 The next version is the current month's next `MICRO`: `MICRO` counts up
 within a month and restarts at `0` in a new one. The release notes come

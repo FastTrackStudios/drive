@@ -7,8 +7,13 @@
 #
 #   release.sh plan                  latest tag, what main holds since, the next version
 #   release.sh notes [tag]           a tag's notes (default: the draft for origin/main)
-#   release.sh release [--dry-run] [--yes] [sha]
-#                                    tag origin/main (or sha, on main) as the next version
+#   release.sh release [--dry-run] [--yes] [--no-ios] [sha]
+#                                    tag origin/main (or sha, on main) as the next version,
+#                                    once the phone's app compiles from it
+#   release.sh ios [sha]             whether the phone's app compiles from a commit
+#                                    (default: HEAD). Only a Mac with Xcode can say: this
+#                                    one, or DRIVE_MAC=user@host:/folder over ssh (the
+#                                    folder keeps the build for the next time)
 #   release.sh stamp X.Y.Z           write the version into this checkout (uncommitted)
 #   release.sh guard                 in CI: the checkout is a stamped v* tag on main
 #   release.sh publish DIR           in CI: the GitHub Release for the tag, with DIR's files
@@ -91,12 +96,34 @@ cmd_notes() {
   notes_between "$prev" "$tag"
 }
 
+# Unpacks a commit (a tar on stdin) into `$1`/src and compiles the phone's app.
+# Everything is as new as now (`-m`): cargo goes by the files' times, and a
+# commit older than the last check would pass for one already compiled.
+IOS_CHECK='set -e; mkdir -p "$1"; rm -rf "$1/src"; mkdir "$1/src"; tar -xmf - -C "$1/src"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$1/target}" bash "$1/src/scripts/bundle/ios.sh" check'
+
+cmd_ios() {
+  local sha
+  sha="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
+  echo "the phone's app, compiled from $(git log -1 --format='%h %s' "$sha")"
+  if [ -n "${DRIVE_MAC:-}" ]; then
+    local dir="${DRIVE_MAC#*:}"
+    [[ "$DRIVE_MAC" == *:/?* && "$dir" =~ ^[A-Za-z0-9._/-]+$ ]] || die "DRIVE_MAC is user@host:/folder, not $DRIVE_MAC"
+    git archive "$sha" | ssh "${DRIVE_MAC%%:*}" "bash -c $(printf '%q' "$IOS_CHECK") ios $dir"
+  elif [ "$(uname)" = Darwin ]; then
+    git archive "$sha" | bash -c "$IOS_CHECK" ios "$PWD/target/ios-check"
+  else
+    die "the phone's app compiles only on a Mac: set DRIVE_MAC=user@host:/folder"
+  fi || die "the phone's app does not compile from $(git rev-parse --short "$sha")"
+}
+
 cmd_release() {
-  local dry=false yes=false sha=""
+  local dry=false yes=false ios=true sha=""
   for a in "$@"; do
     case "$a" in
       --dry-run) dry=true ;;
       --yes) yes=true ;;
+      --no-ios) ios=false ;;
       -*) die "unknown flag $a" ;;
       *) sha="$a" ;;
     esac
@@ -119,6 +146,7 @@ cmd_release() {
   echo "$notes"
   echo
   if $dry; then echo "(dry run: no tag)"; return; fi
+  if $ios; then cmd_ios "$sha"; else echo "(the phone's app was not compiled: --no-ios)"; fi
   if ! $yes && [ -t 0 ]; then
     read -r -p "Tag and push $next? This starts the release build. [y/N] " ok
     [ "$ok" = y ] || [ "$ok" = Y ] || die "not tagged"
@@ -200,9 +228,10 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   notes) shift; cmd_notes "$@" ;;
   release) shift; cmd_release "$@" ;;
+  ios) shift; cmd_ios "$@" ;;
   stamp) shift; cmd_stamp "$@" ;;
   guard) shift; cmd_guard "$@" ;;
   publish) shift; cmd_publish "$@" ;;
   self-test) shift; cmd_self_test "$@" ;;
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

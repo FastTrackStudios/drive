@@ -11,7 +11,7 @@ use app_shell::ui::{
     SidebarMode, SidebarSection, SidebarState, SidebarSwitcher, TabCtx, TabKind, TabKinds, Tabs,
     ToolbarButton, ToolbarGroup, TopBar, icons, use_shell, use_sidebar_mode,
 };
-use app_shell::{PaneId, Target, Theme, Workspace};
+use app_shell::{PaneId, Side, Target, Theme, Workspace};
 use dioxus::prelude::*;
 use drive_dioxus::ui::Avatars;
 use drive_dioxus::{Status, use_doc, use_docs, use_drive};
@@ -128,6 +128,11 @@ pub fn narrow(shell: Shell) -> bool {
 /// Open `at` in a new tab beside the active one.
 pub fn open_tab(shell: Shell, at: At, title: &str) {
     shell.open(new_pane(at, title), Target::Tab);
+}
+
+/// Open `at` to the right of what is open, both in sight.
+pub fn open_beside(shell: Shell, at: At, title: &str) {
+    shell.open(new_pane(at, title), Target::Split(Side::Right));
 }
 
 #[component]

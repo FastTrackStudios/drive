@@ -299,8 +299,11 @@ pub fn DeviceState(files: Doc, reg: Doc, device: String) -> Element {
         .filter_map(|w| tree::parse_id(&w.root));
     let two = use_two(&files, Look::Under(roots.collect()));
     let around = around_now(&reg, &device, &two.read());
+    // That it is off, and since when, is said beside its name.
+    let line = stands(standing::of_device(&r, &device), &around)
+        .filter(|line| line.warn || around.gone.is_none());
     rsx! {
-        if let Some(line) = stands(standing::of_device(&r, &device), &around) {
+        if let Some(line) = line {
             span { class: line.class("pgunder"), "{line.text}" }
         }
     }

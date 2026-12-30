@@ -13,6 +13,9 @@
 //! where everybody's changes meet, puts it back beside the file
 //! ([`keep_displaced`]) and notes that it did (`kept:<device>`).
 //!
+//! A copy says what it is of (`beside`: the file and the version), so when
+//! two nodes put the same save back, one of the two goes ([`twice`]).
+//!
 //! An earlier Drive writes no record. For what it saved, the document's own
 //! history says whether it knew of the other version ([`History`]).
 //!
@@ -21,7 +24,7 @@
 //! anything but the agent itself (a command, a browser's tab) adds its own
 //! document's id to the device's ([`writer`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use loro::{
     ContainerID, ID, JsonMapOp, JsonOpContent, LoroDoc, LoroMap, LoroResult, LoroValue, TreeID,
@@ -33,6 +36,7 @@ use crate::tree::{self, Entry};
 
 const SAVED: &str = "save:";
 const KEPT: &str = "kept:";
+const BESIDE: &str = "beside";
 
 /// Who saves, and how devices are called in the names of conflict copies.
 #[derive(Clone, Copy, Debug)]
@@ -309,20 +313,37 @@ pub fn has_displaced(doc: &LoroDoc, id: TreeID, history: &History) -> bool {
     })
 }
 
-/// Put the displaced saves of `files` beside them; the copies made. Done in
-/// one place only (the node), so two devices don't both make one.
+/// The versions of file `id` that [`keep_displaced`] would keep and that can
+/// wait: the file's records alone say they were displaced, so they still do
+/// later.
+pub fn can_wait(doc: &LoroDoc, id: TreeID) -> Vec<String> {
+    let e = tree::entry(doc, id).filter(|e| !e.dir);
+    let m = tree::meta(doc, id).ok();
+    e.zip(m).map_or_else(Vec::new, |(e, m)| {
+        let records = Records::of(&m);
+        let lost = records.displaced(&e.hash, None);
+        lost.into_iter().map(|(_, s)| s.hash.clone()).collect()
+    })
+}
+
+/// Put the displaced saves of `files` beside them, but those of `not_yet`
+/// (by hash); the copies made. Done in one place only (the node), so two
+/// devices don't both make one.
 pub fn keep_displaced(
     doc: &LoroDoc,
     files: impl IntoIterator<Item = TreeID>,
     history: &History,
     names: &HashMap<String, String>,
+    not_yet: &HashSet<String>,
 ) -> LoroResult<Vec<TreeID>> {
     let mut out = Vec::new();
     for id in files {
         if let Some(e) = tree::entry(doc, id).filter(|e| !e.dir) {
             let m = tree::meta(doc, id)?;
             let past = history.past_of(id, &e.hash);
-            out.extend(keep(doc, &e, &m, past, names, |_, _| true)?);
+            out.extend(keep(doc, &e, &m, past, names, |_, s| {
+                !not_yet.contains(&s.hash)
+            })?);
             for w in history.displaced(id, &e, &Records::of(&m)) {
                 let version = Version {
                     content: Content {
@@ -405,6 +426,7 @@ fn put_beside(
         && let Some(x) = copies().find(|x| x.hash == v.made_from)
     {
         tree::set_content_at(doc, x.id, size, hash, v.at)?;
+        mark(doc, x.id, e.id, hash)?;
         return Ok(Some(x.id));
     }
     let id = v.device.split(WRITER).next().unwrap_or_default();
@@ -419,7 +441,64 @@ fn put_beside(
     });
     let id = tree::create_file(doc, parent, &name)?;
     tree::set_content_at(doc, id, size, hash, v.at)?;
+    mark(doc, id, e.id, hash)?;
     Ok(Some(id))
+}
+
+/// Say that `copy` holds the version `hash` of file `of`.
+fn mark(doc: &LoroDoc, copy: TreeID, of: TreeID, hash: &str) -> LoroResult<()> {
+    let m = tree::meta(doc, copy)?;
+    m.insert(BESIDE, format!("{} {hash}", tree::id_string(of)))
+}
+
+/// What a copy is of, while it is as it was made: in its folder, with its
+/// name and its content.
+#[derive(PartialEq, Eq, Hash)]
+struct Beside {
+    parent: Option<TreeID>,
+    mark: String,
+    name: String,
+}
+
+fn untouched(doc: &LoroDoc, id: TreeID) -> Option<Beside> {
+    let e = tree::entry(doc, id).filter(|e| !e.dir && !e.hash.is_empty())?;
+    let mark = match tree::meta(doc, id).ok()?.get(BESIDE)? {
+        ValueOrContainer::Value(LoroValue::String(s)) => s.to_string(),
+        _ => return None,
+    };
+    let hash = mark.split_once(' ').map(|(_, hash)| hash);
+    if hash != Some(e.hash.as_str()) || tree::in_trash(doc, id) {
+        return None;
+    }
+    Some(Beside {
+        parent: tree::parent_of(doc, id),
+        mark,
+        name: parse(&e.name)?.of,
+    })
+}
+
+/// The copies that are there twice, of those beside any of `among`: two
+/// nodes put the same save back before they heard of each other. The same
+/// one of the two everywhere, so that one stays.
+pub fn twice(doc: &LoroDoc, among: impl IntoIterator<Item = TreeID>) -> Vec<TreeID> {
+    let mut out = Vec::new();
+    let mut looked_at = HashSet::new();
+    for id in among {
+        let Some(of) = untouched(doc, id) else {
+            continue;
+        };
+        let there = tree::children(doc, of.parent);
+        let same = there
+            .iter()
+            .map(|x| x.id)
+            .filter(|x| untouched(doc, *x).as_ref() == Some(&of));
+        let mut same: Vec<TreeID> = same.collect();
+        same.sort_by_key(|x| (x.peer, x.counter));
+        if looked_at.insert(of) {
+            out.extend(same.into_iter().skip(1));
+        }
+    }
+    out
 }
 
 /// Content given to a file, as the document's history has it.
@@ -735,7 +814,9 @@ mod tests {
     fn displaced(doc: &LoroDoc, since: &VersionVector) -> usize {
         let history = History::since(doc, since);
         let ids = history.files();
-        let n = keep_displaced(doc, ids, &history, &names()).unwrap().len();
+        let n = keep_displaced(doc, ids, &history, &names(), &HashSet::new())
+            .unwrap()
+            .len();
         doc.commit();
         n
     }

@@ -861,7 +861,7 @@ fn Fields(
         div { class: "sallow",
             if !compact { Allow { label: "Download", on: d.download, on_press: move |()| draft.with_mut(|d| d.download = !d.download) } }
             Allow { label: "Comments", on: d.comments, on_press: move |()| draft.with_mut(|d| d.comments = !d.comments) }
-            if project { Allow { label: "Keep on server", on:d.keep, on_press:move |()|draft.with_mut(|d|d.keep=!d.keep) } }
+            if project { Allow { label: "Keep on server", on:d.keep, on_press:move |()|draft.with_mut(|d|d.keep = !d.keep) } }
             Allow { label: "Approval", on: d.approve, on_press: move |()| draft.with_mut(|d| d.approve = !d.approve) }
         }
         if !compact { Delivery { draft, locked } }

@@ -6,8 +6,10 @@
 #   sim          a debug .app for the simulator, signed ad hoc
 #   sim-release  the same, built release
 #   device       a release .app for a phone; TestFlight's signing step signs it
+#   check        no .app: only whether the phone's app compiles (every release
+#                asks before it is tagged, scripts/release.sh)
 #
-# Prints the .app's path last.
+# Prints the .app's path last (`check` prints none).
 #
 # What dx doesn't do, and this does:
 #   - Xcode's compilers: nix's stdenv (and a Nix profile on PATH) can put
@@ -32,9 +34,10 @@ case "$mode" in
     sim) target=aarch64-apple-ios-sim; profile=debug; flags=(); sdk=iphonesimulator ;;
     sim-release) target=aarch64-apple-ios-sim; profile=release; flags=(--release); sdk=iphonesimulator ;;
     device) target=aarch64-apple-ios; profile=release; flags=(--release); sdk=iphoneos ;;
-    *) echo "usage: $0 sim|sim-release|device" >&2; exit 2 ;;
+    check) target=aarch64-apple-ios ;;
+    *) echo "usage: $0 sim|sim-release|device|check" >&2; exit 2 ;;
 esac
-dx="$(find_dx)"
+[ "$mode" = check ] || dx="$(find_dx)"
 rustup target add "$target" >&2
 
 bin_ios="$ROOT/target/bin-ios"
@@ -55,6 +58,11 @@ export CC_aarch64_apple_ios="$bin_ios/clang-iphoneos"
 export CXX_aarch64_apple_ios="$bin_ios/clang++-iphoneos"
 export CC_aarch64_apple_ios_sim="$bin_ios/clang-iphonesimulator"
 export CXX_aarch64_apple_ios_sim="$bin_ios/clang++-iphonesimulator"
+
+if [ "$mode" = check ]; then
+    cd "$ROOT"
+    exec cargo check --locked --target "$target" -p drive-app --no-default-features --features mobile
+fi
 
 # Where dx writes the bundle: under CARGO_TARGET_DIR when the runner sets one
 # (its build disk), else this checkout's target/.
