@@ -677,6 +677,19 @@ fn short_date(ms: i64) -> String {
     format!("{month} {year}")
 }
 
+fn is_a(i: &Item, kind: &str) -> bool {
+    i.kind.id == kind || i.kind.parent == kind
+}
+
+/// A list row's small picture: not a sound's, whose waveform is a dash
+/// there, nor a text's, whose page of words is a white square.
+pub fn row_thumb(i: &Item, space: &str) -> Option<String> {
+    if is_a(i, "audio") || is_a(i, "text") {
+        return None;
+    }
+    sidecar_url(i, space, drive_sidecars::Kind::Thumb256)
+}
+
 /// A folder in a new tab (the middle button, or its menu).
 fn open_in_tab(nav: Nav, shell: Shell, item: &Item) {
     if let Some(place) = folder_place(item) {
@@ -723,8 +736,11 @@ fn ItemCell(
         if away { " away" } else { "" }
     );
     let at = (show_at || tells_where(&i)).then(|| crate::results::place_line(&i));
-    let open = move |i: &Item| match folder_place(i) {
-        Some(p) => nav.go(p),
+    let open = move |i: &Item, e: &MouseEvent| match folder_place(i) {
+        Some(p) => {
+            select::went(nav, e);
+            nav.go(p);
+        }
         None => look::press(nav, shell, i.clone()),
     };
     let (down, press, tab, twice, menu) = (i.clone(), i.clone(), i.clone(), i.clone(), i.clone());
@@ -734,11 +750,11 @@ fn ItemCell(
         None if i.dir => String::new(),
         None => human(i.size),
     };
-    // A sound's picture is its waveform: no more than a dash in a list.
-    let sound = i.kind.id == "audio" || i.kind.parent == "audio";
-    let thumb = (grid || !sound)
-        .then(|| sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256))
-        .flatten();
+    let thumb = if grid {
+        sidecar_url(&i, &space, drive_sidecars::Kind::Thumb256)
+    } else {
+        row_thumb(&i, &space)
+    };
     rsx! {
         div {
             class: "{class}",
@@ -755,8 +771,11 @@ fn ItemCell(
             onpointerup: move |_| hold.up(),
             onpointercancel: move |_| hold.up(),
             onclick: move |e: MouseEvent| {
-                if !hold.was_long() && !select::press(nav, &press, e.modifiers()) {
-                    open(&press);
+                if hold.was_long() || select::is_second(nav, &e) {
+                    return;
+                }
+                if !select::press(nav, &press, e.modifiers()) {
+                    open(&press, &e);
                 }
             },
             onmousedown: move |e: MouseEvent| {
@@ -773,7 +792,7 @@ fn ItemCell(
             },
             ondoubleclick: move |e: MouseEvent| {
                 let m = e.modifiers();
-                if !(choosing || m.shift() || m.meta() || m.ctrl()) {
+                if !(choosing || m.shift() || m.meta() || m.ctrl() || select::is_second(nav, &e)) {
                     look::open(nav, twice.clone());
                 }
             },
@@ -792,7 +811,7 @@ fn ItemCell(
                     }
                 }
             }
-            KindIcon { icon: icon(&i.kind.icon), thumb, class: if sound { "sound" } else { "" } }
+            KindIcon { icon: icon(&i.kind.icon), thumb, class: if is_a(&i, "audio") { "sound" } else { "" } }
             if photo {
                 if !is_picture(&i) {
                     Name { class: "cname", name: i.name.clone() }

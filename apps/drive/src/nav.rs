@@ -218,6 +218,8 @@ pub struct Nav {
     pub preview: Signal<bool>,
     /// The items on screen, in their order (what the arrow keys walk).
     pub visible: CopyValue<Rc<Vec<Item>>>,
+    /// The click that opened the folder it is in ([`crate::select`]).
+    pub went: CopyValue<Option<crate::select::Click>>,
     /// The box its page scrolls in.
     pub page: PageBox,
     /// The picked item's details are asked for (a phone: they are a sheet).
@@ -234,6 +236,7 @@ impl Nav {
         let (store, debug, owner) = (navs.store, navs.debug, navs.owner);
         Nav {
             pane: CopyValue::new_in_scope(pane.to_string(), owner),
+            went: CopyValue::new_in_scope(None, owner),
             store,
             place: Signal::new_in_scope(state.at.place, owner),
             back: Signal::new_in_scope(Vec::new(), owner),
