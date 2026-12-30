@@ -96,6 +96,7 @@ const CSS: &str = "
 #[component]
 pub fn CommentsPanel(
     target: Target,
+    #[props(default)] on_a_link: bool,
     #[props(default)] version: String,
     #[props(default)] now_ms: Option<i64>,
     #[props(default)] on_seek: Option<EventHandler<i64>>,
@@ -160,6 +161,11 @@ pub fn CommentsPanel(
     let review = comments::reviews(&d)
         .into_iter()
         .find(|r| r.version == version);
+    let older: Vec<_> = comments::unsaid(&threads)
+        .map(|t| t.root.id.clone())
+        .collect();
+    let count = older.len();
+    let doc_old = doc.clone();
     let shown: Vec<Thread> = threads
         .into_iter()
         .filter(|t| show_resolved() || !t.root.resolved)
@@ -246,6 +252,17 @@ pub fn CommentsPanel(
                     if r.state == "approved" { "Approved by {r.by}, {ago(r.at)}" } else { "Changes asked by {r.by}, {ago(r.at)}" }
                 }
             }
+            if on_a_link && count > 0 {
+                div { class: "dcm-act",
+                    if count == 1 { "1 older note is not shown on links" }
+                    else { "{count} older notes are not shown on links" }
+                    button { title: "Show these threads on all links to this file", onclick: move |_| {
+                        doc_old.edit(|d| {
+                            for id in &older { let _ = comments::show(d,id,true); }
+                        });
+                    }, "Show on links" }
+                }
+            }
             if shown.is_empty() {
                 span { class: "dcm-empty", "No comments yet." }
             }
@@ -254,6 +271,9 @@ pub fn CommentsPanel(
                     let rid = t.root.id.clone();
                     let (doc_r, doc_d) = (doc.clone(), doc.clone());
                     let (rid_r, rid_d, rid_p) = (rid.clone(), rid.clone(), rid.clone());
+                    let doc_link = doc.clone();
+                    let thread_id = rid.clone();
+                    let public = t.root.shown;
                     let mine = t.root.author == author;
                     let res = t.root.resolved;
                     let author_r = author.clone();
@@ -275,6 +295,11 @@ pub fn CommentsPanel(
                                         });
                                     },
                                     if res { "Reopen" } else { "Resolve" }
+                                }
+                                if on_a_link && t.root.link.is_empty() && !t.root.deleted {
+                                    button { onclick: move |_| {
+                                        doc_link.edit(|d| { let _ = comments::show(d,&thread_id,!public); });
+                                    }, if public { "Hide from links" } else { "Show on links" } }
                                 }
                                 if mine {
                                     button {

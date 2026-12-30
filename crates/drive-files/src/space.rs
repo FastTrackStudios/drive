@@ -745,6 +745,17 @@ pub fn locations(doc: &LoroDoc) -> Vec<Location> {
     out
 }
 
+/// A shared location has an availability flag instead of a device identity.
+pub fn location_online(doc: &LoroDoc, location: &Location, online: &[String]) -> bool {
+    if !location.device.is_empty() {
+        return online.contains(&location.device);
+    }
+    matches!(
+        child(&doc.get_map("locations"), &location.id).and_then(|m| m.get("on")),
+        Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+    )
+}
+
 pub fn remove_location(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
     doc.get_map("locations").delete(id)
 }
