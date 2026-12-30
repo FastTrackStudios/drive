@@ -20,6 +20,7 @@ mod live;
 mod opening;
 mod saving;
 mod state;
+mod trouble;
 
 #[cfg(unix)]
 fn mode_of(p: &Path) -> u32 {

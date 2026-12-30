@@ -383,9 +383,9 @@ impl Fill {
             .await
             .map_err(away)?
             .map_err(|e| {
-                Fault::Disk(match e.kind() {
-                    std::io::ErrorKind::StorageFull => "this computer's disk is full".into(),
-                    _ => format!("this computer's disk: {e}"),
+                Fault::Disk(match super::super::room::said(&e) {
+                    full if full == super::super::room::FULL => full,
+                    why => format!("this computer's disk: {why}"),
                 })
             })?;
         let n = n as u64;

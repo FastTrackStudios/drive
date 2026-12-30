@@ -452,6 +452,23 @@ time of the file on this disk. Following a hundred files is one task. A file
 that is gone (or in the Trash) is said once, and followed on in case it
 comes back.
 
+## A full disk
+
+A file that will not fit is refused before anything of it is fetched, with
+the numbers to show: "no room on this computer's disk: 4.1 GB needed, 1.2 GB
+free". A gigabyte of the disk (a twentieth of one under 20 GB) stays free for
+everything else. Files of the app cache that no app holds go first, the ones
+not used for longest; when that would still not be enough, none of them goes.
+
+- `stream` counts all its files that are not here yet, or just what its parts
+  name with `parts_only`.
+- `save` makes room the same way, but is never refused beforehand: it may
+  take the last of the disk. When the disk is full the save fails, and the
+  file that was there is as it was.
+- A disk that fills up while a file is on its way ends the fetch with "this
+  computer's disk is full" and gives back what it took. A stream says so in
+  `error`, keeps what it has and goes on by itself when there is room.
+
 ## The command line
 
 ```bash
@@ -496,6 +513,7 @@ came stays in the cache, unpinned.
 | `apps::tests::saving::*` | a new file and one over it reach the tree, the queue and then the other computer; the same bytes make no version; `take`. Five saves sent at once end with the last. Another version than the `base` is kept beside, in the tree and on disk. Locations, folders, pages, the Trash and the agent's own files are refused, with nothing changed. In a working copy the real file changes, the earlier one is in `.drive-trash` and the sync brings the Drive along; over a version not on this disk yet it goes to the tree first. An adopted folder's file is saved only on its own computer. With no node at all a save is kept and says so. A kept folder stays as it was, and comes into the tree. |
 | `apps::tests::state::*` | with the node down a save is `Sending`, then `NotSent`, then `OnDrive`, each said once and nothing in between; in the Trash it is gone. A version only the other computer has is `Waiting`. A location's file is `Here`. A change on the disk of a working copy is `Sending` before any sync. A watch ends with its app. |
 | `apps::saving::tests::*`, `apps::state::tests::*` | what a save on disk does for each mix of versions; why a blob did not go, in words. |
+| `trouble::*`, `apps::room::tests::*` | on a nearly full disk an old copy nobody has open makes room, one an app has open does not, and a file or a song that does not fit is refused with the numbers before anything is fetched; a save goes on to the last byte. A computer that goes off while its file comes is said, the next open says so within seconds, and this computer's own files open as ever. |
 | `apps::cache::tests::*`, `apps::leases::tests::*` | LRU skips pinned entries; over budget rather than evict held ones; removals outside the cache refused; a planted symlink not followed; names and partials survive a restart; leases end by release or disconnect. |
 | `drive-local` `no_agent_is_a_clear_error`, `proto::tests::lines_round_trip` | no agent (or a stale socket) is `NotRunning`; the wire's shapes. |
 | `drive-local` `saving::tests::*`, `proto::saving::tests::*` | an older agent is named at once instead of waited for; the wire's shapes, and a state from a newer agent is `Unknown`. |

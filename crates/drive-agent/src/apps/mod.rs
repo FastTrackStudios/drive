@@ -17,6 +17,7 @@
 //! - [`live`]: files read while they arrive (a song on another computer);
 //! - [`warm`] and [`watch`]: bringing many files here ahead of use, and
 //!   noticing new versions;
+//! - [`room`]: whether it fits on this computer's disk;
 //! - [`saving`] and [`state`]: an app's file into the Drive, and where a
 //!   file is saved.
 
@@ -26,6 +27,7 @@ pub mod leases;
 pub mod live;
 pub mod peer;
 pub mod resolve;
+pub(crate) mod room;
 mod saving;
 mod state;
 pub mod warm;
@@ -113,6 +115,9 @@ pub struct Apps {
     /// A test's older agent, which knows no `stat` and no `read`.
     #[cfg(test)]
     old: std::sync::atomic::AtomicBool,
+    /// A test's disk: (total, free) bytes.
+    #[cfg(test)]
+    disk: Mutex<Option<(u64, u64)>>,
     next_conn: AtomicU64,
 }
 
@@ -133,6 +138,8 @@ impl Apps {
             line: Mutex::default(),
             #[cfg(test)]
             old: Default::default(),
+            #[cfg(test)]
+            disk: Mutex::default(),
             next_conn: AtomicU64::new(1),
         });
         // The mount, pins and placement fetch from other devices this way too.

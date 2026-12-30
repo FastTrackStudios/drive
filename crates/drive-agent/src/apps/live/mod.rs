@@ -490,6 +490,14 @@ pub(crate) async fn start(c: Arc<ConnCtx>, id: u64, w: Streaming) {
         files.push(f);
     }
     let need: u64 = tracks.iter().flatten().map(|t| t.live.left()).sum();
+    // (Only what its parts name, when that is all it asks for.)
+    let asked = match w.parts_only {
+        true => w.parts.iter().map(|p| p.end.saturating_sub(p.start)).sum(),
+        false => need,
+    };
+    if let Err(e) = apps.has_room(need.min(asked)) {
+        return c.answer(id, Err(e));
+    }
     apps.room_for(need);
     let s = match Live::new(apps.clone(), tracks, had, w.parts, w.parts_only, w.at_ms) {
         Ok(s) => s,

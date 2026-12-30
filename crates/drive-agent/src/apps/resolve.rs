@@ -25,6 +25,7 @@ use futures::StreamExt;
 use super::Apps;
 use super::cache::{Named, valid_hash};
 use super::peer::Ask;
+use super::room::{give_back, said};
 
 /// A fetch no byte of which comes for this long has failed (what came is
 /// kept, so the next one goes on from there): nobody waits on a line that
@@ -351,7 +352,11 @@ impl Apps {
         }
         let started = std::time::Instant::now();
         let part = path.with_extension("part");
-        let (size, from, via) = self.fetch_tree(hash, size, &part, on_bytes).await?;
+        self.has_room(size.map_or(0, |s| left(s, &part)))?;
+        let (size, from, via) = self
+            .fetch_tree(hash, size, &part, on_bytes)
+            .await
+            .map_err(|e| give_back(&part, e))?;
         std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
         let me = self.a.device_id();
         let _ = space::set_held(&self.a.space, &me, hash, Some("local"));
@@ -394,7 +399,7 @@ impl Apps {
             if let Ok(bytes) = store.get(hash).await
                 && blake3::hash(&bytes).to_hex().as_str() == hash
             {
-                std::fs::write(part, &bytes).map_err(|e| e.to_string())?;
+                std::fs::write(part, &bytes).map_err(|e| said(&e))?;
                 on_bytes(bytes.len() as u64);
                 return Ok((bytes.len() as u64, 0, "storage"));
             }
@@ -630,6 +635,8 @@ impl Apps {
             on_bytes(size);
             return Ok(LocalFile::at(path, size, Some(hash), How::Cached));
         }
+        let part = self.cache.partial_path(&hash);
+        self.has_room(left(ans.size, &part))?;
         let leases = self.a.leases.clone();
         let pinned = move |h: &str| leases.holds_hash(h);
         if !self.cache.make_room(ans.size, &pinned) {
@@ -639,7 +646,6 @@ impl Apps {
             );
         }
         let started = std::time::Instant::now();
-        let part = self.cache.partial_path(&hash);
         let src = drive_transfer::Source {
             addr,
             hash: hash.parse().map_err(|_| "a bad hash")?,
@@ -647,7 +653,7 @@ impl Apps {
         };
         let from = match self.fetch_iroh(src, &part, on_bytes).await {
             Ok(f) => f,
-            Err(e) => return Err(format!("{device_name}: {e}")),
+            Err(e) => return Err(give_back(&part, format!("{device_name}: {e}"))),
         };
         let path = self
             .cache
@@ -681,6 +687,12 @@ impl Apps {
             .get_or_init(|| Arc::new(drive_transfer::Fetcher::on(p.endpoint().clone())))
             .clone())
     }
+}
+
+/// What is still to come of a file of `size` bytes, some of which may be in
+/// `part` from an earlier try.
+fn left(size: u64, part: &Path) -> u64 {
+    size.saturating_sub(std::fs::metadata(part).map_or(0, |m| m.len()))
 }
 
 fn tree_source(e: &tree::Entry, name: &str) -> Result<Source, String> {
@@ -744,7 +756,7 @@ impl Partial {
     }
 
     fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.file.write_all(bytes).map_err(|e| e.to_string())?;
+        self.file.write_all(bytes).map_err(|e| said(&e))?;
         self.hasher.update(bytes);
         self.len += bytes.len() as u64;
         Ok(())
@@ -764,7 +776,7 @@ impl Partial {
             let _ = std::fs::remove_file(&self.path);
             return Err("the bytes that came do not match their hash".into());
         }
-        self.file.sync_all().map_err(|e| e.to_string())?;
+        self.file.sync_all().map_err(|e| said(&e))?;
         Ok(self.len)
     }
 }
