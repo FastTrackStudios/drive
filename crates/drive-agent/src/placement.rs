@@ -7,11 +7,14 @@
 //! mirror (`<agent>/mirror-part/<location>/`), so a pass that stops (the
 //! computer went off, the network dropped) resumes the file where it
 //! stopped on the next: straight from that computer over iroh when it
-//! speaks protocol 4 with `provide` (drive#37), else from the node.
+//! speaks protocol 4 with `provide` (drive#37), else from the node. A
+//! mirrored file is checked against the index and gets its original's
+//! modified time, which is how a changed one is known (its size may be the
+//! same: a mix rendered again).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use drive_files::index::IndexEntry;
 use drive_files::placement::{self, Inputs, Role};
@@ -20,10 +23,14 @@ use drive_files::{space, tree};
 
 use crate::agent::Agent;
 
-/// Keep this much of the disk free (a tenth).
-const RESERVE: f64 = 0.10;
+/// A workstation leaves this much free on a big disk, where a tenth is far
+/// more than anybody needs.
+const FREE_ON_A_WORKSTATION: u64 = 20_000_000_000;
 /// An opened file stays three days after its last use.
 const GRACE_MS: i64 = 3 * 24 * 3600 * 1000;
+/// A mirror pass in which no file has come through for this long goes on
+/// at the next one: the network or the node is gone, not one file.
+const NOTHING_COMES: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Default)]
 pub struct Done {
@@ -33,14 +40,70 @@ pub struct Done {
     pub no_room: u64,
     /// Bytes of mirrored files already here from a pass before (resumed).
     pub resumed: u64,
+    /// Files that could not be mirrored this pass (tried again at the next).
+    pub failed: usize,
 }
 
-/// Bytes this device may still fill on the disk holding `dir`.
-pub fn room(dir: &Path) -> u64 {
-    crate::disks::holding(dir).map_or(0, |d| {
-        d.available
-            .saturating_sub((d.total as f64 * RESERVE) as u64)
-    })
+fn set_modified(file: &Path, ms: i64) -> std::io::Result<()> {
+    std::fs::File::options()
+        .write(true)
+        .open(file)?
+        .set_modified(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
+}
+
+/// Whether `file` holds what the index says of `e` (all it can say of one
+/// its computer could not read is nothing).
+fn holds(file: &Path, e: &IndexEntry) -> bool {
+    e.sampled.is_empty() || drive_files::hash::sampled(file).is_ok_and(|s| s == e.sampled)
+}
+
+/// Whether file `e` is mirrored at `dest` as it is now: by its size and
+/// time, or, when the time differs, by what it holds.
+fn mirrored(dest: &Path, e: &IndexEntry) -> bool {
+    let Ok(meta) = std::fs::metadata(dest) else {
+        return false;
+    };
+    if meta.len() != e.size {
+        return false;
+    }
+    let time = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    if time.is_some_and(|t| t.as_millis() as i64 == e.mtime) {
+        return true;
+    }
+    let same = holds(dest, e);
+    if same && !e.sampled.is_empty() {
+        // Not read again at every pass.
+        let _ = set_modified(dest, e.mtime);
+    }
+    same
+}
+
+/// A file copied whole into `part`, checked: a source saved while it was
+/// copied, or between two passes, leaves bytes of two versions. Such a part
+/// is dropped, and copied from its start at the next pass.
+fn check_part(part: &Path, e: &IndexEntry) -> Result<(), String> {
+    if holds(part, e) {
+        let _ = set_modified(part, e.mtime);
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(part);
+    Err("what came is not what its index says (saved since?)".into())
+}
+
+/// Bytes a device of `role` may still fill on the disk holding `dir`.
+fn room(dir: &Path, role: Role) -> u64 {
+    crate::disks::holding(dir).map_or(0, |d| d.available.saturating_sub(to_leave(d.total, role)))
+}
+
+/// Bytes to leave free on a disk of `total`: a tenth.
+fn to_leave(total: u64, role: Role) -> u64 {
+    match role {
+        Role::StorageServer => total / 10,
+        Role::Workstation => (total / 10).min(FREE_ON_A_WORKSTATION),
+    }
 }
 
 impl Agent {
@@ -52,7 +115,7 @@ impl Agent {
             .map_or(Role::Workstation, |d| Role::of(&d.roles))
     }
 
-    fn cached(&self) -> HashMap<String, i64> {
+    fn cached_blobs(&self) -> HashMap<String, i64> {
         let ms = |t: std::io::Result<std::time::SystemTime>| {
             t.ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -86,7 +149,7 @@ impl Agent {
             .filter(|(_, e)| !e.hash.is_empty() && self.is_pinned(e))
             .map(|(_, e)| e.hash.clone())
             .collect();
-        let cached = self.cached();
+        let cached = self.cached_blobs();
         let space_doc = self.space.clone();
         let holders = move |h: &str| space::holders(&space_doc, h);
         let p = placement::plan(&Inputs {
@@ -97,7 +160,7 @@ impl Agent {
             pinned: &pinned,
             cached: &cached,
             holders: &holders,
-            room: room(&self.dir),
+            room: room(&self.dir, role),
             now: drive_files::now_ms(),
             grace_ms: GRACE_MS,
         });
@@ -110,6 +173,7 @@ impl Agent {
         } else {
             "local"
         };
+        let mut told = Instant::now();
         for h in &p.fetch {
             match self.fetch_once(h).await {
                 Ok(_) => {
@@ -120,6 +184,11 @@ impl Agent {
                         Some(if pinned.contains(h) { "pinned" } else { how }),
                     );
                     done.fetched += 1;
+                    // Others see the count grow while much is fetched.
+                    if told.elapsed() > Duration::from_secs(5) {
+                        self.commit_space();
+                        told = Instant::now();
+                    }
                 }
                 Err(e) => tracing::debug!(blob.hash = %h, error = %e, "not fetched this pass"),
             }
@@ -163,15 +232,18 @@ impl Agent {
         if role == Role::StorageServer {
             self.mirror(&mut done).await;
         }
+        self.no_room
+            .store(done.no_room, std::sync::atomic::Ordering::Relaxed);
         if done.fetched + done.evicted > 0 {
             self.commit_space();
         }
-        if done.fetched + done.evicted + done.mirrored > 0 {
+        if done.fetched + done.evicted + done.mirrored + done.failed > 0 {
             tracing::info!(
                 placement.role = ?role,
                 placement.fetched = done.fetched,
                 placement.evicted = done.evicted,
                 placement.mirrored = done.mirrored,
+                placement.failed = done.failed,
                 "placement pass"
             );
         }
@@ -180,10 +252,11 @@ impl Agent {
 
     /// A storage server's copy of every other computer's locations (the
     /// ones whose computer is on now), each kept as a location of its own
-    /// so its files count as copies. Adds what it copied, resumed and had
-    /// no room for to `done`.
+    /// so its files count as copies. Adds what it copied, resumed, could
+    /// not copy and had no room for to `done`.
     async fn mirror(&self, done: &mut Done) {
-        self.mirror_with(done, || room(&self.dir)).await;
+        self.mirror_with(done, || room(&self.dir, Role::StorageServer))
+            .await;
     }
 
     /// [`Agent::mirror`], with `room` saying how many bytes it may fill.
@@ -207,13 +280,15 @@ impl Agent {
             let parts = self.dir.join("mirror-part").join(id);
             let mut room_left = room();
             let mut changed = false;
+            let mut failed = 0;
+            let mut last_came = Instant::now();
             let mut pages = self.index_pages(&src.id, "");
             'pages: while let Some(page) = pages.next().await {
                 for e in page.iter().filter(|e| !e.dir) {
                     let Some(dest) = crate::places::inside(&root, &e.path) else {
                         continue;
                     };
-                    if std::fs::metadata(&dest).is_ok_and(|m| m.len() == e.size) {
+                    if mirrored(&dest, e) {
                         continue;
                     }
                     // One partial per version of the file: a file changed
@@ -229,8 +304,10 @@ impl Agent {
                         done.no_room += e.size;
                         continue;
                     }
-                    match self.mirror_copy(src, e, &part).await {
+                    let copied = self.mirror_copy(src, e, &part).await;
+                    match copied.and_then(|from| check_part(&part, e).map(|()| from)) {
                         Ok(from) => {
+                            last_came = Instant::now();
                             let _ = std::fs::create_dir_all(dest.parent().expect("a parent"));
                             if std::fs::rename(&part, &dest).is_ok() {
                                 room_left = room_left.saturating_sub(e.size - from);
@@ -239,13 +316,22 @@ impl Agent {
                                 changed = true;
                             }
                         }
+                        // One file its computer cannot read must not keep
+                        // the ones after it from being mirrored.
                         Err(why) => {
-                            tracing::debug!(location.name = %src.name, why = %why, "a mirror copy stopped; it resumes next pass");
-                            break 'pages;
+                            failed += 1;
+                            if failed == 1 {
+                                tracing::warn!(location.name = %src.name, file.path = %e.path, why = %why, "a file was not mirrored; it is tried again next pass");
+                            }
+                            let on = crate::daemon::online_devices(self).contains(&src.device);
+                            if !on || last_came.elapsed() > NOTHING_COMES {
+                                break 'pages;
+                            }
                         }
                     }
                 }
             }
+            done.failed += failed;
             let existing = all
                 .iter()
                 .find(|l| l.mirror_of == src.id && l.device == me)
@@ -364,5 +450,18 @@ impl Agent {
             return Err(format!("stopped at {len} of {} bytes", e.size));
         }
         Ok(from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_big_disk_of_a_workstation_is_not_kept_a_tenth_empty() {
+        const GB: u64 = 1_000_000_000;
+        assert_eq!(to_leave(100 * GB, Role::Workstation), 10 * GB);
+        assert_eq!(to_leave(2000 * GB, Role::Workstation), 20 * GB);
+        assert_eq!(to_leave(2000 * GB, Role::StorageServer), 200 * GB);
     }
 }

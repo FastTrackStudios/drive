@@ -1,24 +1,69 @@
 //! Keeping files available: what a project marks available (its client
-//! mixes) and the kinds kept available (charts, documents) go onto the node
-//! from the device that has them, so they can be had, and shared, while
-//! that device is off. Big media stays put.
+//! mixes), the kinds kept available (charts, documents) and what a share
+//! link keeps go onto the node from the device that has them, so they can
+//! be had, and shared, while that device is off. Big media stays put
+//! otherwise.
 
-use drive_files::projects::{self, Available};
+use std::time::{Duration, Instant};
+
+use drive_files::projects::{self, Available, Project};
 use drive_files::space;
 use drive_spine::kinds::Kinds;
 
 use crate::agent::Agent;
+use crate::linked::Linked;
+
+/// About the most one [`Agent::make_available`] pass sends: it holds the
+/// index lock, and what else needs that gets its turn between passes.
+const PASS_BYTES: u64 = 8 << 30;
+
+/// How often a long pass says what is on the node so far.
+const SAY_EVERY: Duration = Duration::from_secs(10);
+
+/// What asks for files to be kept available.
+struct Wishes {
+    kinds: Kinds,
+    projects: Vec<Project>,
+    /// The files a rule asked to keep highly available (docs/rules.md).
+    rules: std::collections::HashSet<(String, String)>,
+    links: Linked,
+}
+
+impl Wishes {
+    /// Whether a file is to be on the node.
+    fn want(&self, location: &str, path: &str, size: u64) -> bool {
+        self.for_good(location, path, size) || self.links.keeps(&self.kinds, location, path)
+    }
+
+    /// Whether it is, with or without a share link.
+    fn for_good(&self, location: &str, path: &str, size: u64) -> bool {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        projects::in_available_part(&self.projects, location, path)
+            || self.kinds.of_file(name, false).keeps_available(size)
+            || self
+                .rules
+                .contains(&(location.to_string(), path.to_string()))
+    }
+}
 
 impl Agent {
+    async fn wishes(&self) -> Wishes {
+        let kinds = Kinds::load(&self.spine);
+        Wishes {
+            projects: projects::projects(&self.space),
+            rules: self.rule_wishes().await,
+            links: Linked::with_links(drive_files::now_ms(), &self.space, &self.outgoing, &kinds),
+            kinds,
+        }
+    }
+
     /// Put what should be available on the node; returns how many files went up.
     #[tracing::instrument(name = "drive.available.make", skip_all, fields(process.rss_mb = tracing::field::Empty))]
     pub async fn make_available(&self) -> usize {
         let _rss = crate::telemetry::RssOnDrop;
-        let kinds = Kinds::load(&self.spine);
-        let all = projects::projects(&self.space);
-        // Files a rule asked to keep highly available (docs/rules.md).
-        let wished = self.rule_wishes().await;
+        let wishes = self.wishes().await;
         let mut put = 0;
+        let (mut left, mut said) = (PASS_BYTES, Instant::now());
         for loc in self.my_locations() {
             if self.index_db.meta(&loc.id).await.ok().flatten().is_none() {
                 continue;
@@ -28,21 +73,20 @@ impl Agent {
             let mut pages = self.index_pages(&loc.id, "");
             while let Some(page) = pages.next().await {
                 for e in page.iter().filter(|e| !e.dir && !e.sampled.is_empty()) {
-                    let name = e.path.rsplit('/').next().unwrap_or_default();
-                    let wanted = projects::in_available_part(&all, &loc.id, &e.path)
-                        || kinds.of_file(name, false).keeps_available(e.size)
-                        || wished.contains(&(loc.id.clone(), e.path.clone()));
                     let rec = have.get(&e.path);
-                    if !wanted {
+                    if !wishes.want(&loc.id, &e.path, e.size) {
                         if rec.is_some() {
                             let _ = projects::set_available(&self.space, &loc.id, &e.path, None);
                             changed = true;
                         }
                         continue;
                     }
-                    if rec.is_some_and(|r| r.size == e.size as i64 && r.mtime == e.mtime) {
+                    if left == 0
+                        || rec.is_some_and(|r| r.size == e.size as i64 && r.mtime == e.mtime)
+                    {
                         continue;
                     }
+                    left = left.saturating_sub(e.size);
                     match self.answer_fetch(&loc.id, &e.path).await {
                         Ok(hash) => {
                             let a = Available {
@@ -55,8 +99,16 @@ impl Agent {
                             let _ = space::set_held(&self.space, "node", &hash, Some("stored"));
                             changed = true;
                             put += 1;
+                            if said.elapsed() >= SAY_EVERY {
+                                self.commit_space();
+                                said = Instant::now();
+                            }
                         }
                         Err(err) => {
+                            // Full: it would refuse the next one as well.
+                            if err.starts_with("the node refused the bytes (507") {
+                                left = 0;
+                            }
                             tracing::warn!(location.name = %loc.name, error = %err, "a file could not be made available")
                         }
                     }
@@ -77,20 +129,13 @@ impl Agent {
     }
 
     /// Copy every available file into the public storages this device runs
-    /// (the R2 bucket), so share links can send people straight there.
+    /// (the R2 bucket), so share links can send people straight there: not
+    /// what only a share link keeps, which would outlive the link there.
     /// Returns how many went up.
     #[tracing::instrument(name = "drive.available.publish", skip_all, fields(process.rss_mb = tracing::field::Empty))]
     pub async fn publish_available(&self) -> usize {
         let _rss = crate::telemetry::RssOnDrop;
         let public = space::public(&self.space);
-        let mut hashes: Vec<String> = projects::all_available(&self.space)
-            .into_iter()
-            .map(|(_, _, a)| a.hash)
-            .filter(|h| !h.is_empty())
-            .collect();
-        hashes.sort();
-        hashes.dedup();
-        let mut put = 0;
         let public: Vec<_> = self
             .stores
             .iter()
@@ -99,6 +144,18 @@ impl Agent {
         if public.is_empty() {
             return 0;
         }
+        let wishes = self.wishes().await;
+        let mut hashes: Vec<String> = projects::all_available(&self.space)
+            .into_iter()
+            .filter(|(location, path, a)| {
+                wishes.for_good(location, path, u64::try_from(a.size).unwrap_or(0))
+            })
+            .map(|(_, _, a)| a.hash)
+            .filter(|h| !h.is_empty())
+            .collect();
+        hashes.sort();
+        hashes.dedup();
+        let mut put = 0;
         let cache = self.dir.join("cache");
         for h in &hashes {
             let wanted: Vec<_> = public

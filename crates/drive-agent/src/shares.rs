@@ -354,6 +354,8 @@ fn registry_lines(doc: &LoroDoc, tokens: bool, all: bool) -> Vec<String> {
             );
             if expired {
                 line.push_str(" · expired");
+            } else if link.keep {
+                line.push_str(" · kept on the server");
             }
             if tokens {
                 line.push_str(" · ");

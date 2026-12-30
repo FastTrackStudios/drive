@@ -171,7 +171,10 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                 .unwrap_or_else(|| "a location that is gone".into())
                         };
                         let lname = l.map_or(String::new(), |l| l.name.clone());
-                        let live = l.is_some_and(|l| space::location_online(&r, l, &up));
+                        let at = format!("{owner} · {lname} /{}", part.path);
+                        // In the Drive tree, or lent by another org: not on
+                        // one computer this one knows of.
+                        let live = l.map(|l| space::location_online(&r, l, &up));
                         let go = if part.in_tree() {
                             Place::Drive(
                                 drive_files::tree::resolve(&tree_doc.peek(), &part.path)
@@ -194,11 +197,14 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                         None => nav.go(go.clone()),
                                     },
                                     img { src: icon("Folder"), alt: "" }
-                                    div { class: "pmain",
-                                        b { "{part.label}" }
-                                        span { class: "s1", "{owner} · {lname} /{part.path}" }
+                                    crate::working::PartState {
+                                        files: tree_doc.clone(),
+                                        reg: reg.clone(),
+                                        label: part.label.clone(),
+                                        part: (!foreign).then(|| part.clone()),
+                                        at,
+                                        live,
                                     }
-                                    span { class: if live { "dot on" } else { "dot" }, title: if live { "online" } else { "offline" } }
                                 }
                                 label { class: "pin", title: "Keep every file of this part on the node, reachable and shareable while its computer is off",
                                     input {

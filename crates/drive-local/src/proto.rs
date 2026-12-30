@@ -128,6 +128,9 @@ pub enum Op {
         parent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<std::path::PathBuf>,
+        /// The content version the new bytes were made from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
     /// Into the Drive's Trash (nothing is ever deleted).
     FpDelete {
@@ -547,6 +550,14 @@ pub struct Status {
     pub partial_bytes: u64,
     pub apps: Vec<String>,
     pub pins: Vec<Pin>,
+    /// The agent's build (empty: an agent that does not say), the protocol
+    /// it speaks with the node, and whether it is connected to it.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub online: bool,
 }
 
 /// What the agent sends: an answer or an event.
@@ -665,6 +676,7 @@ mod tests {
                 name: Some("b".into()),
                 parent: None,
                 from: Some("/tmp/y".into()),
+                base: Some("h:3".into()),
             },
             Op::FpDelete { item: "1@2".into() },
         ] {

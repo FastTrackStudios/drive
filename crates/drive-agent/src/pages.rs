@@ -130,7 +130,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         }
         ("new", Some(path)) => {
             let p = create(&a, path, &input(args.get(3))?).await?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!("drive:{}", p.path));
         }
         ("cat", Some(path)) => {
@@ -140,7 +140,7 @@ pub async fn command(dir: &Path, args: &[String]) -> Result<(), String> {
         ("write", Some(path)) => {
             let p = open(&a, path).await?;
             write(&a, &p, &input(args.get(3))?)?;
-            settle(&a).await;
+            settle(&a).await?;
             out(format!("drive:{}", p.path));
         }
         _ => return Err(usage.into()),

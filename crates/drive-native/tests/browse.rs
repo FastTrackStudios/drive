@@ -102,6 +102,11 @@ fn disk(ask: Browse) -> Result<Browsed, String> {
             }))
         }
         Browse::Index { path, .. } if path == "Songs" => Ok(Browsed::Key("loc-1".into())),
+        Browse::Keep { path, at, .. } if path == "Songs" => Ok(Browsed::Key(at)),
+        Browse::Keep { path, .. } if path == "Songs/Old" => {
+            Err("this folder is inside the location Songs".into())
+        }
+        Browse::Keep { .. } => Err("a path outside the volume".into()),
         _ => Err("no such file or folder".into()),
     }
 }
@@ -145,6 +150,24 @@ async fn device(url: &str, dir: &std::path::Path) -> Drive {
 
 async fn json(url: String) -> (u16, serde_json::Value) {
     let r = reqwest::get(url).await.unwrap();
+    let st = r.status().as_u16();
+    (
+        st,
+        serde_json::from_str(&r.text().await.unwrap()).unwrap_or_default(),
+    )
+}
+
+/// "Keep in Drive" asked of the device at `base`: the answer's status and
+/// what it says.
+async fn keep(base: &str, path: &str) -> (u16, serde_json::Value) {
+    let ask = serde_json::json!({ "root": "/Volumes/dev-drive", "path": path, "at": "Studio" });
+    let r = reqwest::Client::new()
+        .post(format!("{base}/keep"))
+        .header("content-type", "application/json")
+        .body(ask.to_string())
+        .send()
+        .await
+        .unwrap();
     let st = r.status().as_u16();
     (
         st,
@@ -227,6 +250,15 @@ async fn browse_a_device_then_while_it_is_off() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
 
+    // Keep it in the Drive: its answer, and its reason when it refuses.
+    let (st, v) = keep(&base, "Songs").await;
+    assert_eq!((st, v["at"].as_str()), (200, Some("Studio")));
+    let (st, v) = keep(&base, "Songs/Old").await;
+    assert_eq!(st, 409);
+    assert_eq!(v["why"], "this folder is inside the location Songs");
+    let (st, _) = keep(&base, "../etc").await;
+    assert_eq!(st, 403);
+
     // The device goes: what was seen still lists, marked offline.
     stop.send(()).unwrap();
     tokio::task::spawn_blocking(move || dev.join().unwrap())
@@ -249,4 +281,7 @@ async fn browse_a_device_then_while_it_is_off() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 503);
+    let (st, v) = keep(&base, "Songs").await;
+    assert_eq!((st, v["state"].as_str()), (503, Some("offline")));
+    assert_eq!(v["why"], "Voyager is offline");
 }

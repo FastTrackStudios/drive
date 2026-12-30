@@ -85,6 +85,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         pins: Vec::new(),
         token: None,
         token_expires: None,
+        token_since: None,
         signed_in_as: None,
         allow_evict: false,
         relay: None,
@@ -1198,6 +1199,42 @@ async fn media_is_hashed_ahead_once_and_let_go_when_gone() {
     assert_eq!(v.a.prune_served().await.paths, 1);
 }
 
+/// What a share link shows is hashed ahead too, whatever its kind and
+/// size; what is beside it is not, nor what a link that ran out showed.
+#[tokio::test]
+async fn what_a_share_link_shows_is_hashed_ahead_whatever_its_kind() {
+    let (url, _node) = node().await;
+    let v = device(&url, "voyager", "Voyager").await;
+    let d = v.disk.path();
+    std::fs::create_dir_all(d.join("Send")).unwrap();
+    std::fs::write(d.join("Send/session.zip"), pattern(40_000, 1)).unwrap();
+    std::fs::write(d.join("Send/cover.png"), pattern(20_000, 2)).unwrap();
+    std::fs::write(d.join("archive.zip"), pattern(40_000, 3)).unwrap();
+    let loc = v.a.add_location("Scratch", d).unwrap();
+    v.a.index_location(&loc).await.unwrap();
+    let song = projects::add_project(&v.a.space, "Song A", "MusicRecording").unwrap();
+    projects::add_part(&v.a.space, &song, "Send", &loc.id, "Send").unwrap();
+    assert_eq!(v.a.hash_ahead(50).await.files, 0, "no link yet");
+
+    let token = "11111111-1111-4111-8111-111111111111";
+    projects::add_share(&v.a.space, token, &song, &[], "t").unwrap();
+    // The limit is the media's: a link's files are all hashed.
+    let got = v.a.hash_ahead(0).await;
+    assert_eq!((got.files, got.bytes, got.failed), (2, 60_000, 0));
+    assert_eq!(v.a.hash_ahead(50).await.files, 0, "hashed once");
+
+    let ran_out = projects::Grant {
+        level: projects::Level::View,
+        person: String::new(),
+        expires: 1,
+        download: true,
+    };
+    projects::add_share_grant(&v.a.space, token, &song, &[], "t", &ran_out).unwrap();
+    std::fs::write(d.join("Send/later.zip"), pattern(30_000, 4)).unwrap();
+    v.a.index_location(&loc).await.unwrap();
+    assert_eq!(v.a.hash_ahead(50).await.files, 0);
+}
+
 /// A file saved on Voyager through write-back: Voyager has not sent its
 /// bytes to the node yet, so Voyager is the only one with them.
 async fn saved_on_voyager_only(w: &World, name: &str, bytes: &[u8]) -> String {
@@ -1560,4 +1597,59 @@ async fn a_mirror_resumes_a_partial_file_from_the_node_for_a_version_3_device() 
     voyager_speaks_version_3(&w).await;
     mirror_resumes(&w).await;
     assert!(!hashed_on_voyager(&w, "Mixes/take.wav").await);
+}
+
+/// Voyager's index as it is now, on Battleship at once (a later one is
+/// fetched only once it is a minute newer).
+async fn hand_over_index(w: &World) {
+    w.v.a.index_location(&w.loc).await.unwrap();
+    let from = w.v.a.index_db.db().await.unwrap();
+    let index = from.load(&w.loc.id).await.unwrap().unwrap();
+    let to = w.b.a.index_db.db().await.unwrap();
+    to.put(&index).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_takes_a_changed_file_of_the_same_size() {
+    let w = world().await;
+    agents_on(&w).await;
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (4, 0));
+    let copy = w.b.a.dir.join("mirror").join(&w.loc.id).join("notes.txt");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"bridge twice");
+    // Mirrored by an older version: the time is that of the copying.
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (0, 0), "it holds the same");
+
+    std::fs::write(w.v.disk.path().join("notes.txt"), b"BRIDGE TWICE").unwrap();
+    hand_over_index(&w).await;
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (1, 0));
+    assert_eq!(std::fs::read(&copy).unwrap(), b"BRIDGE TWICE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_mirrored_does_not_stop_the_ones_after_it() {
+    let w = world().await;
+    agents_on(&w).await;
+    // Gone since it was indexed; the first of them all by path.
+    std::fs::remove_file(w.v.disk.path().join("Kits/kick.wav")).unwrap();
+    let mut done = Done::default();
+    w.b.a.mirror_with(&mut done, || u64::MAX).await;
+    assert_eq!((done.mirrored, done.failed), (3, 1));
+    let mirror = w.b.a.dir.join("mirror").join(&w.loc.id);
+    assert!(!mirror.join("Kits/kick.wav").exists());
+    assert_eq!(
+        std::fs::read(mirror.join("notes.txt")).unwrap(),
+        b"bridge twice"
+    );
 }

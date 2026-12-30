@@ -96,6 +96,7 @@ pub struct Link {
     pub comments: bool,
     /// "Approve" and "Ask for changes".
     pub approve: bool,
+    pub keep: bool,
     /// When it stops working; 0: never.
     pub expires: i64,
     /// The password's hash; empty: none. Never leaves the org.
@@ -177,6 +178,7 @@ impl From<Share> for Link {
             download: s.download,
             comments: s.comments,
             approve: false,
+            keep: s.keep,
             expires: s.expires,
             level: Some(s.level),
             person: s.person,
@@ -251,6 +253,7 @@ pub fn put(doc: &LoroDoc, l: &Link) -> loro::LoroResult<()> {
     m.insert("download", l.download)?;
     m.insert("comments", l.comments)?;
     m.insert("approve", l.approve)?;
+    m.insert("keep", l.keep)?;
     m.insert("expires", l.expires)?;
     m.insert("pass", l.pass.as_str())?;
     m.insert("limit", l.limit)?;
@@ -283,6 +286,7 @@ fn read(m: &LoroMap) -> Link {
         download: b(m, "download"),
         comments: b(m, "comments"),
         approve: b(m, "approve"),
+        keep: b(m, "keep"),
         expires: n(m, "expires"),
         pass: s(m, "pass"),
         limit: n(m, "limit"),

@@ -22,7 +22,7 @@ use crate::store::{Found, Store};
 use crate::zipstream::{self, Entry, Window};
 
 /// Where a file's bytes are now.
-enum Got {
+pub(super) enum Got {
     /// On the node, as a blob.
     Blob(String),
     /// On a computer that serves it over iroh.
@@ -30,7 +30,12 @@ enum Got {
 }
 
 /// Bring a file's bytes to the node from the best online source; its hash.
-async fn bring(c: &Catalog, r: &Resolved, part: &Part, f: &Found) -> Result<Got, &'static str> {
+pub(super) async fn bring(
+    c: &Catalog,
+    r: &Resolved,
+    part: &Part,
+    f: &Found,
+) -> Result<Got, &'static str> {
     if part.in_tree() {
         return match r.tree_hash(part, f) {
             Some(hash) if c.blobs.has(hash).await.unwrap_or(false) => {

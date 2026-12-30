@@ -7,8 +7,10 @@ mod browse;
 mod browser;
 mod catalog;
 mod files;
+mod folder_keep;
 mod host;
 mod items;
+mod keep_here;
 mod links;
 mod mobile;
 mod nav;
@@ -17,10 +19,14 @@ mod orgs;
 mod projects;
 mod review;
 mod rules;
+mod saves;
 mod send;
+mod settle;
+mod share_keep;
 mod shell;
 mod sites;
 mod tags;
+mod working;
 
 #[cfg(feature = "desktop")]
 mod desktop;

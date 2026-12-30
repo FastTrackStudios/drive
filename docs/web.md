@@ -110,6 +110,7 @@ means COOP/COEP needs no CORP header on Drive's answers.
 |---|---|
 | `GET /orgs` | `{signed_in, who, orgs, default, auth:{issuer, client_id}, meets}` |
 | `GET /orgs/{org}/members` | the org's people (from the issuer), for lineups |
+| `GET /status?space=ORG` | how the node is: `{version, protocol, capabilities, store:{reachable, bytes}, blob_dir_reachable, blob_free_bytes, iroh_endpoint, relay:{url, connected}, agents:[{device, protocol, capabilities, build, last_heard_ms}], rules_tick_ms}`. `503`, with the same body, when it cannot open its store or its files or has no room. `relay` is null without one, `agents` empty without `space`. (`GET /health` only says `ok`.) |
 | `GET /sync` (WebSocket) | Loro documents (`drive_proto::ToNode`/`ToClient`); `drive-client` (wasm) speaks it. Subscribe = open a document; edits and presence arrive live |
 | `GET /tree?space=ORG&path=Studio/Setlists` | a folder of the Drive tree: **list setlists**, songs, venues |
 | `GET /tree/file?space=ORG&path=…` | a tree file's bytes (a `.setlist`, `.song`, `.session`, `.kf`), `Range` honoured |

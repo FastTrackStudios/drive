@@ -355,6 +355,9 @@ pub struct Share {
     pub person: String,
     /// When the link stops working (ms since the epoch); 0: never.
     pub expires: i64,
+    /// Whether its files are kept on the server while the link works, so
+    /// they can be had while the computer that has them is off.
+    pub keep: bool,
 }
 
 /// What a share link lets its holder do in an app.
@@ -466,6 +469,15 @@ pub fn remove_share(doc: &LoroDoc, token: &str) -> loro::LoroResult<()> {
     doc.get_map("shares").delete(token)
 }
 
+/// Keep a share link's files on the server while the link works, or stop.
+/// A link taken back stays gone.
+pub fn set_share_keep(doc: &LoroDoc, token: &str, keep: bool) -> loro::LoroResult<()> {
+    match child(&doc.get_map("shares"), token) {
+        Some(m) if share_of(&m).keep != keep => m.insert("keep", keep),
+        _ => Ok(()),
+    }
+}
+
 fn flag_or_true(m: &LoroMap, k: &str) -> bool {
     match m.get(k) {
         Some(ValueOrContainer::Value(LoroValue::Bool(b))) => b,
@@ -492,6 +504,10 @@ fn share_of(m: &LoroMap) -> Share {
         }),
         person: s(m, "person"),
         expires: n(m, "expires"),
+        keep: matches!(
+            m.get("keep"),
+            Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+        ),
     }
 }
 
@@ -509,15 +525,22 @@ pub fn share(doc: &LoroDoc, token: &str) -> Option<Share> {
         .then_some(sh)
 }
 
-/// A project's share links, newest first.
-pub fn shares(doc: &LoroDoc, project: &str) -> Vec<Share> {
+/// Every project's share links, by token.
+pub fn all_shares(doc: &LoroDoc) -> Vec<Share> {
     let map = doc.get_map("shares");
     let mut out: Vec<Share> = map
         .keys()
         .filter_map(|k| child(&map, &k))
         .map(|m| share_of(&m))
-        .filter(|x| x.project == project)
         .collect();
+    out.sort_by(|a, b| a.token.cmp(&b.token));
+    out
+}
+
+/// A project's share links, newest first.
+pub fn shares(doc: &LoroDoc, project: &str) -> Vec<Share> {
+    let mut out = all_shares(doc);
+    out.retain(|x| x.project == project);
     out.sort_by_key(|x| std::cmp::Reverse(x.created));
     out
 }
@@ -837,6 +860,31 @@ mod tests {
         m.insert("project", p.as_str()).unwrap();
         let s_legacy = share(&d, legacy).unwrap();
         assert!(s_legacy.download && s_legacy.comments);
+        assert!(!s_legacy.keep, "nothing is kept that was not asked for");
+    }
+
+    #[test]
+    fn a_link_keeps_its_files_on_the_server_only_when_asked_to() {
+        let d = LoroDoc::new();
+        let p = add_project(&d, "Song B", "MusicRecording").unwrap();
+        let token = "11111111-1111-4111-8111-111111111111";
+        add_share(&d, token, &p, &[], "t").unwrap();
+        assert!(!share(&d, token).unwrap().keep);
+
+        set_share_keep(&d, token, true).unwrap();
+        assert!(share(&d, token).unwrap().keep);
+        d.commit();
+        let asked = d.oplog_vv();
+        set_share_keep(&d, token, true).unwrap();
+        d.commit();
+        assert_eq!(d.oplog_vv(), asked, "asked again: nothing is written");
+        set_share_keep(&d, token, false).unwrap();
+        assert!(!share(&d, token).unwrap().keep);
+
+        // Taken back meanwhile (another computer): it does not come back.
+        remove_share(&d, token).unwrap();
+        set_share_keep(&d, token, true).unwrap();
+        assert!(all_shares(&d).is_empty());
     }
 
     #[test]

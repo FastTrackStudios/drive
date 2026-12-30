@@ -153,6 +153,7 @@ fn row(l: &Link, came: &Activity, project: Option<&str>, url: &str, now: i64) ->
         "download": l.download,
         "comments": l.comments,
         "approve": l.approve,
+        "keep": l.keep,
         "state": state,
         "old": l.old,
         "activity": came,
@@ -232,6 +233,7 @@ pub struct Wanted {
     download: bool,
     comments: bool,
     approve: bool,
+    keep: bool,
     expires: i64,
     password: String,
     limit: i64,
@@ -252,6 +254,7 @@ impl Default for Wanted {
             download: true,
             comments: false,
             approve: false,
+            keep: false,
             expires: drive_files::now_ms() + 30 * 86_400_000,
             password: String::new(),
             limit: 0,
@@ -320,6 +323,7 @@ async fn made(c: &Catalog, org: &str, w: Wanted) -> Result<String, No> {
         download: w.download,
         comments: w.comments,
         approve: w.approve,
+        keep: w.keep && scope == Scope::Project,
         expires: ends(w.expires)?,
         pass: passed(w.password).await?,
         limit: w.limit.max(0),
@@ -426,6 +430,7 @@ pub struct Change {
     download: Option<bool>,
     comments: Option<bool>,
     approve: Option<bool>,
+    keep: Option<bool>,
     expires: Option<i64>,
     /// `""`: takes it off.
     password: Option<String>,
@@ -462,6 +467,9 @@ impl Change {
         set(&mut l.download, self.download);
         set(&mut l.comments, self.comments);
         set(&mut l.approve, self.approve);
+        if l.scope == Scope::Project {
+            set(&mut l.keep, self.keep);
+        }
         set(&mut l.expires, self.expires);
         set(&mut l.pass, self.password);
         set(&mut l.limit, self.limit);

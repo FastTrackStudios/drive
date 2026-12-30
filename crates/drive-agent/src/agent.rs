@@ -41,9 +41,14 @@ pub struct Config {
     /// only in this file (mode 600).
     #[serde(default)]
     pub token: Option<String>,
-    /// When that session runs out (RFC 3339), and whose it is.
+    /// When that session runs out (RFC 3339), and whose it is. With no
+    /// session: when it ended, and this device must sign in again.
     #[serde(default)]
     pub token_expires: Option<String>,
+    /// When it began, as the issuer said (RFC 3339): it is renewed once
+    /// half of its life is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_since: Option<String>,
     #[serde(default)]
     pub signed_in_as: Option<String>,
     /// The issuer that session is from (`drive sign-in` writes it): asked
@@ -138,6 +143,7 @@ impl Config {
     pub(crate) fn take_session(&mut self, saved: &Self) {
         self.token.clone_from(&saved.token);
         self.token_expires.clone_from(&saved.token_expires);
+        self.token_since.clone_from(&saved.token_since);
         self.signed_in_as.clone_from(&saved.signed_in_as);
         self.issuer.clone_from(&saved.issuer);
     }
@@ -205,6 +211,9 @@ pub enum State {
     Local,
     /// Always kept here.
     Pinned,
+    /// A plain file on this disk: in a folder this device has a working
+    /// copy of.
+    InPlace,
     /// Changed here; going to storage.
     Uploading,
     /// Made on another device; its bytes have not arrived anywhere yet.
@@ -219,6 +228,7 @@ impl State {
             State::Downloading => "downloading",
             State::Local => "local",
             State::Pinned => "pinned",
+            State::InPlace => "here",
             State::Uploading => "uploading",
             State::Waiting => "waiting",
             State::Folder => "folder",
@@ -231,6 +241,7 @@ impl State {
             State::Downloading => "↓",
             State::Local => "✓",
             State::Pinned => "●",
+            State::InPlace => "⌂",
             State::Uploading => "↑",
             State::Waiting => "…",
             State::Folder => " ",
@@ -244,13 +255,19 @@ pub struct Agent {
     pub drive: Drive,
     pub files: LoroDoc,
     pub space: LoroDoc,
+    pub outgoing: LoroDoc,
     /// The spine: the kinds apps register (which of them to keep available).
     pub spine: LoroDoc,
     pub files_id: String,
     pub space_id: String,
     pub(crate) stores: Vec<(String, BlobStore)>,
     pub(crate) http: Mutex<reqwest::Client>,
+    /// A renewed session the config does not have yet.
+    pub(crate) unsaved: crate::session::Unsaved,
     busy: Mutex<HashSet<(String, State)>>,
+    /// One save of a tree file's content at a time: what it replaces is read
+    /// and replaced in one go.
+    saving: Mutex<()>,
     /// This device's iroh endpoint serving its files (docs/transfer.md),
     /// once the daemon has started it.
     pub provider: std::sync::OnceLock<drive_transfer::Provider>,
@@ -292,10 +309,20 @@ pub struct Agent {
     peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
     /// The working copies' files by hash, for peers ([`crate::working`]).
     pub(crate) working_files: crate::working::by_hash::ByHash,
+    /// When they were last looked through, for this device's presence.
+    pub(crate) looked: crate::working::status::Looked,
+    pub(crate) working: crate::working::Memory,
     /// Woken when a working copy should be reconciled soon: a file of one
     /// changed before its upload, so the tree points at bytes nobody has
     /// until the next pass sends the new ones (the daemon listens).
     pub(crate) reconcile_soon: tokio::sync::Notify,
+    /// Folders asked to be kept in the Drive, not done yet.
+    pub(crate) keeping: crate::keep::Asked,
+    /// Woken when a share link is made or changed: what it shows is hashed
+    /// now, not at the next pass (the daemon listens).
+    pub(crate) hash_soon: tokio::sync::Notify,
+    /// Bytes the last placement pass had no room for.
+    pub(crate) no_room: std::sync::atomic::AtomicU64,
 }
 
 /// How long [`Agent::start`] waits for the node's copies before going on
@@ -356,6 +383,7 @@ impl Agent {
         let space_id = space_doc(&cfg.space);
         let files = drive.open(&files_id).await;
         let space = drive.open(&space_id).await;
+        let outgoing = drive.open(&drive_files::links::links_doc(&cfg.space)).await;
         let spine = drive.open(&drive_spine::spine_doc(&cfg.space)).await;
         let _ = tokio::time::timeout(first_sync, async {
             drive.synced(&files_id).await;
@@ -380,12 +408,15 @@ impl Agent {
             drive,
             files,
             space,
+            outgoing,
             spine,
             files_id,
             space_id,
             stores,
             http: Mutex::new(http),
+            unsaved: Default::default(),
             busy: Mutex::new(HashSet::new()),
+            saving: Mutex::new(()),
             provider: std::sync::OnceLock::new(),
             door: std::sync::OnceLock::new(),
             server_rooms: std::sync::OnceLock::new(),
@@ -400,7 +431,12 @@ impl Agent {
             in_flight: Default::default(),
             peers: Default::default(),
             working_files: Default::default(),
+            looked: Default::default(),
+            working: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
+            keeping: Default::default(),
+            hash_soon: tokio::sync::Notify::new(),
+            no_room: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -427,8 +463,10 @@ impl Agent {
             &self.space_id,
             serde_json::json!({ "hue": 175, "data": {
                 "device": cfg.device_id, "agent": true,
+                "build": env!("CARGO_PKG_VERSION"),
                 // Protocol 4: what this agent speaks (MCP `devices`, the app).
-                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES
+                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES,
+                "working": self.looked.said()
             } })
             .to_string(),
         );
@@ -452,7 +490,14 @@ impl Agent {
     }
 
     pub fn is_cached(&self, hash: &str) -> bool {
-        self.cache_path(hash).is_ok_and(|p| p.exists())
+        self.cached(hash).is_ok_and(|(_, here)| here)
+    }
+
+    /// A blob's file in the cache, and whether its bytes are there.
+    fn cached(&self, hash: &str) -> Result<(PathBuf, bool), String> {
+        let path = self.cache_path(hash)?;
+        let here = crate::stream::is_whole(&path, hash);
+        Ok((path, here))
     }
 
     /// Pinned here: read from the space's registry (so the mount, the
@@ -520,12 +565,22 @@ impl Agent {
         if self.is_busy(&e.hash, State::Downloading) {
             return State::Downloading;
         }
+        if self.is_in_place(e) {
+            return State::InPlace;
+        }
         match (self.is_cached(&e.hash), self.is_pinned(e)) {
             (true, true) => State::Pinned,
             (true, false) => State::Local,
             (false, _) if self.not_stored_yet(&e.hash) => State::Waiting,
             (false, _) => State::Cloud,
         }
+    }
+
+    /// Whether a file of the tree is in a folder on this disk
+    /// ([`Agent::in_place`]).
+    fn is_in_place(&self, e: &Entry) -> bool {
+        let at = tree::path_of(&self.files, e.id);
+        matches!(self.spot(&at), Some(crate::adopt::Spot::Here { path, .. }) if path.is_file())
     }
 
     /// Whether blob `hash` is held only on devices' own disks so far: saved
@@ -597,8 +652,8 @@ impl Agent {
     /// blob in memory). Callers go through [`Agent::fetch_once`], so one
     /// blob is never downloaded twice at once.
     async fn fetch(&self, hash: &str) -> Result<PathBuf, String> {
-        let path = self.cache_path(hash)?;
-        if path.exists() {
+        let (path, here) = self.cached(hash)?;
+        if here {
             return Ok(path);
         }
         let busy = self.busy_while(hash, State::Downloading);
@@ -622,8 +677,8 @@ impl Agent {
     /// the next to ask picks it up rather than starting over.
     pub async fn fetch_once(self: &std::sync::Arc<Self>, hash: &str) -> Result<PathBuf, String> {
         use futures::FutureExt;
-        let path = self.cache_path(hash)?;
-        if path.exists() {
+        let (path, here) = self.cached(hash)?;
+        if here {
             return Ok(path);
         }
         let download = {
@@ -761,9 +816,14 @@ impl Agent {
     /// queued for the node ([`Agent::write_back`]), then one try at
     /// sending them now (a failed try stays queued, sent later). Returns
     /// the hash and size; the caller then commits the tree.
-    pub async fn upload(&self, file_id: TreeID, src: &Path) -> Result<(String, u64), String> {
-        let id = tree::id_string(file_id);
-        let _busy = self.busy_while(&id, State::Uploading);
+    /// `shown`: the entry it is shown on meanwhile, if there is one yet.
+    pub async fn upload(
+        &self,
+        shown: impl Into<Option<TreeID>>,
+        src: &Path,
+    ) -> Result<(String, u64), String> {
+        let id = shown.into().map(tree::id_string);
+        let _busy = id.map(|id| self.busy_while(&id, State::Uploading));
         let (h, size) = self.keep_here(src).await?;
         if self.pending.has(&h) {
             let _ = self.send_pending(&h).await;
@@ -804,8 +864,9 @@ impl Agent {
                 .await
                 .map_err(|e| e.to_string())?
                 .len();
-            let cached = self.cache_path(&h)?;
-            if cached.exists() {
+            let (cached, here) = self.cached(&h)?;
+            // (One of another length is what a power cut left of it.)
+            if here && std::fs::metadata(&cached).is_ok_and(|m| m.len() == size) {
                 let _ = tokio::fs::remove_file(&tmp).await;
             } else {
                 tokio::fs::rename(&tmp, &cached)
@@ -847,22 +908,32 @@ impl Agent {
     /// working copy's next pass, which is asked for at once
     /// ([`Agent::reconcile_soon`]).
     pub async fn send_pending(&self, h: &str) -> Result<(), String> {
-        let cached = self.cache_path(h)?;
+        let (cached, here) = self.cached(h)?;
         let in_place = self.pending.get(h).and_then(|i| i.in_place);
         let file = match in_place {
-            Some(f) if !cached.exists() => {
-                let now = crate::working::disk_now(&f.path);
-                if now.is_none_or(|d| d.size != f.size || d.mtime != f.mtime) {
+            Some(f) if !here => {
+                if f.is_there() {
+                    f.path
+                } else if let Some(path) = self.working_file_of(h) {
+                    // Moved, or gone while another file has the same bytes.
+                    path
+                } else if f.path.parent().is_some_and(|d| !d.is_dir()) {
+                    // Its folder was renamed (the next pass says where to) or
+                    // its disk is not connected: not the end of the file.
+                    let e = "its folder is not there now";
+                    self.pending.failed(h, e, false);
+                    self.reconcile_soon.notify_one();
+                    return Err(e.into());
+                } else {
                     tracing::info!(
                         blob.hash = %h,
                         file.path = %f.path.display(),
-                        "a working copy's file changed before its upload; the newer bytes go up instead"
+                        "a working copy's file changed before its upload; its next pass sends what is there now"
                     );
-                    self.pending.done(h);
+                    self.pending.let_go(h, &f);
                     self.reconcile_soon.notify_one();
                     return Ok(());
                 }
-                f.path
             }
             _ => cached,
         };
@@ -980,7 +1051,11 @@ impl Agent {
             return Ok(());
         }
         self.pending.add_in_place(h, file.size, file)?;
-        let _ = self.send_pending(h).await;
+        // Not waited for when the node cannot be reached: every file of a
+        // big folder would wait out its own silence.
+        if self.drive.is_online() {
+            let _ = self.send_pending(h).await;
+        }
         Ok(())
     }
 
@@ -1046,15 +1121,112 @@ impl Agent {
         parent: Option<TreeID>,
         name: &str,
     ) -> Result<Entry, String> {
+        let there = tree::lookup(&self.files, parent, name);
+        if let Some(e) = &there {
+            Self::takes_bytes(e)?;
+        }
+        // Its bytes first, then its entry with them: one without would be an
+        // empty file to every other computer.
+        let busy = there.as_ref().map(|e| e.id).or(parent);
+        let (h, size) = self.upload(busy, src).await?;
         let id = match tree::lookup(&self.files, parent, name) {
-            Some(e) if !e.dir => e.id,
-            Some(_) => return Err(format!("{name} is a folder")),
-            None => tree::create_file(&self.files, parent, name).map_err(|e| e.to_string())?,
+            Some(e) => Self::takes_bytes(&e).map(|()| e.id)?,
+            None => {
+                // (Thrown away elsewhere while the bytes went: the folder is
+                // made again, nothing new goes into the Trash.)
+                let parent = drive_files::rescue::home_for(&self.files, parent)
+                    .map_err(|e| e.to_string())?;
+                let taken = |n: &str| tree::lookup(&self.files, parent, n).is_some();
+                let name = tree::unused_name(name, taken);
+                tree::create_file(&self.files, parent, &name).map_err(|e| e.to_string())?
+            }
         };
-        let (h, size) = self.upload(id, src).await?;
-        tree::set_content(&self.files, id, size, &h).map_err(|e| e.to_string())?;
+        if tree::in_trash(&self.files, id) {
+            drive_files::rescue::put_back(&self.files, &[id]).map_err(|e| e.to_string())?;
+        }
+        let base = there
+            .filter(|e| e.id == id)
+            .map_or(String::new(), |e| e.hash);
+        self.save_content(id, size, &h, Some(&base))?;
         self.commit_files();
         tree::entry(&self.files, id).ok_or_else(|| "the file vanished".to_string())
+    }
+
+    /// Refused for what a file's bytes cannot be put in: a folder, and a
+    /// page, whose text is in its document (they would be kept and shown to
+    /// nobody).
+    pub(crate) fn takes_bytes(e: &Entry) -> Result<(), String> {
+        match e {
+            e if e.dir => Err(format!("{} is a folder", e.name)),
+            e if !e.page.is_empty() => Err(format!(
+                "{} is a page: edit it in the app or in a working copy",
+                e.name
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Who saves here: this device, when this process is its agent (the one
+    /// that serves its files); any other process on it is a writer of its
+    /// own ([`drive_files::conflicts::writer`]).
+    fn writer(&self) -> String {
+        let device = self.device_id();
+        if self.provider.get().is_some() {
+            device
+        } else {
+            drive_files::conflicts::writer(&device, &self.files)
+        }
+    }
+
+    /// A tree file's new content, saved on this device by a program that had
+    /// the version `base` (its hash; `None`: it replaces whatever is there).
+    /// A version it did not know of is kept beside the file
+    /// ([`drive_files::conflicts`]): those copies. Not committed.
+    pub(crate) fn save_content(
+        &self,
+        id: TreeID,
+        size: u64,
+        hash: &str,
+        base: Option<&str>,
+    ) -> Result<Vec<TreeID>, String> {
+        use drive_files::conflicts::{Content, Saver, device_names, save};
+        let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (device, names) = (self.writer(), device_names(&self.space));
+        let by = Saver {
+            device: &device,
+            names: &names,
+        };
+        let beside =
+            save(&self.files, id, Content { hash, size }, base, by).map_err(|e| e.to_string())?;
+        for copy in &beside {
+            tracing::info!(
+                file.id = %tree::id_string(id),
+                file.copy = %tree::path_of(&self.files, *copy),
+                "a version saved meanwhile was kept beside the file"
+            );
+        }
+        Ok(beside)
+    }
+
+    /// File `from` renamed over file `onto` by a program that had the
+    /// version `base` of it ([`drive_files::conflicts::replace`]). Not
+    /// committed.
+    pub(crate) fn replace_file(
+        &self,
+        onto: TreeID,
+        from: TreeID,
+        base: Option<&str>,
+    ) -> Result<(), String> {
+        use drive_files::conflicts::{Saver, device_names, replace};
+        let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let (device, names) = (self.writer(), device_names(&self.space));
+        let by = Saver {
+            device: &device,
+            names: &names,
+        };
+        replace(&self.files, onto, from, base, by)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1233,6 +1405,7 @@ pub(crate) mod fetch_tests {
             pins: Vec::new(),
             token: None,
             token_expires: None,
+            token_since: None,
             signed_in_as: None,
             allow_evict: false,
             relay: None,

@@ -9,6 +9,7 @@ pub mod backup;
 pub mod browse;
 pub mod catalog;
 mod holdings;
+mod keeper;
 pub mod media;
 pub mod migrate;
 pub mod rooms;
@@ -282,6 +283,7 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
             | "/copies"
             | "/protection"
             | "/at-risk"
+            | "/only-on"
             | "/stats"
     ) {
         Some("space")
@@ -547,6 +549,7 @@ pub(crate) async fn build(
         data.join("backups"),
         opts.backup_to.clone(),
     ));
+    tokio::spawn(keeper::run_loop(rooms.clone(), data.to_path_buf()));
     // File rules over each org's Drive tree (docs/rules.md).
     tokio::spawn(rules::run_loop(rooms.clone(), data.to_path_buf()));
     let default_org = opts.org.clone().unwrap_or_default();
@@ -663,6 +666,7 @@ pub(crate) async fn build(
                 .route("/at-risk", get(catalog::at_risk))
                 .route("/stats", get(catalog::stats))
                 .route("/shared", get(catalog::shared))
+                .route("/only-on", get(share::only_on))
                 .route("/fetch/{space}/{location}", get(catalog::fetch))
                 .layer(axum::middleware::from_fn_with_state(rooms.clone(), guard))
                 // `PUT /index` reads a location's whole index into memory
@@ -701,6 +705,10 @@ pub(crate) async fn build(
                 .route(
                     "/browse/{space}/{device}/index",
                     axum::routing::post(browse::index),
+                )
+                .route(
+                    "/browse/{space}/{device}/keep",
+                    axum::routing::post(browse::keep),
                 )
                 .layer(axum::middleware::from_fn_with_state(
                     rooms.clone(),
@@ -797,6 +805,7 @@ fn link_routes(catalog: catalog::Catalog, previews: share::preview::Previews) ->
         .route("/s/{space}/{token}/unlock", post(share::unlock))
         .route("/s/{space}/{token}/data", get(share::poll))
         .route("/s/{space}/{token}/file", get(share::file))
+        .route("/s/{space}/{token}/ready", get(share::ready))
         .route("/s/{space}/{token}/zip", get(share::zip))
         .route("/s/{space}/{token}/grant", get(share::grant))
         .route(

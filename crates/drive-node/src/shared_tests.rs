@@ -1000,3 +1000,203 @@ async fn a_share_link_opens_drive_tree_parts() {
         .unwrap();
     assert_eq!(bytes.len(), whole_zip.len());
 }
+
+/// What whoever makes a link is told: the files one computer alone has, by
+/// computer. Not those on the node, on a second computer or on a storage
+/// server; and members only.
+#[tokio::test]
+async fn a_links_maker_sees_what_one_computer_alone_has() {
+    use drive_files::index::{IndexEntry, LocationIndex};
+    use drive_files::projects::Available;
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let file = |path: &str, size: u64, sampled: &str| IndexEntry {
+        path: path.into(),
+        dir: false,
+        size,
+        mtime: 1,
+        sampled: sampled.into(),
+    };
+    for (space, loc, entries) in [
+        (
+            "church",
+            "church-pc",
+            vec![
+                file("Charts/alone.zip", 100, "a"),
+                file("Charts/alone.wav", 20, ""),
+                file("Charts/twice.wav", 30, "b"),
+                file("Charts/kept.pdf", 50, "c"),
+                file("Other.wav", 60, "d"),
+            ],
+        ),
+        ("church", "laptop", vec![file("twice.wav", 30, "b")]),
+        ("church", "shelf", vec![file("archive.wav", 40, "e")]),
+        (
+            "cody",
+            "laptop-music",
+            vec![file("AG/Stems/kick.wav", 70, "f")],
+        ),
+    ] {
+        let index = LocationIndex {
+            location: loc.into(),
+            root: String::new(),
+            built: 1,
+            entries,
+        };
+        w.rooms.store.put_index(space, &index).await.unwrap();
+    }
+    let device = |id: &str, name: &str, role: &str| space::Device {
+        id: id.into(),
+        name: name.into(),
+        kind: "desktop".into(),
+        os: "linux".into(),
+        roles: vec![role.into()],
+        approved_by: String::new(),
+        added: 0,
+    };
+    let p = w.project.clone();
+    w.rooms
+        .edit("church/drive:space", "t", |d| {
+            space::add_device(d, &device("pc", "Church PC", "client")).unwrap();
+            space::add_device(d, &device("lap", "Laptop", "client")).unwrap();
+            space::add_device(d, &device("nas", "Shelf", "storage-server")).unwrap();
+            space::add_location(d, &location("laptop", "lap", "/home/l")).unwrap();
+            space::add_location(d, &location("shelf", "nas", "/srv/shelf")).unwrap();
+            projects::add_part(d, &p, "Archive", "shelf", "").unwrap();
+            let kept = Available {
+                hash: "c".into(),
+                size: 50,
+                mtime: 1,
+            };
+            projects::set_available(d, "church-pc", "Charts/kept.pdf", Some(&kept)).unwrap();
+        })
+        .await;
+    let catalog = crate::catalog::Catalog {
+        rooms: w.rooms.clone(),
+        blobs: drive_files::storage::StorageConfig::Memory.blobs().unwrap(),
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let app = Router::new()
+        .route("/only-on", get(crate::share::only_on))
+        .layer(axum::middleware::from_fn_with_state(
+            w.rooms.clone(),
+            crate::guard,
+        ))
+        .with_state(catalog);
+    let url = format!("/only-on?space=church&project={}", w.project);
+    for stranger in ["ts", "tb"] {
+        assert_eq!(status(&app, stranger, &url).await, StatusCode::FORBIDDEN);
+    }
+    let none = "/only-on?space=church&project=none";
+    assert_eq!(status(&app, "tc", none).await, StatusCode::NOT_FOUND);
+
+    let ask = |url: String| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::get(url)
+                .header("authorization", "Bearer tc")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let body = app.oneshot(req).await.unwrap().into_body();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let pc = |files: usize, bytes: i64| serde_json::json!({ "name": "Church PC", "files": files, "bytes": bytes, "online": false, "lent": false });
+    let cody = serde_json::json!({ "name": "dev1", "files": 1, "bytes": 70, "online": false, "lent": true });
+    assert_eq!(
+        ask(url.clone()).await,
+        serde_json::json!({ "only_on": [pc(2, 120), cody] })
+    );
+    assert_eq!(
+        ask(format!("{url}&kinds=audio")).await,
+        serde_json::json!({ "only_on": [cody, pc(1, 20)] })
+    );
+    assert_eq!(
+        ask(format!("{url}&kinds=chart")).await,
+        serde_json::json!({ "only_on": [] })
+    );
+}
+
+/// Whether a shared file's download starts now is said to whoever may have
+/// the file, and to nobody else.
+#[tokio::test]
+async fn a_shared_file_says_whether_it_is_ready_to_whoever_may_have_it() {
+    use drive_files::index::{IndexEntry, LocationIndex};
+    use drive_files::projects::{Available, Grant, Level};
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let blobs = drive_files::storage::StorageConfig::Memory.blobs().unwrap();
+    let hash = blobs.put(b"ten bytes!".to_vec()).await.unwrap();
+    let on_node = ["Charts/kept.zip", "Charts/kept.wav"];
+    let index = LocationIndex {
+        location: "church-pc".into(),
+        root: String::new(),
+        built: 1,
+        entries: ["Charts/off.zip", "Other.zip"]
+            .into_iter()
+            .chain(on_node)
+            .map(|p| IndexEntry {
+                path: p.into(),
+                dir: false,
+                size: 10,
+                mtime: 1,
+                sampled: String::new(),
+            })
+            .collect(),
+    };
+    w.rooms.store.put_index("church", &index).await.unwrap();
+    let (full, playing, gone) = (
+        "0b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+        "1b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+        "2b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f",
+    );
+    let p = w.project.clone();
+    let part = w
+        .rooms
+        .edit("church/drive:space", "t", |d| {
+            for path in on_node {
+                let a = Available {
+                    hash: hash.clone(),
+                    size: 10,
+                    mtime: 1,
+                };
+                projects::set_available(d, "church-pc", path, Some(&a)).unwrap();
+            }
+            projects::add_share(d, full, &p, &[], "t").unwrap();
+            projects::add_share_with(d, playing, &p, &[], "t", false, false).unwrap();
+            let past = Grant {
+                level: Level::View,
+                person: String::new(),
+                expires: 1,
+                download: true,
+            };
+            projects::add_share_grant(d, gone, &p, &[], "t", &past).unwrap();
+            let project = projects::projects(d).remove(0);
+            let charts = |x: &projects::Part| x.location == "church-pc";
+            project.parts.into_iter().find(charts).unwrap().id
+        })
+        .await
+        .unwrap();
+    let catalog = crate::catalog::Catalog {
+        rooms: w.rooms.clone(),
+        blobs,
+        names: Default::default(),
+        reports: Default::default(),
+    };
+    let app = Router::new()
+        .route("/s/{space}/{token}/ready", get(crate::share::ready))
+        .with_state(catalog);
+    for (token, path, said) in [
+        (full, "Charts/kept.zip", StatusCode::OK),
+        (full, "Charts/off.zip", StatusCode::SERVICE_UNAVAILABLE),
+        (full, "Other.zip", StatusCode::NOT_FOUND),
+        (playing, "Charts/kept.wav", StatusCode::OK),
+        (playing, "Charts/kept.zip", StatusCode::FORBIDDEN),
+        (gone, "Charts/kept.zip", StatusCode::NOT_FOUND),
+    ] {
+        let url = format!("/s/church/{token}/ready?part={part}&path={path}");
+        assert_eq!(status(&app, "", &url).await, said, "{url}");
+    }
+}

@@ -343,6 +343,7 @@ struct Draft {
     download: bool,
     comments: bool,
     approve: bool,
+    keep: bool,
     until: Until,
     /// `None`: as it is; empty: none.
     password: Option<String>,
@@ -360,6 +361,7 @@ impl Draft {
             download: true,
             comments: false,
             approve: false,
+            keep: false,
             until: Until::Month,
             password: None,
             limit: 0,
@@ -376,6 +378,7 @@ impl Draft {
             download: l.download,
             comments: l.comments,
             approve: l.approve,
+            keep: l.keep,
             until: if l.expires > 0 {
                 Until::Day(recur::iso(clock.day(l.expires)))
             } else {
@@ -411,6 +414,9 @@ fn wanted(offer: &Offer, d: &Draft, by: &str, clock: Clock) -> Value {
     });
     if offer.scope == Scope::Project {
         v["project"] = json!(offer.project);
+        if d.keep {
+            v["keep"] = json!(true);
+        }
     } else {
         v["location"] = json!(offer.at.location);
         v["path"] = json!(offer.at.path);
@@ -439,6 +445,7 @@ fn changes(before: &Draft, now: &Draft, clock: Clock) -> Value {
         now.comments != before.comments,
         json!(now.comments),
     );
+    put("keep", now.keep != before.keep, json!(now.keep));
     put("approve", now.approve != before.approve, json!(now.approve));
     let expires = now.until.expires(clock);
     put("expires", now.until != before.until, json!(expires));
@@ -849,6 +856,7 @@ fn Fields(
         div { class: "sallow",
             if !compact { Allow { label: "Download", on: d.download, on_press: move |()| draft.with_mut(|d| d.download = !d.download) } }
             Allow { label: "Comments", on: d.comments, on_press: move |()| draft.with_mut(|d| d.comments = !d.comments) }
+            if project { Allow { label: "Keep on server", on:d.keep, on_press:move |()|draft.with_mut(|d|d.keep=!d.keep) } }
             Allow { label: "Approval", on: d.approve, on_press: move |()| draft.with_mut(|d| d.approve = !d.approve) }
         }
         if !compact { Delivery { draft, locked } }

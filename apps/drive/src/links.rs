@@ -592,6 +592,10 @@ pub fn ProjectLinks(space: String, project: String) -> Element {
     let (working, ended) = sorted_out(&d, mine, crate::host::now_ms() as i64);
     rsx! {
         div { class: "lnkbar", SendOffer { offer } }
+        crate::share_keep::OnlyOnNotes { space:space.clone(),project:project.clone(),keeping_now:working.iter().any(|l|l.keep && l.kinds.is_empty()) }
+        for old in projects::shares(&r,&project).into_iter().filter(|s|working.iter().any(|l|l.token==s.token)) {
+            crate::share_keep::KeepLink { reg:reg.clone(),link:old }
+        }
         {rows(&space, &doc, &working, &names, &kinds)}
         {rows(&space, &doc, &ended, &names, &kinds)}
     }

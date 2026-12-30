@@ -1233,6 +1233,7 @@ async fn the_requests_of_a_visit_are_grouped_by_route() {
         "/data",
         "/zip",
         "/grant",
+        "/ready",
         "/comments",
         "/file",
         "/peaks",

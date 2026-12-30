@@ -92,6 +92,21 @@ pub(crate) async fn object_to_file(
     out.done().await
 }
 
+/// Wait until a file just written is on the disk; its length. Before it is
+/// renamed over anything: a power cut after the rename could otherwise
+/// leave an empty file where a whole one was.
+pub(crate) async fn on_disk(file: &Path) -> Result<u64, String> {
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(path)?;
+        crate::pending::sync_file(&f)?;
+        f.metadata().map(|m| m.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{}: {e}", file.display()))
+}
+
 /// A file on disk into `tmp`, a piece at a time, checked against `hash`
 /// (a cached blob into a working copy's folder).
 pub(crate) async fn file_to_file(src: &Path, hash: &str, tmp: &Path) -> Result<(), String> {
@@ -147,20 +162,35 @@ pub(crate) async fn response_to_file(
     out.finish(hash).await
 }
 
-/// Fill `dest` whole or not at all: `fill` writes a temp file beside it,
-/// renamed over `dest` only when `fill` succeeded.
+/// Whether `file` can be the blob `hash`: there, and not the empty file a
+/// power cut leaves of one that was being written.
+pub(crate) fn is_whole(file: &Path, hash: &str) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+        || (file.is_file() && hash == drive_files::hash::of_bytes(b""))
+}
+
+/// Fill `dest` whole or not at all, a power cut included: `fill` writes a
+/// temp file beside it, renamed over `dest` only when `fill` succeeded and
+/// its bytes are on the disk.
 pub(crate) async fn into_place<F, Fut>(dest: &Path, fill: F) -> Result<(), String>
 where
     F: FnOnce(PathBuf) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let tmp = tmp_beside(dest);
-    let done = match fill(tmp.clone()).await {
-        Ok(()) => tokio::fs::rename(&tmp, dest)
+    let done = async {
+        fill(tmp.clone()).await?;
+        on_disk(&tmp).await?;
+        tokio::fs::rename(&tmp, dest)
             .await
-            .map_err(|e| format!("{}: {e}", dest.display())),
-        Err(e) => Err(e),
-    };
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
+        let at = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::pending::sync_dir(&at))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{}: {e}", dest.display()))
+    }
+    .await;
     if done.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
@@ -338,6 +368,24 @@ mod tests {
         assert_eq!(left.len(), 1, "only the blob, no temp file: {left:?}");
     }
 
+    /// What a power cut leaves of a file that was being written: there, and
+    /// empty.
+    #[test]
+    fn an_empty_file_is_not_the_blob_it_is_named_after() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("blob");
+        let (some, none) = (
+            drive_files::hash::of_bytes(b"take"),
+            drive_files::hash::of_bytes(b""),
+        );
+        assert!(!is_whole(&file, &some) && !is_whole(&file, &none));
+        std::fs::write(&file, b"").unwrap();
+        assert!(!is_whole(&file, &some));
+        assert!(is_whole(&file, &none), "a file that is empty");
+        std::fs::write(&file, b"take").unwrap();
+        assert!(is_whole(&file, &some));
+    }
+
     /// A whole file `PUT` as a stream, and a body read back into a file:
     /// against a small server that keeps what it is sent.
     #[tokio::test]
@@ -415,7 +463,7 @@ mod agent_tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use drive_files::space;
+    use drive_files::{projects, space};
 
     use super::PIECE;
     use crate::adopt::tests::{config, node};
@@ -515,11 +563,14 @@ mod agent_tests {
             .await
             .unwrap();
         assert!(r.status().is_success());
-        drive_files::projects::set_available(
+        let song = projects::add_project(&a.space, "Song A", "MusicRecording").unwrap();
+        let mixes = projects::add_part(&a.space, &song, "Mixes", "loc", "Mixes").unwrap();
+        projects::set_part_available(&a.space, &song, &mixes, true).unwrap();
+        projects::set_available(
             &a.space,
             "loc",
             "Mixes/final.wav",
-            Some(&drive_files::projects::Available {
+            Some(&projects::Available {
                 hash: h.clone(),
                 size: bytes.len() as i64,
                 mtime: 1,
@@ -541,5 +592,40 @@ mod agent_tests {
         no_temp_left(&dir.path().join("cache"));
         // Already there: nothing again.
         assert_eq!(a.publish_available().await, 0);
+    }
+
+    /// A public storage's copy has no expiry: a file on the node only for a
+    /// share link does not go there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_only_a_share_link_keeps_is_not_published() {
+        let (url, _node_dir) = node().await;
+        let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = with_storage(&url, dir.path(), root.path()).await;
+        let bytes = big();
+        let h = drive_files::hash::of_bytes(&bytes);
+        let r = reqwest::Client::new()
+            .put(format!("{url}/blobs/{h}"))
+            .body(bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let song = projects::add_project(&a.space, "Song A", "MusicRecording").unwrap();
+        let mixes = projects::add_part(&a.space, &song, "Mixes", "loc", "Mixes").unwrap();
+        let token = "11111111-1111-4111-8111-111111111111";
+        projects::add_share(&a.space, token, &song, &[], "t").unwrap();
+        projects::set_share_keep(&a.space, token, true).unwrap();
+        let kept = projects::Available {
+            hash: h.clone(),
+            size: bytes.len() as i64,
+            mtime: 1,
+        };
+        projects::set_available(&a.space, "loc", "Mixes/final.wav", Some(&kept)).unwrap();
+        space::set_public(&a.space, "bucket", "https://media.example.com").unwrap();
+        assert_eq!(a.publish_available().await, 0);
+
+        // Marked available for itself: published.
+        projects::set_part_available(&a.space, &song, &mixes, true).unwrap();
+        assert_eq!(a.publish_available().await, 1);
     }
 }

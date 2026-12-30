@@ -24,6 +24,12 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     )
 }
 
+/// (hour, minute) in the page's time zone.
+pub fn clock(ms: f64) -> Option<(u32, u32)> {
+    let date = js_sys::Date::new(&ms.into());
+    Some((date.get_hours(), date.get_minutes()))
+}
+
 /// 32 random bytes, hex (`crypto.getRandomValues`: there on every page,
 /// where `randomUUID` needs a secure one).
 pub fn random_hex32() -> String {

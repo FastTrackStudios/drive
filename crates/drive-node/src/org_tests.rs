@@ -23,6 +23,7 @@ struct Ask {
 /// answer has nothing of an org without its token, hash or signature.
 const NO_ORG: &[&str] = &[
     "/s/{space}/{token}/unlock",
+    "/s/{space}/{token}/ready",
     "/s/{space}/{token}/data",
     "/s/{space}/{token}/comments/edit",
     "/s/{space}/{token}/comments/delete",
@@ -130,6 +131,7 @@ fn asks() -> Vec<Ask> {
         in_query("/protection", ""),
         in_query("/at-risk", ""),
         in_query("/stats", ""),
+        in_query("/only-on", "&project=none"),
         in_query("/status", ""),
         get("/shared", "/shared?org=a".into()),
         get(
