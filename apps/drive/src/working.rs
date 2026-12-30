@@ -238,16 +238,31 @@ fn in_folder(two: &[Two], on_disk: Option<&OnDisk>) -> Vec<Two> {
     two.iter().filter_map(from_here).collect()
 }
 
+/// Whether all there is to say of a working copy that is there now is on the
+/// cards under a folder's head: what was held back, and the files with two
+/// versions, `here` of them.
+fn only_asks(status: &Status, around: &Around, here: usize) -> bool {
+    let asked = here > 0 || status.held_back.count() > 0;
+    let else_quiet = status.sending.files == 0 && status.error.is_none();
+    asked && else_quiet && around.gone.is_none() && around.conflicts == here
+}
+
 /// Under a folder's head: how the working copy it is in stands, and what
 /// waits for a person ([`crate::settle`]).
 #[component]
 pub fn FolderState(files: Doc, reg: Doc, folder: Option<TreeID>) -> Element {
     let on_disk = folder.and_then(|f| of_entry(&files.loro(), &reg.loro(), f));
     let two = use_two(&files, look_at(folder, on_disk.as_ref()));
+    let here = in_folder(&two.read(), on_disk.as_ref());
+    // What the cards below ask of a person is not said twice.
     let line = on_disk
         .as_ref()
+        .filter(|d| {
+            let status = standing::of(&reg.loro(), &d.copy).unwrap_or_default();
+            let around = around_now(&reg, &d.copy.device, &two.read());
+            !only_asks(&status, &around, versions::files(&here))
+        })
         .and_then(|d| copy_stands(&reg, &d.copy, &two.read()));
-    let here = in_folder(&two.read(), on_disk.as_ref());
     rsx! {
         if let Some(line) = line {
             p { class: line.class("status"), "{line.text}" }
@@ -399,6 +414,34 @@ mod tests {
 
     fn at(files: &LoroDoc, path: &str) -> TreeID {
         tree::resolve(files, path).unwrap().unwrap().id
+    }
+
+    #[test]
+    fn what_a_card_asks_is_not_said_a_second_time() {
+        let there = |conflicts| Around {
+            conflicts,
+            ..Around::default()
+        };
+        let quiet = Status::default();
+        assert!(only_asks(&quiet, &there(1), 1));
+        // Nothing asked; one more file, in another folder of the copy.
+        assert!(!only_asks(&quiet, &there(0), 0));
+        assert!(!only_asks(&quiet, &there(2), 1));
+        // More to know than what is asked.
+        let sending = Status {
+            sending: Sending {
+                files: 1,
+                bytes: 10,
+                failed: 0,
+            },
+            ..Status::default()
+        };
+        assert!(!only_asks(&sending, &there(1), 1));
+        let gone = Around {
+            gone: Some("14:02".into()),
+            ..there(1)
+        };
+        assert!(!only_asks(&quiet, &gone, 1));
     }
 
     #[test]
