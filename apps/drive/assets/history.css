@@ -10,7 +10,7 @@
 .inspector .hs { margin-top: 12px; }
 
 .hs-since { display: flex; flex-direction: column; }
-.hs-go { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; padding: 8px; border-radius: 9px; text-align: left; }
+.hs-go { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; width: 100%; padding: 8px; border-radius: 9px; text-align: left; }
 .hs-go:hover, .hs-go.on { background: var(--surface); }
 .hs-go b { overflow-wrap: anywhere; }
 .hs-when { color: var(--ink-3); font-size: 13px; }
