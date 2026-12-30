@@ -215,14 +215,19 @@ pub(crate) fn file_body(file: tokio::fs::File) -> reqwest::Body {
     reqwest::Body::wrap_stream(s)
 }
 
-/// Whether the node already keeps the blob at `url` (`HEAD` answered 2xx).
-/// Asked before an upload: the same bytes under many paths (dated backup
-/// folders) went up once per path.
-pub(crate) async fn node_has(http: &reqwest::Client, url: &str) -> bool {
-    http.head(url)
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
+/// Whether the node already keeps the blob at `url`, all `size` bytes of it:
+/// one that a crash there cut short is sent again. Asked before an upload:
+/// the same bytes under many paths (dated backup folders) went up once per
+/// path.
+pub(crate) async fn node_has(http: &reqwest::Client, url: &str, size: u64) -> bool {
+    use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH};
+    let asked = http.head(url).header(ACCEPT_ENCODING, "identity");
+    asked.send().await.is_ok_and(|r| {
+        // (The client's own `content_length` is of the empty body.)
+        let said = r.headers().get(CONTENT_LENGTH);
+        let len = said.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        r.status().is_success() && len == Some(size)
+    })
 }
 
 /// `PUT` a file to `url` as it is read; its length said up front.
