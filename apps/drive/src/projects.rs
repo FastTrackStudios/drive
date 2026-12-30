@@ -1,276 +1,501 @@
-//! Projects in the browser: a project's parts (folders on whichever
-//! computer has them; nobody needs the whole set), its app documents, and
-//! which parts are kept available on the node.
+//! A project's own page: its folders (on whichever computers have them;
+//! nobody needs the whole set), what is newest in them, its documents, what
+//! is said about it, and who else sees it. The page of all of them is
+//! [`crate::project_list`].
 
-use app_shell::ui::{IconView, MenuItem, SheetSpec, Shell, icons, use_shell};
+use std::rc::Rc;
+
+use app_shell::ui::{Icon, IconView, MenuItem, SheetSpec, Shell, icons, use_shell};
 use dioxus::prelude::*;
+use drive_dioxus::comments::{CommentsPanel, ago};
 use drive_dioxus::tags::{TagsPanel, Thing};
 use drive_dioxus::{Doc, use_doc, use_docs};
-use drive_files::projects as proj;
-use drive_files::{space, space_doc};
-use drive_spine as spine;
+use drive_files::projects::{self as proj, Part};
+use drive_files::{space_doc, tree};
+use drive_spine::comments::Target as Commented;
 use drive_spine::kinds::Kinds;
-use drive_spine::tags::Target;
+use drive_spine::tags::Target as Tagged;
+use loro::LoroDoc;
+use serde::Deserialize;
 
-use crate::browser::{Item, Items, Place, Src, app_label, icon, online, project_icon, use_nav};
-use crate::common::undoable;
+use crate::browser::{
+    Item, Items, KindIcon, Src, app_label, icon, project_icon, sidecar_url, use_nav,
+};
+use crate::common::{Nothing, Waiting, ask, human, undoable};
 use crate::folder::as_window;
+use crate::nav::{Nav, Place};
+use crate::newest::{Sources, use_newest, use_sources};
+use crate::project_list::{Holder, Holders, KINDS, Reachable, Spot, kind_label, part_name, reach};
 
-/// The schema.org types a project can be.
-const KINDS: [(&str, &str); 5] = [
-    ("Project", "Project"),
-    ("MusicRecording", "Song"),
-    ("MusicAlbum", "Album"),
-    ("Movie", "Video"),
-    ("Collection", "Sample library"),
-];
+const PENCIL: Icon = Icon(&["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"]);
+
+/// How many of its newest files a project's page shows.
+const NEWEST: usize = 8;
 
 #[component]
 pub fn ProjectView(space: String, id: String) -> Element {
     let nav = use_nav();
-    let reg = use_doc(space_doc(&space));
-    // Parts in the Drive tree (an app's uploads) open at their folder.
-    let tree_doc = use_doc(drive_files::files_doc(&space));
-    let spine_doc = use_doc(spine::spine_doc(&space));
-    let docs = use_docs(format!("{space}/"));
-    let r = reg.loro();
-    let Some(p) = proj::projects(&r).into_iter().find(|p| p.id == id) else {
+    let from = use_sources(&space);
+    let found = proj::projects(&from.reg.loro())
+        .into_iter()
+        .find(|p| p.id == id);
+    if let Some(project) = found {
         return rsx! {
-            div { class: "pane",
-                p { class: "empty", "This project is gone." }
-            }
+            ProjectPage { from, project }
         };
-    };
-    let locations = space::locations(&r);
-    let devices = space::devices(&r);
-    let storages = space::storages(&r);
-    let up = online(&reg);
-    let kinds = Kinds::load(&spine_doc.loro());
-    let doc_items: Vec<Item> = p
+    }
+    rsx! {
+        div { class: "pane wide",
+            if from.reg.synced() {
+                Nothing { icon: "Package", words: "This project is gone",
+                    button {
+                        class: "primary ghost",
+                        onclick: move |_| nav.go(Place::Projects),
+                        "All projects"
+                    }
+                }
+            } else {
+                Waiting {}
+            }
+        }
+    }
+}
+
+#[component]
+fn ProjectPage(from: Sources, project: proj::Project) -> Element {
+    let nav = use_nav();
+    let shell = use_shell();
+    let orgs = use_orgs();
+    let docs = use_docs(format!("{}/", from.space));
+    let (space, reg, p) = (from.space.clone(), from.reg.clone(), project);
+    // Another org's project is looked at, not changed, unless this person
+    // is in that org too.
+    let visiting = (nav.within)().is_some();
+    let mine = !visiting || orgs.contains(&space);
+    let holders = Holders::of(&reg);
+    let spots = holders.spots(&p.parts, &space);
+    let reachable = reach(&p.parts, &spots);
+    let newest = use_newest(&from, holders.folders(&p.parts, &space, true), NEWEST);
+    let newest = newest.unwrap_or_default();
+    let kinds = Kinds::load(&from.spine.loro());
+    let documents: Vec<Item> = p
         .docs
         .iter()
         .map(|d| {
-            let kind = kinds.of_doc(d).clone();
             let info = docs().into_iter().find(|x| &x.id == d);
-            Item {
-                name: if kind.doc_prefix.is_empty() {
-                    d.clone()
-                } else {
-                    d.trim_start_matches(&kind.doc_prefix).replace('-', " ")
-                },
-                dir: false,
-                size: info.as_ref().map_or(0, |i| i.bytes),
-                mtime: 0,
-                at: app_label(&kind.app),
-                online: true,
-                copies: 1,
-                kept: None,
-                available: None,
-                src: Src::Doc {
-                    id: d.clone(),
-                    peers: info.map_or(0, |i| i.peers),
-                },
-                kind,
-            }
+            let (size, peers) = info.map_or((0, 0), |i| (i.bytes, i.peers));
+            doc_item(d, size, peers, &kinds)
         })
         .collect();
-    let holders: Vec<String> = {
-        let mut h: Vec<String> = p
-            .parts
-            .iter()
-            .filter_map(|part| locations.iter().find(|l| l.id == part.location))
-            .filter_map(|l| {
-                devices
-                    .iter()
-                    .find(|d| d.id == l.device)
-                    .map(|d| d.name.clone())
-            })
-            .collect();
-        h.sort();
-        h.dedup();
-        h
-    };
-    let pid = p.id.clone();
-    rsx! {
-        div { class: "pane wide",
-            div { class: "projhead",
-                img { src: icon(project_icon(&p.kind)), alt: "" }
-                div { class: "pmain",
-                    input {
-                        class: "pname",
-                        value: "{p.name}",
-                        onchange: {
-                            let reg = reg.clone();
-                            let pid = pid.clone();
-                            move |e: FormEvent| {
-                                let v = e.value();
-                                if !v.trim().is_empty() {
-                                    reg.edit(|d| {
-                                        let _ = proj::rename_project(d, &pid, v.trim());
-                                    });
-                                }
-                            }
-                        },
-                    }
-                    span { class: "s1",
-                        "{p.parts.len()} parts on {holders.len()} computers · {p.docs.len()} documents"
-                    }
-                }
-                select {
-                    class: "sortpick",
-                    onchange: {
-                        let reg = reg.clone();
-                        let pid = pid.clone();
-                        move |e: FormEvent| {
-                            let v = e.value();
-                            reg.edit(|d| {
-                                if let Ok(m) = d.get_map("projects").ensure_mergeable_map(&pid) {
-                                    let _ = m.insert("kind", v.as_str());
-                                }
-                            });
+    let others: Vec<String> = orgs.into_iter().filter(|o| *o != space).collect();
+    let delete = {
+        let (reg, id, name) = (reg.clone(), p.id.clone(), p.name.clone());
+        move |_: MouseEvent| {
+            let Some(taken) = reg.edit(|d| proj::take_project(d, &id)) else {
+                shell.toast(format!("{name} could not be deleted"));
+                return;
+            };
+            let (reg, at) = (reg.clone(), nav.at());
+            nav.go(Place::Projects);
+            undoable(
+                shell,
+                format!("{name} is deleted. Its files stay."),
+                move |()| {
+                    put_back(&reg, &taken);
+                    // Back to its page, unless they have gone elsewhere.
+                    if *nav.place.peek() == Place::Projects {
+                        match &at.within {
+                            Some(org) => nav.go_in(org, at.place.clone()),
+                            None => nav.go_home(at.place.clone()),
                         }
-                    },
-                    for (k , label) in KINDS {
-                        option { key: "{k}", value: "{k}", selected: p.kind == k, "{label}" }
+                    }
+                },
+            );
+        }
+    };
+    rsx! {
+        div { class: "pane wide project",
+            div { class: "projhead",
+                img { src: icon(project_icon(&p.kind)), alt: "", draggable: false }
+                div { class: "pmain",
+                    Name { reg: reg.clone(), id: p.id.clone(), name: p.name.clone(), mine }
+                    div { class: "projfacts",
+                        if mine {
+                            KindPick { reg: reg.clone(), id: p.id.clone(), kind: p.kind.clone() }
+                        } else {
+                            span { class: "s1", "{kind_label(&p.kind)}" }
+                        }
+                        if visiting {
+                            span { class: "s1", "From {space}" }
+                        }
+                        Reachable { reach: reachable }
                     }
                 }
+            }
+            h2 { class: "sec", "Folders" }
+            if p.parts.is_empty() {
+                NoFolders { places: holders.places(), mine }
+            }
+            div { class: "parts",
+                for (part , spot) in p.parts.iter().cloned().zip(spots) {
+                    PartRow {
+                        key: "{part.id}",
+                        from: from.clone(),
+                        project: p.id.clone(),
+                        called: p.name.clone(),
+                        part,
+                        spot,
+                        mine,
+                    }
+                }
+            }
+            if !newest.is_empty() {
+                h2 { class: "sec", "Newest files" }
+                NewestFiles { items: newest, space: space.clone() }
+            }
+            if !documents.is_empty() {
+                h2 { class: "sec", "Documents" }
+                Items { items: documents, show_at: true, empty: "", loading: false }
             }
             h2 { class: "sec", "Tags" }
             TagsPanel {
-                key: "{pid}",
-                target: Thing::in_org(&space, Target::Project(pid.clone())),
+                target: Thing::in_org(&space, Tagged::Project(p.id.clone())),
                 on_open: move |id: String| nav.go(Place::Tag(id)),
                 fields: true,
             }
-            h2 { class: "sec", "Parts" }
-            if p.parts.is_empty() {
-                p { class: "empty",
-                    "No parts yet. Open a folder under a computer (or a storage) and choose “Add to project”: the audio on the engineer's computer, the footage on the editor's."
+            div { class: "projsec",
+                CommentsPanel { target: Commented::Project(p.id.clone()), space: space.clone() }
+            }
+            if mine {
+                SharedWith {
+                    reg: reg.clone(),
+                    project: p.id.clone(),
+                    orgs: others,
+                    with: p.shared_with.clone(),
                 }
             }
-            div { class: "parts",
-                for part in p.parts.iter() {
-                    {
-                        // A part in another org's location (lent to this
-                        // project) names that org; one in the Drive tree, the tree.
-                        let foreign = part.space_in(&space) != space;
-                        let l = if foreign || part.in_tree() {
-                            None
-                        } else {
-                            locations.iter().find(|l| l.id == part.location)
-                        };
-                        let owner = if part.in_tree() {
-                            "Drive".to_string()
-                        } else if foreign {
-                            format!("{}'s computers", part.space)
-                        } else {
-                            l.map(|l| {
-                                    if l.storage.is_empty() {
-                                        devices.iter().find(|d| d.id == l.device).map_or(String::new(), |d| d.name.clone())
-                                    } else {
-                                        storages.iter().find(|s| s.id == l.storage).map_or(String::new(), |s| s.name.clone())
-                                    }
-                                })
-                                .unwrap_or_else(|| "a location that is gone".into())
-                        };
-                        let lname = l.map_or(String::new(), |l| l.name.clone());
-                        let at = format!("{owner} · {lname} /{}", part.path);
-                        // In the Drive tree, or lent by another org: not on
-                        // one computer this one knows of.
-                        let live = l.map(|l| space::location_online(&r, l, &up));
-                        let go = if part.in_tree() {
-                            Place::Drive(
-                                drive_files::tree::resolve(&tree_doc.peek(), &part.path)
-                                    .flatten()
-                                    .map(|e| drive_files::tree::id_string(e.id)),
-                            )
-                        } else {
-                            Place::Location { loc: part.location.clone(), path: part.path.clone() }
-                        };
-                        // A lent part is browsed in its own org, the way a
-                        // project another org shared is (drive#64).
-                        let go_org = foreign.then(|| part.space_in(&space).to_string());
-                        let (reg_a, reg_r) = (reg.clone(), reg.clone());
-                        let (pa, pr) = (pid.clone(), pid.clone());
-                        let (ia, ir) = (part.id.clone(), part.id.clone());
-                        rsx! {
-                            div { key: "{part.id}", class: "part",
-                                button { class: "partmain", onclick: move |_| match &go_org {
-                                        Some(org) => nav.go_in(org, go.clone()),
-                                        None => nav.go(go.clone()),
-                                    },
-                                    img { src: icon("Folder"), alt: "" }
-                                    crate::working::PartState {
-                                        files: tree_doc.clone(),
-                                        reg: reg.clone(),
-                                        label: part.label.clone(),
-                                        part: (!foreign).then(|| part.clone()),
-                                        at,
-                                        live,
-                                    }
+            ShareLinks { reg: reg.clone(), space: space.clone(), project: p.id.clone(), mine }
+            if mine {
+                button { class: "primary ghost projdelete", onclick: delete, "Delete project" }
+            }
+        }
+    }
+}
+
+/// The orgs this person is in (none known while the node is asked).
+fn use_orgs() -> Vec<String> {
+    #[derive(Default, Deserialize)]
+    struct Orgs {
+        orgs: Vec<String>,
+    }
+    let orgs = use_resource(|| async {
+        ask::<Orgs>("/orgs".to_string())
+            .await
+            .unwrap_or_default()
+            .orgs
+    });
+    orgs().unwrap_or_default()
+}
+
+/// Undo a taking out.
+fn put_back(reg: &Doc, taken: &proj::Taken) {
+    reg.edit(|d| {
+        let _ = proj::put_back(d, taken);
+    });
+}
+
+/// An app's document, as an item of a list.
+fn doc_item(id: &str, size: u64, peers: u32, kinds: &Kinds) -> Item {
+    let kind = kinds.of_doc(id).clone();
+    let name = match id.strip_prefix(&kind.doc_prefix) {
+        Some(name) if !kind.doc_prefix.is_empty() => name.replace('-', " "),
+        _ => id.to_string(),
+    };
+    Item {
+        name,
+        dir: false,
+        size,
+        mtime: 0,
+        at: app_label(&kind.app),
+        online: true,
+        copies: 1,
+        kept: None,
+        available: None,
+        src: Src::Doc {
+            id: id.to_string(),
+            peers,
+        },
+        kind,
+    }
+}
+
+// ── what it is ──────────────────────────────────────────────────────────
+
+/// The project's name, all of it; a press turns it into a field.
+#[component]
+fn Name(reg: Doc, id: String, name: String, mine: bool) -> Element {
+    let mut draft = use_signal(|| None::<String>);
+    let was = name.clone();
+    let save = use_callback(move |()| {
+        // Enter closes the field, which then also loses the focus.
+        let Some(new) = draft.peek().clone() else {
+            return;
+        };
+        draft.set(None);
+        let new = new.trim();
+        if !new.is_empty() && new != was {
+            reg.edit(|d| {
+                let _ = proj::rename_project(d, &id, new);
+            });
+        }
+    });
+    if let Some(value) = draft() {
+        return rsx! {
+            input {
+                class: "pname",
+                "aria-label": "The project's name",
+                value: "{value}",
+                onmounted: move |e: MountedEvent| async move {
+                    let _ = e.data().set_focus(true).await;
+                },
+                oninput: move |e: FormEvent| draft.set(Some(e.value())),
+                onblur: move |_| save.call(()),
+                onkeydown: move |e: KeyboardEvent| match e.key().to_string().as_str() {
+                    "Enter" => save.call(()),
+                    "Escape" => draft.set(None),
+                    _ => {}
+                },
+            }
+        };
+    }
+    if !mine {
+        return rsx! {
+            h1 { class: "pname", "{name}" }
+        };
+    }
+    let now = name.clone();
+    rsx! {
+        h1 { class: "pname",
+            button { title: "Rename", onclick: move |_| draft.set(Some(now.clone())),
+                span { "{name}" }
+                IconView { icon: PENCIL, size: 16.0 }
+            }
+        }
+    }
+}
+
+/// What it is: one of the kinds Drive knows, or the one an app gave it.
+#[component]
+fn KindPick(reg: Doc, id: String, kind: String) -> Element {
+    let known = KINDS.iter().any(|(k, _)| *k == kind);
+    rsx! {
+        select {
+            "aria-label": "What it is",
+            onchange: move |e: FormEvent| {
+                let v = e.value();
+                reg.edit(|d| {
+                    if let Ok(m) = d.get_map("projects").ensure_mergeable_map(&id) {
+                        let _ = m.insert("kind", v.as_str());
+                    }
+                });
+            },
+            for (k , label) in KINDS {
+                option { key: "{k}", value: "{k}", selected: kind == k, "{label}" }
+            }
+            if !known {
+                option { value: "{kind}", selected: true, "{kind_label(&kind)}" }
+            }
+        }
+    }
+}
+
+// ── its folders ─────────────────────────────────────────────────────────
+
+/// A project with nothing in it: the way to the folders it could have.
+#[component]
+fn NoFolders(places: Vec<(String, Place)>, mine: bool) -> Element {
+    let nav = use_nav();
+    let shell = use_shell();
+    rsx! {
+        Nothing { icon: "Folder", words: "No folders in it yet",
+            if mine && !places.is_empty() {
+                button {
+                    class: "primary ghost",
+                    onclick: move |e: MouseEvent| {
+                        let p = e.client_coordinates();
+                        let rows = places
+                            .iter()
+                            .map(|(words, place)| {
+                                let place = place.clone();
+                                MenuItem::call(words, Callback::new(move |()| nav.go(place.clone())))
+                            })
+                            .collect();
+                        shell.menu(p.x, p.y, rows);
+                    },
+                    "Browse folders"
+                }
+            }
+        }
+    }
+}
+
+/// Where a press on a part goes: its folder in the Drive tree (a file's is
+/// the one it is in), or on a computer. `None`: the tree has no such folder.
+fn part_place(part: &Part, files: &LoroDoc) -> Option<Place> {
+    if !part.in_tree() {
+        return Some(Place::Location {
+            loc: part.location.clone(),
+            path: part.path.clone(),
+        });
+    }
+    let folder = match tree::resolve(files, &part.path)? {
+        Some(e) if e.dir => Some(e.id),
+        Some(e) => tree::parent_of(files, e.id),
+        None => None,
+    };
+    Some(Place::Drive(folder.map(tree::id_string)))
+}
+
+/// Open a part; `false` when its folder is not there. One lent by another
+/// org is looked at in that org, the way a project it shares is; its Drive
+/// tree is not known here, so that opens at the top.
+fn open_part(nav: Nav, from: &Sources, part: &Part) -> bool {
+    let org = part.space_in(&from.space);
+    let lent = org != from.space;
+    let place = if lent && part.in_tree() {
+        Some(Place::Drive(None))
+    } else {
+        part_place(part, &from.files.peek())
+    };
+    match place {
+        Some(place) if lent => nav.go_in(org, place),
+        Some(place) => nav.go(place),
+        None => return false,
+    }
+    true
+}
+
+/// A folder of the project: what it is called and where it is.
+#[component]
+fn PartRow(
+    from: Sources,
+    project: String,
+    /// The project's name.
+    called: String,
+    part: Part,
+    spot: Spot,
+    mine: bool,
+) -> Element {
+    let nav = use_nav();
+    let shell = use_shell();
+    let name = part_name(&part);
+    let gone = spot.holder == Holder::Gone;
+    // A computer of this org: on or off, and it can keep a copy on the node.
+    let on = match spot.holder {
+        Holder::Computer(_) => spot.up,
+        _ => None,
+    };
+    let open = {
+        let (from, part, name) = (from.clone(), part.clone(), name.clone());
+        move |_: MouseEvent| {
+            if !open_part(nav, &from, &part) {
+                shell.toast(format!("{name} is not in Drive now"));
+            }
+        }
+    };
+    let keep = {
+        let (reg, project, id) = (from.reg.clone(), project.clone(), part.id.clone());
+        move |e: FormEvent| {
+            let on = e.checked();
+            reg.edit(|d| {
+                let _ = proj::set_part_available(d, &project, &id, on);
+            });
+        }
+    };
+    let take = {
+        let (reg, id, name) = (from.reg.clone(), part.id.clone(), name.clone());
+        move |_: MouseEvent| {
+            let Some(taken) = reg.edit(|d| proj::take_part(d, &project, &id)) else {
+                shell.toast(format!("{name} could not be taken out"));
+                return;
+            };
+            let reg = reg.clone();
+            undoable(shell, format!("Took {name} out of {called}"), move |()| {
+                put_back(&reg, &taken);
+            });
+        }
+    };
+    rsx! {
+        div { class: "part",
+            button { class: "partmain", disabled: gone, onclick: open,
+                img { src: icon("Folder"), alt: "", draggable: false }
+                crate::working::PartState {
+                    files: from.files.clone(),
+                    reg: from.reg.clone(),
+                    label: name.clone(),
+                    part: (part.space_in(&from.space) == from.space).then(|| part.clone()),
+                    at: spot.words(),
+                    live: on,
+                }
+            }
+            if mine && on.is_some() {
+                label { class: "pin", title: "Keep a copy that is there while the computer is off",
+                    input { r#type: "checkbox", checked: part.available, onchange: keep }
+                    span { "Always available" }
+                }
+            }
+            if mine {
+                button {
+                    class: "x",
+                    title: "Take {name} out of the project",
+                    "aria-label": "Take {name} out of the project",
+                    onclick: take,
+                    "✕"
+                }
+            }
+        }
+    }
+}
+
+/// The files that changed last: a press picks one, a second one looks into
+/// it, and the arrow keys walk them.
+#[component]
+fn NewestFiles(items: Vec<Item>, space: String) -> Element {
+    let mut nav = use_nav();
+    let picked = (nav.selected)().map(|i| i.key());
+    let all = Rc::new(items);
+    rsx! {
+        div { class: "list wheres newest", role: "listbox", "aria-label": "Newest files",
+            for i in all.iter() {
+                {
+                    let on = picked.as_deref() == Some(i.key().as_str());
+                    let away = !i.online && i.available.is_none();
+                    let (press, look, list) = (i.clone(), i.clone(), all.clone());
+                    rsx! {
+                        div {
+                            key: "{i.key()}",
+                            class: format!("row{}{}", if on { " on" } else { "" }, if away { " away" } else { "" }),
+                            role: "option",
+                            "aria-selected": on,
+                            onclick: move |_| {
+                                nav.visible.set(list.clone());
+                                nav.selected.set(Some(press.clone()));
+                            },
+                            ondoubleclick: move |_| {
+                                if crate::look::view_kind(&look).is_some() {
+                                    nav.selected.set(Some(look.clone()));
+                                    nav.preview.set(true);
                                 }
-                                label { class: "pin", title: "Keep every file of this part on the node, reachable and shareable while its computer is off",
-                                    input {
-                                        r#type: "checkbox",
-                                        checked: part.available,
-                                        onchange: move |e: FormEvent| {
-                                            let on = e.checked();
-                                            reg_a.edit(|d| {
-                                                let _ = proj::set_part_available(d, &pa, &ia, on);
-                                            });
-                                        },
-                                    }
-                                    span { "Available anywhere" }
-                                }
-                                button {
-                                    class: "x",
-                                    title: "Take this part out of the project (its files stay where they are)",
-                                    onclick: move |_| {
-                                        reg_r.edit(|d| {
-                                            let _ = proj::remove_part(d, &pr, &ir);
-                                        });
-                                    },
-                                    "✕"
-                                }
+                            },
+                            KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(i, &space, drive_sidecars::Kind::Thumb256) }
+                            span { class: "lname",
+                                span { class: "nm", title: "{i.name}", "{i.name}" }
+                                span { class: "cat", "{ago(i.mtime)} · {i.at}" }
                             }
+                            span { class: "lsize", "{human(i.size)}" }
                         }
                     }
                 }
-            }
-            p { class: "hint",
-                "Parts stay on the computers that have them. A part marked available is copied to the node by its computer, so the client mixes can be shared while it is off; charts and documents are kept available wherever they are."
-            }
-            h2 { class: "sec", "Comments" }
-            drive_dioxus::comments::CommentsPanel {
-                target: drive_spine::comments::Target::Project(pid.clone()),
-                space: space.clone(),
-            }
-            h2 { class: "sec", "Shared with orgs" }
-            SharedWith { reg: reg.clone(), owner: space.clone(), project: pid.clone(), with: p.shared_with.clone() }
-            h2 { class: "sec", "Share" }
-            ShareLinks { reg: reg.clone(), space: space.clone(), project: pid.clone() }
-            h2 { class: "sec", "Documents" }
-            if doc_items.is_empty() {
-                p { class: "empty", "No documents yet. Pick a song in Apps › Studio and tick this project." }
-            } else {
-                Items { items: doc_items, show_at: true, empty: "", loading: false }
-            }
-            div { class: "danger",
-                button {
-                    class: "primary ghost",
-                    onclick: {
-                        let reg = reg.clone();
-                        let pid = pid.clone();
-                        move |_| {
-                            reg.edit(|d| {
-                                let _ = proj::remove_project(d, &pid);
-                            });
-                            nav.go(Place::Drive(None));
-                        }
-                    },
-                    "Delete project"
-                }
-                span { class: "hint", "Only the project goes; every file stays where it is." }
             }
         }
     }
@@ -447,92 +672,194 @@ pub fn DocProjects(reg: Doc, doc_id: String) -> Element {
     }
 }
 
-/// A project's share links: anyone holding one sees its files and can
-/// download and/or comment on them, according to the link's permissions.
+// ── who else sees it ────────────────────────────────────────────────────
+
+/// What a share link lets its holder have and do, in words.
+fn link_words(l: &proj::Share) -> String {
+    let what = if l.kinds.is_empty() {
+        "All files".to_string()
+    } else {
+        format!("Only {}", l.kinds.join(", "))
+    };
+    let may = match (l.download, l.comments) {
+        (true, true) => "download and comment",
+        (true, false) => "download",
+        (false, true) => "comment",
+        (false, false) => "look only",
+    };
+    format!("{what} · {may}")
+}
+
+/// Who made a share link and when, and whether it has run out.
+fn link_made(l: &proj::Share, when: &str, now: i64) -> String {
+    let by = if l.by.is_empty() {
+        format!("Made {when}")
+    } else {
+        format!("Made {when} by {}", l.by)
+    };
+    if l.expired(now) {
+        format!("Ran out · {by}")
+    } else {
+        by
+    }
+}
+
+/// A project's share links: anyone holding one sees its files, and can
+/// download and comment as the link says.
 #[component]
-fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
+fn ShareLinks(reg: Doc, space: String, project: String, mine: bool) -> Element {
     let ctx = drive_dioxus::use_drive();
-    let r = reg.loro();
-    let links = proj::shares(&r, &project);
+    let shell = use_shell();
+    let links = proj::shares(&reg.loro(), &project);
     let origin = crate::host::origin();
     let mut allow_download = use_signal(|| true);
     let mut allow_comments = use_signal(|| true);
     let terms = use_signal(crate::share_keep::Terms::default);
+    if links.is_empty() && !mine {
+        return rsx! {};
+    }
     let make = {
-        let (reg, project) = (reg.clone(), project.clone());
+        let (reg, origin, space) = (reg.clone(), origin.clone(), space.clone());
+        let project = project.clone();
         move |kinds: Vec<String>| {
             let token = crate::host::uuid();
-            if token.len() < 16 {
-                return;
-            }
             let by = ctx.me.peek().name.clone();
-            let dl = allow_download();
-            let cm = allow_comments();
-            reg.edit(|d| {
-                let _ =
-                    crate::share_keep::make(d, &token, &project, &kinds, &by, (dl, cm), terms());
+            let allow = (*allow_download.peek(), *allow_comments.peek());
+            let terms = *terms.peek();
+            let made = token.len() >= 16
+                && reg.edit(|d| {
+                    crate::share_keep::make(d, &token, &project, &kinds, &by, allow, terms).is_ok()
+                });
+            shell.toast(if !made {
+                "The link could not be made"
+            } else if crate::host::copy_text(&link_url(&origin, &space, &token)) {
+                "Link copied"
+            } else {
+                "The link is made"
             });
         }
     };
     let (all, audio) = (make.clone(), make);
+    let now = crate::host::now_ms() as i64;
     rsx! {
-        div { class: "actions sharebar",
-            label { class: "pin",
-                input {
-                    r#type: "checkbox",
-                    checked: allow_download(),
-                    onchange: move |e: FormEvent| allow_download.set(e.checked()),
-                }
-                span { "Downloads" }
-            }
-            label { class: "pin",
-                input {
-                    r#type: "checkbox",
-                    checked: allow_comments(),
-                    onchange: move |e: FormEvent| allow_comments.set(e.checked()),
-                }
-                span { "Comments" }
-            }
-            crate::share_keep::LinkTerms { terms }
-            button { class: "primary ghost", onclick: move |_| all(Vec::new()), "Share all files" }
-            button { class: "primary ghost", onclick: move |_| audio(vec!["audio".to_string()]), "Share the audio" }
-        }
-        crate::share_keep::OnlyOnNotes { space: space.clone(), project }
+        h2 { class: "sec", "Share links" }
         for l in links {
             {
-                let url = format!("{origin}/s/{}/{}", space, l.token);
-                let scope = if l.kinds.is_empty() { "All files".to_string() } else { format!("Only {}", l.kinds.join(", ")) };
-                let perm = match (l.download, l.comments) {
-                    (true, true) => "download & comment",
-                    (true, false) => "download only",
-                    (false, true) => "comment only",
-                    (false, false) => "view only",
-                };
-                let what = format!("{scope} · {perm}");
-                let (reg, keep, token, u) = (reg.clone(), reg.clone(), l.token.clone(), url.clone());
+                let url = link_url(&origin, &space, &l.token);
+                let (copy, keep, reg, token) = (url.clone(), reg.clone(), reg.clone(), l.token.clone());
                 rsx! {
                     div { key: "{l.token}", class: "sharelink",
                         div { class: "pmain",
-                            b { "{what}" }
-                            a { class: "s1", href: "{url}", target: "_blank", "{url}" }
-                            crate::share_keep::KeepLink { reg: keep, link: l.clone() }
+                            a { class: "pmain", href: "{url}", target: "_blank",
+                                b { "{link_words(&l)}" }
+                                span { class: "s1", "{link_made(&l, &ago(l.created), now)}" }
+                            }
+                            if mine {
+                                crate::share_keep::KeepLink { reg: keep, link: l.clone() }
+                            }
                         }
                         button {
                             class: "primary ghost",
                             onclick: move |_| {
-                                crate::host::copy_text(&u);
+                                let done = crate::host::copy_text(&copy);
+                                shell.toast(if done { "Link copied" } else { "The link could not be copied" });
                             },
                             "Copy"
                         }
-                        button {
-                            class: "x",
-                            title: "Take this link back: it stops working at once",
-                            onclick: move |_| {
-                                reg.edit(|d| {
-                                    let _ = proj::remove_share(d, &token);
-                                });
-                            },
-                            "✕"
+                        if mine {
+                            button {
+                                class: "x",
+                                title: "Stop this link",
+                                "aria-label": "Stop this link",
+                                onclick: move |_| {
+                                    let Some(taken) = reg.edit(|d| proj::take_share(d, &token)) else {
+                                        shell.toast("The link could not be stopped");
+                                        return;
+                                    };
+                                    let reg = reg.clone();
+                                    undoable(shell, "The link no longer works", move |()| {
+                                        put_back(&reg, &taken);
+                                    });
+                                },
+                                "✕"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if mine {
+            div { class: "sharebar",
+                button { class: "primary ghost", onclick: move |_| all(Vec::new()), "Link to all files" }
+                button { class: "primary ghost", onclick: move |_| audio(vec!["audio".to_string()]), "Link to the audio" }
+                label { class: "pin",
+                    input {
+                        r#type: "checkbox",
+                        checked: allow_download(),
+                        onchange: move |e: FormEvent| allow_download.set(e.checked()),
+                    }
+                    span { "Downloads" }
+                }
+                label { class: "pin",
+                    input {
+                        r#type: "checkbox",
+                        checked: allow_comments(),
+                        onchange: move |e: FormEvent| allow_comments.set(e.checked()),
+                    }
+                    span { "Comments" }
+                }
+                crate::share_keep::LinkTerms { terms }
+            }
+        }
+        crate::share_keep::OnlyOnNotes { space, project }
+    }
+}
+
+fn link_url(origin: &str, space: &str, token: &str) -> String {
+    format!("{origin}/s/{space}/{token}")
+}
+
+/// Which other orgs see this project. It stays this org's; their members
+/// see its folders, documents and share links. Nothing, not even a heading,
+/// when there is no other org.
+#[component]
+fn SharedWith(
+    reg: Doc,
+    project: String,
+    /// The other orgs this person is in.
+    orgs: Vec<String>,
+    /// Those it is shared with.
+    with: Vec<String>,
+) -> Element {
+    let mut others = orgs;
+    for org in &with {
+        if !others.contains(org) {
+            others.push(org.clone());
+        }
+    }
+    if others.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        h2 { class: "sec", "Shared with" }
+        div { class: "orgpicks",
+            for org in others {
+                {
+                    let on = with.contains(&org);
+                    let (reg, project, to) = (reg.clone(), project.clone(), org.clone());
+                    rsx! {
+                        label { key: "{org}", class: "pin",
+                            input {
+                                r#type: "checkbox",
+                                checked: on,
+                                onchange: move |e: FormEvent| {
+                                    let on = e.checked();
+                                    reg.edit(|d| {
+                                        let _ = proj::share_with_org(d, &project, &to, on);
+                                    });
+                                },
+                            }
+                            span { "{org}" }
                         }
                     }
                 }
@@ -541,61 +868,66 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
     }
 }
 
-/// Which other orgs see this project. It stays this org's; their members
-/// see its parts, documents and share links.
-#[component]
-fn SharedWith(reg: Doc, owner: String, project: String, with: Vec<String>) -> Element {
-    let nav = use_nav();
-    let orgs = use_resource(|| async {
-        crate::browser::get("/orgs".to_string())
-            .await
-            .and_then(|v| v["orgs"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|o| o.as_str().map(str::to_string))
-            .collect::<Vec<String>>()
-    });
-    let mut others: Vec<String> = orgs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|o| *o != owner)
-        .collect();
-    for w in &with {
-        if !others.contains(w) {
-            others.push(w.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(location: &str, path: &str) -> Part {
+        Part {
+            location: location.into(),
+            path: path.into(),
+            ..Part::default()
         }
     }
-    let visiting = (nav.within)().is_some();
-    rsx! {
-        if visiting {
-            p { class: "note", "Shared with you by {owner}. It belongs to {owner}." }
-        }
-        div { class: "orgpicks",
-            for o in others {
-                {
-                    let on = with.contains(&o);
-                    let (reg, pid, org) = (reg.clone(), project.clone(), o.clone());
-                    rsx! {
-                        label { key: "{o}", class: "pin",
-                            input {
-                                r#type: "checkbox",
-                                checked: on,
-                                disabled: visiting,
-                                onchange: move |e: FormEvent| {
-                                    if visiting {
-                                        return;
-                                    }
-                                    let v = e.checked();
-                                    reg.edit(|d| {
-                                        let _ = proj::share_with_org(d, &pid, &org, v);
-                                    });
-                                },
-                            }
-                            span { "{o}" }
-                        }
-                    }
-                }
-            }
-        }
+
+    #[test]
+    fn a_part_opens_at_its_folder() {
+        let files = LoroDoc::new();
+        let songs = tree::mkdir(&files, None, "Songs").unwrap();
+        let boats = tree::mkdir(&files, Some(songs), "Paper Boats").unwrap();
+        tree::create_file(&files, Some(boats), "chart.pdf").unwrap();
+        files.commit();
+        let at = |id| Some(Place::Drive(Some(tree::id_string(id))));
+
+        assert_eq!(
+            part_place(&part(proj::TREE, "Songs/Paper Boats"), &files),
+            at(boats)
+        );
+        // A file's is the folder it is in; the whole tree, its top.
+        assert_eq!(
+            part_place(&part(proj::TREE, "Songs/Paper Boats/chart.pdf"), &files),
+            at(boats)
+        );
+        assert_eq!(
+            part_place(&part(proj::TREE, ""), &files),
+            Some(Place::Drive(None))
+        );
+        assert_eq!(part_place(&part(proj::TREE, "Songs/Gone"), &files), None);
+        assert_eq!(
+            part_place(&part("studio-music", "Paper Boats"), &files),
+            Some(Place::Location {
+                loc: "studio-music".into(),
+                path: "Paper Boats".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_share_link_says_what_it_is_for() {
+        let d = LoroDoc::new();
+        let token = "0b6f6a4e-5d1c-4c8e-9d7e-2a3b4c5d6e7f";
+        let p = proj::add_project(&d, "Paper Boats", "MusicAlbum").unwrap();
+        let audio = ["audio".to_string()];
+        proj::add_share_with(&d, token, &p, &audio, "Mia", false, true).unwrap();
+        d.commit();
+        let mut link = proj::share(&d, token).unwrap();
+        assert_eq!(link_words(&link), "Only audio · comment");
+        assert_eq!(link_made(&link, "yesterday", 5), "Made yesterday by Mia");
+        link.kinds.clear();
+        link.download = true;
+        link.by.clear();
+        link.expires = 4;
+        assert_eq!(link_words(&link), "All files · download and comment");
+        assert_eq!(link_made(&link, "yesterday", 5), "Ran out · Made yesterday");
     }
 }

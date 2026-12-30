@@ -342,7 +342,7 @@ pub fn PartState(
         None => live,
     };
     rsx! {
-        div { class: "pmain",
+        span { class: "pmain",
             b { "{label}" }
             if let Some((text, class)) = line {
                 span { class: "{class}", title: "{at}", "{text}" }
@@ -351,7 +351,10 @@ pub fn PartState(
             }
         }
         if let Some(live) = live {
-            span { class: if live { "dot on" } else { "dot" }, title: if live { "online" } else { "offline" } }
+            span { class: "reach",
+                span { class: if live { "dot on" } else { "dot" } }
+                if live { "On" } else { "Off" }
+            }
         }
     }
 }

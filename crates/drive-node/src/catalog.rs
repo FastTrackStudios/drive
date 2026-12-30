@@ -395,6 +395,29 @@ pub async fn list(
     ))
 }
 
+/// `?space=&location=&path=&since=&limit=`: the newest files at or under a
+/// path of a location's index (`""`: all of it), newest first, at most 200;
+/// with `since` (ms), only those changed then or later. For the org's
+/// members only: someone a project is shared with lists its folders
+/// ([`list`]) and has no answer here.
+pub async fn recent(
+    State(c): State<Catalog>,
+    Query(p): Q,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let space_id = q(&p, "space");
+    let since = q(&p, "since").parse().unwrap_or(0);
+    let limit: usize = q(&p, "limit").parse().unwrap_or(20).clamp(1, 200);
+    let found = c
+        .rooms
+        .store
+        .recent(space_id, q(&p, "location"), q(&p, "path"), since, limit)
+        .await
+        .map_err(fail)?;
+    Ok(Json(
+        serde_json::json!({ "entries": hits(&c, space_id, found).await }),
+    ))
+}
+
 /// `?space=&sampled=&size=`: every location holding this content.
 pub async fn copies(
     State(c): State<Catalog>,
