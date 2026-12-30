@@ -11,11 +11,11 @@
 /* An open file fills a phone: over the pill and the bar, under the sheet with
    its details and the toasts. */
 .fullview.phone { position: fixed; inset: 0; z-index: 58; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
-.fullview.phone .fvhead { flex: 1; min-width: 0; }
+.fullview.phone .fvhead { flex: 1; min-width: 0; border-bottom: 0; background: none; }
 .fullview.phone .fvicon, .fullview.phone .fvhead .download span { display: none; }
 .fullview.phone .fvname { padding-left: 6px; }
 .fullview.phone .fvhead .download { width: 44px; padding: 0; background: none; color: var(--ink-2); }
-.fullview.phone > .fvsteps { justify-content: space-between; padding: 2px 8px; border-top: 1px solid var(--rule); background: var(--sheet); }
+.fullview.phone > .fvsteps { justify-content: space-between; padding: 2px 8px; }
 /* One finger takes the picture along, two are the browser's zoom; zoomed in,
    one finger moves the picture about (QUICK_LOOK_JS says when). */
 .fvswipe .fvbody { overflow: hidden; }

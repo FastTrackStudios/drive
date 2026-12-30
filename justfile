@@ -30,6 +30,10 @@ dist out="dist" target="":
 web-bundle out="dist":
     bash scripts/web-bundle.sh "{{out}}"
 
+# Whether the phone's app compiles from a commit (on a Mac, or DRIVE_MAC=user@host:/folder). `just release` asks first.
+ci-ios sha="HEAD":
+    bash scripts/release.sh ios {{sha}}
+
 # Latest release, what main holds since, the next version and its notes.
 release-plan:
     bash scripts/release.sh plan

@@ -1938,12 +1938,18 @@ pub fn Preview(space: String) -> Element {
         None => String::new(),
     };
     // What is downloaded is the file as it is now, with what was saved here.
-    let newest = file
+    let now = file
         .as_deref()
         .and_then(tree::parse_id)
-        .and_then(|id| tree::entry(&files.loro(), id))
+        .and_then(|id| tree::entry(&files.loro(), id));
+    let newest = now
+        .as_ref()
         .map(|e| format!("/blobs/{}?name={}", e.hash, enc(&item.name)))
         .or_else(|| url.clone());
+    let item = Item {
+        size: now.map_or(item.size, |e| e.size),
+        ..item
+    };
     let phone = shell.form() == app_shell::ui::FormFactor::Phone;
     let kind = look::view_kind(&item);
     let shown = url.clone().filter(|_| kind.is_some());
@@ -2083,13 +2089,40 @@ fn Opened(
     // then what an edited PDF came to.
     let mut shown = use_signal(|| item.clone());
     let item = shown();
-    let Some(url) = file_url(&item, &space) else {
-        return rsx! {};
-    };
     let file = match &item.src {
         Src::Tree { id, .. } if !phone => Some(id.clone()),
         _ => None,
     };
+    // Opened again while an edit of it is on its way: this is the version
+    // before that one, and nothing is made from it. Then the newest is here.
+    let waits = {
+        let file = file.clone();
+        move || file.as_ref().is_some_and(|f| edits.state(f).is_some())
+    };
+    let mut held = use_signal(waits.clone());
+    use_effect({
+        let (files, file) = (files.clone(), file.clone());
+        move || {
+            if !held() || waits() {
+                return;
+            }
+            let id = file.as_deref().and_then(tree::parse_id);
+            if let Some(e) = id.and_then(|id| tree::entry(&files.peek(), id)) {
+                shown.with_mut(|item| {
+                    item.size = e.size;
+                    if let Src::Tree { hash, .. } = &mut item.src {
+                        hash.clone_from(&e.hash);
+                    }
+                });
+                made_from.set(e.hash);
+            }
+            held.set(false);
+        }
+    });
+    let Some(url) = file_url(&item, &space) else {
+        return rsx! {};
+    };
+    let file = file.filter(|_| !held());
     let on_save = file.clone().map(|file| {
         let (files, reg, space, item) = (files.clone(), reg.clone(), space.clone(), item.clone());
         EventHandler::new(move |bytes: Vec<u8>| {
