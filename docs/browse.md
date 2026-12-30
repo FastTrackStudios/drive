@@ -3,7 +3,7 @@
 Any computer in an org, and every disk plugged into it, browsed live from
 the Drive app in any browser, without indexing it first: walk its folders,
 see thumbnails and waveforms, Quick Look a file, download it, and with one
-click make a folder a location ("Index this folder"). Written 2026-11-21.
+click make a folder a location ("Make searchable"). Written 2026-11-21.
 
 Locations ([files.md](files.md)) are folders a device indexes so they can
 be searched and counted as copies while it is off. Browsing is the other
@@ -20,16 +20,24 @@ half: anything on the disk, now, read-only, while the device is on.
   breadcrumbs, sorting, the inspector, Quick Look (Space; arrows walk),
   thumbnails and waveforms, and Download. Folders of more than 500 entries
   show a page at a time ("Show 500 more"). Dot files and system folders
-  are hidden unless "Hidden" is ticked.
-- **Index this folder** (the folder's header, or the inspector for a
+  are hidden unless "Show hidden files" is ticked in the folder's menu.
+- **Picking many** works in every list of files: Shift-press reaches from
+  the one picked before, Cmd/Ctrl-press adds or takes one (a folder too:
+  the middle button and the menu open a new tab), Cmd/Ctrl+A picks all,
+  Shift with an arrow reaches on, Escape lets go, and a rectangle can be
+  drawn from the empty background. A finger held on a thing, or "Select"
+  in the sort menu, brings out ticks. A bar then says how many and how
+  big, and offers what works for all of them: Tag, Add to project
+  (folders and documents), Move to Trash (in the Drive tree).
+  `apps/drive/src/select.rs` picks, `together.rs` acts.
+- **Make searchable** (the folder's menu, or the inspector for a
   picked folder) asks the device to add the folder as a location, as
-  `drive location add` does, and index it; "Open location" goes to
-  it.
+  `drive location add` does, and index it; "Open" goes to it.
 - **Keep in Drive…** (beside it) asks where in the Drive, then has the
   device put the folder there with the folder on its disk as the working
   copy ([working-copies.md](working-copies.md)); from then on the folder
   shows what is still being sent and "Open in Drive".
-- **Offline:** the header says "Voyager is offline · last seen". Folders
+- **Offline:** the header says "Voyager is off now". Folders
   seen before still list (from the node's memory of them) and their
   thumbnails already made still show; a folder never seen says the
   computer is offline. Files cannot be read and nothing can be indexed
@@ -119,7 +127,7 @@ node) everyone may, as for everything else. Every refusal logs one
   or read, whichever root reaches them; only regular files are read.
 - **Read-only.** Files are opened with `File::open` (read access only).
   Nothing in the module creates, writes, renames, deletes, or changes the
-  permissions or times of anything. "Index this folder" writes only the
+  permissions or times of anything. "Make searchable" writes only the
   registry (a new location) and the index on the node, as `location add`
   does; walking reads. "Keep in Drive…" writes the registry and the
   tree and sends the files' bytes, as `drive own` does. Sidecars are made

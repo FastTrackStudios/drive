@@ -4,7 +4,7 @@
 //! whether or not the devices are on. `GET /fetch/…` brings one file's
 //! bytes from its device, through that device's agent connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,7 +14,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use drive_files::blob::BlobStore;
-use drive_files::space;
+use drive_files::protect::{FileRow, LocationReport, Report, Short};
+use drive_files::space::{self, Location, Policy};
+use serde::Serialize;
 
 use crate::rooms::{FetchError, Rooms};
 use crate::store::Found;
@@ -33,23 +35,168 @@ pub struct Catalog {
 /// space, with the version of the space document they were read from.
 pub type NameCache = Arc<std::sync::Mutex<HashMap<String, (loro::Frontiers, Arc<DocNames>)>>>;
 
-/// A space's protection reports (by space and how many short files each
-/// lists), with the version of the space document and the generation of
-/// its index rows they were worked out from: checking every file against
-/// every policy is a scan of the whole space, done again only when one of
-/// the two has moved. The lock lets one request work them out while the
-/// others wait for its answer instead of scanning too.
+/// What checking a space's files found, by space, with what the space
+/// document asked and the generation of its index rows it was worked out
+/// from: checking every file against every policy is a scan of the whole
+/// space, done again only when one of the two has moved. The lock lets one
+/// request work it out while the others wait for its answer instead of
+/// scanning too.
 #[derive(Clone, Default)]
 pub struct ReportCache {
-    done: Arc<std::sync::Mutex<HashMap<(String, usize), Reports>>>,
+    done: Arc<std::sync::Mutex<HashMap<String, Reports>>>,
     working: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
 struct Reports {
-    version: loro::Frontiers,
+    asked: Asked,
     generation: u64,
-    reports: Arc<Vec<drive_files::protect::Report>>,
+    checked: Arc<Checked>,
+}
+
+/// What a check goes by besides the rows. A space document changes all the
+/// time (a file kept, a disk's free space): only a change to these makes a
+/// check out of date.
+#[derive(Clone, PartialEq)]
+struct Asked {
+    policies: Vec<Policy>,
+    locations: Vec<Location>,
+    sites: HashMap<String, String>,
+}
+
+impl Asked {
+    fn of(d: &loro::LoroDoc) -> Asked {
+        // What a location's index holds is the rows' to say.
+        let bare = |l: Location| Location {
+            index: String::new(),
+            files: 0,
+            bytes: 0,
+            built: 0,
+            ..l
+        };
+        Asked {
+            policies: space::policies(d),
+            locations: space::locations(d).into_iter().map(bare).collect(),
+            sites: space::sites(d),
+        }
+    }
+}
+
+/// How many short files are kept of each policy and of each location, the
+/// largest first: as many as one answer can ask for.
+const SHORT_KEPT: usize = 1000;
+
+/// A space's files checked: each policy on its own, and all of them at once.
+struct Checked {
+    reports: Vec<Report>,
+    all: Together,
+}
+
+impl Checked {
+    fn of(asked: &Asked, rows: &[FileRow]) -> Checked {
+        let check = |policies: &[Policy], limit: usize| {
+            drive_files::protect::check(policies, &asked.locations, &asked.sites, rows, limit)
+        };
+        let (mut reports, all) = if asked.policies.len() == 1 {
+            // To meet the one policy is to meet them all: one pass says both.
+            let reports = check(&asked.policies, usize::MAX);
+            let all = Together::of(&reports);
+            (reports, all)
+        } else {
+            let together = merged(&asked.policies, &asked.locations);
+            (
+                check(&asked.policies, SHORT_KEPT),
+                Together::of(&check(&together, usize::MAX)),
+            )
+        };
+        for r in &mut reports {
+            r.short.truncate(SHORT_KEPT);
+            // Kept in memory: without the room every short file took.
+            r.short.shrink_to_fit();
+        }
+        Checked { reports, all }
+    }
+}
+
+/// How a space's files stand against every policy that covers them: a file
+/// short of two policies is one file, which adding up the policies' own
+/// reports would count twice.
+#[derive(Debug, Default, Serialize)]
+struct Together {
+    files: usize,
+    ok: usize,
+    bytes: u64,
+    bytes_ok: u64,
+    locations: Vec<LocationReport>,
+    /// Each location's short files, the largest first.
+    #[serde(skip)]
+    short: HashMap<String, Vec<Short>>,
+}
+
+impl Together {
+    /// From one report per group of [`merged`] policies (no location is in
+    /// two of them), each naming all its short files.
+    fn of(reports: &[Report]) -> Together {
+        let mut all = Together::default();
+        for r in reports {
+            all.files += r.files;
+            all.ok += r.ok;
+            all.bytes += r.bytes;
+            all.bytes_ok += r.bytes_ok;
+            all.locations.extend(r.locations.iter().cloned());
+            for short in &r.short {
+                match all.short.get_mut(&short.location) {
+                    Some(kept) if kept.len() < SHORT_KEPT => kept.push(short.clone()),
+                    Some(_) => {}
+                    None => {
+                        all.short
+                            .insert(short.location.clone(), vec![short.clone()]);
+                    }
+                }
+            }
+        }
+        all.locations.sort_by(|a, b| a.location.cmp(&b.location));
+        all
+    }
+
+    /// The largest short files of every location, at most `limit`.
+    fn largest(&self, limit: usize) -> Vec<&Short> {
+        let mut all: Vec<&Short> = self.short.values().flatten().collect();
+        all.sort_by(|a, b| (b.size, &a.location, &a.path).cmp(&(a.size, &b.location, &b.path)));
+        all.truncate(limit);
+        all
+    }
+}
+
+/// The policies as one per location, asking the most any policy covering it
+/// asks: a file meets that one exactly when it meets them all. Locations
+/// asked the same share one.
+fn merged(policies: &[Policy], locations: &[Location]) -> Vec<Policy> {
+    let mut out: Vec<Policy> = Vec::new();
+    for l in locations {
+        let covering = policies
+            .iter()
+            .filter(|p| p.scope.is_empty() || p.scope.contains(&l.id));
+        let asked = covering
+            .map(|p| (p.copies, p.media, p.offsite))
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2)));
+        let Some((copies, media, offsite)) = asked else {
+            continue;
+        };
+        let same = |p: &&mut Policy| (p.copies, p.media, p.offsite) == (copies, media, offsite);
+        match out.iter_mut().find(same) {
+            Some(p) => p.scope.push(l.id.clone()),
+            None => out.push(Policy {
+                id: String::new(),
+                name: String::new(),
+                scope: vec![l.id.clone()],
+                copies,
+                media,
+                offsite,
+            }),
+        }
+    }
+    out
 }
 
 pub(crate) type Q = Query<HashMap<String, String>>;
@@ -395,6 +542,29 @@ pub async fn list(
     ))
 }
 
+/// `?space=&location=&path=&since=&limit=`: the newest files at or under a
+/// path of a location's index (`""`: all of it), newest first, at most 200;
+/// with `since` (ms), only those changed then or later. For the org's
+/// members only: someone a project is shared with lists its folders
+/// ([`list`]) and has no answer here.
+pub async fn recent(
+    State(c): State<Catalog>,
+    Query(p): Q,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let space_id = q(&p, "space");
+    let since = q(&p, "since").parse().unwrap_or(0);
+    let limit: usize = q(&p, "limit").parse().unwrap_or(20).clamp(1, 200);
+    let found = c
+        .rooms
+        .store
+        .recent(space_id, q(&p, "location"), q(&p, "path"), since, limit)
+        .await
+        .map_err(fail)?;
+    Ok(Json(
+        serde_json::json!({ "entries": hits(&c, space_id, found).await }),
+    ))
+}
+
 /// `?space=&sampled=&size=`: every location holding this content.
 pub async fn copies(
     State(c): State<Catalog>,
@@ -434,42 +604,49 @@ pub async fn copies(
     Ok(Json(serde_json::json!({ "copies": with_sites })))
 }
 
-/// `?space=&limit=`: every policy checked against every indexed file.
+/// `?space=&limit=`: every policy checked against every indexed file
+/// (`reports`, each listing at most `limit` files short), and every file
+/// against all the policies that cover it at once (`all`).
 pub async fn protection(
     State(c): State<Catalog>,
     Query(p): Q,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let space_id = q(&p, "space");
-    let limit = q(&p, "limit").parse().unwrap_or(50);
-    let reports = reports(&c, space_id, limit).await?;
-    Ok(Json(serde_json::json!({ "reports": *reports })))
+    let limit: usize = q(&p, "limit").parse().unwrap_or(50);
+    let checked = checked(&c, space_id).await?;
+    let reports: Vec<Report> = checked
+        .reports
+        .iter()
+        .map(|r| Report {
+            policy: r.policy.clone(),
+            locations: r.locations.clone(),
+            short: r.short.iter().take(limit).cloned().collect(),
+            ..*r
+        })
+        .collect();
+    Ok(Json(
+        serde_json::json!({ "reports": reports, "all": checked.all }),
+    ))
 }
 
-/// Every policy checked against every indexed file of a space, each
-/// listing at most `limit` files short: from the cache while neither the
-/// space document nor its rows have changed.
+/// Every policy checked against every indexed file of a space: from the
+/// cache while neither what is asked nor the rows have changed. One
+/// check serves the summary and the lists of files, however long.
 #[tracing::instrument(name = "drive.protection", skip_all, fields(protection.cached = tracing::field::Empty, protection.files = tracing::field::Empty))]
-async fn reports(
-    c: &Catalog,
-    space_id: &str,
-    limit: usize,
-) -> Result<Arc<Vec<drive_files::protect::Report>>, StatusCode> {
-    let key = (space_id.to_string(), limit.min(1000));
+async fn checked(c: &Catalog, space_id: &str) -> Result<Arc<Checked>, StatusCode> {
     let span = tracing::Span::current();
-    let current = |version: &loro::Frontiers, generation: u64| {
+    let current = |asked: &Asked, generation: u64| {
         c.reports
             .done
             .lock()
             .expect("reports")
-            .get(&key)
-            .filter(|r| r.version == *version && r.generation == generation)
-            .map(|r| r.reports.clone())
+            .get(space_id)
+            .filter(|r| r.asked == *asked && r.generation == generation)
+            .map(|r| r.checked.clone())
     };
-    let version = c
-        .rooms
-        .read(&drive_files::space_doc(space_id), |d| d.oplog_frontiers())
-        .await;
-    if let Some(r) = current(&version, c.rooms.store.generation(space_id)) {
+    let doc = drive_files::space_doc(space_id);
+    let asked = c.rooms.read(&doc, Asked::of).await;
+    if let Some(r) = current(&asked, c.rooms.store.generation(space_id)) {
         span.record("protection.cached", true);
         return Ok(r);
     }
@@ -477,67 +654,56 @@ async fn reports(
     // The generation before the rows: rows changed meanwhile make the
     // answer stale at once, never a stale answer kept as fresh.
     let generation = c.rooms.store.generation(space_id);
-    let (version, policies, locations, sites) = c
-        .rooms
-        .read(&drive_files::space_doc(space_id), |d| {
-            (
-                d.oplog_frontiers(),
-                space::policies(d),
-                space::locations(d),
-                space::sites(d),
-            )
-        })
-        .await;
+    let asked = c.rooms.read(&doc, Asked::of).await;
     // Someone else worked it out while this one waited.
-    if let Some(r) = current(&version, generation) {
+    if let Some(r) = current(&asked, generation) {
         span.record("protection.cached", true);
         return Ok(r);
     }
     span.record("protection.cached", false);
     let rows = c.rooms.store.files(space_id).await.map_err(fail)?;
     span.record("protection.files", rows.len());
-    let reports = tokio::task::spawn_blocking(move || {
-        drive_files::protect::check(&policies, &locations, &sites, &rows, key.1)
+    let (asked, checked) = tokio::task::spawn_blocking(move || {
+        let checked = Checked::of(&asked, &rows);
+        (asked, Arc::new(checked))
     })
     .await
     .map_err(fail)?;
-    let reports = Arc::new(reports);
     c.reports.done.lock().expect("reports").insert(
-        (space_id.to_string(), limit.min(1000)),
+        space_id.to_string(),
         Reports {
-            version,
+            asked,
             generation,
-            reports: reports.clone(),
+            checked: checked.clone(),
         },
     );
-    Ok(reports)
+    Ok(checked)
 }
 
-/// `?space=&policy=&limit=`: the files a policy finds short of copies, as
-/// browsable hits, each with what it has (`kept`).
+/// `?space=&policy=&location=&limit=`: the files short of copies, the
+/// largest first, as browsable hits, each with what it has (`kept`): those
+/// a policy finds, those of a location, or (neither named) all of them. How
+/// many there are in all (`total`) and their size (`bytes`) come too: the
+/// list ends at `limit`.
 pub async fn at_risk(
     State(c): State<Catalog>,
     Query(p): Q,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let space_id = q(&p, "space");
-    let limit: usize = q(&p, "limit").parse().unwrap_or(200).clamp(1, 1000);
-    // Each policy is checked on its own, so one policy's report is the
-    // same in the whole space's set.
-    let reports = reports(&c, space_id, limit).await?;
+    let limit: usize = q(&p, "limit").parse().unwrap_or(200).clamp(1, SHORT_KEPT);
+    let checked = checked(&c, space_id).await?;
+    let (short, total, bytes) = short_of(&checked, q(&p, "policy"), q(&p, "location"), limit);
+    let at: Vec<(&str, &str)> = short
+        .iter()
+        .map(|s| (s.location.as_str(), s.path.as_str()))
+        .collect();
+    let store = &c.rooms.store;
+    let mut entries = store.entries_at(space_id, &at).await.map_err(fail)?;
     let mut found = Vec::new();
     let mut kept = Vec::new();
-    for short in reports
-        .iter()
-        .filter(|r| q(&p, "policy").is_empty() || r.policy.id == q(&p, "policy"))
-        .flat_map(|r| r.short.iter())
-    {
-        if let Some(f) = c
-            .rooms
-            .store
-            .entry(space_id, &short.location, &short.path)
-            .await
-            .map_err(fail)?
-        {
+    for short in short {
+        let at = (short.location.clone(), short.path.clone());
+        if let Some(f) = entries.remove(&at) {
             found.push(f);
             kept.push(serde_json::to_value(&short.kept).unwrap_or_default());
         }
@@ -552,20 +718,87 @@ pub async fn at_risk(
             v
         })
         .collect();
-    Ok(Json(serde_json::json!({ "results": out })))
+    Ok(Json(
+        serde_json::json!({ "results": out, "total": total, "bytes": bytes }),
+    ))
+}
+
+/// The files `policy` finds short, those of `location`, or (both empty) all
+/// of them: the `limit` largest, how many there are, and their bytes.
+fn short_of<'a>(
+    checked: &'a Checked,
+    policy: &str,
+    location: &str,
+    limit: usize,
+) -> (Vec<&'a Short>, usize, u64) {
+    let all = &checked.all;
+    if !policy.is_empty() {
+        return match checked.reports.iter().find(|r| r.policy.id == policy) {
+            Some(r) => (
+                r.short.iter().take(limit).collect(),
+                r.files - r.ok,
+                r.bytes - r.bytes_ok,
+            ),
+            None => (Vec::new(), 0, 0),
+        };
+    }
+    if !location.is_empty() {
+        let short = all.short.get(location).into_iter().flatten().take(limit);
+        let (total, bytes) = all
+            .locations
+            .iter()
+            .find(|l| l.location == location)
+            .map_or((0, 0), |l| (l.files - l.ok, l.bytes - l.bytes_ok));
+        return (short.collect(), total, bytes);
+    }
+    (
+        all.largest(limit),
+        all.files - all.ok,
+        all.bytes - all.bytes_ok,
+    )
+}
+
+/// How many of a space's latest files `/stats` names.
+const LATEST: usize = 12;
+
+/// The [`LATEST`] of these files, each once: a copy made of a new file (by
+/// a backup, a mirror, or by hand on another computer) is not another one.
+fn news(mut found: Vec<Found>, locations: &HashMap<String, Location>) -> Vec<Found> {
+    let own = |l: &Location| l.storage.is_empty() && l.mirror_of.is_empty();
+    let mut seen = HashSet::new();
+    found.retain(|f| {
+        locations.get(&f.location).is_some_and(own)
+            && (f.sampled.is_empty() || seen.insert((f.name.clone(), f.sampled.clone(), f.size)))
+    });
+    found.truncate(LATEST);
+    found
 }
 
 /// `?space=`: how many files and bytes of each extension, and in each
-/// location, across every index.
+/// location, across every index, and the latest files (`newest`, as
+/// `/search`'s hits). A location the space no longer has counts for
+/// nothing, whether or not its rows were dropped.
 pub async fn stats(
     State(c): State<Catalog>,
     Query(p): Q,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let space_id = q(&p, "space");
-    let s = c.rooms.store.stats(space_id).await.map_err(fail)?;
-    Ok(Json(
-        serde_json::json!({ "files": s.files, "bytes": s.bytes, "exts": s.exts, "locations": s.locations }),
-    ))
+    let doc = names(&c, space_id).await.doc;
+    let s = c
+        .rooms
+        .store
+        .stats_of(space_id, |l| doc.locations.contains_key(l))
+        .await
+        .map_err(fail)?;
+    let newest = c.rooms.store.newest(space_id).await.map_err(fail)?;
+    let newest = hits(&c, space_id, news(newest, &doc.locations)).await;
+    Ok(Json(serde_json::json!({
+        "files": s.files,
+        "bytes": s.bytes,
+        "exts": s.exts,
+        "locations": s.locations,
+        "newest": newest,
+    })))
 }
 
 /// `?path=&name=`: one file from a location, brought from its device. A
@@ -791,7 +1024,6 @@ pub async fn shared(
 mod tests {
     use super::*;
     use drive_files::index::{IndexEntry, LocationIndex};
-    use drive_files::space::{Location, Policy};
 
     fn location(id: &str, volume: &str) -> Location {
         Location {
@@ -828,7 +1060,7 @@ mod tests {
     }
 
     /// The reports checked afresh from every row, as before the cache.
-    async fn slow(c: &Catalog, space_id: &str, limit: usize) -> serde_json::Value {
+    async fn slow(c: &Catalog, space_id: &str) -> serde_json::Value {
         let (policies, locations, sites) = c
             .rooms
             .read(&drive_files::space_doc(space_id), |d| {
@@ -837,16 +1069,16 @@ mod tests {
             .await;
         let rows = c.rooms.store.files(space_id).await.unwrap();
         serde_json::to_value(drive_files::protect::check(
-            &policies, &locations, &sites, &rows, limit,
+            &policies, &locations, &sites, &rows, SHORT_KEPT,
         ))
         .unwrap()
     }
 
     async fn assert_reports_match(c: &Catalog, space_id: &str) {
-        let cached = reports(c, space_id, 50).await.unwrap();
+        let cached = checked(c, space_id).await.unwrap();
         assert_eq!(
-            serde_json::to_value(&*cached).unwrap(),
-            slow(c, space_id, 50).await
+            serde_json::to_value(&cached.reports).unwrap(),
+            slow(c, space_id).await
         );
     }
 
@@ -1063,10 +1295,18 @@ mod tests {
             .await
             .unwrap();
         assert_reports_match(&c, "home").await;
-        assert_eq!(reports(&c, "home", 50).await.unwrap()[0].ok, 0);
+        assert_eq!(checked(&c, "home").await.unwrap().reports[0].ok, 0);
         // Asked again with nothing changed: the same answer, not a new one.
-        let first = reports(&c, "home", 50).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &reports(&c, "home", 50).await.unwrap()));
+        let first = checked(&c, "home").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &checked(&c, "home").await.unwrap()));
+        // Nor does a change to the document that no policy asks about.
+        rooms
+            .edit(&doc, "t", |d| {
+                space::set_index(d, "work", "H", 2, 20).unwrap();
+                space::set_held(d, "pc", "H", Some("local")).unwrap();
+            })
+            .await;
+        assert!(Arc::ptr_eq(&first, &checked(&c, "home").await.unwrap()));
 
         // A copy comes in on another disk: a.wav is now kept.
         rooms
@@ -1075,7 +1315,7 @@ mod tests {
             .await
             .unwrap();
         assert_reports_match(&c, "home").await;
-        assert_eq!(reports(&c, "home", 50).await.unwrap()[0].ok, 1);
+        assert_eq!(checked(&c, "home").await.unwrap().reports[0].ok, 1);
 
         // The policy changes in the document: asked for one copy, both are.
         rooms
@@ -1096,10 +1336,234 @@ mod tests {
             .await
             .unwrap();
         assert_reports_match(&c, "home").await;
-        assert_eq!(reports(&c, "home", 50).await.unwrap()[0].ok, 2);
+        assert_eq!(checked(&c, "home").await.unwrap().reports[0].ok, 2);
 
         // The copy's location is dropped.
         rooms.store.drop_index("home", "ext").await.unwrap();
         assert_reports_match(&c, "home").await;
+    }
+
+    async fn catalog(dir: &std::path::Path) -> Catalog {
+        let store = crate::store::Store::open(&dir.join("drive.db"))
+            .await
+            .unwrap();
+        Catalog {
+            rooms: Arc::new(Rooms::new(store, crate::auth::Auth::new(None))),
+            blobs: drive_files::storage::StorageConfig::Fs {
+                root: dir.join("blobs").to_string_lossy().into_owned(),
+            }
+            .blobs()
+            .unwrap(),
+            names: Default::default(),
+            reports: Default::default(),
+        }
+    }
+
+    fn policy(id: &str, scope: &[&str], copies: i64, media: i64, offsite: i64) -> Policy {
+        Policy {
+            id: id.into(),
+            name: id.into(),
+            scope: scope.iter().map(|l| (*l).into()).collect(),
+            copies,
+            media,
+            offsite,
+        }
+    }
+
+    #[test]
+    fn policies_over_one_place_ask_the_most_of_each() {
+        let places = [
+            location("a", "/"),
+            location("b", "/b"),
+            location("c", "/c"),
+            location("d", "/d"),
+        ];
+        let got = merged(
+            &[
+                policy("two disks", &["a", "b", "c"], 1, 2, 0),
+                policy("three copies", &["a", "c"], 3, 1, 0),
+            ],
+            &places,
+        );
+        let asked: Vec<_> = got
+            .iter()
+            .map(|p| (p.scope.join(","), p.copies, p.media, p.offsite))
+            .collect();
+        // No policy covers d, and nothing is asked of it.
+        assert_eq!(
+            asked,
+            [("a,c".to_string(), 3, 2, 0), ("b".to_string(), 1, 2, 0)]
+        );
+        assert!(merged(&[], &places).is_empty());
+    }
+
+    /// What `/at-risk` answers: the paths, how many there are, their bytes.
+    async fn at_risk_of(c: &Catalog, ask: &[(&str, &str)]) -> (Vec<String>, u64, u64) {
+        let mut p: HashMap<String, String> = ask
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        p.insert("space".into(), "home".into());
+        let Json(v) = at_risk(State(c.clone()), Query(p)).await.unwrap();
+        let paths = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect();
+        (
+            paths,
+            v["total"].as_u64().unwrap(),
+            v["bytes"].as_u64().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_file_short_of_two_policies_is_one_file_at_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = catalog(dir.path()).await;
+        c.rooms
+            .edit(&drive_files::space_doc("home"), "t", |d| {
+                space::add_location(d, &location("work", "/")).unwrap();
+                space::add_location(d, &location("ext", "/mnt/ext")).unwrap();
+                space::set_policy(d, &policy("two", &[], 2, 2, 0)).unwrap();
+                space::set_policy(d, &policy("three", &["work"], 3, 2, 0)).unwrap();
+            })
+            .await;
+        let store = &c.rooms.store;
+        let work = index("work", &[("a.wav", "A"), ("Songs/b.wav", "B")]);
+        store.put_index("home", &work).await.unwrap();
+        let ext = index("ext", &[("a.wav", "A")]);
+        store.put_index("home", &ext).await.unwrap();
+
+        // Under `two`, b alone is short; under `three`, both of work's are.
+        let ask = Query(HashMap::from([("space".to_string(), "home".to_string())]));
+        let Json(v) = protection(State(c.clone()), ask).await.unwrap();
+        assert_eq!(v["all"]["files"], 3);
+        assert_eq!(v["all"]["ok"], 1);
+        assert_eq!(v["all"]["locations"][0]["location"], "ext");
+        assert_eq!(v["all"]["locations"][0]["ok"], 1);
+        assert_eq!(v["all"]["locations"][1]["ok"], 0);
+        assert!(v["all"].get("short").is_none());
+
+        let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let both = names(&["Songs/b.wav", "a.wav"]);
+        assert_eq!(at_risk_of(&c, &[]).await, (both, 2, 20));
+        assert_eq!(at_risk_of(&c, &[("location", "work")]).await.1, 2);
+        assert_eq!(at_risk_of(&c, &[("location", "ext")]).await, (vec![], 0, 0));
+        assert_eq!(
+            at_risk_of(&c, &[("policy", "two")]).await,
+            (names(&["Songs/b.wav"]), 1, 10)
+        );
+        // The list ends at the limit; how many there are does not.
+        let (paths, total, bytes) = at_risk_of(&c, &[("policy", "three"), ("limit", "1")]).await;
+        assert_eq!((paths.len(), total, bytes), (1, 2, 20));
+    }
+
+    #[tokio::test]
+    async fn stats_count_the_places_there_are_and_name_the_latest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = catalog(dir.path()).await;
+        c.rooms
+            .edit(&drive_files::space_doc("home"), "t", |d| {
+                space::add_location(d, &location("work", "/")).unwrap()
+            })
+            .await;
+        let store = &c.rooms.store;
+        for l in ["work", "gone"] {
+            let i = index(l, &[("a.wav", "A"), ("b.pdf", "B")]);
+            store.put_index("home", &i).await.unwrap();
+        }
+        let ask = Query(HashMap::from([("space".to_string(), "home".to_string())]));
+        let Json(v) = stats(State(c.clone()), ask).await.unwrap();
+        assert_eq!(v["files"], 2);
+        assert_eq!(v["exts"]["wav"], serde_json::json!([1, 10]));
+        let newest = v["newest"].as_array().unwrap();
+        assert_eq!(newest.len(), 2);
+        assert!(newest.iter().all(|h| h["location_name"] == "work"));
+    }
+
+    #[test]
+    fn a_new_file_and_its_copies_are_one_new_file() {
+        let of = |location: &str, path: &str, sampled: &str| {
+            Found::from_row(
+                location.into(),
+                path.into(),
+                false,
+                10,
+                1,
+                sampled.to_string(),
+            )
+        };
+        let backup = Location {
+            storage: "disk".into(),
+            ..location("backup", "")
+        };
+        let mirror = Location {
+            mirror_of: "work".into(),
+            ..location("mirror", "/")
+        };
+        let places: HashMap<String, Location> =
+            [location("work", "/"), location("ext", "/e"), backup, mirror]
+                .into_iter()
+                .map(|l| (l.id.clone(), l))
+                .collect();
+        let found = vec![
+            of("backup", "a.wav", "A"),
+            of("mirror", "a.wav", "A"),
+            of("work", "Songs/a.wav", "A"),
+            of("ext", "a.wav", "A"),
+            // Contents not known yet: nothing says these are the same.
+            of("work", "new.wav", ""),
+            of("ext", "new.wav", ""),
+            of("gone", "c.wav", "C"),
+        ];
+        let got: Vec<(String, String)> = news(found, &places)
+            .into_iter()
+            .map(|f| (f.location, f.path))
+            .collect();
+        let want = [
+            ("work", "Songs/a.wav"),
+            ("work", "new.wav"),
+            ("ext", "new.wav"),
+        ];
+        assert_eq!(got, want.map(|(l, p)| (l.to_string(), p.to_string())));
+    }
+
+    /// The one pass over one policy says what a pass over the merged ones
+    /// does.
+    #[test]
+    fn one_policy_says_how_all_the_files_stand() {
+        let row = |location: &str, path: &str, size: u64, sampled: &str| FileRow {
+            location: location.into(),
+            path: path.into(),
+            size,
+            sampled: sampled.into(),
+        };
+        let rows = [
+            row("work", "a.wav", 5, "A"),
+            row("work", "b.wav", 7, "B"),
+            row("ext", "a.wav", 5, "A"),
+            row("other", "c.wav", 9, "C"),
+        ];
+        let asked = |policies: Vec<Policy>| Asked {
+            policies,
+            locations: vec![
+                location("work", "/"),
+                location("ext", "/e"),
+                location("other", "/o"),
+            ],
+            sites: HashMap::new(),
+        };
+        let two = || policy("two", &["work", "ext", "gone"], 2, 2, 0);
+        let one = Checked::of(&asked(vec![two()]), &rows);
+        // Asked twice over, it goes the way several policies do.
+        let twice = Checked::of(&asked(vec![two(), two()]), &rows);
+        let json = |t: &Together| serde_json::to_value(t).unwrap();
+        assert_eq!(json(&one.all), json(&twice.all));
+        assert_eq!((one.all.files, one.all.ok, one.all.bytes), (3, 2, 17));
+        assert_eq!(one.all.largest(9).len(), 1);
+        assert_eq!(one.all.largest(9)[0].path, "b.wav");
+        assert_eq!(one.reports[0].short.len(), 1);
     }
 }

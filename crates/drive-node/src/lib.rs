@@ -275,6 +275,7 @@ pub(crate) fn org_of_request(uri: &axum::http::Uri) -> Result<Option<String>, St
         path,
         "/search"
             | "/list"
+            | "/recent"
             | "/tree"
             | "/tree/file"
             | "/copies"
@@ -322,6 +323,12 @@ pub(crate) fn path_segment(s: &str) -> Result<String, StatusCode> {
         }
     }
     String::from_utf8(out).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+/// Lists of files as they travel: a folder of ten thousand is 4 MB of
+/// JSON and a tenth of that packed.
+fn packed() -> tower_http::compression::CompressionLayer {
+    tower_http::compression::CompressionLayer::new()
 }
 
 /// Every catalog request: signed in, and about an org (or a project
@@ -373,7 +380,7 @@ async fn guard(
 /// A request of someone outside the org that is a read of files they may
 /// see through a project ([`Rooms::may_read_file`]): a folder of a part
 /// (`/list`), one of its files (`/fetch`), or a sidecar of one. Nothing
-/// else of the org (its search, stats, other locations).
+/// else of the org (its search, stats, newest files, other locations).
 async fn shared_file_read(
     rooms: &Rooms,
     who: &auth::Principal,
@@ -648,15 +655,17 @@ pub(crate) async fn build(
                     match opts.search.clone() {
                         Some(source) => catalog::search_routes(source),
                         None => get(catalog::search).post(catalog::search_post),
-                    },
+                    }
+                    .layer(packed()),
                 )
-                .route("/list", get(catalog::list))
+                .route("/list", get(catalog::list).layer(packed()))
+                .route("/recent", get(catalog::recent).layer(packed()))
                 // The Drive tree with its adopted folders (docs/adopt.md).
-                .route("/tree", get(adopted::list))
+                .route("/tree", get(adopted::list).layer(packed()))
                 .route("/tree/file", get(adopted::file))
                 .route("/copies", get(catalog::copies))
                 .route("/protection", get(catalog::protection))
-                .route("/at-risk", get(catalog::at_risk))
+                .route("/at-risk", get(catalog::at_risk).layer(packed()))
                 .route("/stats", get(catalog::stats))
                 .route("/shared", get(catalog::shared))
                 .route("/only-on", get(share::only_on))
@@ -1372,6 +1381,22 @@ mod mount_tests {
             "studio app"
         );
         assert_eq!(get_body(&app, "/elsewhere").await.1, "root app");
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_packed_only_for_who_can_unpack_it() {
+        let list = r#"{"path":"Samples/Kick.wav"},"#.repeat(1000);
+        let sent = list.clone();
+        let app = Router::new().route("/list", get(|| async move { sent }).layer(packed()));
+        assert_eq!(get_body(&app, "/list").await, (200, list.clone()));
+        let asked = axum::http::Request::get("/list")
+            .header("accept-encoding", "gzip")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let r = app.oneshot(asked).await.unwrap();
+        assert_eq!(r.headers()["content-encoding"], "gzip");
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert!(b.len() < list.len() / 10, "{} of {}", b.len(), list.len());
     }
 }
 
