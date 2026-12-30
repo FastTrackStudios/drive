@@ -123,6 +123,8 @@ pub struct Order {
     plan: Plan,
     /// Counts the jumps: a new one means what is on its way is not needed.
     jumps: u64,
+    /// Where it played at the last jump or plan: what ranks count from.
+    from: u64,
 }
 
 /// What plays when, and from where: what the order is made of. One change
@@ -174,6 +176,7 @@ impl Live {
             wants: plan.order(at),
             plan,
             jumps: 0,
+            from: at,
         };
         Ok(Arc::new(Live {
             apps,
@@ -215,6 +218,7 @@ impl Live {
                 wants,
                 plan,
                 jumps: o.jumps + u64::from(jumped),
+                from: if jumped { at } else { o.from.min(at) },
             });
         });
         Ok(())
