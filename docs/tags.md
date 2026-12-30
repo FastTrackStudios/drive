@@ -129,6 +129,41 @@ every computer (the results say so).
   saying how many things it is on).
 - **Projects:** a project's page has its tags.
 
+### Inside other apps
+
+The inspector's tags are `drive_dioxus::tags::TagsPanel`, which any app
+embeds as it does `CommentsPanel`, so a document is tagged where it is
+open:
+
+```rust
+let doc = use_doc("meals:plan");
+rsx! { TagsPanel { target: tags::of_doc(&doc) } }
+```
+
+| Prop | What it is |
+|---|---|
+| `target` | what the tags are on: `tags::of_doc(&doc)`, any `Target` (one of the app's org), or `Thing::in_org(org, target)` |
+| `on_open` | a click on a tag, by its id; without it the name is plain text |
+| `note` | a line under the tags |
+| `fields` | show the thing's fields too, with **+ Field** (off by default) |
+
+- **The key and the org.** `of_doc` takes the id within the org (`doc.id`
+  names the org too, which is not how a tag is kept) and the document's own
+  org: another org's document shows that org's tags.
+- **Before the tags have arrived** there is a quiet placeholder, never an
+  empty list that may be wrong. Offline, this device's copy is shown, and
+  what is added is sent later.
+- **Someone who may not read the org's tags** (a document lent from another
+  org) sees no panel.
+- **The look** is the panel's own (classes `dtg-…`), so it is the same in an
+  app with none of Drive's styles. It takes the host's `--ink`, `--surface`,
+  `--rule`, `--accent` and `--font` where they are set. Targets are 44 px
+  and more on a touch screen.
+
+For a view of its own (a list filtered by a tag) an app reads the same
+document: `Library::load(&use_doc(TAGS).loro()).tagged(&id)`, from
+`drive_spine::tags`.
+
 ## The command line
 
 ```text
