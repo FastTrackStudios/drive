@@ -705,7 +705,10 @@ fn adopted_where(r: &loro::LoroDoc, at: &str) -> Option<String> {
 
 /// The computer, or the storage, that has a location's files.
 fn holder_of(r: &loro::LoroDoc, l: &space::Location) -> String {
-    if l.storage.is_empty() {
+    if l.storage.is_empty() && l.device.is_empty() {
+        // Another org's: which computer has it is not said.
+        "the owner's computer".to_string()
+    } else if l.storage.is_empty() {
         space::devices(r)
             .into_iter()
             .find(|d| d.id == l.device)
@@ -982,17 +985,17 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     let up = holder_up;
     let holder = holder_of(&r, &l);
     let out = !top && crate::folder::left_out(&r, &loc, &path);
-    let held = if !top {
-        amount(&listed.read())
-    } else if l.index.is_empty() && l.built == 0 {
+    let held = if top && l.index.is_empty() && l.built == 0 {
         String::new()
+    } else if !top || l.files == 0 {
+        amount(&listed.read())
     } else {
         let bytes = u64::try_from(l.bytes).unwrap_or(0);
         files_and_size(usize::try_from(l.files).unwrap_or(0), bytes)
     };
     let nothing = read && listed.read().is_empty();
     let empty = if l.index.is_empty() && l.built == 0 {
-        format!("{holder} is still reading this folder")
+        "This folder is still being read".to_string()
     } else {
         "This folder is empty".to_string()
     };

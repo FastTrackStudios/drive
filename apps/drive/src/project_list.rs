@@ -115,6 +115,8 @@ pub struct Holders {
     storages: Vec<space::Storage>,
     /// The computers that are on.
     up: Vec<String>,
+    /// The folders whose computer is on.
+    on: Vec<String>,
 }
 
 impl Holders {
@@ -127,8 +129,15 @@ impl Holders {
     fn read(reg: &LoroDoc, mut up: Vec<String>) -> Self {
         up.sort();
         up.dedup();
+        let locations = space::locations(reg);
+        let on = locations
+            .iter()
+            .filter(|l| space::location_online(reg, l, &up))
+            .map(|l| l.id.clone())
+            .collect();
         Self {
-            locations: space::locations(reg),
+            locations,
+            on,
             devices: space::devices(reg),
             storages: space::storages(reg),
             up,
@@ -159,7 +168,9 @@ impl Holders {
                 up: None,
             };
         };
-        let name = if l.storage.is_empty() {
+        let name = if l.storage.is_empty() && l.device.is_empty() {
+            Some("The owner's computer".to_string())
+        } else if l.storage.is_empty() {
             let d = self.devices.iter().find(|d| d.id == l.device);
             d.map(|d| d.name.clone())
         } else {
@@ -169,7 +180,7 @@ impl Holders {
         Spot {
             holder: Holder::Computer(name.unwrap_or_else(|| "A computer that is gone".into())),
             folder: steps(&l.name, &part.path),
-            up: Some(self.up.contains(&l.device)),
+            up: Some(self.on.contains(&l.id)),
         }
     }
 
@@ -206,7 +217,9 @@ impl Holders {
             if part.in_tree() {
                 folders.tree.push(part.path.clone());
             } else if let Some(l) = self.locations.iter().find(|l| l.id == part.location) {
-                let at = (l.id.clone(), part.path.clone(), l.index.clone());
+                // Of a folder another org shared only the time is known.
+                let index = format!("{}{}", l.index, l.built);
+                let at = (l.id.clone(), part.path.clone(), index);
                 folders.computers.push(at);
             }
         }
@@ -738,5 +751,28 @@ mod tests {
             ..p.parts[0].clone()
         };
         assert_eq!(reach_with(&[away, gone], &[]), Reach::Unknown);
+    }
+
+    /// What another org shares says whether its computer is on, not which
+    /// one it is.
+    #[test]
+    fn a_shared_folder_is_on_without_its_computers_name() {
+        let d = LoroDoc::new();
+        let m = d
+            .get_map("locations")
+            .ensure_mergeable_map("shared")
+            .unwrap();
+        m.insert("id", "shared").unwrap();
+        m.insert("name", "Mixes").unwrap();
+        let part = proj::Part {
+            location: "shared".into(),
+            ..proj::Part::default()
+        };
+        for on in [true, false] {
+            m.insert("on", on).unwrap();
+            let spot = Holders::read(&d, Vec::new()).spot(&part, "");
+            assert_eq!(spot.up, Some(on));
+            assert_eq!(spot.holder, Holder::Computer("The owner's computer".into()));
+        }
     }
 }

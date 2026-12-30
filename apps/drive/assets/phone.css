@@ -123,7 +123,10 @@
   .projhead .cover .kicon { width: 112px; height: 112px; }
   .projhead .pmain { align-items: center; gap: 4px; max-width: 100%; }
   .pname { font-size: 28px; line-height: 1.18; font-weight: 700; letter-spacing: -.02em; text-align: center; }
+  .projhead .pname { font-size: 28px !important; }
   .pname button { min-height: 0; text-align: center; }
+  /* As wide as its word, not as its longest choice. */
+  .dtg select.dtg-add { width: 84px; }
   .pname button svg { display: none; }
   .projfacts { justify-content: center; gap: 0 10px; font-size: 15px; color: var(--second); }
   .projfacts .s1, .reach { font-size: 15px; color: var(--second); }
