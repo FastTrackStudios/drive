@@ -206,3 +206,26 @@ pub async fn http(
         .unwrap_or_default();
     Some((status, text))
 }
+
+/// A page saves a file with a download link: there is no share sheet.
+///
+/// # Errors
+///
+/// Always: say so, and let the link do it.
+pub fn share_file(_name: &str, _bytes: &[u8]) -> Result<(), String> {
+    Err("a page has no share sheet; the file is a download link".to_string())
+}
+
+/// A page previews a file in its own viewers, not the system's.
+///
+/// # Errors
+///
+/// Always: say so, and let the viewers do it.
+pub fn preview_file(_name: &str, _bytes: &[u8]) -> Result<(), String> {
+    Err("a page has no Quick Look; its viewers show the file".to_string())
+}
+
+/// A page keeps nothing of the files it opens but what the browser caches.
+pub fn blob_cache() -> Option<std::path::PathBuf> {
+    None
+}
