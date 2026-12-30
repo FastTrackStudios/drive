@@ -65,7 +65,7 @@ pub fn Avatars(doc: Doc) -> Element {
             } else {
                 button {
                     title: "You ({me.name}); click to rename",
-                    style: "{AV} background:oklch(.62 .16 {me.hue});box-shadow:0 0 0 2px #fff;cursor:pointer;border:0;",
+                    style: "{AV} background:oklch(.62 .16 {me.hue});box-shadow:0 0 0 2px #fff;cursor:pointer;border:0;min-height:0;padding:0;",
                     onclick: move |_| {
                         draft.set(me.name.clone());
                         editing.set(true);
