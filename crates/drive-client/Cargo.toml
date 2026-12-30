@@ -42,6 +42,10 @@ libc = "0.2"
 drive-sync = { path = "../drive-sync", features = ["iroh"], optional = true }
 drive-net = { path = "../drive-net", optional = true }
 
+# The copies in a real browser's IndexedDB (tests/browser.rs).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 drive-node = { path = "../drive-node" }
 axum = "0.8"
