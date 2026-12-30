@@ -3641,6 +3641,7 @@ dependencies = [
  "block2 0.6.2",
  "dioxus",
  "drive-client",
+ "drive-files",
  "drive-proto",
  "drive-spine",
  "futures-channel",
