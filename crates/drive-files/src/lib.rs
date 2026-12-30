@@ -1,5 +1,7 @@
 //! Drive's files.
 //!
+//! - [`activity`]: what happened to a project's folders, and by whom, read
+//!   from the tree's own history.
 //! - [`adopt`]: folders taken over in place, mapped into the Drive tree at
 //!   a logical path (`drive adopt`).
 //! - [`tree`]: one space's file tree, a Loro tree in the document
@@ -26,6 +28,7 @@
 //!   kept on the one device that runs it (never synced).
 //! - [`versions`]: files there are two versions of.
 
+pub mod activity;
 pub mod adopt;
 #[cfg(feature = "storage")]
 pub mod blob;
@@ -46,6 +49,7 @@ pub mod space;
 pub mod standing;
 #[cfg(feature = "storage")]
 pub mod storage;
+pub mod trash;
 pub mod tree;
 pub mod versions;
 pub mod working;

@@ -58,7 +58,7 @@ fn s(m: &LoroMap, k: &str) -> String {
     }
 }
 
-fn n(m: &LoroMap, k: &str) -> i64 {
+pub(crate) fn n(m: &LoroMap, k: &str) -> i64 {
     match m.get(k) {
         Some(ValueOrContainer::Value(LoroValue::I64(v))) => v,
         Some(ValueOrContainer::Value(LoroValue::Double(v))) => v as i64,
@@ -693,7 +693,7 @@ pub fn set_index(
     files: i64,
     bytes: i64,
 ) -> loro::LoroResult<()> {
-    let Some(m) = child(&doc.get_map("locations"), location) else {
+    let Some(m) = location_map(doc, location) else {
         return Ok(());
     };
     m.insert("index", hash)?;
@@ -717,6 +717,11 @@ pub fn is_paused(doc: &LoroDoc, location: &str) -> bool {
         .and_then(|m| m.get("paused"))
         .and_then(|v| v.into_value().ok())
         .is_some_and(|v| matches!(v, loro::LoroValue::Bool(true)))
+}
+
+/// A location's own map in the registry; `None` when it is not there.
+pub(crate) fn location_map(doc: &LoroDoc, id: &str) -> Option<LoroMap> {
+    child(&doc.get_map("locations"), id)
 }
 
 pub fn locations(doc: &LoroDoc) -> Vec<Location> {

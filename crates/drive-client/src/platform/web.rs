@@ -110,6 +110,38 @@ pub(crate) fn on_hide(f: impl Fn() + 'static) {
     pagehide.forget();
 }
 
+/// Call `f` when the browser says the network went (`false`) or came back
+/// (`true`), and with `true` when the page is looked at again: a socket
+/// left behind by a network that went, or by a phone that slept, can take
+/// minutes to notice by itself.
+pub(crate) fn on_network(f: impl Fn(bool) + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let f = std::rc::Rc::new(f);
+    for (event, up) in [("offline", false), ("online", true)] {
+        let f = f.clone();
+        let said = Closure::<dyn FnMut()>::new(move || f(up));
+        let _ = window.add_event_listener_with_callback(event, said.as_ref().unchecked_ref());
+        // Once per connection, kept for the page's life.
+        said.forget();
+    }
+    let Some(document) = window.document() else {
+        return;
+    };
+    let looked = {
+        let document = document.clone();
+        Closure::<dyn FnMut()>::new(move || {
+            if document.visibility_state() == web_sys::VisibilityState::Visible {
+                f(true);
+            }
+        })
+    };
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", looked.as_ref().unchecked_ref());
+    looked.forget();
+}
+
 /// Copies kept in `localStorage` before IndexedDB: dropped (they were
 /// under ids from before orgs, and the node has every one of them).
 pub(crate) fn drop_old_copies() {

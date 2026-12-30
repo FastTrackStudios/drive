@@ -345,6 +345,8 @@ impl Drive {
             // A page being hidden may be closed next: save what is not yet.
             let me = drive.clone();
             platform::on_hide(move || me.save_now());
+            let me = drive.clone();
+            platform::on_network(move |up| me.network(up));
         }
         (drive, rx)
     }
@@ -722,6 +724,14 @@ impl Drive {
         self.send(&ToNode::Titles { prefix });
     }
 
+    /// Whether the node has answered a listing being followed
+    /// ([`Drive::subscribe_list`]): only then is an empty one really empty.
+    pub fn is_listed(&self, prefix: &str) -> bool {
+        lock(&self.0.lists)
+            .get(prefix)
+            .is_some_and(|l| l.docs.is_some())
+    }
+
     /// Whether the node has welcomed this connection (what is sent before
     /// is sent again on the welcome, or not needed).
     fn is_welcomed(&self) -> bool {
@@ -928,6 +938,20 @@ impl Drive {
                 d.saved = None;
             }
         });
+    }
+
+    /// The network went (offline from now, not when the socket gives up) or
+    /// may be back (tried at once, not after the wait).
+    fn network(&self, up: bool) {
+        let status = *lock(&self.0.status);
+        if up {
+            if status == Status::Offline {
+                self.0.retry_ms.store(500, Ordering::Relaxed);
+                self.open_socket();
+            }
+        } else if status != Status::Offline {
+            self.socket_closed(self.0.generation.load(Ordering::SeqCst));
+        }
     }
 
     /// Open a socket in place of the current one (closed, its callbacks

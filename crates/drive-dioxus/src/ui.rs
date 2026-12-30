@@ -5,7 +5,7 @@
 
 use dioxus::prelude::*;
 
-use crate::{Doc, DocState, Me, Status, use_drive};
+use crate::{Doc, DocState, Me, Presence, Status, use_drive};
 
 fn initials(name: &str) -> String {
     let parts: Vec<&str> = name.split_whitespace().collect();
@@ -19,17 +19,51 @@ fn initials(name: &str) -> String {
     }
 }
 
+/// Everyone in `others` once, without `me`: a person with three windows
+/// open, or their phone and their laptop, is one circle.
+fn people(me: &str, others: Vec<Presence>) -> Vec<Presence> {
+    let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    let mut once: Vec<Presence> = Vec::new();
+    for p in others {
+        if !same(&p.name, me) && !once.iter().any(|q| same(&q.name, &p.name)) {
+            once.push(p);
+        }
+    }
+    once
+}
+
+#[cfg(test)]
+#[test]
+fn a_person_with_many_windows_is_shown_once() {
+    let here = |peer, name: &str| Presence {
+        peer,
+        name: name.into(),
+        hue: 0,
+        data: serde_json::Value::Null,
+    };
+    let all = vec![
+        here(1, "Mia"),
+        here(2, "Noor"),
+        here(3, "mia "),
+        here(4, "Ada"),
+        here(5, "Noor"),
+    ];
+    let names: Vec<String> = people("Mia", all).into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["Noor", "Ada"]);
+}
+
 /// You and everyone else in a document, as a stack of coloured initials.
 /// Click your own to rename yourself.
 #[component]
 pub fn Avatars(doc: Doc) -> Element {
     let ctx = use_drive();
     let me = (ctx.me)();
-    let others = doc.others();
+    let others = people(&me.name, doc.others());
     let mut editing = use_signal(|| false);
     let mut draft = use_signal(String::new);
-    let shown = others.len().min(5);
-    let extra = others.len().saturating_sub(5);
+    // Four circles, or three and how many more.
+    let shown = if others.len() > 4 { 3 } else { others.len() };
+    let extra = others.len() - shown;
     rsx! {
         div { style: "display:flex;align-items:center;gap:0;flex-direction:row-reverse;",
             if extra > 0 {
