@@ -793,12 +793,12 @@ impl Agent {
         let copied = async {
             tokio::fs::copy(src, &tmp)
                 .await
-                .map_err(|e| format!("{}: {e}", src.display()))?;
+                .map_err(|e| format!("{}: {}", src.display(), crate::apps::room::said(&e)))?;
             let t = tmp.clone();
             tokio::task::spawn_blocking(move || std::fs::File::open(&t)?.sync_all())
                 .await
                 .map_err(|e| e.to_string())?
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+                .map_err(|e| format!("{}: {}", tmp.display(), crate::apps::room::said(&e)))?;
             let h = crate::stream::hash_file(&tmp).await?;
             let size = tokio::fs::metadata(&tmp)
                 .await

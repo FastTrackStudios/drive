@@ -24,6 +24,7 @@ use drive_rules::names::clean_piece;
 use loro::TreeID;
 use tokio::sync::oneshot;
 
+use super::room;
 use super::state::plain_file;
 use super::{Apps, ConnCtx, json};
 use crate::pending::sync_dir;
@@ -90,6 +91,10 @@ impl Apps {
     /// returns; on its way to the Drive after that.
     pub(crate) async fn save(&self, s: &SaveAs) -> Result<Saved, String> {
         let from = self.source(&s.from)?;
+        // Old copies make room for it. When that is not enough the save
+        // still tries: it may take the last of the disk.
+        let size = std::fs::metadata(&from).map_or(0, |m| m.len());
+        let _ = self.has_room(size);
         let base = s.base.as_deref().map(|b| b.trim().to_ascii_lowercase());
         let base = base.as_deref().filter(|b| !b.is_empty());
         let to = self.save_to(&s.target)?;
@@ -506,7 +511,7 @@ impl Tmp {
         })
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("copying the file to save: {e}"))
+        .map_err(|e| format!("copying the file to save: {}", room::said(&e)))
     }
 }
 
