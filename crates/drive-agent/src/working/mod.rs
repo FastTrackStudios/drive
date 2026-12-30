@@ -284,13 +284,20 @@ impl Agent {
         }
         let (mut last, doubted) = self.last_sync(state_file)?;
         let before = last.clone();
+        let (pages, lost) = self.page_texts(root, &last.files, state_file).await;
+        for s in last.files.values_mut().filter(|s| lost.contains(&s.id)) {
+            // The text on disk may be the only one that has those edits, and
+            // there is nothing to merge it against: compared, and both kept.
+            s.page_at.clear();
+            s.mark_changed();
+        }
         let walk = folder.clone();
         let mut disk = tokio::task::spawn_blocking(move || walk::walk_disk(&walk))
             .await
             .map_err(|e| e.to_string())??;
-        let pages = self.page_texts(root, &last.files).await;
         let mut in_tree = walk_tree(&self.files, root, &pages);
         let folder_id = folder_id(&folder);
+        let disks_now = other_disks(&folder, &disk.dirs);
         if is_another_disk(&disk, &in_tree, &last, folder_id) {
             return Err(format!(
                 "none of the files of {} are there: is its disk connected? nothing was changed",
@@ -331,6 +338,21 @@ impl Agent {
         self.queue_unsent(&mut pass).await;
         self.commit_files();
         pass.last.seen.folder = folder_id;
+        // (One that was there stays known until files of it are there again,
+        // or none of it are known any more.)
+        let files = &pass.last.files;
+        let known = |dir: &str| {
+            let inside = format!("{dir}/");
+            let of_it = files.range(inside.clone()..);
+            let mut of_it = of_it.take_while(|(rel, _)| rel.starts_with(&inside));
+            let any = of_it.clone().next().is_some();
+            (any, of_it.any(|(rel, _)| disk.files.contains_key(rel)))
+        };
+        let disks = &mut pass.last.seen.disks;
+        disks.retain(|dir, _| known(dir) == (true, false));
+        for (dir, id) in disks_now {
+            disks.entry(dir).or_insert(id);
+        }
         if (pass.last != before || self.working.has_unsaved(state_file))
             && let Err(e) = self.checkpoint(state_file, &mut pass).await
         {
@@ -505,6 +527,15 @@ impl Agent {
                 if may_exist(&path) && !path.is_dir() && !p.is_respelled(rel) {
                     return Err(format!("{rel}: back on disk during the pass; kept"));
                 }
+                // In a folder that is a disk of its own, which is not there.
+                for (dir, was) in &p.last.seen.disks {
+                    let inside = rel.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+                    if inside && folder_id(&p.folder.join(dir)) != Some(*was) {
+                        return Err(format!(
+                            "{rel}: {dir} is not the folder it was: is its disk connected? kept"
+                        ));
+                    }
+                }
                 let tid = tree::parse_id(id).ok_or("a bad tree id")?;
                 tree::trash(&self.files, tid).map_err(|e| format!("{rel}: {e}"))?;
                 p.last.files.remove(rel);
@@ -590,8 +621,16 @@ impl Agent {
             p.touched(&path);
             if let Some(d) = before {
                 // (A page: at the version that has this text, or the next
-                // edit on disk would put the text between in a second time.)
-                let page_at = self.page_version(id).await;
+                // edit on disk would undo what was typed since.)
+                let page_at = match self.page_now(id).await {
+                    Some((text, _)) if hash::of_bytes(text.as_bytes()) != hash => {
+                        return Err(format!(
+                            "{rel}: changed in the Drive during the pass; next time"
+                        ));
+                    }
+                    Some((_, at)) => at,
+                    None => Vec::new(),
+                };
                 let synced = Synced::of(id, hash, &d, page_at);
                 p.last.files.insert(rel.to_string(), synced);
             }
@@ -599,23 +638,90 @@ impl Agent {
         }
         // A page: merged (its edits since the last sync and the file's), and
         // the merged text written back to disk.
-        if let Some(((page, doc), base)) = self.page_base(id, p.last.files.get(rel)).await {
+        if let Some((page, base)) = self.page_base(id, p.last.files.get(rel)).await {
             let text = text_of(&path, rel, &ours).await?;
-            drive_spine::pages::merge_since(&doc, &base, &text)
+            let at = self
+                .merge_page(&page, &base, &text)
+                .await
                 .map_err(|e| format!("{rel}: {e}"))?;
-            self.commit_page(&page);
-            let merged = hash::of_bytes(drive_spine::pages::text(&doc).as_bytes());
-            self.down(rel, id, &merged, before.as_ref(), p).await?;
+            // The page has the disk's text from here on, whatever becomes of
+            // writing the merged one back: it is not merged in again.
+            if let Some(d) = &before {
+                let synced = Synced::of(id, &ours, d, at);
+                p.last.files.insert(rel.to_string(), synced);
+            }
+            let merged = drive_spine::pages::text(&self.page(&page).await);
+            let merged = hash::of_bytes(merged.as_bytes());
+            if merged != ours {
+                self.down(rel, id, &merged, before.as_ref(), p).await?;
+            }
             p.done.merged += 1;
             return Ok(());
         }
-        // Both kept: the disk's version under a conflict name (and up to the
-        // tree), the tree's at the name.
-        let aside = self.set_aside(rel, p)?;
-        self.up(&aside, None, p).await?;
-        self.down(rel, id, hash, None, p).await?;
+        let tid = tree::parse_id(id).ok_or("a bad tree id")?;
+        if let Some((text, _)) = self.page_now(id).await {
+            // A page nobody wrote in yet (made here, and the text did not
+            // follow): the file's text is its first.
+            if text.is_empty() && !p.last.files.contains_key(rel) {
+                let d = before.ok_or_else(|| format!("{rel}: gone"))?;
+                self.up_page(rel, Some(tid), &path, &ours, &d, p).await?;
+                p.done.up += 1;
+                return Ok(());
+            }
+            // Two texts with nothing in common to merge them by: the disk's
+            // under a conflict name (and up), the page's at the name.
+            let aside = self.set_aside(rel, p)?;
+            self.up(&aside, None, p).await?;
+            self.down(rel, id, hash, None, p).await?;
+            p.done.conflicts += 1;
+            p.done.conflict_paths.push(aside);
+            return Ok(());
+        }
+        // Both kept. The disk's version keeps the name: a program may have
+        // the file open, and would write its next save over anything else
+        // that is put there. The Drive's goes beside it, and comes down.
+        let d = before.ok_or_else(|| format!("{rel}: gone"))?;
+        crate::stream::on_disk(&path).await?;
+        let file = crate::pending::InPlace {
+            path: path.clone(),
+            size: d.size,
+            mtime: d.mtime,
+        };
+        self.keep_in_place(&ours, file)
+            .await
+            .map_err(|e| format!("{rel}: {e}"))?;
+        if disk_now(&path).as_ref() != Some(&d) {
+            return Err(format!("{rel}: being written; next time"));
+        }
+        if self.live_hash(tid).as_deref() != Some(hash) {
+            return Err(format!(
+                "{rel}: changed in the Drive during the pass; next time"
+            ));
+        }
+        let base = p.last.files.get(rel).map_or("", |s| s.hash.as_str());
+        let beside = self.save_content(tid, d.size, &ours, Some(base))?;
+        p.touched(&path);
+        let synced = Synced::of(id, &ours, &d, Vec::new());
+        p.last.files.insert(rel.to_string(), synced);
         p.done.conflicts += 1;
-        p.done.conflict_paths.push(aside);
+        for copy in beside {
+            let Some(e) = tree::entry(&self.files, copy) else {
+                continue;
+            };
+            let (dir, _) = split(rel);
+            let copy_rel = if dir.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{dir}/{}", e.name)
+            };
+            p.done.conflict_paths.push(copy_rel.clone());
+            // (One that was there already, with an earlier version of the
+            // same program's: the next pass brings the newer one.)
+            if !may_exist(&p.folder.join(&copy_rel)) {
+                let id = tree::id_string(copy);
+                self.down(&copy_rel, &id, &e.hash, None, p).await?;
+            }
+        }
         Ok(())
     }
 
@@ -658,31 +764,46 @@ impl Agent {
         Ok(aside)
     }
 
-    /// The version a page (tree file `id`) is at; empty for any other file.
-    async fn page_version(&self, id: &str) -> Vec<u8> {
+    /// A page's text and version now (tree file `id`); `None` for any other
+    /// file.
+    async fn page_now(&self, id: &str) -> Option<(String, Vec<u8>)> {
         let page = tree::parse_id(id)
             .and_then(|t| tree::entry(&self.files, t))
             .map(|e| e.page)
-            .filter(|p| !p.is_empty());
-        match page {
-            Some(page) => drive_spine::pages::version(&self.page(&page).await),
-            None => Vec::new(),
-        }
+            .filter(|p| !p.is_empty())?;
+        Some(drive_spine::pages::read(&self.page(&page).await))
+    }
+
+    /// `text`, made from the page as it was at `base`, merged into it, sent
+    /// and saved. The version that is exactly `text`.
+    async fn merge_page(&self, page: &str, base: &[u8], text: &str) -> Result<Vec<u8>, String> {
+        let doc = self.page(page).await;
+        let space = self.cfg.lock().expect("cfg").space.clone();
+        let id = drive_spine::pages::page_doc(&space, page);
+        // (What was typed in this process goes the usual way.)
+        self.drive.commit(&id);
+        let before = doc.oplog_vv();
+        let at = drive_spine::pages::merge_since(&doc, base, text)?;
+        self.drive.commit_imported(&id, &before);
+        Ok(at)
     }
 
     /// The text of every page under `root`, by tree id (one open each).
     /// `None`: this device does not have the page as it was last synced yet
-    /// (its document has not arrived), so its text here says nothing.
+    /// (its document has not arrived), so its text here says nothing. And
+    /// the pages whose last synced version is on no computer any more (the
+    /// node has answered, and a while has passed).
     async fn page_texts(
         &self,
         root: TreeID,
         last: &BTreeMap<String, Synced>,
-    ) -> HashMap<String, Option<String>> {
+        state_file: &Path,
+    ) -> (HashMap<String, Option<String>>, HashSet<String>) {
         let synced: HashMap<&str, &[u8]> = last
             .values()
             .map(|s| (s.id.as_str(), s.page_at.as_slice()))
             .collect();
-        let mut out = HashMap::new();
+        let (mut out, mut lost) = (HashMap::new(), HashSet::new());
         let mut todo = vec![root];
         while let Some(id) = todo.pop() {
             for e in tree::children(&self.files, Some(id)) {
@@ -695,22 +816,29 @@ impl Agent {
                     let here = match at {
                         // (One nobody ever wrote in is empty, not late.)
                         [] => !doc.oplog_vv().is_empty() || self.has_all_of_page(&e.page),
-                        at => drive_spine::pages::has_version(&doc, at),
+                        at if drive_spine::pages::has_version(&doc, at) => {
+                            self.working.is_level(&state_file.join(&id));
+                            true
+                        }
+                        _ => {
+                            let gone = self.has_all_of_page(&e.page)
+                                && self.working.is_lost(&state_file.join(&id));
+                            if gone {
+                                lost.insert(id.clone());
+                            }
+                            gone
+                        }
                     };
                     out.insert(id, here.then(|| drive_spine::pages::text(&doc)));
                 }
             }
         }
-        out
+        (out, lost)
     }
 
-    /// For a page whose last sync recorded its version: the page (its id
-    /// and document) and that version, to merge a disk edit against.
-    async fn page_base(
-        &self,
-        id: &str,
-        synced: Option<&Synced>,
-    ) -> Option<((String, LoroDoc), Vec<u8>)> {
+    /// For a page whose last sync recorded its version: the page's id and
+    /// that version, to merge a disk edit against.
+    async fn page_base(&self, id: &str, synced: Option<&Synced>) -> Option<(String, Vec<u8>)> {
         let base = synced
             .map(|s| s.page_at.clone())
             .filter(|v| !v.is_empty())?;
@@ -718,8 +846,7 @@ impl Agent {
             .and_then(|t| tree::entry(&self.files, t))
             .map(|e| e.page)
             .filter(|p| !p.is_empty())?;
-        let doc = self.page(&page).await;
-        Some(((page, doc), base))
+        Some((page, base))
     }
 
     fn commit_page(&self, page: &str) {
@@ -833,6 +960,13 @@ impl Agent {
                 }
             },
         };
+        if p.last.files.get(rel).is_some_and(|s| s.replaced)
+            && let Some(over) = current.as_deref().filter(|c| *c != h && !c.is_empty())
+        {
+            // That version came down here over one a program may have had
+            // open: it may never have been seen, so it stays findable.
+            conflicts::keep_in_trash(&self.files, tid, over).map_err(|e| e.to_string())?;
+        }
         self.save_content(tid, before.size, &h, current.as_deref())?;
         let synced = Synced::of(&tree::id_string(tid), &h, &before, Vec::new());
         p.last.files.insert(rel.to_string(), synced);
@@ -906,27 +1040,26 @@ impl Agent {
         before: &OnDisk,
         p: &mut Pass<'_>,
     ) -> Result<(), String> {
+        let page = match id {
+            Some(t) => tree::entry(&self.files, t).map_or(String::new(), |e| e.page),
+            None => drive_spine::pages::new_id(&self.files, drive_files::now_ms()),
+        };
+        let at = p.last.files.get(rel).map(|s| s.page_at.clone());
+        let page_at = self
+            .page_from_file(&page, rel, path, h, &at.unwrap_or_default())
+            .await?;
         let tid = match id {
             Some(t) => t,
+            // Only now, with its text: a name with an empty page behind it
+            // would be an empty note on every computer. (After a crash in
+            // between: `both_changed`.)
             None => {
                 let (dir, name) = split(rel);
                 let parent = self.folder_for(dir, p)?;
-                let page = drive_spine::pages::new_id(&self.files, drive_files::now_ms());
                 tree::create_page(&self.files, Some(parent), name, &page)
                     .map_err(|e| e.to_string())?
             }
         };
-        let page = tree::entry(&self.files, tid).map(|e| e.page);
-        let at = p.last.files.get(rel).map(|s| s.page_at.clone());
-        let page_at = self
-            .page_from_file(
-                &page.unwrap_or_default(),
-                rel,
-                path,
-                h,
-                &at.unwrap_or_default(),
-            )
-            .await?;
         let synced = Synced::of(&tree::id_string(tid), h, before, page_at);
         p.last.files.insert(rel.to_string(), synced);
         Ok(())
@@ -935,7 +1068,7 @@ impl Agent {
     /// A page's file as it is on disk (its bytes hashed as `h`), applied to
     /// the page as a diff against the version it was last synced from
     /// (`base`; empty: not known), so whatever others typed since stays.
-    /// The page's version then.
+    /// The version that is exactly the file's text.
     async fn page_from_file(
         &self,
         page: &str,
@@ -946,16 +1079,19 @@ impl Agent {
     ) -> Result<Vec<u8>, String> {
         let text = text_of(path, rel, h).await?;
         let doc = self.page(page).await;
-        if drive_spine::pages::text(&doc) != text {
-            if base.is_empty() {
-                drive_spine::pages::write(&doc, &text)
-            } else {
-                drive_spine::pages::merge_since(&doc, base, &text)
-            }
-            .map_err(|e| format!("{rel}: {e}"))?;
-            self.commit_page(page);
+        let (now, at) = drive_spine::pages::read(&doc);
+        if now == text {
+            return Ok(at);
         }
-        Ok(drive_spine::pages::version(&doc))
+        if doc.oplog_vv().is_empty() {
+            // Its first text.
+            drive_spine::pages::write(&doc, &text).map_err(|e| format!("{rel}: {e}"))?;
+            self.commit_page(page);
+            return Ok(drive_spine::pages::version(&doc));
+        }
+        let base = if base.is_empty() { &at } else { base };
+        let merged = self.merge_page(page, base, &text).await;
+        merged.map_err(|e| format!("{rel}: {e}"))
     }
 
     /// Whether tree file `id` is still what the pass planned `rel` from (a
@@ -1035,7 +1171,8 @@ impl Agent {
         match disk_now(&path) {
             // Written and not touched since: synced.
             Some(d) if d.size == len => {
-                let synced = Synced::of(id, h, &d, page_at);
+                let mut synced = Synced::of(id, h, &d, page_at);
+                synced.replaced = expected.is_some() && page.is_empty();
                 p.last.files.insert(rel.to_string(), synced);
             }
             // Edited at once: not recorded, so the next pass compares hashes.
@@ -1057,8 +1194,7 @@ impl Agent {
             return self.blob_into(h, tmp).await.map(|()| Vec::new());
         }
         let doc = self.page(page).await;
-        let at = drive_spine::pages::version(&doc);
-        let text = drive_spine::pages::text(&doc);
+        let (text, at) = drive_spine::pages::read(&doc);
         if !h.is_empty() && hash::of_bytes(text.as_bytes()) != h {
             return Err("the bytes came back changed".into());
         }
@@ -1184,12 +1320,41 @@ fn folder_id(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| m.ino())
+        let m = std::fs::metadata(path).ok()?;
+        // The top folder of a disk has the same number on every disk of its
+        // kind, so when it was made counts too (`None` where nobody says).
+        let made = m
+            .created()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        let both = hash::of_bytes(format!("{} {}", m.ino(), made.as_nanos()).as_bytes());
+        u64::from_str_radix(both.get(..16)?, 16).ok()
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         None
+    }
+}
+
+/// The folders of `dirs` in `root` that are on another disk than `root`
+/// itself, and which they are ([`folder_id`]).
+fn other_disks(root: &Path, dirs: &BTreeSet<String>) -> BTreeMap<String, u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        let own = dev(root);
+        dirs.iter()
+            .filter(|d| dev(&root.join(d)) != own)
+            .filter_map(|d| Some((d.clone(), folder_id(&root.join(d))?)))
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, dirs);
+        BTreeMap::new()
     }
 }
 
@@ -1302,8 +1467,9 @@ fn ensure_tree_dir(doc: &LoroDoc, root: TreeID, rel: &str) -> Result<TreeID, Str
     for part in rel.split('/').filter(|p| !p.is_empty()) {
         at = match tree::lookup(doc, Some(at), part) {
             Some(e) if e.dir => e.id,
-            Some(_) => return Err(format!("{rel}: {part} is a file in the Drive")),
-            None => tree::mkdir(doc, Some(at), part).map_err(|e| e.to_string())?,
+            // (A file elsewhere made under this name: the folder gets it,
+            // and the file is `name (2)` beside it, on every computer.)
+            _ => tree::mkdir(doc, Some(at), part).map_err(|e| e.to_string())?,
         };
     }
     Ok(at)

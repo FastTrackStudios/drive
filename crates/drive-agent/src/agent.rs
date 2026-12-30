@@ -1139,14 +1139,14 @@ impl Agent {
     /// A tree file's new content, saved on this device by a program that had
     /// the version `base` (its hash; `None`: it replaces whatever is there).
     /// A version it did not know of is kept beside the file
-    /// ([`drive_files::conflicts`]). Not committed.
+    /// ([`drive_files::conflicts`]): those copies. Not committed.
     pub(crate) fn save_content(
         &self,
         id: TreeID,
         size: u64,
         hash: &str,
         base: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<TreeID>, String> {
         use drive_files::conflicts::{Content, Saver, device_names, save};
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let (device, names) = (self.writer(), device_names(&self.space));
@@ -1156,14 +1156,14 @@ impl Agent {
         };
         let beside =
             save(&self.files, id, Content { hash, size }, base, by).map_err(|e| e.to_string())?;
-        for copy in beside {
+        for copy in &beside {
             tracing::info!(
                 file.id = %tree::id_string(id),
-                file.copy = %tree::path_of(&self.files, copy),
+                file.copy = %tree::path_of(&self.files, *copy),
                 "a version saved meanwhile was kept beside the file"
             );
         }
-        Ok(())
+        Ok(beside)
     }
 
     /// File `from` renamed over file `onto` by a program that had the

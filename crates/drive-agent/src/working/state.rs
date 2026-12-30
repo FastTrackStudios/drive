@@ -32,6 +32,9 @@ pub(super) struct Seen {
     /// Which folder on disk it was ([`super::folder_id`]).
     #[serde(default)]
     pub folder: Option<u64>,
+    /// The folders in it that were on a disk of their own, and which.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disks: BTreeMap<String, u64>,
 }
 
 impl Seen {
@@ -107,6 +110,7 @@ mod tests {
                 tree_at: tree.oplog_vv().encode(),
                 dirs: ["Audio".to_string()].into(),
                 folder: Some(7),
+                disks: [("Audio".to_string(), 8)].into(),
             },
         };
         v.save(&path).unwrap();

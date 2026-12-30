@@ -259,6 +259,26 @@ pub fn replace(
     Ok(beside)
 }
 
+/// The version of file `id` that is about to be replaced, in the Trash as a
+/// file of its own (once), so it can be found. Nothing when the file is at
+/// another version than `hash`.
+pub fn keep_in_trash(doc: &LoroDoc, id: TreeID, hash: &str) -> LoroResult<()> {
+    let Some(e) = tree::entry(doc, id).filter(|e| e.hash == hash && !hash.is_empty()) else {
+        return Ok(());
+    };
+    let bin = tree::lookup(doc, None, tree::TRASH).filter(|e| e.dir);
+    if bin.is_some_and(|bin| {
+        let there = tree::children(doc, Some(bin.id));
+        there.iter().any(|x| x.hash == hash)
+    }) {
+        return Ok(());
+    }
+    let copy = tree::create_file(doc, tree::parent_of(doc, id), &e.name)?;
+    tree::set_content_at(doc, copy, e.size, hash, e.mtime)?;
+    tree::trash(doc, copy)?;
+    Ok(())
+}
+
 impl<'a> Content<'a> {
     fn of(e: &'a Entry) -> Content<'a> {
         Content {

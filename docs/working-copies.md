@@ -42,7 +42,7 @@ decides; the agent then acts:
 |---|---|---|
 | new or changed | unchanged | hashed, its bytes kept (storages, node), the tree file made or updated |
 | unchanged | new or changed | its bytes fetched and written into place (whole file, then renamed) |
-| changed | changed | if the bytes are the same, nothing; otherwise **both kept**: the disk's version as `name (conflict DEVICE DATE).ext` (also put in the tree), the tree's at the name |
+| changed | changed | if the bytes are the same, nothing; otherwise **both kept**: the disk's version keeps the name (a program may still have it open), the tree's is beside it as `name (conflict DEVICE DATE).ext` |
 | gone | unchanged | the tree file goes to the Drive's Trash |
 | changed | moved or renamed | moved on disk the same way, the edit with it, then sent up |
 | new or changed | there, with no bytes yet (another computer is sending it) | left alone for a day, then the disk's version goes up |

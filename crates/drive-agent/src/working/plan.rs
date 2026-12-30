@@ -62,6 +62,10 @@ pub struct Synced {
     /// file saved on disk since merges with the page's own edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_at: Vec<u8>,
+    /// It came down over another version that was here: a program that had
+    /// that one open may still save over this one without having seen it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 impl Synced {
@@ -75,6 +79,7 @@ impl Synced {
             mtime: d.mtime,
             ctime: d.ctime,
             page_at,
+            replaced: false,
         }
     }
 
@@ -107,9 +112,8 @@ pub enum Action {
     TrashInTree { rel: String, id: String },
     /// Gone from the tree, unchanged on disk: the file to `.drive-trash`.
     TrashOnDisk { rel: String },
-    /// Changed on both sides: unless the bytes turn out the same, the disk
-    /// version is kept beside it under a conflict name (and goes up), and
-    /// the tree's comes down at `rel`.
+    /// Changed on both sides: unless the bytes turn out the same, both are
+    /// kept: the disk's at `rel`, the tree's beside it under a conflict name.
     Conflict {
         rel: String,
         id: String,
@@ -323,6 +327,7 @@ mod tests {
             mtime,
             ctime: 0,
             page_at: Vec::new(),
+            replaced: false,
         }
     }
     fn m<V: Clone>(items: &[(&str, V)]) -> BTreeMap<String, V> {
