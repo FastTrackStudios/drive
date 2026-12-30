@@ -1205,7 +1205,8 @@ async fn a_shared_file_says_whether_it_is_ready_to_whoever_may_have_it() {
             let charts = |x: &projects::Part| x.location == "church-pc";
             project.parts.into_iter().find(charts).unwrap().id
         })
-        .await;
+        .await
+        .unwrap();
     let catalog = crate::catalog::Catalog {
         rooms: w.rooms.clone(),
         blobs,
