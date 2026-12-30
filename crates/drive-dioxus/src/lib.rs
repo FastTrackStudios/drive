@@ -195,7 +195,7 @@ async fn boot_inner() -> Boot {
     // Peer to peer with no node: nothing to ask; this device's copies.
     #[cfg(all(feature = "p2p", not(target_arch = "wasm32")))]
     if p2p::standalone() && !auth::is_callback() {
-        return offline(None);
+        return offline(None, false);
     }
     if auth::is_callback() {
         return match auth::finish().await {
@@ -206,7 +206,8 @@ async fn boot_inner() -> Boot {
     let token = match auth::refresh(60_000.0).await {
         auth::Refresh::Ready(token) => Some(token),
         auth::Refresh::SignedOut => None,
-        auth::Refresh::Retry if !cfg!(target_arch = "wasm32") => return offline(None),
+        // Still signed in, only not renewed: `Connected` goes on trying.
+        auth::Refresh::Retry if !cfg!(target_arch = "wasm32") => return offline(None, true),
         auth::Refresh::Retry => {
             return Boot::Failed(
                 "The sign-in server could not refresh your session. Try again shortly.".into(),
@@ -219,7 +220,8 @@ async fn boot_inner() -> Boot {
         .map(|b| ("authorization", b.as_str()))
         .collect();
     let Some((_, v)) = auth::fetch("GET", "/orgs", &headers, None).await else {
-        return offline(token);
+        let signed_in = token.is_some();
+        return offline(token, signed_in);
     };
     let issuer: Option<auth::Issuer> = serde_json::from_value(v["auth"].clone()).ok();
     if v["signed_in"] == serde_json::Value::Bool(false) {
@@ -265,10 +267,11 @@ async fn boot_inner() -> Boot {
 
 /// No node answered. A native app opens anyway, on this device's copies
 /// of the org it used last (its first start: `home`), and the client
-/// connects when a node appears; edits made meanwhile are sent then. A
+/// connects when a node appears; edits made meanwhile are sent then.
+/// `signed_in`: this device has a sign-in, to keep fresh meanwhile. A
 /// page, served by the node, has nothing to fall back on.
 #[cfg(not(target_arch = "wasm32"))]
-fn offline(token: Option<String>) -> Boot {
+fn offline(token: Option<String>, signed_in: bool) -> Boot {
     tracing::Span::current().record("boot.offline", true);
     let known = known_org();
     let guessed = known.is_none();
@@ -277,14 +280,16 @@ fn offline(token: Option<String>) -> Boot {
     Boot::Ready {
         org,
         token,
-        who: String::new(),
-        issuer: false,
+        // (Who that is was said by the node last time; it is kept, or
+        // what is written here would be the device's and not theirs.)
+        who: signed_in.then(remembered_who).unwrap_or_default(),
+        issuer: signed_in,
         guessed,
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn offline(_token: Option<String>) -> Boot {
+fn offline(_token: Option<String>, _signed_in: bool) -> Boot {
     Boot::Failed("the node did not answer".into())
 }
 
@@ -353,6 +358,15 @@ pub fn DriveProvider(#[props(default)] kinds: Vec<Kind>, children: Element) -> E
 }
 
 const BOOT_KEY: &str = "drive:boot";
+
+/// Who was signed in at the last boot.
+#[cfg(not(target_arch = "wasm32"))]
+fn remembered_who() -> String {
+    env::get(BOOT_KEY)
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+        .and_then(|v| v["who"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
 
 /// The last boot that reached the node, when it can stand again without
 /// asking: the same org is wanted and, on a node with an issuer, the
@@ -522,13 +536,14 @@ fn Connected(
     });
     // Keep the token fresh: a new one reconnects with it; a refused
     // refresh (signed out at the issuer) asks for a sign-in again.
-    // Without a token of its own (a native app the node lets in), there is
-    // nothing to refresh: a refresh would fail and restart the app.
+    // Without a sign-in of its own (a native app the node lets in), there
+    // is nothing to refresh: a refresh would fail and restart the app. One
+    // the issuer did not answer for at the start has no good token yet.
     let has_token = token.is_some();
     use_future(move || {
         let ctx = ctx.clone();
         async move {
-            if !ctx.signed_in || !has_token {
+            if !ctx.signed_in || !(has_token || auth::is_renewable()) {
                 return;
             }
             loop {
@@ -896,6 +911,9 @@ pub async fn members(org: &str) -> Result<Vec<OrgMember>, String> {
         None => Err("the node did not answer".into()),
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod boot_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod kinds_tests;

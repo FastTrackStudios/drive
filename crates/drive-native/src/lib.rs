@@ -102,6 +102,8 @@ struct Inner {
     /// The issuer's token for the handshake (a device signed in as its
     /// person); none on the node's own computer.
     token: watch::Sender<Option<String>>,
+    /// Whether the node refused that token: its last word on it.
+    refused: watch::Sender<bool>,
     /// Set when the last [`Drive`] handed out is dropped: the connection
     /// and saver tasks end.
     stop: watch::Sender<bool>,
@@ -270,6 +272,7 @@ impl Drive {
             save_now,
             agent: Mutex::new(None),
             token: watch::channel(token).0,
+            refused: watch::channel(false).0,
             stop: watch::channel(false).0,
         });
         let tasks = Drive(inner.clone(), None);
@@ -282,6 +285,24 @@ impl Drive {
     /// Reconnect with a replacement session, even during a sign-in backoff.
     pub fn replace_session(&self, token: Option<String>) {
         self.0.token.send_replace(token);
+        self.0.refused.send_replace(false);
+    }
+
+    /// Wait until another session takes this one's place.
+    pub async fn session_replaced(&self) {
+        let _ = self.0.token.subscribe().changed().await;
+    }
+
+    /// Whether the node refused this device's session when it last
+    /// connected with it (it asks for a sign-in).
+    pub fn is_refused(&self) -> bool {
+        *self.0.refused.borrow()
+    }
+
+    /// Wait until the node refuses this device's session.
+    pub async fn refused(&self) {
+        let mut rx = self.0.refused.subscribe();
+        let _ = rx.wait_for(|r| *r).await;
     }
 
     /// Until the last caller's handle is dropped.
@@ -789,8 +810,17 @@ impl Drive {
                 continue;
             };
             match &msg {
-                ToClient::Welcome { .. } => summary.welcomed = true,
-                ToClient::Error { message } => summary.refused = Some(message.clone()),
+                ToClient::Welcome { .. } => {
+                    summary.welcomed = true;
+                    self.0.refused.send_replace(false);
+                }
+                ToClient::Error { message } => {
+                    // Not of a session replaced since this connection began.
+                    if message == "sign in" && !token.has_changed().unwrap_or(false) {
+                        self.0.refused.send_replace(true);
+                    }
+                    summary.refused = Some(message.clone());
+                }
                 _ => {}
             }
             self.receive(msg);
@@ -1066,6 +1096,40 @@ mod tests {
                     drive.replace_session(Some("next".into()));
                 }
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A refused session is said to be, until another replaces it or the
+    /// node takes it after all.
+    #[tokio::test]
+    async fn a_refusal_is_known_until_a_session_is_taken() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/sync", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::connect_with(&url, "test", dir.path(), Some("first".into())).await;
+        let answer = async |said: ToClient| {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            let said = Message::Binary(drive_proto::encode(&said).into());
+            socket.send(said).await.unwrap();
+            socket
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert!(!drive.is_refused());
+            let mut socket = answer(ToClient::Error {
+                message: "sign in".into(),
+            })
+            .await;
+            drive.refused().await;
+            socket.close(None).await.unwrap();
+            drive.replace_session(Some("next".into()));
+            assert!(!drive.is_refused(), "the next one is not refused yet");
+            let _taken = answer(ToClient::Welcome { peer: 1 }).await;
+            drive.online().await;
+            assert!(!drive.is_refused());
         })
         .await
         .unwrap();

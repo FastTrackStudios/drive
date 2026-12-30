@@ -226,3 +226,45 @@ keys**: each Drive's iroh key, vouched for by the account.
 What's left: nodes have no statement (they are let in by id, from
 `nodes`); a revoked device can still edit its own copy of the registry,
 but no Drive lets it in to sync that edit.
+
+## Sessions
+
+`drive sign-in` keeps the account's session in the device's `config.json`
+(mode 600): the `token`, its `issuer`, when it began (`token_since`) and
+when it ends (`token_expires`). A running agent renews it, so a machine
+that is on now and then stays signed in (`crates/drive-agent/src/session.rs`).
+
+- **When.** From half of the session's own life on (15 days before its end
+  when the config doesn't say when it began), looked at when the agent
+  starts and every 10 minutes: `POST /auth/refresh` at the issuer. The
+  answer is a new session; the old one has ended.
+- **One at a time.** The process that asks holds `renew.lock`; the others
+  on the device read the new session from `config.json` and reconnect with
+  it. The file is replaced whole, under `config.lock`.
+- **A lost answer.** The issuer gives the same new session again for 2
+  minutes, and refuses the old one after that. A try without an answer is
+  repeated after 5, 10, 20 and 40 seconds, then ever less often, up to
+  every 10 minutes; however long the issuer was away before, the first
+  answer that is lost starts this over. It is logged once.
+- **A disk that is full.** The issuer is not asked while the answer could
+  not be saved, except in the session's last day. A new session that still
+  can't be saved is used from memory, and saving it is tried again. Until
+  then an agent that stops loses it, and the device needs a sign-in.
+- **The node refuses it.** The issuer is asked whatever the clock says, at
+  most every 10 minutes: it renews the session, or says that it has ended.
+- **No issuer saved** (a sign-in by an older Drive): the agent takes the
+  one the node names (`/orgs`).
+- **Ended.** The token is removed and `token_expires` stays: `drive status`
+  says since when, and to run `drive sign-in`. The end of each device's
+  session is in the registry too (`session_ends`, and `session_due`: when
+  it is to be renewed; ms, on the device's entry), written by the device
+  when it changes. A session the issuer ended while the device was away
+  shows only from the end it had. The app, `drive devices`
+  and the MCP `devices` tool say "signed out since" of a device that is
+  away and whose session is over.
+
+A native app renews its own tokens (`drive_dioxus::auth`) every time they
+are about to run out. Opened while the issuer or the node does not answer,
+it shows this device's copies and goes on trying.
+
+A token is never logged or shown.

@@ -9,6 +9,7 @@
 //! | `GET file?root=&path=&name=` | a file's bytes, streamed in chunks, `Range` honoured |
 //! | `GET sidecar/{kind}?root=&path=&size=&mtime=` | a thumbnail or peaks, made by the device, keyed by content |
 //! | `POST index` `{root, path, name}` | make the folder a location (the agent's `location add`) |
+//! | `POST keep` `{root, path, at}` | put the folder in the Drive at `at`, where it is on disk (the agent's `adopt` and `own`) |
 //!
 //! Only members of the space's org (`/orgs`' issuer) may browse its
 //! devices: not people of orgs it shared a project with. Refusals log one
@@ -276,9 +277,7 @@ fn failed(e: FetchError, name: &str, space: &str, device: &str) -> Response {
             &format!("{name}: {why}"),
         ),
         FetchError::Refused(why) => {
-            let outside =
-                why.contains("outside") || why == "not shown" || why.contains("not a volume");
-            if outside {
+            if is_out_of_bounds(&why) {
                 tracing::warn!(browse.outcome = "refused", browse.space = %space, browse.device = %device, browse.why = %why, "a device refused a path outside what it lets be browsed");
                 answer(StatusCode::FORBIDDEN, "refused", &why)
             } else {
@@ -287,6 +286,12 @@ fn failed(e: FetchError, name: &str, space: &str, device: &str) -> Response {
         }
         FetchError::NoLocation => answer(StatusCode::NOT_FOUND, "missing", "no such device"),
     }
+}
+
+/// Whether a device refused a path for being none of what it lets be
+/// browsed (rather than for what it is).
+fn is_out_of_bounds(why: &str) -> bool {
+    why.contains("outside") || why == "not shown" || why.contains("not a volume")
 }
 
 /// Every browse request: signed in, and a member of the space's own org
@@ -784,6 +789,47 @@ pub async fn index(
         ),
         Err(FetchError::Refused(w)) if w.starts_with("already a location") => {
             answer(StatusCode::CONFLICT, "exists", &w)
+        }
+        Err(e) => failed(e, &dname, &space, &device),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct KeepReq {
+    pub root: String,
+    pub path: String,
+    /// Where in the Drive (`Studio/Songs`).
+    pub at: String,
+}
+
+/// `POST /browse/{space}/{device}/keep` `{root, path, at}`: the device puts
+/// the folder in the Drive at `at`, its files staying where they are. It
+/// answers once it has checked it can; the files follow.
+pub async fn keep(
+    UrlPath((space, device)): UrlPath<(String, String)>,
+    State(s): State<Routes>,
+    Json(r): Json<KeepReq>,
+) -> Response {
+    let Some(dname) = device_name(&s.rooms, &space, &device).await else {
+        return answer(StatusCode::NOT_FOUND, "missing", "no such device");
+    };
+    let ask = Browse::Keep {
+        root: r.root,
+        path: r.path.trim_matches('/').to_string(),
+        at: r.at.trim().to_string(),
+    };
+    match ask_device(&s, &space, &device, ask).await {
+        Ok(Browsed::Key(at)) => {
+            tracing::info!(browse.space = %space, browse.device = %device, "a browsed folder is kept in the Drive");
+            Json(serde_json::json!({ "at": at })).into_response()
+        }
+        Ok(_) => answer(
+            StatusCode::BAD_GATEWAY,
+            "failed",
+            "an answer of the wrong kind",
+        ),
+        Err(FetchError::Refused(w)) if !is_out_of_bounds(&w) => {
+            answer(StatusCode::CONFLICT, "refused", &w)
         }
         Err(e) => failed(e, &dname, &space, &device),
     }

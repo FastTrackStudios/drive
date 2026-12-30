@@ -8,7 +8,17 @@ as plain files in a folder on its disk, synced both ways. Written
 drive own Studio/Songs/Fire     # an adopted folder becomes the Drive's own
 drive own --all                 # every folder adopted from this device
 drive working                   # every working copy: drive:PATH ←→ DEVICE:FOLDER
+drive working --allow-deletes PATH  # files held back in it may go to the trash
+drive status                    # whether every change here reached the node
 ```
+
+`drive own` says every ten seconds what is still to be sent. In the app,
+"Keep in Drive…" on a folder of any computer that is on
+([browse.md](browse.md)) does `drive adopt` and `drive own` there in one
+step (`crates/drive-agent/src/keep.rs`). The computer checks the folder
+before it answers, and refuses one inside or around a location, a working
+copy or a storage's folder, a whole disk, the home folder, a system
+folder, and a path the Drive has already.
 
 ## How it differs from adopting
 
@@ -83,7 +93,8 @@ tree changes, and every ten minutes.
   is another one (a mount point with nothing mounted), nothing is trashed.
 - **No pass sends more than max(20, 5 %) of the files to a trash.** A
   folder that went missing, or a copy of the tree that is wrong, is caught.
-  The pass says so and leaves them.
+  The pass says so and leaves them until a person answers (*Files held
+  back* below).
 - `drive own` needs the node reachable, so its tree edits reach the agent
   running beside it.
 
@@ -97,6 +108,45 @@ the adoption, makes a tree folder in its place, records the binding, and
 reconciles once. That first reconcile puts every file in the tree. No file
 on disk is moved or changed.
 
+## Whether this computer can be turned off
+
+A device says how each of its working copies stands, in the registry beside
+the binding: `working.<root>.status`, one short JSON text
+(`drive_files::standing`): what still waits to be sent, what was held back,
+the last pass's error. It is written when it is news, never by a pass that
+changed nothing (every edit of the registry goes to every device). What
+waits outside the working copies is in `devices.<id>.status`. When the
+folders were last looked through is in the device's presence; when a device
+went away, the node writes (`devices.<id>.seen`).
+
+The Drive app shows it as one line on the folder, on a project part and on
+the Devices page, `drive status` on the device itself:
+
+- *Up to date · safe to shut down*: every change is on the server (the
+  node). With the node on that same computer it says *the server runs on it*
+  instead: turned off, it takes the node with it.
+- *Sending 3 files (1.2 GB) · don't shut down yet*
+- *Went offline with 2 files only on its disk · last seen 14:02*
+- *No room for 300 GB it is to keep*, of a computer that is full
+
+A device with an older Drive says nothing, and nothing is claimed for it.
+
+## Two versions of a file
+
+A conflict copy counts as one while the file it is a version of is beside
+it (`drive_files::versions`, from the names alone). The app shows the two on
+the folder: keep one, and the other goes to the Trash; or keep both, and the
+copy gets an ordinary name. Whichever version is kept, the file stays the
+same file: links and tags hold.
+
+## Files held back
+
+The status says how many files are gone on which side, with the first few
+names. The answer goes into the registry as `working.<root>.request`: *Remove
+them* (the app, `drive working --allow-deletes PATH`), or *Put them back*:
+deleted on the disk, they come down again; gone from the Drive, they go up
+again. One pass uses it, once. If by then more files are gone than the person
+saw, it does nothing and they are held back again.
 The binding names the location the folder is in, so `drive location rm`
 refuses to remove that location. With `--force` it ends the working copy
 too: every file stays in the Drive and in the folder, and neither follows
@@ -129,8 +179,6 @@ holds the bytes.
 - A folder emptied on one side stays, empty, on the other.
 - `.drive-trash` is never pruned. Every version replaced from the Drive is
   kept.
-- A bulk delete over the trash limit is refused on every pass and only
-  logged; there is no command to let it through yet.
 - Two processes reconciling the same working copy, both with current copies
   of the tree, are kept apart by the lock, but each plans from its own copy.
   This happens only while `drive own` runs beside the agent.

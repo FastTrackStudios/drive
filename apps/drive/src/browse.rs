@@ -2,7 +2,8 @@
 //! them (docs/browse.md): each computer's volumes under it in the
 //! sidebar, a volume's folders in the main area (the browser's own grid
 //! or list, Quick Look, the inspector, thumbnails made by the device), and
-//! "Index this folder" to make one a location.
+//! "Index this folder" to make one a location ("Keep in Drive…" is
+//! `crate::keep_here`).
 //!
 //! The browser hooks it in at a few places only (`Place::Volume`,
 //! `Src::Browse`, the sidebar's device group and the inspector), so the
@@ -25,12 +26,12 @@ const STYLE: Asset = asset!("/assets/browse.css");
 const PAGE: u32 = 500;
 
 /// `/browse/{space}/{device}`.
-fn base(space: &str, device: &str) -> String {
+pub(crate) fn base(space: &str, device: &str) -> String {
     format!("/browse/{}/{}", enc(space), enc(device))
 }
 
 /// A GET that also returns the JSON of an error answer (`state`, `why`).
-async fn get_any(url: String) -> Option<(u16, Value)> {
+pub async fn get_any(url: String) -> Option<(u16, Value)> {
     let (status, bytes) = crate::host::request("GET", &url, None, None).await?;
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     Some((status, v))
@@ -411,6 +412,7 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
                         "Index this folder"
                     }
                 }
+                crate::keep_here::KeepHere { space: space.clone(), device: device.clone(), root: root.clone(), path: path.clone() }
             }
         }
         if !status().is_empty() {
@@ -472,6 +474,9 @@ pub fn InspectorActions(space: String, item: Item) -> Element {
     }
     let name = item.name.clone();
     let online = item.online;
+    let keep = rsx! {
+        crate::keep_here::KeepHere { space: space.clone(), device: device.clone(), root: root.clone(), path: path.clone() }
+    };
     rsx! {
         section { class: "isec",
             h4 { "This folder" }
@@ -491,6 +496,7 @@ pub fn InspectorActions(space: String, item: Item) -> Element {
                 },
                 "Index this folder"
             }
+            {keep}
             if !status().is_empty() {
                 p { class: "ihint", "{status}" }
             }

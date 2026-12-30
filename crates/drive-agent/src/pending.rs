@@ -536,6 +536,7 @@ pub(crate) mod agent_tests {
             pins: Vec::new(),
             token: None,
             token_expires: None,
+            token_since: None,
             signed_in_as: None,
             allow_evict: false,
             relay: None,

@@ -28,6 +28,11 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     env::date_parts(ms)
 }
 
+/// (hour, minute) of a time in ms, where the time zone is known.
+pub fn clock(ms: f64) -> Option<(u32, u32)> {
+    env::clock(ms)
+}
+
 /// The day of the week (0 Sunday) of a calendar date.
 pub fn weekday(year: i64, month: u32, day: u32) -> usize {
     // Howard Hinnant's days_from_civil; 1970-01-01 was a Thursday.
