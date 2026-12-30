@@ -320,6 +320,8 @@ pub struct Agent {
     /// Woken when a share link is made or changed: what it shows is hashed
     /// now, not at the next pass (the daemon listens).
     pub(crate) hash_soon: tokio::sync::Notify,
+    /// Bytes the last placement pass had no room for.
+    pub(crate) no_room: std::sync::atomic::AtomicU64,
 }
 
 /// How long [`Agent::start`] waits for the node's copies before going on
@@ -431,6 +433,7 @@ impl Agent {
             reconcile_soon: tokio::sync::Notify::new(),
             keeping: Default::default(),
             hash_soon: tokio::sync::Notify::new(),
+            no_room: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

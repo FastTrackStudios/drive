@@ -144,6 +144,7 @@ impl Agent {
             at: now_ms(),
             sending: sending(&items, |i| !folders.iter().any(|(_, f)| is_in(i, f))),
             own_node: self.has_own_node(),
+            no_room: self.no_room.load(Ordering::Relaxed),
             ..Status::default()
         };
         news |= is_said(standing::say_queue(

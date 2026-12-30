@@ -5,6 +5,7 @@
 use dioxus::prelude::*;
 use drive_dioxus::use_doc;
 use drive_files::placement::{Role, under};
+use drive_files::standing;
 use drive_files::{files_doc, space, space_doc, tree, working};
 use loro::{LoroDoc, TreeID};
 
@@ -62,6 +63,8 @@ struct Row {
     keeps: Keeps,
     /// How many of the folder's files it has.
     here: usize,
+    /// Its disk has no room for all it is to keep.
+    full: bool,
 }
 
 /// The listed names from the top down to `id`, and its tree id with those
@@ -127,6 +130,7 @@ fn rows(reg: &LoroDoc, f: &Folder) -> Vec<Row> {
     let row = |device: space::Device| Row {
         keeps: keeps(reg, &device, f),
         here: space::count_held(reg, &device.id, f.hashes.iter().map(String::as_str)),
+        full: standing::of_queue(reg, &device.id).is_some_and(|s| s.no_room > 0),
         device,
     };
     space::devices(reg).into_iter().map(row).collect()
@@ -156,7 +160,12 @@ fn said(row: &Row, of: usize, up: bool) -> String {
         words.push(format!("{} of {of} files here", row.here));
         if kept {
             // One that is off fetches the rest once it is on.
-            words.push(if up { "fetching" } else { "offline" }.into());
+            let rest = match (up, row.full) {
+                (false, _) => "offline",
+                (true, true) => "no room for the rest",
+                (true, false) => "fetching",
+            };
+            words.push(rest.into());
         }
     }
     words.extend(row.keeps.with());
@@ -373,6 +382,19 @@ mod tests {
         assert_eq!(
             said(&row(&reg, &f, "lap"), 2, false),
             "1 of 2 files here · offline"
+        );
+        assert_eq!(
+            said(&row(&reg, &f, "lap"), 2, true),
+            "1 of 2 files here · fetching"
+        );
+        let full = standing::Status {
+            no_room: 10,
+            ..Default::default()
+        };
+        standing::say_queue(&reg, "lap", &full).unwrap();
+        assert_eq!(
+            said(&row(&reg, &f, "lap"), 2, true),
+            "1 of 2 files here · no room for the rest"
         );
         space::set_held(&reg, "lap", "h2", Some("pinned")).unwrap();
         assert_eq!(said(&row(&reg, &f, "lap"), 2, false), "all 2 files here");

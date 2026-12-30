@@ -167,6 +167,7 @@ impl Agent {
         } else {
             "local"
         };
+        let mut told = Instant::now();
         for h in &p.fetch {
             match self.fetch_once(h).await {
                 Ok(_) => {
@@ -177,6 +178,11 @@ impl Agent {
                         Some(if pinned.contains(h) { "pinned" } else { how }),
                     );
                     done.fetched += 1;
+                    // Others see the count grow while much is fetched.
+                    if told.elapsed() > Duration::from_secs(5) {
+                        self.commit_space();
+                        told = Instant::now();
+                    }
                 }
                 Err(e) => tracing::debug!(blob.hash = %h, error = %e, "not fetched this pass"),
             }
@@ -220,6 +226,8 @@ impl Agent {
         if role == Role::StorageServer {
             self.mirror(&mut done).await;
         }
+        self.no_room
+            .store(done.no_room, std::sync::atomic::Ordering::Relaxed);
         if done.fetched + done.evicted > 0 {
             self.commit_space();
         }

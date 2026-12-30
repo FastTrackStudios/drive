@@ -93,6 +93,9 @@ pub struct Status {
     /// The node runs on this same device: what it holds is on this disk.
     #[serde(skip_serializing_if = "is_default")]
     pub own_node: bool,
+    /// Bytes this device is to keep and has no room for.
+    #[serde(skip_serializing_if = "is_default")]
+    pub no_room: u64,
     /// The last answer about files held back that a pass took up
     /// ([`working::Request::at`]).
     #[serde(skip_serializing_if = "is_default")]
@@ -128,6 +131,7 @@ impl Status {
                 bytes: 0,
                 failed: self.sending.failed.min(1),
             },
+            no_room: self.no_room.min(1),
             ..self.clone()
         }
     }
@@ -157,6 +161,7 @@ impl Status {
         }
         self.error = self.error.or(other.error);
         self.own_node |= other.own_node;
+        self.no_room = self.no_room.saturating_add(other.no_room);
         self
     }
 }
@@ -284,6 +289,12 @@ pub fn line(status: &Status, around: &Around, size: impl Fn(u64) -> String) -> S
         0 => {}
         1 => parts.push("1 deletion held back".into()),
         n => parts.push(format!("{n} deletions held back")),
+    }
+    if status.no_room > 0 {
+        parts.push(format!(
+            "no room for {} it is to keep",
+            size(status.no_room)
+        ));
     }
     if let Some(e) = &status.error {
         parts.push(format!("not synced: {e}"));
@@ -423,6 +434,27 @@ mod tests {
         assert!(say(&doc, &w, &sending(2, 940_000)).unwrap());
         assert!(say(&doc, &w, &sending(0, 940_001)).unwrap());
         assert_eq!(of(&doc, &w).unwrap().sending, Sending::default());
+    }
+
+    #[test]
+    fn a_disk_with_no_room_for_what_it_is_to_keep_is_news_and_said() {
+        let doc = LoroDoc::new();
+        device(&doc, "ws");
+        let full = |no_room, at| Status {
+            at,
+            no_room,
+            ..Status::default()
+        };
+        assert!(say_queue(&doc, "ws", &full(0, 1)).unwrap());
+        assert!(say_queue(&doc, "ws", &full(700, 2)).unwrap());
+        // A little more of it is no news.
+        assert!(!say_queue(&doc, "ws", &full(900, 3)).unwrap());
+        let said = of_device(&doc, "ws").unwrap();
+        assert_eq!(
+            words(&said, &Around::default()),
+            "No room for 700 B it is to keep · safe to shut down"
+        );
+        assert!(say_queue(&doc, "ws", &full(0, 4)).unwrap());
     }
 
     #[test]

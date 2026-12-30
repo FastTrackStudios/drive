@@ -127,6 +127,7 @@ the Devices page, `drive status` on the device itself:
   instead: turned off, it takes the node with it.
 - *Sending 3 files (1.2 GB) · don't shut down yet*
 - *Went offline with 2 files only on its disk · last seen 14:02*
+- *No room for 300 GB it is to keep*, of a computer that is full
 
 A device with an older Drive says nothing, and nothing is claimed for it.
 
