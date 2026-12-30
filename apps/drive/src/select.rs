@@ -17,6 +17,7 @@ use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 
 use crate::browser::Item;
+use crate::carry::Carry;
 use crate::item_menu::Hands;
 use crate::nav::{Nav, Navs, use_nav};
 
@@ -189,7 +190,7 @@ pub fn marks(nav: Nav) -> Picked {
 }
 
 /// [`marks`], not subscribing.
-fn now(nav: Nav) -> Picked {
+pub fn now(nav: Nav) -> Picked {
     let selected = nav.selected.peek().as_ref().map(Item::key);
     let picked = nav.picked.peek().clone();
     picked.or_selected(selected)
@@ -408,12 +409,16 @@ await new Promise(() => {});
 "#;
 
 /// The keys that pick, on the active tab.
-pub fn use_pick_keys(navs: Navs) {
+pub fn use_pick_keys(navs: Navs, carry: Carry) {
     use_hook(move || {
         spawn(async move {
             let mut keys = document::eval(KEYS_JS);
             while let Ok(k) = keys.recv::<String>().await {
                 let (key, cols) = k.rsplit_once(':').unwrap_or((k.as_str(), "1"));
+                // Escape puts down what is carried, and no more.
+                if key == "Escape" && carry.drop_it() {
+                    continue;
+                }
                 pick_key(navs.active_now(), key, cols.parse().unwrap_or(1));
             }
         });
@@ -634,7 +639,7 @@ impl Tiles {
 
 /// How far the page rolls at a time while the pointer is `y` down a box
 /// `height` high: only near its edges, faster past them.
-fn roll(y: f64, height: f64) -> f64 {
+pub fn roll(y: f64, height: f64) -> f64 {
     const EDGE: f64 = 32.0;
     if height <= 2.0 * EDGE {
         0.0

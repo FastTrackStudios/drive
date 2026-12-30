@@ -9,6 +9,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
+use crate::owner::Owner;
 use crate::{Drive, idb};
 
 fn storage() -> Option<web_sys::Storage> {
@@ -52,15 +53,110 @@ pub(crate) fn save_me(json: &str) {
     }
 }
 
-/// This device's copy of `id`: one snapshot (IndexedDB keeps it whole).
-pub(crate) async fn load_doc(id: &str) -> Option<Vec<Vec<u8>>> {
-    idb::load(id).await.map(|b| vec![b])
+/// Where one client's copies are.
+#[derive(Clone, Debug)]
+pub(crate) enum Copies {
+    /// The page's one database, whoever is signed in.
+    App,
+    /// One owner's own database. Its name is the owner's, so it says whose
+    /// the copies in it are.
+    In(String),
+    /// Nowhere: what is there is not this client's to read or write.
+    Nowhere,
+}
+
+impl Copies {
+    /// `owner`'s place.
+    pub(crate) fn of(owner: &Owner) -> Result<Copies, String> {
+        Ok(Copies::In(format!("drive/{}", owner.place().join("/"))))
+    }
+
+    /// `owner`'s place, if there is one: nothing is made. A browser that
+    /// doesn't list its databases can't say, and an empty one is made.
+    pub(crate) async fn existing(owner: &Owner) -> Result<Option<Copies>, String> {
+        let Copies::In(name) = Copies::of(owner)? else {
+            return Ok(None);
+        };
+        let there = idb::names().await.is_none_or(|names| names.contains(&name));
+        Ok(there.then_some(Copies::In(name)))
+    }
+
+    fn database(&self) -> Option<&str> {
+        match self {
+            Copies::App => Some(idb::DB),
+            Copies::In(name) => Some(name),
+            Copies::Nowhere => None,
+        }
+    }
+}
+
+/// Whoever has a database of their own here.
+pub(crate) async fn owners() -> Vec<Owner> {
+    let names = idb::names().await.unwrap_or_default();
+    let place = |name: &str| {
+        let (server, account) = name.strip_prefix("drive/")?.split_once('/')?;
+        Owner::at(server, account)
+    };
+    names.iter().filter_map(|name| place(name)).collect()
+}
+
+/// The documents with a copy there.
+pub(crate) async fn list_docs(copies: &Copies) -> Result<Vec<String>, String> {
+    match copies.database() {
+        Some(db) => idb::list(db).await,
+        None => Ok(Vec::new()),
+    }
+}
+
+/// This device's copy of `id`, one snapshot (IndexedDB keeps it whole).
+/// `None` only when there is no copy: IndexedDB answers after
+/// every save asked before.
+pub(crate) async fn load_saved(copies: &Copies, id: &str) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let Some(db) = copies.database() else {
+        return Ok(None);
+    };
+    Ok(idb::load(db, id).await?.map(|b| vec![b]))
+}
+
+/// Write what `change` makes of the copy of `id` (`None`: there is none), in
+/// one transaction: no other tab writes it in between.
+pub(crate) async fn change_doc(
+    copies: &Copies,
+    id: &str,
+    change: impl FnOnce(Option<Vec<Vec<u8>>>) -> Result<Vec<u8>, String> + 'static,
+) -> Result<(), String> {
+    let db = copies
+        .database()
+        .ok_or("this page has no place for its copies")?;
+    let (db, id) = (db.to_string(), id.to_string());
+    // On the page's own tasks: the transaction ends when nothing is asked of
+    // it in the turn it answers, and an app's executor may come later.
+    let (tell, told) = futures_channel::oneshot::channel();
+    spawn(async move {
+        let _ = tell.send(idb::change(&db, &id, |old| change(old.map(|b| vec![b]))).await);
+    });
+    told.await.map_err(|_| "the copy was not written")?
+}
+
+/// Save a snapshot of a document whose copy was not read: merged with what
+/// is there, which stays as it is when it still can't be read.
+pub(crate) fn merge_doc(copies: &Copies, id: &str, bytes: Vec<u8>, kept: Kept) {
+    let (copies, id) = (copies.clone(), id.to_string());
+    spawn(async move {
+        let name = id.clone();
+        kept(
+            change_doc(&copies, &id, move |old| {
+                crate::kept::merged(&name, old, &bytes)
+            })
+            .await,
+        );
+    });
 }
 
 /// A copy here is always saved whole.
 pub(crate) const APPENDS: bool = false;
 
-pub(crate) fn wants_snapshot(_id: &str) -> bool {
+pub(crate) fn wants_snapshot(_copies: &Copies, _id: &str) -> bool {
     true
 }
 
@@ -68,15 +164,19 @@ pub(crate) fn wants_snapshot(_id: &str) -> bool {
 pub(crate) type Kept = Box<dyn FnOnce(Result<(), String>)>;
 
 /// Never asked for here ([`APPENDS`]): kept whole instead.
-pub(crate) fn append_doc(_id: &str, _bytes: Vec<u8>, kept: Kept) {
+pub(crate) fn append_doc(_copies: &Copies, _id: &str, _bytes: Vec<u8>, kept: Kept) {
     kept(Err("this browser keeps copies whole".into()));
 }
 
 /// Save a document's copy soon (IndexedDB keeps the saves in order);
 /// `kept` is told whether it was written.
-pub(crate) fn save_doc(id: &str, bytes: Vec<u8>, kept: Kept) {
+pub(crate) fn save_doc(copies: &Copies, id: &str, bytes: Vec<u8>, kept: Kept) {
+    let Some(db) = copies.database().map(str::to_string) else {
+        kept(Err("this page has no place for its copies".into()));
+        return;
+    };
     let id = id.to_string();
-    spawn(async move { kept(idb::save(&id, &bytes).await) });
+    spawn(async move { kept(idb::save(&db, &id, &bytes).await) });
 }
 
 /// Call `f` whenever the page is hidden or put away (`visibilitychange` to

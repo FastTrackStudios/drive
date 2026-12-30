@@ -85,3 +85,15 @@
   .pickbar .pickact > span { display: none; }
   .pickcount { padding: 0 6px 0 2px; }
 }
+
+/* What is carried, and the folder that would take it. */
+.carrying, .carrying * { cursor: grabbing !important; }
+.carried {
+  position: fixed; left: 0; top: 0; z-index: 60; pointer-events: none; display: flex; align-items: center; gap: 8px;
+  max-width: 260px; height: 34px; padding: 0 12px 0 8px; border-radius: 9px; background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0,0,0,.5); color: var(--ink); font: 600 13px/1 var(--font); white-space: nowrap;
+}
+.carried img { width: 20px; height: 20px; object-fit: contain; flex: none; }
+.carried span { overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
+.into { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.row, .cell, .colrow, .crumb, .drive-row).into { background: rgba(45,212,191,.18); }

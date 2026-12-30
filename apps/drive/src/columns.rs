@@ -8,6 +8,7 @@ use drive_files::{adopt, files_doc, space, space_doc, tree};
 use loro::LoroDoc;
 
 use crate::browser::{folders_of, icon};
+use crate::carry::Carry;
 use crate::items::natural;
 use crate::nav::{Place, use_nav};
 use crate::shell::use_crumbs;
@@ -88,9 +89,9 @@ fn Column(space: String, from: Step, way: Step) -> Element {
         Place::Location { loc, path } => Some((loc.clone(), path.clone())),
         _ => None,
     };
-    let place = from.to.clone();
-    let asked = use_resource(use_reactive!(|(space, place, ask)| async move {
-        far(&space, &place, ask).await
+    let (at, place) = (space.clone(), from.to.clone());
+    let asked = use_resource(use_reactive!(|(at, place, ask)| async move {
+        far(&at, &place, ask).await
     }));
     let mut steps = known.or_else(|| asked.read().clone()).unwrap_or_default();
     // Lit from the start, before the others have come.
@@ -101,24 +102,35 @@ fn Column(space: String, from: Step, way: Step) -> Element {
     rsx! {
         div { class: "column", role: "group", "aria-label": "{from.name}",
             for step in steps {
-                Folder { key: "{step.id()}", on: step.to == way.to, step }
+                Folder { key: "{step.id()}", space: space.clone(), on: step.to == way.to, step }
             }
         }
     }
 }
 
 #[component]
-fn Folder(step: Step, on: bool) -> Element {
+fn Folder(space: String, step: Step, on: bool) -> Element {
     let nav = use_nav();
-    let to = step.to.clone();
+    let carry = use_context::<Carry>();
+    let lit = carry.lit(&space, &step.to);
+    let (to, over) = (step.to.clone(), step.to.clone());
     rsx! {
         button {
-            class: if on { "colrow on" } else { "colrow" },
+            class: format!(
+                "colrow{}{}",
+                if on { " on" } else { "" },
+                if lit { " into" } else { "" }
+            ),
             title: "{step.name}",
             "aria-current": if on { "true" } else { "false" },
             onmounted: move |e: MountedEvent| async move {
                 if on {
                     let _ = e.data().scroll_to(ScrollBehavior::Instant).await;
+                }
+            },
+            onpointermove: move |_| {
+                if nav.within.peek().is_none() {
+                    carry.over(&space, &over);
                 }
             },
             onclick: move |_| nav.go(to.clone()),
