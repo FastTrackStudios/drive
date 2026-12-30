@@ -110,7 +110,7 @@ fn MoveTo(nav: Nav, space: String, ids: Rc<Vec<TreeID>>) -> Element {
                     }
                 }
                 b { "{name}" }
-                NewFolder { key: "{here:?}", files, cur: here }
+                NewFolder { key: "{here:?}", files, cur: here, on_made: move |id| at.set(Some(id)) }
             }
             div { class: "sheetlist movelist",
                 for (id, name) in list {
