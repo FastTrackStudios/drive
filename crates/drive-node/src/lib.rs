@@ -553,7 +553,6 @@ pub(crate) async fn build(
         data.join("backups"),
         opts.backup_to.clone(),
     ));
-    tokio::spawn(keeper::run_loop(rooms.clone(), data.to_path_buf()));
     // File rules over each org's Drive tree (docs/rules.md).
     tokio::spawn(rules::run_loop(rooms.clone(), data.to_path_buf()));
     let default_org = opts.org.clone().unwrap_or_default();
@@ -564,6 +563,11 @@ pub(crate) async fn build(
     .blobs()
     .expect("the node's blob folder opens")
     .keeping_room(data);
+    tokio::spawn(keeper::run_loop(
+        rooms.clone(),
+        blobs.clone(),
+        data.to_path_buf(),
+    ));
 
     if let Some(sb) = &sandbox {
         sb.start(rooms.clone(), blobs.clone()).await;
