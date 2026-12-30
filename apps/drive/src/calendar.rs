@@ -518,7 +518,7 @@ fn EventForm(doc: Doc) -> Element {
 fn EventRow(event: Meeting, repeats: String, on_more: EventHandler<(f64, f64)>) -> Element {
     let shell = use_shell();
     let e = event;
-    let link = safe_href(e.link.clone());
+    let link = safe_href(e.link.clone()).map(crate::host::linked);
     let elsewhere = e.app != "drive" && !e.app.is_empty();
     let time = if e.time.eq_ignore_ascii_case("all day") {
         "All day".to_string()

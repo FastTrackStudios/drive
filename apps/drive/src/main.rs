@@ -31,6 +31,9 @@ mod notes;
 mod orgs;
 mod page;
 mod phone;
+#[cfg(any(feature = "mobile", all(test, not(target_arch = "wasm32"))))]
+#[cfg_attr(not(feature = "mobile"), allow(dead_code))]
+mod pictures;
 mod project_list;
 mod projects;
 mod results;

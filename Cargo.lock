@@ -3616,6 +3616,7 @@ version = "0.1.0"
 dependencies = [
  "app-shell",
  "app-shell-native",
+ "base64 0.22.1",
  "dioxus",
  "drive-dioxus",
  "drive-files",
@@ -3626,6 +3627,7 @@ dependencies = [
  "loro",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
