@@ -4,8 +4,16 @@
 //! drive [--dir DIR] init  --node ws://host:8096/sync --space home --name "Studio PC"
 //! drive [--dir DIR] invite                       # a pairing code for another device (printed only
 //!                                   # once the node holds it)
-//! drive [--dir DIR] shares [--show-tokens]        # project links; tokens grant access, keep private
-//! drive [--dir DIR] share rm TOKEN                # revoke one project link on the node
+//! drive [--dir DIR] share PATH [--title T] [--for NAME] [--note TEXT]
+//!     [--expires 7d|2w|12h|2027-01-31|never] [--password [WORDS]] [--limit N]
+//!     [--view-only] [--comments] [--approve]
+//!                                   # a link to a file or folder (docs/links.md): a path
+//!                                   # here, drive:PATH, LOCATION:PATH or project:NAME;
+//!                                   # the link alone on stdout; --password with no WORDS
+//!                                   # reads it from a line of stdin
+//! drive [--dir DIR] shares [--show-tokens] [--all]  # every link that is out, how often it was opened;
+//!                                   # --all: the ended ones too; tokens grant access, keep private
+//! drive [--dir DIR] share rm TOKEN                # take a link back (its token or its address)
 //! drive [--dir DIR] sign-in | sign-out             # this device signs in as its person (the node's issuer)
 //! drive [--dir DIR] sign-in --node URL --space NAME  # before joining a node that asks for a sign-in
 //! drive [--dir DIR] join  --node URL --space home --name Laptop --code K7Q2XM
