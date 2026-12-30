@@ -1533,7 +1533,6 @@ fn Download(href: String, name: String) -> Element {
 }
 
 /// Keep bytes on the node: their hash, or why not.
-#[cfg(not(feature = "mobile"))]
 async fn put_blob(bytes: &[u8]) -> Result<String, String> {
     let hash = drive_files::hash::of_bytes(bytes);
     match crate::host::request("PUT", &format!("/blobs/{hash}"), None, Some(bytes.to_vec())).await {
@@ -1592,6 +1591,7 @@ impl EditsHere {
         self.0.read().state(file)
     }
 
+    #[cfg_attr(feature = "mobile", allow(dead_code))] // (No editors on a phone.)
     fn save(self, edit: crate::saves::Edit, files: Doc, reg: Doc) {
         let mut all = self.0;
         let file = edit.file.clone();
