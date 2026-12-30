@@ -525,7 +525,7 @@ async fn a_registry_link_taken_back_reaches_the_node_and_the_owner() {
         .unwrap();
     let cli = tempfile::tempdir().unwrap();
     config(&url, "other", "Other").save(cli.path()).unwrap();
-    crate::run(cli.path(), &args(&["share", "rm", token]))
+    Box::pin(crate::run(cli.path(), &args(&["share", "rm", token])))
         .await
         .unwrap();
     wait_until("the owner sees it gone", || {
