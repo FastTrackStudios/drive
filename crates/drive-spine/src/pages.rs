@@ -96,7 +96,7 @@ pub fn merge_since(doc: &LoroDoc, version: &[u8], text: &str) -> Result<Vec<u8>,
         .export(ExportMode::updates(&since))
         .map_err(|e| e.to_string())?;
     doc.import(&edit).map_err(|e| e.to_string())?;
-    Ok(version(&fork))
+    Ok(self::version(&fork))
 }
 
 /// A new page id: time-ordered and unique across devices, and among the
