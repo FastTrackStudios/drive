@@ -2115,3 +2115,87 @@ async fn originals_stream_to_members_and_guests() {
     peer.shutdown().await;
     no_audio(host.path(), &bytes);
 }
+
+#[tokio::test]
+async fn end_finishes_after_the_phone_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path()).await;
+    let token = w.link_to(MIXES, json!({})).await;
+    let url = format!("/links/{SPACE}/{token}");
+    let busy = w.rooms.store.hold_writes().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            w.app("sam", Method::DELETE, &url, Value::Null)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        w.rooms
+            .endings
+            .blocked(super::stream::Kind::File, SPACE, &token)
+    );
+    drop(busy);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w
+            .rooms
+            .endings
+            .blocked(super::stream::Kind::File, SPACE, &token)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(w.get(&at(&token, "")).await.status, 410);
+    assert!(
+        w.rooms
+            .store
+            .load(&links_doc(SPACE))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_orphan_mirror_does_not_change_member_caching() {
+    let host = tempfile::tempdir().unwrap();
+    let device = tempfile::tempdir().unwrap();
+    let w = world(host.path()).await;
+    let bytes = sound(BASS);
+    let (peer, task, hash) = home(&w, device.path(), host.path(), &bytes).await;
+    w.rooms
+        .edit(&drive_files::space_doc(SPACE), "fixture", |d| {
+            let mut loc = space::locations(d)
+                .into_iter()
+                .find(|l| l.id == "desk")
+                .unwrap();
+            space::remove_location(d, "desk").unwrap();
+            space::add_location(d, &loc).unwrap();
+            loc.id = "left".into();
+            loc.mirror_of = "removed".into();
+            space::add_location(d, &loc).unwrap();
+        })
+        .await
+        .unwrap();
+    let fetch = format!("/fetch/{SPACE}/desk?path={}", BASS.replace(' ', "%20"));
+    let got = w.get_with(&fetch, &[("authorization", "Bearer sam")]).await;
+    assert_eq!(got.status, 200);
+    assert_eq!(&got.body[..], &bytes[..]);
+    let blobs = drive_files::storage::StorageConfig::Fs {
+        root: host.path().join("blobs").to_string_lossy().into_owned(),
+    }
+    .blobs()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !blobs.has(&hash).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    peer.shutdown().await;
+}

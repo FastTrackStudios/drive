@@ -411,9 +411,16 @@ async fn update(
     Ok(empty())
 }
 async fn end(State(c): State<Catalog>, Path((space, id)): Pair) -> Result<Response> {
+    c.rooms.endings.begin(stream::Kind::Review, &space, &id);
+    // Once requested, finish saving even if the phone disconnects.
+    tokio::spawn(save_end(c, space, id))
+        .await
+        .map_err(|_| SAVE)?
+}
+
+async fn save_end(c: Catalog, space: String, id: String) -> Result<Response> {
     let doc = links_doc(&space);
     let ends = &c.rooms.endings;
-    ends.begin(stream::Kind::Review, &space, &id);
     let result = c
         .rooms
         .edit(&doc, "review", |d| {
@@ -674,6 +681,9 @@ async fn manifest(
         .rooms
         .peek(&links_doc(&space), |d| {
             let g = grant(d, &id)?;
+            if c.rooms.endings.blocked(stream::Kind::Review, &space, &id) {
+                return Err(Error(Code::GONE, "ended"));
+            }
             let nonce = authorized(&store, &space, &id, &g, &h)?;
             let data = snapshot(d, &id, &g, &h, Some(&locations))?;
             Ok::<_, Error>((g, nonce, data))
