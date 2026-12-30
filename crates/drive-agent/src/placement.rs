@@ -139,6 +139,9 @@ impl Agent {
     /// One pass of this device's role.
     #[tracing::instrument(name = "drive.place", skip_all, fields(process.rss_mb = tracing::field::Empty))]
     pub async fn place(self: &std::sync::Arc<Self>) -> Done {
+        if self.may_send().is_err() {
+            return Done::default();
+        }
         let _rss = crate::telemetry::RssOnDrop;
         let me = self.device_id();
         let role = self.role();

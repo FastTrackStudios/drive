@@ -36,6 +36,8 @@
 //!                                   # --no-devices leaves it out), and the devices
 //!                                   # alone at PATH too (runs until stopped)
 //! drive [--dir DIR] serve     # no mount: index, answer the node, watch
+//! drive  --dir DIR  serve --stay-home  # a second Drive whose files stay on this computer
+//!                                   # (docs/stay-home.md); DRIVE_STAY_HOME=1 for its other commands
 //!
 //! The server runs in the same process (drive#215), on by default when the
 //! device's node is on this machine (`ws://127.0.0.1:PORT/sync`: it listens
@@ -195,6 +197,7 @@ mod shares;
 mod sidecars;
 mod sites;
 mod stall;
+mod stay_home;
 mod stream;
 mod synced;
 mod tagging;
@@ -313,6 +316,10 @@ async fn main() {
 }
 
 async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
+    // A device whose files stay on it does little else.
+    if stay_home::is_home(dir, args) && stay_home::command(dir, args).await? {
+        return Ok(());
+    }
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     match cmd {
         "init" => {
@@ -339,6 +346,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 apps: Default::default(),
                 server: Default::default(),
                 search: Default::default(),
+                stay_home: stay_home::asked(),
             };
             cfg.save(dir)?;
             let a = Agent::start(dir, cfg.clone()).await;
@@ -378,6 +386,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     apps: Default::default(),
                     server: Default::default(),
                     search: Default::default(),
+                    stay_home: stay_home::asked(),
                 },
                 (Err(e), _, _) => return Err(format!("{e} (before joining: sign-in --node URL --space NAME)")),
             };
@@ -511,6 +520,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 apps: Default::default(),
                 server: prior.as_ref().map(|c| c.server.clone()).unwrap_or_default(),
                 search: prior.as_ref().map(|c| c.search.clone()).unwrap_or_default(),
+                stay_home: stay_home::asked(),
             };
             let a = Agent::start(dir, cfg.clone()).await;
             // A fresh device has no registry until the node sends it: the

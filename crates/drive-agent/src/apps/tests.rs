@@ -99,6 +99,7 @@ async fn device(url: &str, id: &str, name: &str) -> Dev {
         apps: Default::default(),
         server: Default::default(),
         search: Default::default(),
+        stay_home: None,
     };
     cfg.save(dir.path()).unwrap();
     #[cfg(unix)]

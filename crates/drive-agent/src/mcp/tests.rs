@@ -141,6 +141,7 @@ async fn world(max_writes: usize) -> World {
         apps: Default::default(),
         server: Default::default(),
         search: Default::default(),
+        stay_home: None,
     };
     cfg.save(agent_dir.path()).unwrap();
     let author = "agent: test-client on Battleship".to_string();

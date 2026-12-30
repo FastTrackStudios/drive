@@ -203,6 +203,7 @@ fn the_home_folder_a_disk_and_the_systems_folders_are_never_kept() {
     let rules = Rules {
         roots: vec!["/".into(), "/home/ada".into(), "/mnt/disk".into()],
         deny: vec!["/home/ada/.local/share/drive-agent".into()],
+        closed: false,
     };
     let home = Path::new("/home/ada");
     let why = |p: &str| never_kept(Path::new(p), &rules, Some(home));

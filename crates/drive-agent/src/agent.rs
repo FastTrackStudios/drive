@@ -105,6 +105,10 @@ pub struct Config {
         skip_serializing_if = "crate::search::SearchConfig::is_default"
     )]
     pub search: crate::search::SearchConfig,
+    /// This device's files stay on it ([`crate::stay_home`]). Never taken
+    /// back, and never read from anywhere but this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stay_home: Option<crate::stay_home::Settings>,
 }
 
 impl Config {
@@ -132,6 +136,9 @@ impl Config {
             if self.same_device(&saved) && self.token != saved.token {
                 next.take_session(&saved);
             }
+            // Files that stay here go on staying, also when the device
+            // joins again.
+            next.stay_home = next.stay_home.or(saved.stay_home);
         }
         next.write_config(dir)
     }
@@ -253,6 +260,8 @@ pub struct Agent {
     pub dir: PathBuf,
     pub cfg: Mutex<Config>,
     pub drive: Drive,
+    /// This device's files stay on it.
+    pub(crate) home: Option<std::sync::Arc<crate::stay_home::Home>>,
     pub files: LoroDoc,
     pub space: LoroDoc,
     pub outgoing: LoroDoc,
@@ -402,8 +411,11 @@ impl Agent {
         let http = http_client(cfg.token.as_deref());
         let index_db = crate::indexes::Indexes::new(dir);
         import_index_files(dir, &index_db).await;
+        let home = cfg.stay_home.is_some();
+        let home = home.then(|| std::sync::Arc::new(crate::stay_home::Home::new(dir)));
         Agent {
             dir: dir.to_path_buf(),
+            home,
             cfg: Mutex::new(cfg),
             drive,
             files,
@@ -465,7 +477,7 @@ impl Agent {
                 "device": cfg.device_id, "agent": true,
                 "build": env!("CARGO_PKG_VERSION"),
                 // Protocol 4: what this agent speaks (MCP `devices`, the app).
-                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES,
+                "protocol": drive_proto::VERSION, "capabilities": self.capabilities(),
                 "working": self.looked.said()
             } })
             .to_string(),
@@ -848,6 +860,7 @@ impl Agent {
     /// even if `src` changes meanwhile. Recorded as held here and queued
     /// for the node (unless the node holds it already).
     pub(crate) async fn keep_here(&self, src: &Path) -> Result<(String, u64), String> {
+        self.may_send()?;
         let cache = self.dir.join("cache");
         let tmp = crate::stream::tmp_beside(&cache.join("upload"));
         let copied = async {
@@ -908,6 +921,7 @@ impl Agent {
     /// working copy's next pass, which is asked for at once
     /// ([`Agent::reconcile_soon`]).
     pub async fn send_pending(&self, h: &str) -> Result<(), String> {
+        self.may_send()?;
         let (cached, here) = self.cached(h)?;
         let in_place = self.pending.get(h).and_then(|i| i.in_place);
         let file = match in_place {
@@ -1421,6 +1435,7 @@ pub(crate) mod fetch_tests {
             apps: Default::default(),
             server: Default::default(),
             search: Default::default(),
+            stay_home: None,
         }
     }
 
