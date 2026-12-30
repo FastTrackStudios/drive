@@ -62,7 +62,7 @@ pub async fn folders_of(space: &str, device: &str, root: &str, path: &str) -> Ve
 /// download of its name.
 pub fn file_url(space: &str, device: &str, root: &str, path: &str, name: &str) -> String {
     format!(
-        "{}/file?root={}&path={}&name={}",
+        "{}/file?root={}&path={}&name={}&cap=stay-home",
         base(space, device),
         enc(root),
         enc(path),
@@ -81,7 +81,7 @@ pub fn sidecar_url(
     kind: drive_sidecars::Kind,
 ) -> String {
     format!(
-        "{}/sidecar/{}?root={}&path={}&size={}&mtime={}",
+        "{}/sidecar/{}?root={}&path={}&size={}&mtime={}&cap=stay-home",
         base(space, device),
         kind.as_str(),
         enc(root),

@@ -819,6 +819,7 @@ pub async fn fetch(
         n => n.to_string(),
     };
     let inline = crate::wants_inline(&p);
+    let streams = crate::transfer::accepts_stream(&headers, &p);
     let e = match fetch_one(
         &c,
         &space_id,
@@ -828,6 +829,7 @@ pub async fn fetch(
         &name,
         inline,
         &headers,
+        streams,
         u64::MAX,
     )
     .await
@@ -852,6 +854,7 @@ pub async fn fetch(
         &name,
         inline,
         &headers,
+        streams,
         u64::MAX,
     )
     .await
@@ -903,6 +906,7 @@ pub(crate) async fn fetch_one(
     name: &str,
     inline: bool,
     headers: &axum::http::HeaderMap,
+    streams: bool,
     keep_up_to: u64,
 ) -> Result<Response, FetchError> {
     let query = || {
@@ -917,6 +921,13 @@ pub(crate) async fn fetch_one(
     // somewhere else (a save still on its way to this device, or from it).
     let another = |hash: &str| want.is_some_and(|w| w != hash);
     if let Some(device) = crate::transfer::location_device(&c.rooms, space_id, location).await {
+        if !streams
+            && c.rooms
+                .restricted_provider(space_id, &device, Some(location))
+                .await
+        {
+            return Ok(crate::transfer::update_client());
+        }
         let ask = drive_proto::Browse::ProvideLocation {
             location: location.to_string(),
             path: path.to_string(),
@@ -924,6 +935,9 @@ pub(crate) async fn fetch_one(
         if let Some((got, src, retention)) =
             crate::transfer::provide(&c.rooms, space_id, &device, ask).await?
         {
+            if retention == crate::transfer::Retention::StreamOnly && !streams {
+                return Ok(crate::transfer::update_client());
+            }
             if another(&got.hash) {
                 return Err(FetchError::Offline(device));
             }

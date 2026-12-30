@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use drive_files::blob::BlobStore;
 use drive_proto::{Browse, Browsed, Provided};
 use drive_transfer::{Fetcher, Settings, Source};
@@ -133,6 +133,29 @@ pub async fn location_device(rooms: &Rooms, space: &str, location: &str) -> Opti
 pub enum Retention {
     Cacheable,
     StreamOnly,
+}
+
+/// A media element uses a URL. The agent uses a request header. Both
+/// describe support for this response, independently of membership.
+pub(crate) fn accepts_stream(
+    headers: &HeaderMap,
+    query: &std::collections::HashMap<String, String>,
+) -> bool {
+    query
+        .get("cap")
+        .is_some_and(|v| v == drive_proto::cap::STAY_HOME)
+        || headers
+            .get("drive-capability")
+            .is_some_and(|v| v == drive_proto::cap::STAY_HOME)
+}
+
+pub(crate) fn update_client() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [("cache-control", "private, no-store")],
+        "Update Drive to open this file.",
+    )
+        .into_response()
 }
 
 /// Ask `device` to serve a file over iroh. `Ok(None)`: it cannot (no

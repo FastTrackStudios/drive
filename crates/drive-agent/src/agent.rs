@@ -1352,6 +1352,7 @@ pub(crate) const USER_AGENT: &str = concat!("drive-agent/", env!("CARGO_PKG_VERS
 /// request.
 pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
+    // This client also downloads to disk. Never advertise streaming by default.
     if let Some(t) = token.filter(|t| !t.is_empty())
         && let Ok(mut v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {t}"))
     {
@@ -1380,6 +1381,29 @@ pub(crate) mod fetch_tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn storage_requests_do_not_claim_streaming_support() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/fetch/s/l",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                assert!(!h.contains_key("drive-capability"));
+                assert_eq!(h["range"], "bytes=3-");
+                "ok"
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let r = http_client(None)
+            .get(format!("http://{addr}/fetch/s/l"))
+            .header("range", "bytes=3-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.text().await.unwrap(), "ok");
+        server.abort();
+    }
 
     /// A node serving `/blobs/<hash>` from memory, counting its `GET`s,
     /// each answered after `delay`.
