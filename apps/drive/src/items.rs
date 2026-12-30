@@ -19,11 +19,12 @@ use drive_files::{files_doc, tree};
 
 use crate::browser::{
     Item, KindIcon, Sort, Src, View, copies_label, date, folder_place, human, icon, sidecar_url,
-    use_nav, viewable,
+    use_nav,
 };
 use crate::common::{Nothing, Waiting};
 use crate::folder::inside;
 use crate::item_menu::use_hands;
+use crate::look;
 
 /// Drawn beyond each edge of what is seen, so a quick scroll finds rows
 /// already there and the page's head can be of any height up to this.
@@ -458,7 +459,8 @@ fn Name(class: String, name: String) -> Element {
 }
 
 /// One item: a cell of the grid or a row of the list. A press opens a
-/// folder and picks a file; a second one looks into the file.
+/// folder and picks a file, a second one opens the file; on a phone the
+/// first does ([`look::press`]).
 #[component]
 fn ItemCell(
     item: Item,
@@ -491,11 +493,11 @@ fn ItemCell(
             crate::shell::open_tab(shell, crate::nav::At { place, within }, &i.name);
         }
     };
-    let mut open = move |i: Item| match folder_place(&i) {
+    let open = move |i: Item| match folder_place(&i) {
         Some(p) => nav.go(p),
-        None => nav.selected.set(Some(i)),
+        None => look::press(nav, shell, i),
     };
-    let (press, look, menu) = (i.clone(), i.clone(), i.clone());
+    let (press, twice, menu) = (i.clone(), i.clone(), i.clone());
     let size = match holds {
         Some(n) => inside(n),
         None if i.dir => String::new(),
@@ -524,12 +526,7 @@ fn ItemCell(
                     open(press.clone());
                 }
             },
-            ondoubleclick: move |_| {
-                if !look.dir && viewable(&look) {
-                    nav.selected.set(Some(look.clone()));
-                    nav.preview.set(true);
-                }
-            },
+            ondoubleclick: move |_| look::open(nav, twice.clone()),
             oncontextmenu: move |e: MouseEvent| {
                 e.prevent_default();
                 let p = e.client_coordinates();

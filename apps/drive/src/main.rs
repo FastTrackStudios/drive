@@ -16,6 +16,9 @@ mod host;
 mod item_menu;
 mod items;
 mod keep_here;
+// In a phone's web view a file opens in the system's Quick Look.
+#[cfg_attr(feature = "mobile", allow(dead_code, unused_imports))]
+mod look;
 mod mobile;
 mod nav;
 mod notes;

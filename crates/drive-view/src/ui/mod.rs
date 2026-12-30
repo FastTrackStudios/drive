@@ -33,7 +33,15 @@ pub const CSS: &str = include_str!("viewers.css");
 ///   (a sidecar, `drive_sidecars::peaks`): drawn from those, the file is
 ///   only streamed to play. Without them (or when they cannot be read),
 ///   the browser decodes the file itself, if it is small enough;
-/// - `poster`: for video, a picture to show before it plays.
+/// - `poster`: a picture to show at once: a photo's thumbnail until the
+///   photo itself is there, a video's before it plays;
+/// - `light`: read nothing but what plays: no whole file for its waveform,
+///   nothing of a video before it is played (a big file on a computer far
+///   away);
+/// - `player`: the element id for the sound's or the video's player, for
+///   others to play it from a moment (comments);
+/// - `on_editing`: told when the person starts to edit, and when they are
+///   done (saved or not).
 #[component]
 pub fn Viewer(
     kind: String,
@@ -48,6 +56,9 @@ pub fn Viewer(
     #[props(default)] on_pdf_edit: Option<EventHandler<Vec<PageEdit>>>,
     #[props(default)] peaks: Option<String>,
     #[props(default)] poster: Option<String>,
+    #[props(default)] light: bool,
+    #[props(default)] player: Option<String>,
+    #[props(default)] on_editing: Option<EventHandler<bool>>,
 ) -> Element {
     let Some(vk) = ViewKind::pick(&kind, &parent, &name) else {
         return rsx! {
@@ -56,7 +67,14 @@ pub fn Viewer(
         };
     };
     let src = Src { url, bearer, size };
-    let class = if compact { "dv compact" } else { "dv" };
+    let shape = match vk {
+        ViewKind::Markdown | ViewKind::Text | ViewKind::Code => "dv-is-text",
+        ViewKind::Image => "dv-is-image",
+        ViewKind::Audio => "dv-is-audio",
+        ViewKind::Video => "dv-is-video",
+        ViewKind::Pdf => "dv-is-pdf",
+    };
+    let class = format!("dv {shape}{}", if compact { " compact" } else { "" });
     // Another file (or a new version of this one: a new URL) is a new
     // viewer, not this one's state over other bytes. Keys only take in a
     // list, hence the list of one.
@@ -67,16 +85,16 @@ pub fn Viewer(
             div { key: "{key}", class: "{class}",
             match vk {
                 ViewKind::Markdown | ViewKind::Text | ViewKind::Code => rsx! {
-                    text::TextView { src: src.clone(), view: vk, compact, on_anchor, on_save }
+                    text::TextView { src: src.clone(), view: vk, compact, on_anchor, on_save, on_editing }
                 },
                 ViewKind::Image => rsx! {
-                    media::ImageView { src: src.clone(), compact, on_anchor }
+                    media::ImageView { src: src.clone(), compact, on_anchor, poster: poster.clone() }
                 },
                 ViewKind::Audio => rsx! {
-                    media::AudioView { src: src.clone(), compact, on_anchor, peaks: peaks.clone() }
+                    media::AudioView { src: src.clone(), compact, light, on_anchor, peaks: peaks.clone(), player: player.clone() }
                 },
                 ViewKind::Video => rsx! {
-                    media::VideoView { src: src.clone(), compact, on_anchor, poster: poster.clone() }
+                    media::VideoView { src: src.clone(), light, on_anchor, poster: poster.clone(), player: player.clone() }
                 },
                 ViewKind::Pdf => pdf_view(src.clone(), compact, on_anchor, on_pdf_edit),
             }
@@ -161,8 +179,12 @@ pub(crate) fn fresh_id() -> String {
     format!("dv-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// The element with this id, as a `T`.
+/// The element with this id, as a `T` (natively there is no page to find
+/// one in).
 pub(crate) fn element<T: JsCast>(id: &str) -> Option<T> {
+    if cfg!(not(target_arch = "wasm32")) {
+        return None;
+    }
     web_sys::window()?
         .document()?
         .get_element_by_id(id)?

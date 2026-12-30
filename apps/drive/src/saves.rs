@@ -90,6 +90,7 @@ impl Edits {
     }
 
     /// What to say about `file`: nothing on its way, sending, or why not.
+    #[cfg_attr(feature = "mobile", allow(dead_code))] // (No editors on a phone.)
     pub fn state(&self, file: &str) -> Option<Result<(), String>> {
         if let Some(why) = self.failed.get(file) {
             return Some(Err(why.clone()));

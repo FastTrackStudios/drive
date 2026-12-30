@@ -194,6 +194,8 @@ pub struct Nav {
     pub visible: CopyValue<Rc<Vec<Item>>>,
     /// The box its page scrolls in.
     pub page: PageBox,
+    /// The picked item's details are asked for (a phone: they are a sheet).
+    pub info: Signal<bool>,
     /// Shared by every tab: the Raw documents place shows.
     pub debug: Signal<bool>,
     /// Another org whose project (shared with this one) is being viewed;
@@ -219,6 +221,7 @@ impl Nav {
             preview: Signal::new_in_scope(false, owner),
             visible: CopyValue::new_in_scope(Rc::default(), owner),
             page: PageBox::new(owner),
+            info: Signal::new_in_scope(false, owner),
             debug,
             within: Signal::new_in_scope(state.at.within, owner),
         }
@@ -270,6 +273,7 @@ impl Nav {
         }
         self.selected.set(None);
         self.preview.set(false);
+        self.info.set(false);
         if !self.query.peek().is_empty() {
             self.query.set(String::new());
         }
@@ -322,11 +326,16 @@ impl Nav {
         if forward {
             !self.fwd.read().is_empty()
         } else {
-            !self.back.read().is_empty()
+            self.looking() || !self.back.read().is_empty()
         }
     }
 
     pub fn step(mut self, forward: bool) {
+        // Back from an open file is the page it was opened on.
+        if !forward && self.looking() {
+            crate::look::close(self);
+            return;
+        }
         let (mut from, mut to) = if forward {
             (self.fwd, self.back)
         } else {
@@ -341,7 +350,13 @@ impl Nav {
         self.within.set(next.within);
         self.selected.set(None);
         self.preview.set(false);
+        self.info.set(false);
         self.remember();
+    }
+
+    /// Whether a file is open over the page.
+    pub fn looking(&self) -> bool {
+        (self.preview)() && self.selected.read().is_some()
     }
 
     pub fn set_view(mut self, v: View) {
