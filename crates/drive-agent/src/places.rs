@@ -134,6 +134,9 @@ pub fn confined(root: &Path, rel: &str, agent_dir: &Path) -> Option<PathBuf> {
     }
     let real = real?;
     let agent = std::fs::canonicalize(agent_dir).unwrap_or_else(|_| agent_dir.to_path_buf());
+    if real.starts_with(agent.join("mirror").join(crate::placement::PARTS)) {
+        return None;
+    }
     let in_agent = real.starts_with(&agent) && !base.starts_with(agent.join("mirror"));
     (real.starts_with(&base) && !in_agent).then_some(real)
 }

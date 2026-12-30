@@ -4,7 +4,7 @@
 //! and pins, and lets other bytes go once a storage holds them.
 //!
 //! A mirror copies each file by range into a partial kept outside the
-//! mirror (`<agent>/mirror-part/<location>/`), so a pass that stops (the
+//! indexed folder, on the same mount, so a pass that stops (the
 //! computer went off, the network dropped) resumes the file where it
 //! stopped on the next: straight from that computer over iroh when it
 //! speaks protocol 4 with `provide` (drive#37), else from the node. A
@@ -91,6 +91,18 @@ fn check_part(part: &Path, e: &IndexEntry) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(part);
     Err("what came is not what its index says (saved since?)".into())
+}
+
+// No location id can contain "..". Keep partial files on a dedicated
+// mirror mount outside all indexed roots, so publication is an atomic rename.
+pub(crate) const PARTS: &str = "..drive-part";
+
+fn partials(state: &Path, mirror: &Path, mounted: bool) -> std::path::PathBuf {
+    if mounted {
+        mirror.join(PARTS)
+    } else {
+        state.join("mirror-part")
+    }
 }
 
 /// Bytes a device of `role` may still fill on the disk holding `dir`.
@@ -258,7 +270,9 @@ impl Agent {
     /// so its files count as copies. Adds what it copied, resumed, could
     /// not copy and had no room for to `done`.
     async fn mirror(&self, done: &mut Done) {
-        self.mirror_with(done, || room(&self.dir, Role::StorageServer))
+        // The mirror may have its own mount, separate from the agent database.
+        let mirror = self.dir.join("mirror");
+        self.mirror_with(done, || room(&mirror, Role::StorageServer))
             .await;
     }
 
@@ -268,6 +282,9 @@ impl Agent {
         let online = crate::daemon::online_devices(self);
         self.sync_indexes().await;
         let all = space::locations(&self.space);
+        let mirror = self.dir.join("mirror");
+        let mounted = crate::disks::holding(&mirror).is_some_and(|d| d.mount == mirror);
+        let staging = partials(&self.dir, &mirror, mounted);
         for src in all
             .iter()
             .filter(|l| l.device != me && l.mirror_of.is_empty() && online.contains(&l.device))
@@ -282,8 +299,12 @@ impl Agent {
                 continue;
             };
             let root = self.dir.join("mirror").join(id);
-            let parts = self.dir.join("mirror-part").join(id);
+            let parts = staging.join(id);
             let mut room_left = room();
+            if room_left == 0 {
+                // Do not even adjust timestamps or promote completed partials.
+                continue;
+            }
             let mut changed = false;
             let mut failed = 0;
             let mut last_came = Instant::now();
@@ -305,21 +326,24 @@ impl Agent {
                         continue;
                     };
                     let have = std::fs::metadata(&part).map_or(0, |m| m.len());
-                    if e.size.saturating_sub(have) > room_left {
+                    if room_left == 0 || e.size.saturating_sub(have) > room_left {
                         done.no_room += e.size;
                         continue;
                     }
                     let copied = self.mirror_copy(src, e, &part).await;
-                    match copied.and_then(|from| check_part(&part, e).map(|()| from)) {
+                    match copied.and_then(|from| {
+                        check_part(&part, e)?;
+                        std::fs::create_dir_all(dest.parent().expect("a parent"))
+                            .map_err(|e| e.to_string())?;
+                        std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+                        Ok(from)
+                    }) {
                         Ok(from) => {
                             last_came = Instant::now();
-                            let _ = std::fs::create_dir_all(dest.parent().expect("a parent"));
-                            if std::fs::rename(&part, &dest).is_ok() {
-                                room_left = room_left.saturating_sub(e.size - from);
-                                done.resumed += from;
-                                done.mirrored += 1;
-                                changed = true;
-                            }
+                            room_left = room_left.saturating_sub(e.size - from);
+                            done.resumed += from;
+                            done.mirrored += 1;
+                            changed = true;
                         }
                         // One file its computer cannot read must not keep
                         // the ones after it from being mirrored.
@@ -469,6 +493,15 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_follows_the_mirror_mount() {
+        let state = Path::new("/state");
+        let mirror = state.join("mirror");
+        assert!(crate::synced::id(PARTS).is_err());
+        assert_eq!(partials(state, &mirror, false), state.join("mirror-part"));
+        assert_eq!(partials(state, &mirror, true), mirror.join(PARTS));
+    }
 
     #[test]
     fn a_big_disk_of_a_workstation_is_not_kept_a_tenth_empty() {
