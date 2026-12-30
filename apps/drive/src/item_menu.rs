@@ -309,11 +309,14 @@ impl Hands {
         if matches!(adopt::place(&adoptions, &path), adopt::Place::Above) {
             return Vec::new();
         }
-        let (naming, trashing) = (self.clone(), self.clone());
+        let (naming, moving, trashing) = (self.clone(), self.clone(), self.clone());
         let (name, dir) = (item.name.clone(), item.dir);
         vec![
             row("Rename…", PENCIL, move || {
                 naming.open_rename(id, name.clone(), dir);
+            }),
+            row("Move to…", crate::move_to::MOVE, move || {
+                crate::move_to::ask(moving.shell, moving.nav, moving.space.clone(), vec![id]);
             }),
             row("Move to trash", TRASH, move || trashing.trash(id)).danger(),
         ]

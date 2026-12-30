@@ -75,6 +75,17 @@ body[data-zoomed] .fvswipe :is(.as-swipeable, .fvbody, .dv-stage, .dv-stage *) {
 .sheetrow { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 10px; border-radius: 12px; font-size: 16px; color: var(--as-text); background: none; border: 0; text-align: left; }
 .sheetrow:active { background: var(--as-selected); }
 .sheetrow .sicon { width: 22px; height: 22px; }
+/* "Move to…": the folder, what is in it, and the button that stays put. */
+.moveto { display: flex; flex-direction: column; min-height: 100%; }
+.movehead { display: flex; align-items: center; gap: 4px; min-height: 48px; padding: 0 6px 0 10px; border-bottom: 1px solid var(--as-border); }
+.movehead b { flex: 1; min-width: 0; font-size: 17px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moveback { flex: none; width: 44px; height: 44px; margin-left: -10px; display: grid; place-items: center; background: none; border: 0; color: var(--as-text); }
+.movehead .fnew { flex: none; height: 44px; padding: 0 6px; background: none; border: 0; color: var(--as-text); }
+.movehead .newfolder { flex: 1; min-width: 0; height: 40px; font-size: 16px; }
+.movelist { flex: 1; padding-top: 4px; }
+.movelist .as-icon, .movelist svg { flex: none; color: var(--as-muted); }
+.moveto > .primary { position: sticky; bottom: 0; flex: none; height: 48px; justify-content: center; }
+.moveto > .primary:disabled { background: var(--as-selected); color: var(--as-muted); opacity: 1; }
 .sheetlist .hint { color: var(--as-muted); padding: 8px 10px; }
 
 /* A menu's row lights under a finger, not where the last press happened to

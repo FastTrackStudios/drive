@@ -26,6 +26,7 @@ mod links;
 #[cfg_attr(feature = "mobile", allow(dead_code, unused_imports))]
 mod look;
 mod mobile;
+mod move_to;
 mod nav;
 mod newest;
 mod notes;
