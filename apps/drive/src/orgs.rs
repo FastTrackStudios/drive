@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::browser::{Place, app_label, icon, online, project_icon, use_nav};
 use crate::common::{Failed, Nothing, Waiting, counted, human};
 use crate::page::{Head, UNREACHABLE, use_answer, use_connected};
+use crate::phone::org_label;
 
 /// One org's share of an app's documents: (org, how many, their bytes).
 type OrgDocs = (String, usize, u64);
@@ -109,7 +110,7 @@ fn OrgChip(org: String, app: String, n: usize, bytes: u64, here: String) -> Elem
     let nav = use_nav();
     let ctx = use_drive();
     let (o, a) = (org.clone(), app.clone());
-    let mut says = format!("{org} · {}", counted(n, "document"));
+    let mut says = format!("{} · {}", org_label(&org), counted(n, "document"));
     // Documents just made are not counted in bytes yet: no size, not 0 B.
     if bytes > 0 {
         says = format!("{says} · {}", human(bytes));
@@ -155,7 +156,7 @@ fn OrgCard(org: String, here: bool) -> Element {
     rsx! {
         div { class: if here { "orgcard here" } else { "orgcard" },
             div { class: "orghead",
-                b { "{org}" }
+                b { "{org_label(&org)}" }
                 if here {
                     span { class: "chip ok", "this org" }
                 } else {

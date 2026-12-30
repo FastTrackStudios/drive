@@ -191,3 +191,24 @@
   .resultshead { padding-left: var(--edge); padding-right: var(--edge); }
   .projfacts select { field-sizing: content; }
 }
+
+@media (max-width: 599px) {
+  /* ── a PDF, a text: plain signs over it, the search a line of its own ── */
+  .fvbody .dv-bar { gap: 0 4px; }
+  .fvbody .dv-bar .dv-sep { flex: 1; height: 0; margin: 0; }
+  .fvbody .dv-bar .dv-sep:has(+ .dv-find) { display: none; }
+  .fvbody .dv-btn { padding: 0 10px; border: 0; background: none; color: var(--ink-3); font-size: 16px; }
+  .fvbody .dv-btn.on { background: none; color: var(--ink); }
+  .fvbody .dv-is-text .dv-btn:first-child { padding-left: 0; }
+  .fvbody .dv-is-pdf .dv-btn { color: var(--ink); font-size: 19px; }
+  .fvbody .dv-is-pdf .dv-btn.on { font-size: 15px; }
+  .fvbody .dv-find { flex: 1 1 100%; width: auto; max-width: none; }
+
+  /* ── the day, Protection: lines instead of cards ── */
+  .daypage .panehead .count { order: 1; margin-left: auto; }
+  .daypage .evform { margin-top: 12px; }
+  .dayrows { background: none; border: 0; border-radius: 0; }
+  .dayrow { padding: 0; border-color: var(--hair); }
+  .daytick { width: 44px; justify-content: flex-start; }
+  .pgstands { padding: 12px 0 4px; background: none; border: 0; border-radius: 0; }
+}

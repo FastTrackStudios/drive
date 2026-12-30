@@ -522,7 +522,7 @@ fn NewFile(item: Item, folder: Place) -> Element {
             img { src: icon(&item.kind.icon), alt: "", draggable: false }
             span { class: "pgsays",
                 b { title: "{item.name}", "{item.name}" }
-                span { class: "pgunder", "{item.at}" }
+                span { class: "pgunder", title: "{item.at}", "{crate::results::place_line(&item)}" }
             }
             span { class: "pgwhen", "{when}" }
         }

@@ -142,7 +142,7 @@ const CSS: &str = "
 .dcm-compose textarea:focus{border-color:var(--accent,#2dd4bf)}
 .dcm-row{display:flex;align-items:center;gap:8px}
 .dcm-row label{font-size:12.5px;color:var(--ink-3,#8b8b94);display:flex;align-items:center;gap:5px}
-.dcm-row button.send{margin-left:auto;background:var(--ink,#f4f4f5);color:#000}
+.dcm-row button.dcm-send{margin-left:auto;background:var(--ink,#f4f4f5);color:#000}
 .dcm-empty{color:var(--ink-3,#8b8b94);font-size:13px}
 .dcm-before{display:flex;align-items:center;gap:2px;flex-wrap:wrap;color:var(--ink-3,#8b8b94);font-size:13px}
 .dcm-before button{border:0;border-radius:8px;padding:4px 9px;font:inherit;font-weight:650;cursor:pointer;background:none;color:var(--accent,#2dd4bf)}
@@ -493,7 +493,7 @@ fn ReplyBox(here: Here, parent: String, hint: String, on_done: EventHandler<()>)
             div { class: "dcm-row",
                 button { onclick: move |_| on_done.call(()), "Cancel" }
                 button {
-                    class: "send",
+                    class: "dcm-send",
                     onclick: move |_| {
                         let text = draft().trim().to_string();
                         if text.is_empty() || here.add(&text, Anchor::Whole, Some(&parent)) {
@@ -551,7 +551,7 @@ fn Composer(here: Here, now_ms: Option<i64>, player: Option<String>) -> Element 
                         }
                     }
                 }
-                button { class: "send", onclick: send, "Comment" }
+                button { class: "dcm-send", onclick: send, "Comment" }
             }
         }
     }

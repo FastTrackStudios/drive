@@ -139,6 +139,17 @@ fn last(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// What a disk the space has no name for is called, by where it is, as the
+/// computer itself calls it.
+pub(crate) fn disk_name(root: &str) -> String {
+    let steps: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
+    match steps[..] {
+        [] => "System".into(),
+        ["home" | "Users", _] => "Home".into(),
+        [.., last] => last.into(),
+    }
+}
+
 /// A root's icon: home, a plugged-in drive, the system disk, another disk.
 pub(crate) fn root_icon(r: &Value) -> &'static str {
     if r["home"].as_bool() == Some(true) {
@@ -566,6 +577,15 @@ pub fn InspectorActions(space: String, item: Item) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_without_a_name_is_called_as_on_its_computer() {
+        assert_eq!(disk_name("/"), "System");
+        assert_eq!(disk_name("/home/sam"), "Home");
+        assert_eq!(disk_name("/Users/mia"), "Home");
+        assert_eq!(disk_name("/run/media/sam/Tour SSD"), "Tour SSD");
+        assert_eq!(disk_name("D:"), "D:");
+    }
 
     #[test]
     fn what_did_not_work_is_said_in_plain_words() {

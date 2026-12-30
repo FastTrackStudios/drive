@@ -376,7 +376,7 @@ fn volume_crumbs(
     let root_name = space::volumes(registry)
         .into_iter()
         .find(|v| v.device == device && v.mount == root)
-        .map_or_else(|| root.to_string(), |v| v.name);
+        .map_or_else(|| crate::browse::disk_name(root), |v| v.name);
     crate::browse::volume_crumbs(device, root, path, &device_name, &root_name)
 }
 
@@ -390,7 +390,7 @@ fn volume_breadcrumbs_link_to_parents_on_the_same_device() {
         [
             ("device".into(), Some(Place::Computer("device".into()))),
             (
-                "/mnt/media".into(),
+                "media".into(),
                 Some(Place::Volume {
                     device: "device".into(),
                     root: "/mnt/media".into(),
@@ -677,8 +677,7 @@ fn use_away() -> bool {
 /// The connection: a quiet dot while there is one, said in a word when
 /// there is not.
 #[component]
-fn Connection() -> Element {
-    let away = use_away();
+fn Connection(away: bool) -> Element {
     rsx! {
         span {
             class: if away { "conn away" } else { "conn" },
@@ -801,7 +800,7 @@ fn DriveTopBar() -> Element {
                 }),
                 // Its bar has no room for the connection: under it.
                 under: away.then(|| rsx! {
-                    div { class: "phonetop", Connection {} }
+                    div { class: "phonetop", Connection { away } }
                 }),
             }
         };
@@ -849,7 +848,7 @@ fn DriveTopBar() -> Element {
                     }
                 }
                 div { class: "who",
-                    Connection {}
+                    Connection { away }
                     Avatars { doc: spine_doc.clone() }
                 }
             },
