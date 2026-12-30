@@ -432,6 +432,8 @@ fn pick_key(nav: Nav, key: &str, columns: usize) {
 /// How long a finger rests on a thing before it is picked, ms: before the
 /// phone's own long press.
 const LONG_PRESS: u32 = 420;
+/// How long the second click of a double-click can take, in ms.
+const DOUBLE: f64 = 500.0;
 /// How far it may slip meanwhile.
 const STILL: f64 = 10.0;
 
@@ -448,6 +450,30 @@ pub struct Hold {
     taken: CopyValue<bool>,
 }
 
+/// A click: when (ms), and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    at: f64,
+    x: f64,
+    y: f64,
+}
+
+impl Click {
+    fn of(e: &MouseEvent) -> Click {
+        let p = e.client_coordinates();
+        Click {
+            at: crate::host::now_ms(),
+            x: p.x,
+            y: p.y,
+        }
+    }
+
+    /// Whether this one and `first` are a double-click.
+    fn doubles(self, first: Click) -> bool {
+        self.at - first.at < DOUBLE && (self.x - first.x).hypot(self.y - first.y) <= STILL
+    }
+}
+
 pub fn use_hold_provider() -> Hold {
     use_context_provider(|| Hold {
         finger: CopyValue::new(None),
@@ -455,6 +481,17 @@ pub fn use_hold_provider() -> Hold {
         long: CopyValue::new(false),
         taken: CopyValue::new(false),
     })
+}
+
+/// This click opened a folder.
+pub fn went(mut nav: Nav, e: &MouseEvent) {
+    nav.went.set(Some(Click::of(e)));
+}
+
+/// The second click of a double-click whose first opened a folder: what is
+/// under it now came there only since.
+pub fn is_second(nav: Nav, e: &MouseEvent) -> bool {
+    (nav.went.peek()).is_some_and(|first| Click::of(e).doubles(first))
 }
 
 impl Hold {
@@ -781,6 +818,39 @@ mod tests {
     /// The names' numbers of what is picked, in the list's order.
     fn picked(p: &Picked, list: &[Item]) -> Vec<usize> {
         (0..list.len()).filter(|n| p.has(&list[*n].key())).collect()
+    }
+
+    #[test]
+    fn a_double_click_opens_one_folder() {
+        let first = Click {
+            at: 1000.0,
+            x: 50.0,
+            y: 50.0,
+        };
+        assert!(
+            Click {
+                at: 1200.0,
+                x: 51.0,
+                y: 50.0
+            }
+            .doubles(first)
+        );
+        // Two clicks: later, or on something else.
+        assert!(
+            !Click {
+                at: 1600.0,
+                ..first
+            }
+            .doubles(first)
+        );
+        assert!(
+            !Click {
+                at: 1200.0,
+                x: 50.0,
+                y: 90.0
+            }
+            .doubles(first)
+        );
     }
 
     #[test]

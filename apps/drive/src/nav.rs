@@ -2,7 +2,7 @@
 //! shows it. Every tab of the window has a [`Nav`] of its own; the sidebar
 //! and the top bar act on the active tab's.
 //!
-//! A tab's place and view are written into its pane (`Pane::state`), so the
+//! A tab's place, view and history are written into its pane (`Pane::state`), so the
 //! layout saved in the browser opens every tab where it was.
 
 use std::collections::HashMap;
@@ -145,6 +145,32 @@ pub struct TabState {
     pub at: At,
     pub view: View,
     pub sort: (Sort, bool),
+    /// Where Back and Forward lead, the nearest last ([`Trail`]).
+    #[serde(default, deserialize_with = "steps_known")]
+    pub back: Trail,
+    #[serde(default, deserialize_with = "steps_known")]
+    pub fwd: Trail,
+}
+
+/// Places a tab was at, and how far each page was scrolled.
+type Trail = Vec<(At, f64)>;
+
+/// How many steps each way a tab keeps when the window closes.
+const KEPT_STEPS: usize = 20;
+
+/// The nearest steps of a trail.
+fn nearest(trail: &Trail) -> Trail {
+    trail[trail.len().saturating_sub(KEPT_STEPS)..].to_vec()
+}
+
+/// A kept trail. A step this version cannot read (another version of the app
+/// wrote it) is left out, and the tab still opens where it was.
+fn steps_known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Trail, D::Error> {
+    let steps = Vec::<serde_json::Value>::deserialize(d)?;
+    let known = steps
+        .into_iter()
+        .filter_map(|s| serde_json::from_value(s).ok());
+    Ok(known.collect())
 }
 
 impl Default for TabState {
@@ -156,6 +182,8 @@ impl Default for TabState {
             },
             view: View::Auto,
             sort: (Sort::Name, false),
+            back: Trail::new(),
+            fwd: Trail::new(),
         }
     }
 }
@@ -200,9 +228,8 @@ pub struct Nav {
     pub pane: CopyValue<String>,
     store: Store,
     pub place: Signal<Place>,
-    /// Where it was, and how far each page was scrolled.
-    back: Signal<Vec<(At, f64)>>,
-    fwd: Signal<Vec<(At, f64)>>,
+    back: Signal<Trail>,
+    fwd: Signal<Trail>,
     pub selected: Signal<Option<Item>>,
     /// Everything picked, when it is more than that one (crate::select).
     pub picked: Signal<Picked>,
@@ -218,6 +245,8 @@ pub struct Nav {
     pub preview: Signal<bool>,
     /// The items on screen, in their order (what the arrow keys walk).
     pub visible: CopyValue<Rc<Vec<Item>>>,
+    /// The click that opened the folder it is in ([`crate::select`]).
+    pub went: CopyValue<Option<crate::select::Click>>,
     /// The box its page scrolls in.
     pub page: PageBox,
     /// The picked item's details are asked for (a phone: they are a sheet).
@@ -234,10 +263,11 @@ impl Nav {
         let (store, debug, owner) = (navs.store, navs.debug, navs.owner);
         Nav {
             pane: CopyValue::new_in_scope(pane.to_string(), owner),
+            went: CopyValue::new_in_scope(None, owner),
             store,
             place: Signal::new_in_scope(state.at.place, owner),
-            back: Signal::new_in_scope(Vec::new(), owner),
-            fwd: Signal::new_in_scope(Vec::new(), owner),
+            back: Signal::new_in_scope(state.back, owner),
+            fwd: Signal::new_in_scope(state.fwd, owner),
             selected: Signal::new_in_scope(None, owner),
             picked: Signal::new_in_scope(Picked::default(), owner),
             query: Signal::new_in_scope(String::new(), owner),
@@ -268,6 +298,8 @@ impl Nav {
             at: self.at(),
             view: *self.view.peek(),
             sort: *self.sort.peek(),
+            back: nearest(&self.back.peek()),
+            fwd: nearest(&self.fwd.peek()),
         }
     }
 
@@ -574,8 +606,42 @@ mod tests {
             },
             view: View::List,
             sort: (Sort::Size, true),
+            back: vec![(overview(), 120.5)],
+            fwd: vec![(overview(), 0.0)],
         };
         assert_eq!(TabState::parse(&state.encode()), state);
+    }
+
+    fn overview() -> At {
+        At {
+            place: Place::Overview,
+            within: None,
+        }
+    }
+
+    #[test]
+    fn a_step_nobody_knows_any_more_is_left_out_of_the_history() {
+        let state = TabState {
+            at: overview(),
+            back: vec![(overview(), 1.0), (overview(), 2.0)],
+            ..TabState::default()
+        };
+        let mut kept: serde_json::Value = serde_json::from_str(&state.encode()).unwrap();
+        kept["back"][0][0]["place"] = "Gone".into();
+        kept.as_object_mut().unwrap().remove("fwd");
+        let read = TabState::parse(&kept.to_string());
+        assert_eq!(read.at, overview());
+        assert_eq!(read.back, vec![(overview(), 2.0)]);
+        assert!(read.fwd.is_empty());
+    }
+
+    #[test]
+    fn a_tab_keeps_the_nearest_steps_of_a_long_way() {
+        let way: Trail = (0..50).map(|n| (overview(), f64::from(n))).collect();
+        let kept = nearest(&way);
+        assert_eq!(kept.len(), KEPT_STEPS);
+        assert_eq!(kept.last(), way.last());
+        assert_eq!(nearest(&kept), kept);
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub fn TextView(
                         "Source"
                     }
                 }
-                span { class: "dv-hint", "{total} lines" }
+                span { class: "dv-hint", if total == 1 { "1 line" } else { "{total} lines" } }
                 span { class: "dv-gap" }
                 if on_save.is_some() {
                     button {

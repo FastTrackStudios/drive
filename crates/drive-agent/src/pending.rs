@@ -564,6 +564,27 @@ pub(crate) mod agent_tests {
         }
     }
 
+    /// The node's copy was cut short by a crash there: the whole file goes
+    /// up again, and only then does this computer say the node has it. One
+    /// that is whole there is not sent twice.
+    #[tokio::test]
+    async fn a_copy_cut_short_on_the_node_is_sent_again() {
+        for (there, puts) in [(&b"saved on"[..], 1), (&b"saved on the train"[..], 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (url, node) = fake_node(0, 500).await;
+            let a = agent(dir.path(), &url).await;
+            let id = tree::create_file(&a.files, None, "take.wav").unwrap();
+            let src = dir.path().join("take.wav");
+            std::fs::write(&src, b"saved on the train").unwrap();
+            let (h, _) = a.write_back(id, &src).await.unwrap();
+            node.blobs.lock().await.insert(h.clone(), there.to_vec());
+            a.send_pending(&h).await.unwrap();
+            assert_eq!(node.puts.load(Ordering::SeqCst), puts);
+            assert_eq!(node.blobs.lock().await[&h], b"saved on the train");
+            assert!(!a.pending.has(&h));
+        }
+    }
+
     /// The node answers 500 twice: the blob stays queued, kept here, and
     /// never let go by placement meanwhile; the third try lands it.
     #[tokio::test]

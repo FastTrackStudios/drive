@@ -28,6 +28,10 @@ const DOWNLOAD: Icon = Icon(&[
     "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
     "m7 10 5 5 5-5",
 ]);
+const BESIDE: Icon = Icon(&[
+    "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z",
+    "M12 3v18",
+]);
 const COPY: Icon = Icon(&[
     "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2Z",
     "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2",
@@ -158,14 +162,24 @@ impl Hands {
         let (shell, nav) = (self.shell, self.nav);
         if let Some(place) = folder_place(item) {
             let (there, name) = (place.clone(), item.name.clone());
-            return vec![
+            let another = move |open: fn(Shell, At, &str)| {
+                let within = nav.within.peek().clone();
+                let place = there.clone();
+                open(shell, At { place, within }, &name);
+            };
+            let mut rows = vec![
                 row("Open", icons::FOLDER, move || nav.go(place.clone())),
-                row("Open in new tab", icons::PLUS, move || {
-                    let within = nav.within.peek().clone();
-                    let place = there.clone();
-                    crate::shell::open_tab(shell, At { place, within }, &name);
+                row("Open in new tab", icons::PLUS, {
+                    let another = another.clone();
+                    move || another(crate::shell::open_tab)
                 }),
             ];
+            if shell.form() != FormFactor::Phone {
+                rows.push(row("Open beside this", BESIDE, move || {
+                    another(crate::shell::open_beside);
+                }));
+            }
+            return rows;
         }
         if crate::look::lookable(item) {
             let item = item.clone();

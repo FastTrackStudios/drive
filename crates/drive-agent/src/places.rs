@@ -741,7 +741,7 @@ impl Agent {
             tracing::Span::current().record("fetch.bytes", size);
             let h = crate::stream::hash_file(&p).await?;
             let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
-            if crate::stream::node_has(&self.http(), &url).await {
+            if crate::stream::node_has(&self.http(), &url, size).await {
                 return Ok(h);
             }
             let r = crate::stream::put_file(&self.http(), &url, &p).await?;
@@ -788,7 +788,7 @@ impl Agent {
                 .len();
             tracing::Span::current().record("fetch.bytes", size);
             let url = format!("{}/blobs/{h}", self.cfg.lock().expect("cfg").node_http());
-            if crate::stream::node_has(&self.http(), &url).await {
+            if crate::stream::node_has(&self.http(), &url, size).await {
                 return Ok(h);
             }
             let r = crate::stream::put_file(&self.http(), &url, &tmp).await?;
