@@ -9,15 +9,18 @@ ci: ci-tests ci-lint ci-wasm
 
 ci-tests:
     cargo test --workspace --locked
+    cargo test --locked -p drive-dioxus --features local
 
 ci-lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy --locked -p drive-dioxus --features native,local --all-targets -- -D warnings
     bash scripts/release.sh self-test
 
 ci-wasm:
     cargo clippy --locked -p drive-app --target wasm32-unknown-unknown --features web --all-targets -- -D warnings
     cargo clippy --locked -p drive-client -p drive-dioxus --target wasm32-unknown-unknown --all-targets -- -D warnings
+    cargo clippy --locked -p drive-dioxus --features web,files --target wasm32-unknown-unknown --all-targets -- -D warnings
 
 # The release binaries (drive, drive-node) for TARGET (default: this machine), packed into OUT.
 dist out="dist" target="":

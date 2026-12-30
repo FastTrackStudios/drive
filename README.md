@@ -93,6 +93,7 @@ scripts/dev.sh down          # stops only the dev PIDs
 - [docs/web.md](docs/web.md): what Drive serves Studio on the web: the API, signed media URLs, the media store, share-link grants, and how Drive, the Architect node and R2 fit together.
 - [docs/agents.md](docs/agents.md): Drive as an MCP server, so AI agents can inspect and organize files safely.
 - [docs/dev.md](docs/dev.md): isolated local dev stack and testing workflow.
+- [docs/apps/integrate.md](docs/apps/integrate.md): putting Drive in an app: documents, files, tags, comments and status, with the lines to write and one small app to copy from.
 - [docs/apps/meals.md](docs/apps/meals.md): the Meals app.
 - [PLAN.md](PLAN.md): the prototype plan.
 - [PROTOTYPE.md](PROTOTYPE.md): the running prototype (Drive and companion apps).

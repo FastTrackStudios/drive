@@ -49,6 +49,8 @@ pub mod history;
 mod ios;
 mod keyed;
 mod kinds;
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+pub mod local;
 pub mod mount;
 mod names;
 mod nesting;
