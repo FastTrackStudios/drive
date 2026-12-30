@@ -84,10 +84,21 @@ pub async fn run_loop(rooms: Arc<Rooms>, data: PathBuf) {
             Err(_) => continue,
         };
         let mut ids = Vec::new();
+        let mut all_read = true;
         for org in orgs {
+            // Documents that cannot be read now are not an org with no rules
+            // and no files: what its rules did is remembered.
+            if !rooms.is_readable(&doc::rules_doc(&org)).await
+                || !rooms.is_readable(&drive_files::files_doc(&org)).await
+            {
+                all_read = false;
+                continue;
+            }
             ids.extend(pass(&rooms, &org, &mut st).await);
         }
-        forget_gone_rules(&mut st, &ids);
+        if all_read {
+            forget_gone_rules(&mut st, &ids);
+        }
         st.guard.prune(drive_files::now_ms());
         save_state(&path, &st);
         rooms
@@ -172,9 +183,11 @@ async fn compact(rooms: &Rooms, org: &str, ids: &[String], now: i64) {
     let journal_id = journal::journal_doc(org);
     match rooms
         .edit(&journal_id, "drive rules (node)", |d| {
-            journal::compact(d, ids, now)
+            journal::compact(d, ids, now).map_err(|e| e.to_string())
         })
         .await
+        .map_err(|e| e.to_string())
+        .flatten()
     {
         Ok(c) if c != journal::Compacted::default() => tracing::info!(
             rules.org = %org,
@@ -344,6 +357,8 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
                             drive_rules::tree::apply_tags(d, &t, &eff, &a, drive_files::now_ms())
                         })
                         .await
+                        .map_err(|e| e.to_string())
+                        .flatten()
                         .map(|u| {
                             j.undo = u;
                             None
@@ -362,6 +377,8 @@ async fn run(rooms: &Rooms, org: &str, rule: &Rule, live: bool, st: &mut State) 
                             drive_rules::tree::apply_files(d, &c, &eff)
                         })
                         .await
+                        .map_err(|e| e.to_string())
+                        .flatten()
                         .map(|(after, u)| {
                             j.undo = u;
                             Some(after)
@@ -497,6 +514,8 @@ async fn undos(rooms: &Rooms, org: &str, st: &mut State) {
                             drive_rules::tree::undo_tags(d, &u, author, drive_files::now_ms())
                         })
                         .await
+                        .map_err(|e| e.to_string())
+                        .flatten()
                 }
                 Undo::TreeMove { .. } | Undo::TreeTrash { .. }
                     if rules
@@ -515,6 +534,8 @@ async fn undos(rooms: &Rooms, org: &str, st: &mut State) {
                             drive_rules::tree::undo_files(d, &u)
                         })
                         .await
+                        .map_err(|e| e.to_string())
+                        .flatten()
                 }
                 _ => Err("this action cannot be undone".into()),
             }
@@ -626,12 +647,14 @@ mod tests {
                 tree::create_file(d, Some(inbox), "notes.txt").unwrap();
                 tree::id_string(f)
             })
-            .await;
+            .await
+            .unwrap();
         let rule_id = rooms
             .edit(&doc::rules_doc(org), "test", |d| {
                 doc::save(d, &mix_rule(), "test", 1).unwrap()
             })
-            .await;
+            .await
+            .unwrap();
         let rule = rooms
             .read(&doc::rules_doc(org), |d| doc::rule(d, &rule_id))
             .await
@@ -679,6 +702,7 @@ mod tests {
                 journal::request_undo(d, &entry.id, 5)
             })
             .await
+            .unwrap()
             .unwrap();
         undos(&rooms, org, &mut st).await;
         let path = rooms
@@ -713,7 +737,8 @@ mod tests {
                     .unwrap();
                 f
             })
-            .await;
+            .await
+            .unwrap();
         let mut r = mix_rule();
         r.actions = vec![Action::Copy {
             to: Dest::Drive {
@@ -728,7 +753,8 @@ mod tests {
             .edit(&doc::rules_doc(org), "test", |d| {
                 doc::save(d, &r, "test", 1).unwrap()
             })
-            .await;
+            .await
+            .unwrap();
         let rule = rooms
             .read(&doc::rules_doc(org), |d| doc::rule(d, &rule_id))
             .await
@@ -766,7 +792,8 @@ mod tests {
         // The file goes to the Trash: the next run forgets it.
         rooms
             .edit(&files_id, "test", |d| tree::trash(d, id).unwrap())
-            .await;
+            .await
+            .unwrap();
         run(&rooms, org, &rule, true, &mut st).await;
         assert!(st.guard.done.is_empty(), "{:?}", st.guard.done);
 

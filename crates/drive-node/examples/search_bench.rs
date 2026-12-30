@@ -57,7 +57,8 @@ async fn main() {
             .edit(&doc, "bench", |d| {
                 d.get_map("bench").insert("round", round as i64).unwrap();
             })
-            .await;
+            .await
+            .unwrap();
         let beside = {
             let rooms = rooms.clone();
             let doc = doc.clone();

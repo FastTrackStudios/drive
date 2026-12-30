@@ -233,7 +233,8 @@ async fn a_subscriber_hears_only_what_it_may_see() {
             drive_files::projects::link_doc(d, &p, "studio:song:lent", true).unwrap();
             drive_files::projects::share_with_org(d, &p, "band", true).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     rooms.flush_now().await;
     let mut carol = Client::connect(&rooms, "carol", &["band"], drive_proto::VERSION).await;
     let mut pastor = Client::connect(&rooms, "pastor", &["church"], drive_proto::VERSION).await;
@@ -256,7 +257,8 @@ async fn a_subscriber_hears_only_what_it_may_see() {
             let p = drive_files::projects::projects(d)[0].id.clone();
             drive_files::projects::share_with_org(d, &p, "band", false).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let _ = carol.listings().await;
     pastor.send(ToNode::Leave {
         doc: "church/studio:song:lent".into(),

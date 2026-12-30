@@ -99,7 +99,8 @@ async fn world_with(cfg: Config) -> World {
                 put(d, path, hash);
             }
         })
-        .await;
+        .await
+        .unwrap();
     rooms.flush_now().await;
     sb.reset(&rooms).await.expect("the setlist forks");
     World {
@@ -455,7 +456,8 @@ async fn a_file_past_the_cap_is_not_in_the_fork_and_cannot_be_asked_for() {
                 .unwrap();
             tree::set_content(d, e.id, 10_000_000, &audio).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     w.sb.reset(&w.rooms).await.unwrap();
     let mut g = Guest::connect(&w, GUEST_IP, None).await;
     g.welcomed().await;
@@ -477,7 +479,8 @@ async fn a_setlist_whose_file_cannot_be_read_does_not_stop_another_from_forking(
         .edit(&drive_files::files_doc(REAL), "test", |d| {
             put(d, "Studio/Setlists/Away.setlist", &"ab".repeat(32));
         })
-        .await;
+        .await
+        .unwrap();
     w.sb.reset(&w.rooms)
         .await
         .expect("the readable setlist still forks");
@@ -1255,7 +1258,8 @@ async fn a_fork_that_fails_goes_back_to_the_last_good_one() {
                 .unwrap();
             tree::trash(d, e.id).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     assert!(w.sb.reset(&w.rooms).await.is_ok());
     let mut h = Guest::connect(&w, "198.51.100.8", None).await;
     h.welcomed().await;
@@ -2268,7 +2272,8 @@ async fn a_guest_lists_only_the_sandboxs_documents_even_when_the_real_org_lends_
             let p = drive_files::projects::add_project(d, "Shared", "MusicRecording").unwrap();
             drive_files::projects::share_with_org(d, &p, FORK, true).unwrap();
         })
-        .await;
+        .await
+        .unwrap();
     let mut g = Guest::connect(&w, GUEST_IP, None).await;
     g.welcomed().await;
     g.join(&files_id()).await;
