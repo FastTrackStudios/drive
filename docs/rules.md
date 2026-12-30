@@ -204,5 +204,3 @@ A rule as JSON:
   link, publish, and run a script (opted-in devices only).
 - "Added" for a computer's files (when Drive first saw it) is not recorded
   yet: a condition on it never matches there.
-- `.drive-trash` is never emptied by Drive (by design); how much it holds
-  per location is not shown yet.
