@@ -31,15 +31,12 @@ const SLICE: usize = 1000;
 /// While somebody writes, the list is read again once they pause this long.
 const SETTLE_MS: u32 = 1200;
 
-/// More changed values and things than this are counted, not listed.
-const LINES: usize = 40;
-
 const DAY_MS: f64 = 86_400_000.0;
 
 /// A document that was just made to read as it did earlier.
 #[derive(Clone)]
 pub struct Restored {
-    /// "Restored yesterday 14:10".
+    /// "Back to yesterday 14:10".
     pub words: String,
     /// Takes it back, once; what was written since then stays. It works
     /// after the panel is gone, too.
@@ -242,6 +239,15 @@ fn Sittings(doc: Doc, on_restored: Option<EventHandler<Restored>>) -> Element {
         let doc = doc.clone();
         use_resource(move || {
             let (first, doc) = (picked(), doc.peek());
+            // The latest goes on while somebody writes; one before it is done.
+            let goes_on = first.is_some_and(|first| {
+                let read = read.peek();
+                read.as_ref()
+                    .is_some_and(|h| position(h, first).is_some_and(|i| h.is_latest(i)))
+            });
+            if goes_on {
+                let _ = read.read();
+            }
             async move {
                 let first = first?;
                 // The row opens first.
@@ -258,14 +264,16 @@ fn Sittings(doc: Doc, on_restored: Option<EventHandler<Restored>>) -> Element {
         use_callback(move |first: ID| {
             let version = read.peek().as_ref().and_then(|history| {
                 let i = position(history, first)?;
-                let time = when(history.sittings()[i].to * 1000);
-                Some((history.version(&doc.peek(), i)?, time))
+                let words = match history.sittings()[i].to * 1000 {
+                    0 => "Restored".to_string(),
+                    at => format!("Back to {}", when(at)),
+                };
+                Some((history.version(&doc.peek(), i)?, words))
             });
-            let done = version.map(|(version, time)| (put_back(&doc, &version, &me), time));
+            let done = version.map(|(version, words)| (put_back(&doc, &version, &me), words));
             match done {
-                Some((Ok(Some(undo)), time)) => {
+                Some((Ok(Some(undo)), words)) => {
                     picked.set(None);
-                    let words = format!("Restored {time}");
                     match on_restored {
                         Some(tell) => tell.call(Restored { words, undo }),
                         None => told.set(Some((words, Some(undo)))),
@@ -421,16 +429,15 @@ fn Reading() -> Element {
 /// What a sitting changed.
 #[component]
 fn Changes(look: Look) -> Element {
-    let rest = look.lines.len().saturating_sub(LINES);
     rsx! {
         if look.lines.is_empty() {
             span { class: "dhs-line", "No visible changes" }
         }
-        for (i , line) in look.lines.iter().take(LINES).enumerate() {
+        for (i , line) in look.lines.iter().enumerate() {
             Changed { key: "{i}", line: line.clone() }
         }
-        if rest > 0 {
-            span { class: "dhs-line", "and {rest} more" }
+        if look.more > 0 {
+            span { class: "dhs-line", "and {look.more} more" }
         }
         if !look.whole {
             span { class: "dhs-line", "and more before that" }

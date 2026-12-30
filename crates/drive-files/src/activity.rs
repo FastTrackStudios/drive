@@ -22,9 +22,9 @@ const PAUSE_SECS: i64 = 15 * 60;
 const CHANGE_SECS: i64 = 60;
 
 /// Of one client's changes, at most this many operations are read (a file
-/// that comes is six): enough for tens of thousands of files, and a page
-/// that opens is not held up by a whole archive that came in.
-const MAX_OPS: i32 = 200_000;
+/// that comes is ten): enough for thousands of files, and a page that opens
+/// is not held up by a whole archive that came in.
+const MAX_OPS: i32 = 60_000;
 
 /// What happened to a file. Of several things in one go, the last here
 /// counts.
@@ -42,6 +42,8 @@ pub enum Did {
 pub struct Touched {
     pub id: TreeID,
     pub name: String,
+    /// A folder.
+    pub dir: bool,
     pub did: Did,
 }
 
@@ -72,8 +74,13 @@ impl Activity {
     pub fn count(&self, did: Did) -> usize {
         self.files
             .iter()
-            .filter(|f| f.did == did && !f.is_conflict())
+            .filter(|f| f.did == did && !f.dir && !f.is_conflict())
             .count()
+    }
+
+    /// How many folders `did` happened to.
+    pub fn folders(&self, did: Did) -> usize {
+        self.files.iter().filter(|f| f.did == did && f.dir).count()
     }
 
     pub fn conflicts(&self) -> usize {
@@ -139,10 +146,12 @@ pub fn since(files: &LoroDoc, folders: &[TreeID], since_ms: i64) -> Vec<Activity
         .iter()
         .flat_map(|(peer, end)| {
             let (span, cut) = later(files, *peer, *end, since_ms);
+            // What is missing is before the first of these.
             files
                 .export_json_in_id_span(span)
                 .into_iter()
-                .map(move |c| (c, cut))
+                .enumerate()
+                .map(move |(i, c)| (c, cut && i == 0))
         })
         .collect();
     changes.sort_by_key(|(c, _)| (c.timestamp, c.lamport));
@@ -169,9 +178,16 @@ pub fn since(files: &LoroDoc, folders: &[TreeID], since_ms: i64) -> Vec<Activity
         go.to = change.timestamp;
         go.more |= cut;
         for op in &change.ops {
-            if let Some((id, did)) = done(&op.container, &op.content) {
-                let known = go.did.entry(id).or_insert(did);
-                *known = did.max(*known);
+            match done(&op.container, &op.content) {
+                Some((id, Did::Trashed)) => {
+                    go.trashed.insert(id);
+                    go.did.entry(id).or_insert(Did::Moved);
+                }
+                Some((id, did)) => {
+                    let known = go.did.entry(id).or_insert(did);
+                    *known = did.max(*known);
+                }
+                None => {}
             }
         }
     }
@@ -234,7 +250,9 @@ struct Go {
     who: String,
     from: i64,
     to: i64,
+    /// The most that was done to each, the Trash aside.
     did: HashMap<TreeID, Did>,
+    trashed: HashSet<TreeID>,
     more: bool,
 }
 
@@ -245,6 +263,7 @@ impl Go {
             from: at,
             to: at,
             did: HashMap::new(),
+            trashed: HashSet::new(),
             more: false,
         }
     }
@@ -253,7 +272,19 @@ impl Go {
         let mut files: Vec<Touched> = self
             .did
             .into_iter()
-            .filter_map(|(id, did)| within.touched(id, did))
+            .filter_map(|(id, did)| {
+                let did = if !self.trashed.contains(&id) {
+                    did
+                } else if tree::in_trash(within.files, id) {
+                    Did::Trashed
+                } else if did > Did::Moved {
+                    did
+                } else {
+                    // Put back since: nothing happened to it.
+                    return None;
+                };
+                within.touched(id, did)
+            })
             .collect();
         files.sort_by_cached_key(|f| (f.name.to_lowercase(), f.id));
         Activity {
@@ -290,6 +321,7 @@ impl Within<'_> {
         inside.then_some(Touched {
             id,
             name: entry.name,
+            dir: entry.dir,
             did,
         })
     }
@@ -400,6 +432,43 @@ mod tests {
         assert!(since(&d, &[], 0).is_empty());
         // All there is: the first go, too.
         assert_eq!(since(&d, &[song], 0).len(), 4);
+    }
+
+    #[test]
+    fn what_came_back_from_the_trash_is_not_missing() {
+        let d = LoroDoc::new();
+        d.set_change_merge_interval(0);
+        let (song, stems, mix) = change(&d, "Voyager", 0, |d| {
+            let song = tree::mkdir(d, None, "Paper Boats").unwrap();
+            let stems = tree::mkdir(d, Some(song), "Stems").unwrap();
+            (song, stems, file(d, song, "mix.wav"))
+        });
+        let h = 3600;
+        change(&d, "Voyager", h, |d| {
+            tree::trash(d, mix).unwrap();
+            tree::trash(d, stems).unwrap();
+        });
+        let got = since(&d, &[song], T0 * 1000 + 600_000);
+        assert_eq!(
+            said(&got[0]),
+            [("mix.wav", Did::Trashed), ("Stems", Did::Trashed)]
+        );
+        let trashed = |a: &Activity| (a.count(Did::Trashed), a.folders(Did::Trashed));
+        assert_eq!(trashed(&got[0]), (1, 1), "a folder is not a file");
+
+        change(&d, "mia@example.com", 2 * h, |d| {
+            tree::rename(d, mix, Some(song), "mix.wav").unwrap();
+            // Thrown away and put back at once: it is new all the same.
+            let bass = file(d, song, "bass.wav");
+            tree::trash(d, bass).unwrap();
+            tree::rename(d, bass, Some(song), "bass.wav").unwrap();
+        });
+        let got = since(&d, &[song], T0 * 1000 + 600_000);
+        assert_eq!(
+            said(&got[0]),
+            [("bass.wav", Did::Added), ("mix.wav", Did::Moved)]
+        );
+        assert_eq!(said(&got[1]), [("Stems", Did::Trashed)]);
     }
 
     #[test]

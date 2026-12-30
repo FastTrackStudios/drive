@@ -4,7 +4,7 @@
 //! app's layout: names come from the usual keys (`title`, `name`, `label`),
 //! and what has no name is counted.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use loro::event::{Diff, DiffBatch, ListDiffItem};
 use loro::{
@@ -15,6 +15,13 @@ use loro::{
 /// So many turns of writing in one sitting are told apart (two people
 /// taking turns for hours); an even longer one shows its latest.
 pub(super) const MAX_RUNS: usize = 240;
+
+/// As many lines as a sitting is told in; the others are counted.
+pub(super) const MAX_LINES: usize = 40;
+
+/// As much as is shown of one text's changes: a book pasted in is not drawn
+/// whole.
+const MAX_CHARS: usize = 20_000;
 
 /// The keys a thing's name is under.
 const NAMES: [&str; 3] = ["title", "name", "label"];
@@ -33,6 +40,8 @@ const AROUND_CHARS: usize = 40;
 pub struct Look {
     /// Empty: nothing a person would see.
     pub lines: Vec<Line>,
+    /// How many lines there are besides.
+    pub more: usize,
     /// `false`: a very long sitting, of which these are the latest changes.
     pub whole: bool,
 }
@@ -159,7 +168,11 @@ impl Entry {
 #[derive(Default)]
 struct Found {
     texts: Vec<(ContainerID, Vec<Piece>)>,
+    /// Where in `texts` a text is.
+    text_index: HashMap<ContainerID, usize>,
     fields: Vec<Field>,
+    /// Where in `fields` a map's key is: an import changes tens of thousands.
+    field_index: HashMap<(ContainerID, String), usize>,
     things: Vec<Thing>,
     /// Things made in the sitting: said once, by name, not key by key.
     made: HashSet<ContainerID>,
@@ -170,9 +183,9 @@ impl Found {
     fn meanwhile(&mut self, diff: &DiffBatch) {
         for (id, change) in diff.iter() {
             if let Diff::Text(delta) = change
-                && let Some((_, pieces)) = self.texts.iter_mut().find(|(t, _)| t == id)
+                && let Some(at) = self.text_index.get(id)
             {
-                apply(pieces, delta, false);
+                apply(&mut self.texts[*at].1, delta, false);
             }
         }
     }
@@ -256,15 +269,13 @@ impl Found {
     }
 
     fn text(&mut self, copy: &LoroDoc, id: &ContainerID, delta: &[TextDelta]) {
-        let at = match self.texts.iter().position(|(t, _)| t == id) {
-            Some(at) => at,
-            None => {
-                let mut pieces = Vec::new();
-                push(&mut pieces, Mark::Kept, &text_at(copy, id));
-                self.texts.push((id.clone(), pieces));
-                self.texts.len() - 1
-            }
-        };
+        let next = self.texts.len();
+        let at = *self.text_index.entry(id.clone()).or_insert(next);
+        if at == next {
+            let mut pieces = Vec::new();
+            push(&mut pieces, Mark::Kept, &text_at(copy, id));
+            self.texts.push((id.clone(), pieces));
+        }
         apply(&mut self.texts[at].1, delta, true);
     }
 
@@ -297,11 +308,12 @@ impl Found {
             return;
         }
         let (was, is) = (say(&was), say(&is));
-        match self
-            .fields
-            .iter_mut()
-            .find(|f| f.key == key && f.holder == *holder)
-        {
+        let next = self.fields.len();
+        let at = *self
+            .field_index
+            .entry((holder.clone(), key.to_string()))
+            .or_insert(next);
+        match self.fields.get_mut(at) {
             Some(field) => field.is = is,
             None => self.fields.push(Field {
                 holder: holder.clone(),
@@ -379,6 +391,7 @@ impl Found {
             fields,
             things,
             made,
+            ..
         } = self;
         let mut out = Vec::new();
         let mut counts: BTreeMap<(String, Did), usize> = BTreeMap::new();
@@ -434,7 +447,7 @@ impl Found {
             } else {
                 out.push(Line::Text {
                     of,
-                    pieces: condensed(pieces),
+                    pieces: at_most(condensed(pieces), MAX_CHARS),
                 });
             }
         }
@@ -535,6 +548,15 @@ fn opaque(key: &str) -> bool {
     key.contains(':') || key.len() > 24 || digits == key.len() || (digits > 0 && key.len() > 8)
 }
 
+/// A value that is an id or a hash, not words: long, in one piece, with
+/// digits in it.
+fn id_like(s: &str) -> bool {
+    s.len() >= 20
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@'))
+        && s.chars().any(|c| c.is_ascii_digit())
+}
+
 fn shown(v: &LoroValue) -> Shown {
     // Milliseconds since the epoch, from 2001 on.
     let time = |n: i64| (1_000_000_000_000..10_000_000_000_000).contains(&n);
@@ -545,6 +567,7 @@ fn shown(v: &LoroValue) -> Shown {
         LoroValue::I64(n) => Shown::Words(n.to_string()),
         LoroValue::Double(n) if time(*n as i64) => Shown::Unsaid,
         LoroValue::Double(n) => Shown::Words(((n * 100.0).round() / 100.0).to_string()),
+        LoroValue::String(s) if id_like(s) => Shown::Unsaid,
         LoroValue::String(s) => match short(s, LINE_CHARS) {
             s if s.is_empty() => Shown::Nothing,
             s => Shown::Words(s),
@@ -624,8 +647,16 @@ fn take(rest: &mut VecDeque<Piece>, mut n: usize, mut each: impl FnMut(Mark, &st
 /// Apply a change to a marked text. The person's own (`own`) leaves marks;
 /// anybody else's only changes what the text is.
 fn apply(pieces: &mut Vec<Piece>, delta: &[TextDelta], own: bool) {
+    // What goes is read before what comes in its place; Loro says the
+    // latter first.
+    let mut steps: Vec<&TextDelta> = delta.iter().collect();
+    for i in 1..steps.len() {
+        if let (TextDelta::Insert { .. }, TextDelta::Delete { .. }) = (steps[i - 1], steps[i]) {
+            steps.swap(i - 1, i);
+        }
+    }
     let mut rest: VecDeque<Piece> = std::mem::take(pieces).into();
-    for d in delta {
+    for d in steps {
         match d {
             TextDelta::Retain { retain, .. } => {
                 take(&mut rest, *retain, |mark, text| push(pieces, mark, text));
@@ -671,6 +702,24 @@ fn condensed(pieces: Vec<Piece>) -> Vec<Piece> {
             }
         })
         .collect()
+}
+
+/// The first `chars` characters, and that there are more.
+fn at_most(pieces: Vec<Piece>, chars: usize) -> Vec<Piece> {
+    let mut left = chars;
+    let mut out = Vec::new();
+    for p in pieces {
+        let n = p.text.chars().count();
+        if n > left {
+            let start: String = p.text.chars().take(left).collect();
+            push(&mut out, p.mark, &start);
+            push(&mut out, Mark::Kept, "…");
+            break;
+        }
+        left -= n;
+        out.push(p);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -744,7 +793,35 @@ mod tests {
     }
 
     #[test]
+    fn what_goes_is_read_before_what_comes_in_its_place() {
+        let mut t = Vec::new();
+        push(&mut t, Mark::Kept, "Buy milk today");
+        // As Loro says it.
+        let delta = [
+            retain(4),
+            insert("bread"),
+            TextDelta::Delete { delete: 4 },
+            retain(6),
+        ];
+        apply(&mut t, &delta, true);
+        assert_eq!(marked(&t), "Buy [-milk][+bread] today");
+    }
+
+    #[test]
+    fn a_book_pasted_in_is_not_drawn_whole() {
+        let mut t = Vec::new();
+        push(&mut t, Mark::Removed, "é");
+        push(&mut t, Mark::Added, &"é".repeat(50));
+        assert_eq!(at_most(t.clone(), 51), t);
+        let cut = at_most(t, 11);
+        assert_eq!(marked(&cut), format!("[-é][+{}]…", "é".repeat(10)));
+    }
+
+    #[test]
     fn ids_are_not_words() {
+        assert!(id_like(&"0a1b".repeat(16)));
+        assert!(!id_like("Paper Boats, second mix of 2026"));
+        assert!(!id_like("Untitled"));
         assert!(opaque("01928374"));
         assert!(opaque("a8f3c2d19e"));
         assert!(opaque("studio:song:x"));
