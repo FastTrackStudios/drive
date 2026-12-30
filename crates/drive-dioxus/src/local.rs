@@ -135,7 +135,7 @@ pub fn use_file(target: impl Into<String>) -> UseFile {
     let target: String = target.into();
     let mut now = use_signal(|| FileNow::ASKED);
     let run = use_signal(|| Some(0u32));
-    let _ = use_resource(use_reactive(&target, move |target: String| {
+    let _asking = use_resource(use_reactive(&target, move |target: String| {
         // Read here, so that giving up and asking again start this anew.
         // The old asking is dropped then, which ends it.
         let wanted = run().is_some();
@@ -282,7 +282,7 @@ fn why_not_saved(e: &Error) -> String {
 pub fn use_saved(target: impl Into<String>) -> ReadSignal<Option<SaveState>> {
     let target: String = target.into();
     let mut now = use_signal(|| None::<SaveState>);
-    let _ = use_resource(use_reactive(&target, move |target: String| async move {
+    let _following = use_resource(use_reactive(&target, move |target: String| async move {
         now.set(None);
         if target.is_empty() {
             return;
