@@ -249,6 +249,40 @@ pub fn endpoint_capabilities(doc: &LoroDoc) -> std::collections::HashMap<String,
         .collect()
 }
 
+/// When `device` was last connected (`devices.<id>.seen`), written by the
+/// node as it goes away, when [`is_seen_later`]. `false`: nothing was
+/// written.
+pub fn set_seen(doc: &LoroDoc, device: &str, at: i64) -> loro::LoroResult<bool> {
+    match child(&doc.get_map("devices"), device) {
+        Some(m) if is_seen_later(doc, device, at) => m.insert("seen", at).map(|()| true),
+        _ => Ok(false),
+    }
+}
+
+/// Whether `at` is worth writing as when `device` was last there: a minute
+/// or more after what the registry says (one that comes and goes is not
+/// worth an edit each time), for a device it has.
+pub fn is_seen_later(doc: &LoroDoc, device: &str, at: i64) -> bool {
+    child(&doc.get_map("devices"), device).is_some_and(|m| at - n(&m, "seen") >= 60_000)
+}
+
+/// Device id → when it was last known to be there: as the node said it, or
+/// as the device itself did of its disks ([`report_volumes`]).
+pub fn last_seen(doc: &LoroDoc) -> std::collections::HashMap<String, i64> {
+    let map = doc.get_map("devices");
+    let mut out: std::collections::HashMap<String, i64> = map
+        .keys()
+        .filter_map(|k| Some((k.to_string(), n(&child(&map, &k)?, "seen"))))
+        .collect();
+    for v in volumes(doc) {
+        if let Some(seen) = out.get_mut(&v.device) {
+            *seen = (*seen).max(v.seen);
+        }
+    }
+    out.retain(|_, seen| *seen > 0);
+    out
+}
+
 /// A device's build group (docs/kache.md): devices of one group share
 /// their kache build caches (same OS and CPU, so the same keys: e.g.
 /// `linux-x86_64`, `darwin-arm64`). Empty: none.
@@ -1018,6 +1052,32 @@ mod tests {
         let ids: std::collections::HashSet<String> = (0..64).map(|_| new_id()).collect();
         assert_eq!(ids.len(), 64);
         assert!(ids.iter().all(|i| i.len() == 16));
+    }
+
+    #[test]
+    fn a_device_was_last_seen_when_it_went_away_or_told_of_its_disks() {
+        let d = LoroDoc::new();
+        assert!(!set_seen(&d, "gone", 5_000_000).unwrap());
+        assert!(devices(&d).is_empty());
+        add_device(&d, &dev("a")).unwrap();
+        assert!(last_seen(&d).is_empty());
+        let disk = |seen| Volume {
+            device: "a".into(),
+            name: "root".into(),
+            mount: "/".into(),
+            fs: "ext4".into(),
+            total: 1,
+            free: 1,
+            removable: false,
+            seen,
+        };
+        report_volumes(&d, "a", &[disk(1_000_000)]).unwrap();
+        assert_eq!(last_seen(&d)["a"], 1_000_000);
+        assert!(set_seen(&d, "a", 5_000_000).unwrap());
+        assert!(!set_seen(&d, "a", 5_030_000).unwrap(), "a moment later");
+        assert_eq!(last_seen(&d)["a"], 5_000_000);
+        report_volumes(&d, "a", &[disk(6_000_000)]).unwrap();
+        assert_eq!(last_seen(&d)["a"], 6_000_000);
     }
 
     #[test]

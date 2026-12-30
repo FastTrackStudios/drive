@@ -30,7 +30,7 @@ fn base(space: &str, device: &str) -> String {
 }
 
 /// A GET that also returns the JSON of an error answer (`state`, `why`).
-async fn get_any(url: String) -> Option<(u16, Value)> {
+pub async fn get_any(url: String) -> Option<(u16, Value)> {
     let (status, bytes) = crate::host::request("GET", &url, None, None).await?;
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     Some((status, v))

@@ -168,17 +168,20 @@ pub fn online(reg: &Doc) -> Vec<String> {
 
 /// What a connected agent says it speaks (its presence, protocol 4,
 /// docs/protocol.md): its version (3 when it says nothing) and its
-/// capabilities (`None`: unknown, an agent of version 3).
+/// capabilities (`None`: unknown, an agent of version 3); and which build
+/// of Drive it is (`None`: an earlier one, which does not say).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Speaks {
     pub version: u32,
     pub capabilities: Option<Vec<String>>,
+    pub build: Option<String>,
 }
 
 /// What one presence's data says it speaks; `None` when it is no device's
 /// agent (a browser, an app).
 pub fn speaks_of(data: &Value) -> Option<(String, Speaks)> {
     let device = data.get("device")?.as_str()?.to_string();
+    let build = data["build"].as_str().map(str::to_string);
     let speaks = match data.get("protocol").and_then(Value::as_u64) {
         Some(v) => Speaks {
             version: v as u32,
@@ -192,10 +195,12 @@ pub fn speaks_of(data: &Value) -> Option<(String, Speaks)> {
                     })
                     .unwrap_or_default(),
             ),
+            build,
         },
         None => Speaks {
             version: 3,
             capabilities: None,
+            build,
         },
     };
     Some((device, speaks))
@@ -563,6 +568,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
     let up = online(&reg);
     let cur = folder.as_deref().and_then(tree::parse_id);
     let base = cur.map(|c| tree::path_of(&f, c)).unwrap_or_default();
+    let on_disk = cur.and_then(|c| crate::working::of_entry(&f, &r, c));
     let items: Vec<Item> = tree::children(&f, cur)
         .iter()
         .map(|e| {
@@ -620,6 +626,13 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
     rsx! {
         div { class: "viewhead",
             div { class: "actions",
+                if let Some(d) = on_disk {
+                    span {
+                        class: if up.contains(&d.copy.device) { "badge on" } else { "badge" },
+                        title: "{d.real}",
+                        "Working copy on {d.device}"
+                    }
+                }
                 input {
                     class: "newfolder",
                     placeholder: "New folder",
@@ -644,6 +657,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
                 }
             }
         }
+        crate::working::FolderState { files: files.clone(), reg: reg.clone(), folder: cur }
         if !status.is_empty() {
             p { class: "status", "{status}" }
         }
@@ -909,6 +923,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
                 span { class: "count", "{l.files} files · {human(l.bytes.max(0) as u64)}" }
             }
         }
+        crate::working::PlaceState { space: space.clone(), location: loc.clone(), path: path.clone() }
         if path.trim_matches('/').is_empty() {
             LocationIgnores { reg: reg.clone(), loc: loc.clone() }
         }
@@ -1218,6 +1233,9 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 Row { k: "Where", v: where_ }
+                if let Src::Tree { id, .. } = &item.src {
+                    crate::working::OnDiskRow { space: space.clone(), id: id.clone() }
+                }
                 if let Some(h) = &item.available {
                     Row { k: "Reachable", v: "anywhere (kept on the node)".to_string() }
                     ShareLink { hash: h.clone(), name: item.name.clone() }
@@ -1916,7 +1934,7 @@ fn ShareLink(hash: String, name: String) -> Element {
 }
 
 #[component]
-fn Row(k: String, v: String) -> Element {
+pub fn Row(k: String, v: String) -> Element {
     rsx! {
         div { class: "irow",
             span { class: "ik", "{k}" }
@@ -2144,7 +2162,7 @@ mod tests {
     fn an_older_device_or_one_lacking_a_capability_wants_updating() {
         let all: std::collections::HashMap<String, Speaks> = [
             serde_json::json!({ "device": "nas", "agent": true }),
-            serde_json::json!({ "device": "mac", "protocol": 4, "capabilities": ["browse", "provide"] }),
+            serde_json::json!({ "device": "mac", "protocol": 4, "capabilities": ["browse", "provide"], "build": "26.12.1" }),
             serde_json::json!({ "device": "pc", "protocol": 4, "capabilities": ["provide"] }),
             serde_json::json!({ "focus": "x" }),
         ]
@@ -2152,6 +2170,8 @@ mod tests {
         .filter_map(speaks_of)
         .collect();
         assert_eq!(all.len(), 3, "a browser's presence is no device");
+        assert_eq!(all["mac"].build.as_deref(), Some("26.12.1"));
+        assert_eq!(all["pc"].build, None);
         assert_eq!(
             needs_update(&all, "nas", None).as_deref(),
             Some("it speaks protocol 3, other computers here 4")

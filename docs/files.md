@@ -74,6 +74,7 @@ for the new device's key.
 | **Cloud only** | In the tree; its bytes are not on this device. Opening it downloads it. |
 | **Downloading** | Being fetched. |
 | **Local** | Its bytes are in this device's cache (may be evicted when space is short). |
+| **Here** | A plain file on this disk, in a folder this device has a working copy of ([working-copies.md](working-copies.md)). |
 | **Pinned** | Always kept here ("Make available offline"). |
 | **Uploading** | Changed here; its blob is going to storage. |
 | **Synced** | Its blob is in at least one storage the placement asks for. |

@@ -1,5 +1,5 @@
 /* Rules: the list, a rule's page, the editor (docs/rules.md). */
-.rules .primary.small, .redit .primary.small, .editorfoot .primary.small { height: 30px; padding: 0 12px; border-radius: 9px; font-size: 13px; }
+.rules .primary.small, .redit .primary.small, .editorfoot .primary.small, .confirm .primary.small { height: 30px; padding: 0 12px; border-radius: 9px; font-size: 13px; }
 .rules .primary.ruledanger { color: #fca5a5; }
 .rules select, .rules input:not([type=checkbox]), .redit select, .redit input:not([type=checkbox]) {
   height: 32px; border-radius: 9px; border: 1px solid var(--rule); background: var(--surface);
@@ -27,6 +27,16 @@
 .segmented .mode-button.on { background: var(--surface); color: var(--ink); }
 .segmented .mode-button.on.golive { background: rgba(240,194,75,.2); color: #f5d68a; }
 .confirm { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-radius: 12px; background: rgba(240,194,75,.1); border: 1px solid rgba(240,194,75,.3); color: #f5d68a; font-size: 13.5px; margin: 8px 0; flex-basis: 100%; }
+/* What a folder has for a person to settle (src/settle.rs). */
+.confirm.settle { margin: 8px 18px 4px; }
+.settle .what { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.settle .names { display: block; color: var(--ink-3); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settle .primary { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settle .primary:disabled { opacity: .45; cursor: not-allowed; }
+@media (max-width: 599px) {
+  .confirm.settle { margin: 8px 12px 4px; }
+  .settle .primary.small { height: 40px; flex: 1 1 auto; }
+}
 
 .rulehead .back { color: var(--ink-2); font-weight: 600; font-size: 14px; }
 .rulebar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }

@@ -211,6 +211,9 @@ pub enum State {
     Local,
     /// Always kept here.
     Pinned,
+    /// A plain file on this disk: in a folder this device has a working
+    /// copy of.
+    InPlace,
     /// Changed here; going to storage.
     Uploading,
     /// Made on another device; its bytes have not arrived anywhere yet.
@@ -225,6 +228,7 @@ impl State {
             State::Downloading => "downloading",
             State::Local => "local",
             State::Pinned => "pinned",
+            State::InPlace => "here",
             State::Uploading => "uploading",
             State::Waiting => "waiting",
             State::Folder => "folder",
@@ -237,6 +241,7 @@ impl State {
             State::Downloading => "↓",
             State::Local => "✓",
             State::Pinned => "●",
+            State::InPlace => "⌂",
             State::Uploading => "↑",
             State::Waiting => "…",
             State::Folder => " ",
@@ -303,6 +308,8 @@ pub struct Agent {
     peers: std::sync::OnceLock<std::sync::Weak<crate::apps::Apps>>,
     /// The working copies' files by hash, for peers ([`crate::working`]).
     pub(crate) working_files: crate::working::by_hash::ByHash,
+    /// When they were last looked through, for this device's presence.
+    pub(crate) looked: crate::working::status::Looked,
     pub(crate) working: crate::working::Memory,
     /// Woken when a working copy should be reconciled soon: a file of one
     /// changed before its upload, so the tree points at bytes nobody has
@@ -414,6 +421,7 @@ impl Agent {
             in_flight: Default::default(),
             peers: Default::default(),
             working_files: Default::default(),
+            looked: Default::default(),
             working: Default::default(),
             reconcile_soon: tokio::sync::Notify::new(),
         }
@@ -442,8 +450,10 @@ impl Agent {
             &self.space_id,
             serde_json::json!({ "hue": 175, "data": {
                 "device": cfg.device_id, "agent": true,
+                "build": env!("CARGO_PKG_VERSION"),
                 // Protocol 4: what this agent speaks (MCP `devices`, the app).
-                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES
+                "protocol": drive_proto::VERSION, "capabilities": drive_proto::CAPABILITIES,
+                "working": self.looked.said()
             } })
             .to_string(),
         );
@@ -542,12 +552,22 @@ impl Agent {
         if self.is_busy(&e.hash, State::Downloading) {
             return State::Downloading;
         }
+        if self.is_in_place(e) {
+            return State::InPlace;
+        }
         match (self.is_cached(&e.hash), self.is_pinned(e)) {
             (true, true) => State::Pinned,
             (true, false) => State::Local,
             (false, _) if self.not_stored_yet(&e.hash) => State::Waiting,
             (false, _) => State::Cloud,
         }
+    }
+
+    /// Whether a file of the tree is in a folder on this disk
+    /// ([`Agent::in_place`]).
+    fn is_in_place(&self, e: &Entry) -> bool {
+        let at = tree::path_of(&self.files, e.id);
+        matches!(self.spot(&at), Some(crate::adopt::Spot::Here { path, .. }) if path.is_file())
     }
 
     /// Whether blob `hash` is held only on devices' own disks so far: saved

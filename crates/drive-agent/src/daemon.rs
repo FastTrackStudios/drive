@@ -217,6 +217,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     let mut reconcile_due: Option<tokio::time::Instant> =
         Some(tokio::time::Instant::now() + Duration::from_secs(10));
     let mut last_reconcile = tokio::time::Instant::now();
+    // What waits to be sent, for the others to see (crate::working::status).
+    let saying = Busy::default();
+    let mut last_said = tokio::time::Instant::now();
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
@@ -312,6 +315,12 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                         refresh_devices(&a, &view);
                         last_view = tokio::time::Instant::now() - Duration::from_secs(30);
                     }
+                    // What to do with files a pass held back (the Drive app,
+                    // `drive working --allow-deletes`).
+                    if a.has_new_answer() {
+                        let at = tokio::time::Instant::now() + Duration::from_secs(1);
+                        reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
+                    }
                     // A site added or removed (the Drive app, another device).
                     let now: Vec<String> = drive_files::sites::listed(&a.space).into_keys().collect();
                     if now != listed {
@@ -356,11 +365,17 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
             _ = a.reconcile_soon.notified() => {
                 // A working copy's file changed before its upload reached
                 // the node: its next pass sends the new bytes.
+                if a.looked.note_change() {
+                    a.announce();
+                }
                 let at = tokio::time::Instant::now() + Duration::from_secs(2);
                 reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
             }
             Some(id) = changed.recv() => {
                 if a.my_working_copies().iter().any(|w| w.location == id) {
+                    if a.looked.note_change() {
+                        a.announce();
+                    }
                     let at = tokio::time::Instant::now() + Duration::from_secs(5);
                     reconcile_due = Some(reconcile_due.map_or(at, |d| d.min(at)));
                 }
@@ -444,6 +459,7 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let a = a.clone();
                     tokio::spawn(async move {
                         let _busy = busy;
+                        let began = drive_files::now_ms();
                         for w in a.my_working_copies() {
                             match a.reconcile(&w).await {
                                 Ok(r) if r != crate::working::Reconciled::default() => tracing::info!(
@@ -461,6 +477,18 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                                 Err(e) => tracing::warn!(working.root = %w.root, error = %e, "a working copy did not reconcile"),
                             }
                         }
+                        a.looked.done(began);
+                        a.announce();
+                    });
+                }
+                if now.duration_since(last_said) > Duration::from_secs(5)
+                    && let Some(busy) = saying.claim()
+                {
+                    last_said = now;
+                    let a = a.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _busy = busy;
+                        a.say_waiting();
                     });
                 }
                 if now.duration_since(last_sites) > Duration::from_secs(60) && sites_due.is_none() {
