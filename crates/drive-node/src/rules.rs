@@ -983,6 +983,7 @@ mod tests {
                 f
             })
             .await
+            .unwrap()
     }
 
     async fn in_trash(rooms: &Rooms, id: loro::TreeID) -> bool {
@@ -1001,6 +1002,7 @@ mod tests {
                 id
             })
             .await
+            .unwrap()
     }
 
     /// "Not modified for 30 days: into the Trash."
