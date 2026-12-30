@@ -848,7 +848,15 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
     let locations = space::locations(&r);
     let l = locations.iter().find(|x| x.id == loc).cloned();
     // Refetched whenever the location's index changes.
-    let index = l.as_ref().map(|l| l.index.clone()).unwrap_or_default();
+    let holder_up = l
+        .as_ref()
+        .is_some_and(|l| space::location_online(&r, l, &online(&reg)));
+    let index = (
+        l.as_ref()
+            .map(|l| (l.index.clone(), l.built))
+            .unwrap_or_default(),
+        holder_up,
+    );
     let key = format!("{space}/{loc}/{path}");
     let kept = use_hook(|| CopyValue::new(lately(&key)));
     let (sp, lc, pt) = (space.clone(), loc.clone(), path.clone());
@@ -882,7 +890,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
             }
         };
     };
-    let holder_up = online(&reg).contains(&l.device);
+
     let folder_name = path
         .rsplit('/')
         .next()
@@ -909,7 +917,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
             show_at: false,
             empty: if failed {
                 "This folder could not be read."
-            } else if l.index.is_empty() {
+            } else if l.index.is_empty() && l.built == 0 {
                 "Not indexed yet."
             } else {
                 "This folder is empty."
@@ -1238,7 +1246,7 @@ pub fn Inspector(space: String) -> Element {
             crate::browse::InspectorActions { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::tags::ItemTags { key: "{item.key()}", space: space.clone(), item: item.clone() }
             if !item.dir {
-                ItemComments { item: item.clone(), download: download.clone() }
+                ItemComments { space: space.clone(), item: item.clone(), download: download.clone() }
             }
             if let Some(k) = &item.kept {
                 section { class: "isec warn",
@@ -2030,7 +2038,33 @@ fn TreeCopies(
 /// An item's comments, with a player for audio and video so a note can
 /// be pinned to a moment (and a moment played back).
 #[component]
-fn ItemComments(item: Item, download: Option<String>) -> Element {
+fn ItemComments(space: String, item: Item, download: Option<String>) -> Element {
+    use drive_files::projects as proj;
+    let reg = use_doc(space_doc(&space));
+    let files = use_doc(files_doc(&space));
+    let place = match &item.src {
+        Src::Tree { id, .. } => {
+            tree::parse_id(id).map(|id| (proj::TREE, tree::path_of(&files.loro(), id)))
+        }
+        Src::Index { location, path, .. } => Some((location.as_str(), path.clone())),
+        _ => None,
+    };
+    let on_a_link = place.is_some_and(|(location, path)| {
+        let r = reg.loro();
+        proj::projects(&r).iter().any(|project| {
+            project
+                .parts
+                .iter()
+                .any(|p| p.space.is_empty() && p.location == location && p.contains(&path))
+                && proj::shares(&r, &project.id).iter().any(|l| {
+                    l.comments
+                        && (l.expires == 0 || l.expires > drive_files::now_ms())
+                        && (l.kinds.is_empty()
+                            || l.kinds.contains(&item.kind.id)
+                            || l.kinds.contains(&item.kind.parent))
+                })
+        })
+    });
     let (target, version) = match &item.src {
         Src::Tree { id, hash } => (
             drive_spine::comments::Target::File(id.clone()),
@@ -2074,7 +2108,7 @@ fn ItemComments(item: Item, download: Option<String>) -> Element {
                     audio { id: "{player_id}", class: "iplayer", controls: true, preload: "none", src: download.clone().unwrap_or_default() }
                 }
             }
-            drive_dioxus::comments::CommentsPanel { key: "{item.key()}", target, version, player }
+            drive_dioxus::comments::CommentsPanel { key: "{item.key()}", target, version, player, on_a_link }
         }
     }
 }

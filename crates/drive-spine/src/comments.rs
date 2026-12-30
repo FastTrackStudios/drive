@@ -99,6 +99,15 @@ pub struct Comment {
     pub deleted: bool,
     /// The file version (content hash) it was made on, if a file.
     pub version: String,
+    /// The link it was written on (its id, never its token); empty: in the
+    /// org.
+    pub link: String,
+    /// A member lets links show it (a thread's first comment says it for
+    /// the whole thread).
+    pub shown: bool,
+    /// Whether links show it was never said: it is from before comments
+    /// kept that.
+    pub unsaid: bool,
     pub anchor: Anchor,
 }
 
@@ -249,7 +258,19 @@ pub fn add(doc: &LoroDoc, c: New, now: i64) -> loro::LoroResult<String> {
     m.insert("created", now)?;
     m.insert("body", c.body)?;
     m.insert("version", c.version)?;
+    m.insert("shown", false)?;
     put_anchor(&m, &c.anchor)?;
+    Ok(id)
+}
+
+/// [`add`], by whoever holds a link: `link` is its id, never its token.
+pub fn add_from(doc: &LoroDoc, c: New, link: &str, now: i64) -> loro::LoroResult<String> {
+    let id = add(doc, c, now)?;
+    if !link.is_empty()
+        && let Some(m) = comment_map(doc, &id)
+    {
+        m.insert("link", link)?;
+    }
     Ok(id)
 }
 
@@ -276,6 +297,24 @@ pub fn resolve(doc: &LoroDoc, id: &str, on: bool, by: &str, now: i64) -> loro::L
     Ok(())
 }
 
+/// Let links show a thread written in the org (by its first comment), or
+/// keep it in the org again.
+pub fn show(doc: &LoroDoc, id: &str, on: bool) -> loro::LoroResult<()> {
+    if let Some(m) = comment_map(doc, id) {
+        m.insert("shown", on)?;
+    }
+    Ok(())
+}
+
+/// The threads of a file from before comments kept whether links show them,
+/// which nobody has decided on since ([`show`] decides).
+pub fn unsaid(threads: &[Thread]) -> impl Iterator<Item = &Thread> {
+    threads.iter().filter(|t| {
+        let kept = !t.root.deleted || t.replies.iter().any(|r| !r.deleted);
+        t.root.unsaid && t.root.link.is_empty() && kept
+    })
+}
+
 /// Delete a comment (its replies stay readable under "deleted").
 pub fn delete(doc: &LoroDoc, id: &str) -> loro::LoroResult<()> {
     if let Some(m) = comment_map(doc, id) {
@@ -299,6 +338,9 @@ fn read(m: &LoroMap) -> Comment {
         resolved_at: n(m, "resolved_at"),
         deleted: b(m, "deleted"),
         version: s(m, "version"),
+        link: s(m, "link"),
+        shown: b(m, "shown"),
+        unsaid: m.get("shown").is_none(),
         anchor: read_anchor(m),
     }
 }
@@ -475,6 +517,46 @@ mod tests {
             version: "v1",
             parent,
         }
+    }
+
+    #[test]
+    fn older_comments_await_a_choice() {
+        let d = LoroDoc::new();
+        let old = add(&d, new("Louder", Anchor::Whole, None), 1).unwrap();
+        comment_map(&d, &old).unwrap().delete("shown").unwrap();
+        add(&d, new("New", Anchor::Whole, None), 2).unwrap();
+        add_from(&d, new("On it", Anchor::Whole, None), "link-1", 3).unwrap();
+        let undecided = |d: &LoroDoc| -> Vec<String> {
+            unsaid(&threads(d)).map(|t| t.root.id.clone()).collect()
+        };
+        assert_eq!(undecided(&d), [old.as_str()]);
+        show(&d, &old, false).unwrap();
+        assert!(undecided(&d).is_empty());
+    }
+
+    #[test]
+    fn a_comment_keeps_its_link_and_whether_links_show_it() {
+        let d = LoroDoc::new();
+        let sent = add_from(&d, new("Louder", Anchor::Whole, None), "link-1", 1).unwrap();
+        let ours = add(&d, new("Check the bass", Anchor::Whole, None), 2).unwrap();
+        show(&d, &ours, true).unwrap();
+        d.commit();
+        let copy = LoroDoc::new();
+        copy.import(&d.export(loro::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let read: Vec<_> = all(&copy)
+            .into_iter()
+            .map(|c| (c.id, c.link, c.shown))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (sent, "link-1".into(), false),
+                (ours.clone(), String::new(), true)
+            ]
+        );
+        show(&d, &ours, false).unwrap();
+        assert!(!all(&d)[1].shown);
     }
 
     #[test]
