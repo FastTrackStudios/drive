@@ -24,6 +24,7 @@ use crate::browser::{
     Content, Inspector, NotSaved, Preview, any_not_saved, app_label, device_icon, get, online,
     plural, project_icon, s, sign_in, sign_in_words, use_edits_provider, use_quick_look,
 };
+use crate::carry::Carry;
 use crate::mobile::{self, MobileHost, Naming};
 use crate::nav::{
     At, InTab, Nav, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
@@ -162,7 +163,8 @@ pub fn Browser() -> Element {
     });
     let navs = use_context_provider(|| Navs::new(store));
     use_quick_look(navs);
-    crate::select::use_pick_keys(navs);
+    let carry = crate::carry::use_carry_provider();
+    crate::select::use_pick_keys(navs, carry);
     // A phone's pill, round button and uploads (crate::mobile).
     let uploads = mobile::use_uploads_provider();
     crate::send::use_sending_provider();
@@ -201,7 +203,7 @@ pub fn Browser() -> Element {
     let sidebar_state = use_hook(load_sidebar);
     let switch = ctx.clone();
     rsx! {
-        div { class: "window",
+        crate::carry::Carried {
             AppShell {
                 layout,
                 kinds,
@@ -603,7 +605,7 @@ fn PlaceCrumbs(space: String) -> Element {
                     }
                     match p {
                         Some(p) if i < last => rsx! {
-                            button { class: "crumb", title: "{name}", onclick: move |_| nav.go(p.clone()), "{name}" }
+                            Crumb { space: space.clone(), name, to: p }
                         },
                         _ => rsx! {
                             span { class: if i == last { "crumbtext here" } else { "crumbtext" }, title: "{name}", "{name}" }
@@ -611,6 +613,25 @@ fn PlaceCrumbs(space: String) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A folder in the path: a press goes there, and it takes what is let go
+/// on it.
+#[component]
+fn Crumb(space: String, name: String, to: Place) -> Element {
+    let nav = use_nav();
+    let carry = use_context::<Carry>();
+    let lit = carry.lit(&space, &to);
+    let over = to.clone();
+    rsx! {
+        button {
+            class: if lit { "crumb into" } else { "crumb" },
+            title: "{name}",
+            onpointermove: move |_| carry.over(&space, &over),
+            onclick: move |_| nav.go(to.clone()),
+            "{name}"
         }
     }
 }
@@ -894,10 +915,16 @@ pub fn PlaceRow(
         return rsx! {};
     }
     let pad = if rail { 0 } else { 8 + depth * 14 };
+    // The Drive takes what is let go on it.
+    let carry = use_context::<Carry>();
+    let org = use_drive().org.clone();
+    let lit = at.within.is_none() && carry.lit(&org, &at.place);
+    let over = at.clone();
     let class = format!(
-        "as-sidebar-item drive-row{}{}",
+        "as-sidebar-item drive-row{}{}{}",
         if on { " on" } else { " as-hov" },
-        if rail { " rail" } else { "" }
+        if rail { " rail" } else { "" },
+        if lit { " into" } else { "" }
     );
     let title = if rail {
         label.clone()
@@ -915,6 +942,11 @@ pub fn PlaceRow(
             "aria-current": if on { "page" } else { "false" },
             title: "{title}",
             style: "padding-left: {pad}px;",
+            onpointermove: move |_| {
+                if over.within.is_none() {
+                    carry.over(&org, &over.place);
+                }
+            },
             onkeydown: {
                 let go = go.clone();
                 move |e: KeyboardEvent| {

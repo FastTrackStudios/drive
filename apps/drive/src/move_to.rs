@@ -95,6 +95,26 @@ fn folders(
     found
 }
 
+/// Whether `to` can take `ids`: the rules of [`folders`], asked of one.
+pub fn takes(
+    files: &LoroDoc,
+    adoptions: &[Adoption],
+    copies: &[WorkingCopy],
+    ids: &[TreeID],
+    to: Option<TreeID>,
+) -> bool {
+    if !ids.iter().any(|&id| tree::parent_of(files, id) != to) {
+        return false;
+    }
+    let Some(to) = to else { return true };
+    let path = tree::path_of(files, to);
+    let shut = ids.iter().copied().chain(twice(files, copies, ids));
+    tree::entry(files, to).is_some_and(|e| e.dir)
+        && !tree::in_trash(files, to)
+        && !matches!(adopt::place(adoptions, &path), adopt::Place::Inside { .. })
+        && !shut.into_iter().any(|f| tree::is_within(files, to, f))
+}
+
 /// The folder's name, the top's being Drive.
 fn name_of(files: &LoroDoc, at: Option<TreeID>) -> String {
     at.and_then(|id| tree::entry(files, id))
@@ -188,7 +208,8 @@ fn follow(files: &Doc, reg: &Doc, was: &[(TreeID, String)]) {
     }
 }
 
-fn go(shell: Shell, nav: Nav, files: &Doc, reg: &Doc, ids: &[TreeID], to: Option<TreeID>) {
+/// Move them, say so and offer it back.
+pub fn go(shell: Shell, nav: Nav, files: &Doc, reg: &Doc, ids: &[TreeID], to: Option<TreeID>) {
     let was = paths(&files.peek(), ids);
     let kept = adopt::adoptions(&reg.peek());
     let moved = files
@@ -258,6 +279,41 @@ mod tests {
         assert!(names(&[songs], Some(takes)).is_empty());
         assert_eq!(name_of(&d, None), "Drive");
         assert_eq!(name_of(&d, Some(takes)), "Take 10");
+    }
+
+    #[test]
+    fn a_folder_takes_what_is_let_go_on_it() {
+        let d = LoroDoc::new();
+        let songs = tree::mkdir(&d, None, "Songs").unwrap();
+        let demos = tree::mkdir(&d, Some(songs), "Demos").unwrap();
+        let films = tree::mkdir(&d, None, "Films").unwrap();
+        let note = tree::create_file(&d, Some(songs), "note.txt").unwrap();
+        let old = tree::mkdir(&d, None, "Old").unwrap();
+        tree::trash(&d, old).unwrap();
+        let bin = tree::lookup(&d, None, tree::TRASH).unwrap().id;
+        let kept = [kept_at("Films")];
+        let ok = |ids: &[TreeID], to| takes(&d, &kept, &[], ids, to);
+        assert!(ok(&[note], None) && ok(&[note], Some(demos)));
+        // Some of them are there already: the others go.
+        assert!(ok(&[note, demos], None) && ok(&[note, films], None));
+        // Where it is, itself and what is in it, a file, the Trash, a
+        // computer's own folder.
+        assert!(!ok(&[note], Some(songs)));
+        assert!(!ok(&[songs], Some(songs)) && !ok(&[songs], Some(demos)));
+        assert!(!ok(&[demos], Some(note)));
+        assert!(!ok(&[note], Some(bin)) && !ok(&[note], Some(old)));
+        assert!(!ok(&[note], Some(films)));
+        // Nor a folder inside another copy on the same disk.
+        let copy = |root: TreeID| WorkingCopy {
+            root: tree::id_string(root),
+            device: "studio".into(),
+            location: "l1".into(),
+            sub: String::new(),
+            added: 1,
+        };
+        let inner = tree::mkdir(&d, None, "Inner").unwrap();
+        let copies = [copy(inner), copy(songs)];
+        assert!(!takes(&d, &[], &copies, &[inner], Some(demos)));
     }
 
     #[test]

@@ -379,8 +379,8 @@ async fn a_shared_file_being_hashed_says_not_yet_and_then_downloads() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let file = format!("part={part}&path=slow.zip");
-    let waits = format!("data-ready=\"/s/home/{token}/ready?{file}\"");
-    assert!(page.contains(&waits), "{page}");
+    // (Its script asks `/ready` before it starts a download.)
+    assert!(page.contains("'/ready'"), "{page}");
 
     let ready = format!("{link}/ready?{file}");
     let (st, _, _) = get(ready.clone(), None).await;
