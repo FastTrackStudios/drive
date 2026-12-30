@@ -2223,6 +2223,7 @@ fn print_pins(pins: &[drive_local::Pin]) {
         let how = match p.how {
             drive_local::How::Local => "in place",
             drive_local::How::Cached | drive_local::How::Fetched => "cached",
+            drive_local::How::Arriving => "arriving",
         };
         out(format!("  {} ({}, {how})", p.path.display(), human(p.size)));
         for h in &p.holders {

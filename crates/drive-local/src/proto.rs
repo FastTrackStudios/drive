@@ -15,20 +15,27 @@
 //! {"id":9,"op":"pins"}
 //! {"id":10,"op":"status"}
 //! {"id":11,"op":"index","index":"list","location":"loc-1","dir":"Kits"}
+//! {"id":12,"op":"stream","targets":["Samples:Song/Kick.wav","Samples:Song/Snare.wav"]}
+//! {"id":13,"op":"stream_plan","stream":12,"parts":[{"file":0,"start":0,"end":N,"at_ms":0,"len_ms":MS}]}
+//! {"id":14,"op":"stream_at","stream":12,"at_ms":61000}
+//! {"id":15,"op":"stream_need","stream":12,"file":1,"start":0,"end":4096}
+//! {"id":16,"op":"stream_end","stream":12}
 //! ```
 //!
 //! The agent answers each request once, `{"id":N,"ok":…}` or
 //! `{"id":N,"err":"…"}`, and sends events beside the answers:
 //! `{"event":"progress",…}` / `{"event":"done",…}` for a warm job (whose
 //! id is the warm request's id) and `{"event":"changed",…}` for a watch
-//! (whose id is the watch request's id). A job's answer always comes
-//! before its first event.
+//! (whose id is the watch request's id), and `{"event":"stream",…}` for a
+//! stream. A job's answer always comes before its first event.
 
 mod saving;
+mod stream;
 
 use serde::{Deserialize, Serialize};
 
 pub use saving::{Kept, SaveAs, SaveState, SaveStatus, Saved};
+pub use stream::{CHUNK, FileFailed, Part, StreamFile, StreamProgress, Streaming, Streams, chunks};
 
 /// A request: the app's id for it and what it asks.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -140,6 +147,32 @@ pub enum Op {
     /// beside the agent asks it, so that only the running agent opens its
     /// index database.
     Index(IndexOp),
+    // ── Files read while they arrive (an agent that says `stream`). ──
+    /// Start: the answer names the files, each of its full size already.
+    Stream(Streaming),
+    /// When each part plays, once the files' headers are read.
+    StreamPlan {
+        stream: u64,
+        parts: Vec<Part>,
+        #[serde(default)]
+        at_ms: u64,
+    },
+    /// It plays from here now.
+    StreamAt {
+        stream: u64,
+        at_ms: u64,
+    },
+    /// These bytes before all others; answered when they are here.
+    StreamNeed {
+        stream: u64,
+        file: u32,
+        start: u64,
+        end: u64,
+    },
+    /// Done with it: what has not come does not.
+    StreamEnd {
+        stream: u64,
+    },
     /// Save a file the app has written ([`Saved`]). Saves on one connection
     /// go one after another, in the order they came.
     Save(SaveAs),
@@ -310,6 +343,8 @@ pub enum How {
     Cached,
     /// Fetched just now into this device's cache.
     Fetched,
+    /// On its way: of its full size, with holes (`Op::Stream`).
+    Arriving,
 }
 
 /// A Drive file as a real local path, and what Drive knows it as.
@@ -379,6 +414,8 @@ pub mod can {
     /// It answers every request that carries an id, also one it does not
     /// know (with an error).
     pub const ANSWERS_ALL: &str = "answers_all";
+    /// Files can be read while they arrive (`Op::Stream`).
+    pub const STREAM: &str = "stream";
     /// `save` and `keep`.
     pub const SAVE: &str = "save";
     /// `state`.
@@ -609,6 +646,8 @@ pub enum Event {
         target: String,
         device: String,
     },
+    /// How files read while they arrive are going.
+    Stream(StreamProgress),
     /// Where a file is saved changed ([`Op::State`] with `watch`).
     State {
         watch: u64,

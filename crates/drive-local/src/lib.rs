@@ -19,6 +19,7 @@
 //! [`Client`] lives (its lease): the agent never evicts it. Dropping the
 //! client (or the process ending) ends every lease it held.
 
+mod arriving;
 mod opening;
 mod private;
 pub mod proto;
@@ -34,11 +35,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use arriving::{Arriving, Reader, Stream};
 pub use opening::{Opening, Step};
 pub use proto::{
-    AgentInfo, Event, FileProgress, FileState, FpChanges, FpFetched, FpItem, FpPage, Holder, How,
-    Kept, LocalFile, OpenOptions, Pin, Priority, Progress, Resolved, SaveAs, SaveState, SaveStatus,
-    Saved, Started, Status, Warm,
+    AgentInfo, CHUNK, Event, FileFailed, FileProgress, FileState, FpChanges, FpFetched, FpItem,
+    FpPage, Holder, How, Kept, LocalFile, OpenOptions, Part, Pin, Priority, Progress, Resolved,
+    SaveAs, SaveState, SaveStatus, Saved, Started, Status, StreamFile, StreamProgress, Streaming,
+    Streams, Warm, chunks,
 };
 use proto::{Message, Op, PortFile, Request};
 pub use saving::StateWatch;
@@ -181,7 +184,15 @@ impl Inner {
     }
 
     fn call_value(&self, op: Op, timeout: Option<Duration>) -> Result<serde_json::Value> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.call_as(self.new_id(), op, timeout)
+    }
+
+    fn new_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A request under an id of [`Inner::new_id`].
+    fn call_as(&self, id: u64, op: Op, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let (tx, rx) = mpsc::channel();
         self.waiting.lock().expect("waiting").insert(id, tx);
         // Checked after the waiter is in: a reader that stopped before it
@@ -264,6 +275,7 @@ fn read_loop(inner: Arc<Inner>, conn: Conn) {
                     | Event::Unreachable { watch, .. }
                     | Event::Reachable { watch, .. }
                     | Event::State { watch, .. } => (*watch, false),
+                    Event::Stream(p) => (p.stream, false),
                 };
                 let mut subs = inner.subs.lock().expect("subs");
                 if let Some(tx) = subs.get(&id)
@@ -414,6 +426,16 @@ impl Client {
     /// kept, and the next open goes on from there.
     pub fn open_progress(&self, target: &str) -> Result<Opening> {
         Opening::start(self, target)
+    }
+
+    /// Read files while they arrive: a song's tracks on another computer
+    /// play as soon as their first seconds are here. Every file is on this
+    /// disk at its full size at once ([`Stream::files`]), its header comes
+    /// first; then say when each part of it plays ([`Stream::plan`]) and
+    /// the bytes come in that order. [`Stream::next`] says how much can be
+    /// played already, and when it is safe to start.
+    pub fn stream(&self, what: Streaming) -> Result<Stream> {
+        Stream::start(self, what)
     }
 
     /// Many files in one call (a session's media list), in order; each
