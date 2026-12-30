@@ -25,7 +25,9 @@ use crate::common::{Nothing, Waiting, ask, human, undoable};
 use crate::folder::as_window;
 use crate::nav::{Nav, Place};
 use crate::newest::{Sources, use_newest, use_sources};
-use crate::project_list::{Holder, Holders, KINDS, Reachable, Spot, kind_label, part_name, reach};
+use crate::project_list::{
+    Holder, Holders, KINDS, Reachable, Spot, kind_label, part_name, reach, use_lost,
+};
 
 const PENCIL: Icon = Icon(&["M12 20h9", "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"]);
 
@@ -36,6 +38,7 @@ const NEWEST: usize = 8;
 pub fn ProjectView(space: String, id: String) -> Element {
     let nav = use_nav();
     let from = use_sources(&space);
+    let lost = use_lost();
     let found = proj::projects(&from.reg.loro())
         .into_iter()
         .find(|p| p.id == id);
@@ -54,6 +57,8 @@ pub fn ProjectView(space: String, id: String) -> Element {
                         "All projects"
                     }
                 }
+            } else if lost {
+                Nothing { icon: "Package", words: "Offline" }
             } else {
                 Waiting {}
             }
@@ -76,6 +81,8 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
     let spots = holders.spots(&p.parts, &space);
     let reachable = reach(&p.parts, &spots);
     let newest = use_newest(&from, holders.folders(&p.parts, &space, true), NEWEST);
+    // Another org's are not told to a visitor: no room is kept for them.
+    let looking = mine && newest.is_none() && !p.parts.is_empty();
     let newest = newest.unwrap_or_default();
     let kinds = Kinds::load(&from.spine.loro());
     let documents: Vec<Item> = p
@@ -150,9 +157,13 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
                     }
                 }
             }
-            if !newest.is_empty() {
+            if looking || !newest.is_empty() {
                 h2 { class: "sec", "Newest files" }
-                NewestFiles { items: newest, space: space.clone() }
+                if looking {
+                    Waiting { rows: 3 }
+                } else {
+                    NewestFiles { items: newest, space: space.clone() }
+                }
             }
             if !documents.is_empty() {
                 h2 { class: "sec", "Documents" }
@@ -262,6 +273,8 @@ fn Name(reg: Doc, id: String, name: String, mine: bool) -> Element {
                 oninput: move |e: FormEvent| draft.set(Some(e.value())),
                 onblur: move |_| save.call(()),
                 onkeydown: move |e: KeyboardEvent| match e.key().to_string().as_str() {
+                    // Part of writing a word, in an input method.
+                    _ if e.is_composing() => {}
                     "Enter" => save.call(()),
                     "Escape" => draft.set(None),
                     _ => {}
@@ -463,6 +476,7 @@ fn PartRow(
 #[component]
 fn NewestFiles(items: Vec<Item>, space: String) -> Element {
     let mut nav = use_nav();
+    let shell = use_shell();
     let picked = (nav.selected)().map(|i| i.key());
     let all = Rc::new(items);
     rsx! {
@@ -480,14 +494,9 @@ fn NewestFiles(items: Vec<Item>, space: String) -> Element {
                             "aria-selected": on,
                             onclick: move |_| {
                                 nav.visible.set(list.clone());
-                                nav.selected.set(Some(press.clone()));
+                                crate::look::press(nav, shell, press.clone());
                             },
-                            ondoubleclick: move |_| {
-                                if crate::look::view_kind(&look).is_some() {
-                                    nav.selected.set(Some(look.clone()));
-                                    nav.preview.set(true);
-                                }
-                            },
+                            ondoubleclick: move |_| crate::look::open(nav, look.clone()),
                             KindIcon { icon: icon(&i.kind.icon), thumb: sidecar_url(i, &space, drive_sidecars::Kind::Thumb256) }
                             span { class: "lname",
                                 span { class: "nm", title: "{i.name}", "{i.name}" }
@@ -536,17 +545,14 @@ fn toggle_part(shell: Shell, reg: &Doc, project: &proj::Project, folder: &AsPart
     let (reg, pid) = (reg.clone(), project.id.clone());
     match folder.part_of(project).cloned() {
         Some(part) => {
-            reg.edit(|d| {
-                let _ = proj::remove_part(d, &pid, &part.id);
-            });
+            // Back under the same id: its share links name it by that.
+            let Some(taken) = reg.edit(|d| proj::take_part(d, &pid, &part.id)) else {
+                shell.toast(format!("It could not be taken out of {}", project.name));
+                return;
+            };
             undoable(shell, format!("Taken out of {}", project.name), move |()| {
                 reg.edit(|d| {
-                    let (label, at, path) = (&part.label, &part.location, &part.path);
-                    if let Ok(id) = proj::add_part(d, &pid, label, at, path)
-                        && part.available
-                    {
-                        let _ = proj::set_part_available(d, &pid, &id, true);
-                    }
+                    let _ = proj::put_back(d, &taken);
                 });
             });
         }
@@ -578,7 +584,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
     if projects.len() > IN_MENU {
         let (space, folder) = (space.to_string(), folder.clone());
         let pick = move |()| open_part_sheet(shell, space.clone(), folder.clone());
-        return vec![MenuItem::call("Projects…", Callback::new(pick)).icon(icons::LAYERS)];
+        let pick = as_window(move || Callback::new(pick));
+        return vec![MenuItem::call("Projects…", pick).icon(icons::LAYERS)];
     }
     let mut rows = Vec::new();
     if !projects.is_empty() {
@@ -588,7 +595,8 @@ pub fn part_rows(shell: Shell, space: &str, reg: &Doc, folder: &AsPart) -> Vec<M
         let on = folder.part_of(&p).is_some();
         let (reg, folder, name) = (reg.clone(), folder.clone(), p.name.clone());
         let toggle = move |()| toggle_part(shell, &reg, &p, &folder);
-        rows.push(MenuItem::call(name, Callback::new(toggle)).checked(on));
+        let toggle = as_window(move || Callback::new(toggle));
+        rows.push(MenuItem::call(name, toggle).checked(on));
     }
     rows
 }

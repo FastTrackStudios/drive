@@ -18,7 +18,7 @@ use crate::browser::{
 };
 use crate::common::undoable;
 use crate::folder::{
-    as_window, clean_name, grouped, left_out, open_left_out, open_menu, set_searched,
+    as_window, clean_name, grouped, left_out, open_left_out, open_menu_of, set_searched,
 };
 use crate::nav::At;
 use crate::projects::{AsPart, part_rows};
@@ -58,9 +58,11 @@ const NO_SEARCH: Icon = Icon(&[
     "m21 21-4.3-4.3",
 ]);
 
-/// A row that does something.
+/// A row that does something. It is the window's: the page it is about can
+/// be left while the menu is still up.
 fn row(label: impl Into<String>, icon: Icon, mut does: impl FnMut() + 'static) -> MenuItem {
-    MenuItem::call(label, Callback::new(move |()| does())).icon(icon)
+    let call: Callback<()> = as_window(move || Callback::new(move |()| does()));
+    MenuItem::call(label, call).icon(icon)
 }
 
 /// What the menus act with: the window, the tab, and the documents.
@@ -74,8 +76,7 @@ pub struct Hands {
     reg: Doc,
 }
 
-/// Call it where the menus' items are listed: its rows live as long as the
-/// component asking.
+/// Call it where the menus' items are listed.
 pub fn use_hands(space: &str) -> Hands {
     let own = use_drive().org.clone();
     Hands {
@@ -121,13 +122,13 @@ impl Hands {
 
     /// The menu on an item of a list.
     pub fn item_menu(&self, item: &Item, at: (f64, f64)) {
-        open_menu(self.shell, at, self.item_rows(item));
+        open_menu_of(self.shell, &item.name, at, self.item_rows(item));
     }
 
     /// The menu of the Drive folder on screen.
     pub fn drive_folder_menu(&self, folder: &Item, at: (f64, f64)) {
         let rows = grouped([self.sorting(folder), self.changing(folder)]);
-        open_menu(self.shell, at, rows);
+        open_menu_of(self.shell, &folder.name, at, rows);
     }
 
     /// The menu of the folder of a location on screen.
@@ -146,11 +147,11 @@ impl Hands {
         }
         rows.push(self.copy_path(on_disk(&self.reg.peek(), loc, path)));
         let rows = grouped([rows, self.project_rows(&AsPart::new(loc, path, name))]);
-        open_menu(self.shell, at, rows);
+        open_menu_of(self.shell, name, at, rows);
     }
 
     fn opening(&self, item: &Item) -> Vec<MenuItem> {
-        let (shell, mut nav) = (self.shell, self.nav);
+        let (shell, nav) = (self.shell, self.nav);
         if let Some(place) = folder_place(item) {
             let (there, name) = (place.clone(), item.name.clone());
             return vec![
@@ -317,12 +318,12 @@ impl Hands {
     }
 
     fn open_rename(&self, id: TreeID, name: String, dir: bool) {
-        let space = self.space.clone();
+        let (nav, space) = (self.nav, self.space.clone());
         as_window(|| {
             self.shell.open_sheet(
                 SheetSpec::new(move |()| {
                     rsx! {
-                        RenameForm { space: space.clone(), id, name: name.clone(), dir }
+                        RenameForm { nav, space: space.clone(), id, name: name.clone(), dir }
                     }
                 })
                 .title("Rename")
@@ -338,10 +339,9 @@ impl Hands {
             let name = tree::entry(&files, id).map(|e| e.name);
             (tree::parent_of(&files, id), name.unwrap_or_default())
         };
-        let moved = self
-            .files
-            .edit(|d| tree::trash(d, id).is_ok_and(|moved| moved));
-        if !moved {
+        let gone = self.files.edit(|d| tree::trash_all(d, &[id]));
+        let gone = gone.unwrap_or_default();
+        if gone.is_empty() {
             self.shell.toast(format!("{was} could not be moved"));
             return;
         }
@@ -363,7 +363,7 @@ impl Hands {
         let files = self.files.clone();
         undoable(self.shell, format!("{was} is in the trash"), move |()| {
             files.edit(|d| {
-                let _ = tree::rename(d, id, from, &was);
+                let _ = tree::untrash(d, &gone);
             });
         });
     }
@@ -483,9 +483,12 @@ fn TagSheet(space: String, target: Target) -> Element {
 
 // ── another name ────────────────────────────────────────────────────────
 
-/// Whether something else in its folder has that name.
+/// Whether something else in its folder has that name. At the top of the
+/// Drive the trash's name is kept for the trash, there yet or not.
 fn taken(files: &LoroDoc, id: TreeID, name: &str) -> bool {
-    tree::lookup(files, tree::parent_of(files, id), name).is_some_and(|e| e.id != id)
+    let within = tree::parent_of(files, id);
+    let trash = within.is_none() && name == tree::TRASH;
+    trash || tree::lookup(files, within, name).is_some_and(|e| e.id != id)
 }
 
 /// Give a file or folder of the Drive another name. The projects a folder is
@@ -514,7 +517,7 @@ fn stem_len(name: &str, dir: bool) -> usize {
 }
 
 #[component]
-fn RenameForm(space: String, id: TreeID, name: String, dir: bool) -> Element {
+fn RenameForm(nav: Nav, space: String, id: TreeID, name: String, dir: bool) -> Element {
     let shell = use_shell();
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
@@ -530,6 +533,12 @@ fn RenameForm(space: String, id: TreeID, name: String, dir: bool) -> Element {
         if !taken(&files.peek(), id, &n) {
             shell.close_top_sheet();
             rename(&files, &reg, id, &n);
+            // Its details, if they are on screen, say the new name.
+            let mut selected = nav.selected;
+            let shown = selected.peek().clone();
+            if let Some(shown) = shown.filter(|i| tree_id(i) == Some(id)) {
+                selected.set(Some(Item { name: n, ..shown }));
+            }
         }
     });
     let stem = stem_len(&name, dir);
@@ -596,5 +605,8 @@ mod tests {
         assert!(!taken(&d, a, "Takes"));
         let inside = tree::mkdir(&d, Some(a), "Takes").unwrap();
         assert!(!taken(&d, inside, "Mixes"));
+        // A folder called that at the top would be the trash.
+        assert!(taken(&d, a, "Trash"));
+        assert!(!taken(&d, inside, "Trash"));
     }
 }

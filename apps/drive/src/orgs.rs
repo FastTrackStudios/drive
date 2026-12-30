@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::browser::{Place, app_label, icon, online, project_icon, use_nav};
 use crate::common::{Failed, Nothing, Waiting, counted, human};
-use crate::page::{Head, use_answer, use_connected};
+use crate::page::{Head, UNREACHABLE, use_answer, use_connected};
 
 /// One org's share of an app's documents: (org, how many, their bytes).
 type OrgDocs = (String, usize, u64);
@@ -27,9 +27,9 @@ const NAMED: usize = 6;
 
 #[component]
 pub fn AllOrgs(here: String) -> Element {
-    let mut orgs = use_answer::<Orgs>("/orgs".to_string(), 0);
+    let (orgs, again) = use_answer::<Orgs>("/orgs".to_string(), 0);
     let docs = use_docs_everywhere("");
-    let Some(answer) = orgs() else {
+    let Some(answer) = orgs else {
         return rsx! {
             div { class: "pg",
                 Head { title: "All orgs" }
@@ -41,7 +41,7 @@ pub fn AllOrgs(here: String) -> Element {
         return rsx! {
             div { class: "pg",
                 Head { title: "All orgs" }
-                Failed { words: "Drive can't be reached", on_again: move |()| orgs.restart() }
+                Failed { words: UNREACHABLE, on_again: again }
             }
         };
     };

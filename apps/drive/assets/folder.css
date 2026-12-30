@@ -6,7 +6,10 @@
 .fhead { display: flex; align-items: center; gap: 8px; height: 48px; padding: 6px 14px 0 18px; box-sizing: border-box; }
 .famount { flex: none; color: var(--ink-3); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fbadges { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 6px; height: 26px; overflow: hidden; }
-.fbadge { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 100%; padding: 0 10px; border-radius: 13px; background: var(--surface); color: var(--ink-2); font-size: 12.5px; font-weight: 600; white-space: nowrap; flex: none; }
+/* First in the row, so that a badge with too little room for its words goes
+   to the next line (out of sight) and is not squeezed to a letter. */
+.fbadges::before { content: ""; flex: none; width: 0; height: 26px; margin-inline-end: -6px; }
+.fbadge { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: max(100%, 96px); padding: 0 10px; border-radius: 13px; background: var(--surface); color: var(--ink-2); font-size: 12.5px; font-weight: 600; white-space: nowrap; flex: none; }
 .fbadge span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 .fbadge img { width: 16px; height: 16px; }
@@ -22,6 +25,14 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 .fnext { display: flex; justify-content: center; padding: 14px 0 24px; }
 .fnext .primary { height: 36px; border-radius: 10px; }
 .fnext .primary:disabled { opacity: .5; }
+
+/* A menu's rows, for a finger on a tablet (a phone has its sheet). */
+@media (pointer: coarse) {
+  .as-popup .as-item { min-height: 44px; }
+}
+
+/* Rows on their way stand where the rows will. */
+.content > .waitrows { padding: 8px 18px; }
 
 /* What search leaves out, in a sheet. */
 .leftout { display: flex; flex-direction: column; gap: 2px; padding: 0 4px 12px; }
@@ -40,6 +51,7 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
 }
 @media (max-width: 599px) {
   .fhead { height: 48px; padding: 2px 4px 0 14px; }
+  .content > .waitrows { padding: 8px 14px; }
   /* The round button makes folders and uploads here. */
   .fhead .fnew, .fhead .newfolder, .fhead .uploadbtn { display: none; }
 }

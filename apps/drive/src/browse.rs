@@ -320,9 +320,15 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
             },
         };
         move |at: (f64, f64)| {
-            let toggle = move |()| hidden.toggle();
+            // The folder can be left while its menu is up.
+            let toggle = move |()| {
+                if let Ok(mut on) = hidden.try_write() {
+                    *on = !*on;
+                }
+            };
+            let toggle = as_window(move || Callback::new(toggle));
             let mut rows = vec![
-                MenuItem::call("Show hidden files", Callback::new(toggle)).checked(hidden()),
+                MenuItem::call("Show hidden files", toggle).checked(hidden()),
                 hands.copy_path(full.clone()),
             ];
             if online && !searchable {
@@ -374,7 +380,7 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
     let empty = match left_out {
         n if n > 0 && !hidden() => format!(
             "Only {} here",
-            counted(usize::try_from(n).unwrap_or(0), "hidden file")
+            counted(usize::try_from(n).unwrap_or(0), "hidden item")
         ),
         _ => "This folder is empty".to_string(),
     };
@@ -409,7 +415,13 @@ pub fn VolumeFolder(space: String, device: String, root: String, path: String) -
         if ok || waiting {
             Items { items, show_at: false, empty, loading: waiting }
         } else {
-            Failed { words: failed, on_again: move |()| first.restart() }
+            Failed {
+                words: failed,
+                on_again: move |()| {
+                    first.clear();
+                    first.restart();
+                },
+            }
         }
         if ok && shown < total {
             div { class: "fnext",
@@ -448,7 +460,8 @@ fn searchable_at(reg: &loro::LoroDoc, device: &str, full: &str) -> bool {
 /// its own in the sidebar, found by name while the computer is off.
 fn search_row(shell: Shell, nav: Nav, folder: OnDisk) -> MenuItem {
     let make = move |()| make_searchable(shell, nav, folder.clone());
-    MenuItem::call("Make searchable", Callback::new(make)).icon(icons::SEARCH)
+    let make = as_window(move || Callback::new(make));
+    MenuItem::call("Make searchable", make).icon(icons::SEARCH)
 }
 
 fn make_searchable(shell: Shell, nav: Nav, folder: OnDisk) {
@@ -478,6 +491,17 @@ fn make_searchable(shell: Shell, nav: Nav, folder: OnDisk) {
     });
 }
 
+/// Why a folder could not be made searchable, by the node's answer.
+fn why_not(status: u16, state: &str) -> &'static str {
+    match (status, state) {
+        (409, _) => "This folder is searchable already",
+        (_, "offline") => "That computer is off now",
+        (_, "timeout") => "That computer did not answer",
+        (_, "outdated") => "Drive on that computer needs an update",
+        _ => "This folder could not be made searchable",
+    }
+}
+
 /// Ask the node to make this folder a location: its id, or why not.
 async fn index_folder(
     space: &str,
@@ -485,7 +509,7 @@ async fn index_folder(
     root: &str,
     path: &str,
     name: &str,
-) -> Result<String, String> {
+) -> Result<String, &'static str> {
     let body = serde_json::json!({ "root": root, "path": path, "name": name }).to_string();
     let (status, bytes) = crate::host::request(
         "POST",
@@ -499,10 +523,7 @@ async fn index_folder(
     if (200..300).contains(&status) {
         Ok(s(&v, "location"))
     } else {
-        Err(match s(&v, "why") {
-            w if !w.is_empty() => w,
-            _ => format!("That did not work ({status})"),
-        })
+        Err(why_not(status, &s(&v, "state")))
     }
 }
 
@@ -545,6 +566,15 @@ pub fn InspectorActions(space: String, item: Item) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_did_not_work_is_said_in_plain_words() {
+        assert_eq!(why_not(409, "exists"), "This folder is searchable already");
+        assert_eq!(why_not(503, "offline"), "That computer is off now");
+        let other = "This folder could not be made searchable";
+        assert_eq!(why_not(404, "missing"), other);
+        assert_eq!(why_not(500, ""), other);
+    }
 
     #[test]
     fn a_folder_inside_a_searchable_one_is_searchable() {

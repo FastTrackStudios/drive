@@ -30,6 +30,7 @@ mod newest;
 mod notes;
 mod orgs;
 mod page;
+mod phone;
 mod project_list;
 mod projects;
 mod results;
@@ -130,6 +131,7 @@ fn App() -> Element {
         document::Stylesheet { href: day::STYLE }
         document::Stylesheet { href: select::STYLE }
         document::Stylesheet { href: history::STYLE }
+        document::Stylesheet { href: phone::STYLE }
         // Keys only take in a list, hence the list of one.
         for restart in [restarts] {
             DriveProvider { key: "{restart}", shell::Browser {} }

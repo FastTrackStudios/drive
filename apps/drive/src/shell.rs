@@ -7,9 +7,9 @@
 //! The layout and the sidebar are kept in the browser, per org.
 
 use app_shell::ui::{
-    AppShell, FormFactor, Icon, IconView, MenuItem, SearchField, Shell, Sidebar, SidebarMode,
-    SidebarSection, SidebarState, SidebarSwitcher, TabCtx, TabKind, TabKinds, Tabs, ToolbarButton,
-    ToolbarGroup, TopBar, icons, use_shell, use_sidebar_mode,
+    AppShell, BarButton, FormFactor, Icon, IconView, MenuItem, SearchField, Shell, Sidebar,
+    SidebarMode, SidebarSection, SidebarState, SidebarSwitcher, TabCtx, TabKind, TabKinds, Tabs,
+    ToolbarButton, ToolbarGroup, TopBar, icons, use_shell, use_sidebar_mode,
 };
 use app_shell::{PaneId, Target, Theme, Workspace};
 use dioxus::prelude::*;
@@ -29,6 +29,7 @@ use crate::nav::{
     At, InTab, Nav, Navs, Place, Sort, Store, TAB_KIND, View, new_pane, storage_get, storage_set,
     use_nav,
 };
+use crate::phone;
 
 /// Drive's colours on the shell's variables: the Studio prototype's dark
 /// palette, laid out like Spacedrive (a sidebar a shade apart, a quiet top
@@ -279,6 +280,9 @@ fn PlaceTab(pane: String, active: bool) -> Element {
                 crate::columns::Above { key: "{view}", space: view.clone() }
             }
             crate::items::Scroller {
+                if phone {
+                    phone::Title { key: "{view}", space: view.clone() }
+                }
                 Content { key: "{view}", space: view.clone() }
             }
             crate::together::PickBar { key: "{view}", space: view.clone() }
@@ -539,9 +543,26 @@ pub fn use_crumbs(space: &str, place: &Place) -> Vec<(String, Option<Place>)> {
     }
 }
 
+/// The folders above where the crumbs lead, the nearest first, as a menu
+/// where `e` was pressed.
+pub fn path_menu(shell: Shell, nav: Nav, crumbs: &[(String, Option<Place>)], e: &MouseEvent) {
+    let above = crumbs.split_last().map_or(&[][..], |(_, above)| above);
+    if above.is_empty() {
+        return;
+    }
+    let p = e.client_coordinates();
+    let steps = above.iter().rev().cloned().map(|(name, to)| match to {
+        Some(to) => {
+            MenuItem::call(name, Callback::new(move |()| nav.go(to.clone()))).icon(icons::FOLDER)
+        }
+        None => MenuItem::note(name),
+    });
+    shell.menu(p.x.max(12.0) - 8.0, p.y + 16.0, steps.collect());
+}
+
 /// The top bar's lead: where the active tab is, each step a way back up.
-/// Steps there is no room for are in a menu before the others; on a phone
-/// that menu is behind the name of where you are.
+/// Steps there is no room for are in a menu before the others. (A phone's:
+/// crate::phone.)
 #[component]
 fn PlaceCrumbs(space: String) -> Element {
     let nav = use_nav();
@@ -550,53 +571,34 @@ fn PlaceCrumbs(space: String) -> Element {
     if !(nav.query)().is_empty() {
         above = vec![("Search".to_string(), None)];
     }
-    let phone = shell.form() == FormFactor::Phone;
-    let room = if phone {
-        1
-    } else if narrow(shell) {
-        2
-    } else {
-        4
-    };
+    let whole = above.clone();
+    let room = if narrow(shell) { 2 } else { 4 };
     let shown = above.split_off(above.len().saturating_sub(room));
     let last = shown.len().saturating_sub(1);
     let behind = !above.is_empty();
-    let here = shown.last().map(|s| s.0.clone()).unwrap_or_default();
-    let path = move |e: MouseEvent| {
-        let p = e.client_coordinates();
-        // The nearest first, as in a path menu.
-        let steps = above.iter().rev().cloned().map(|(name, to)| match to {
-            Some(to) => MenuItem::call(name, Callback::new(move |()| nav.go(to.clone())))
-                .icon(icons::FOLDER),
-            None => MenuItem::note(name),
-        });
-        shell.menu(p.x.max(12.0) - 8.0, p.y + 16.0, steps.collect());
+    // Behind "…" are the steps not shown.
+    let path = {
+        let hidden = whole.len() - shown.len() + 1;
+        move |e: MouseEvent| path_menu(shell, nav, &whole[..hidden.min(whole.len())], &e)
     };
     rsx! {
         div { class: "crumbs",
-            if phone && behind {
-                button { class: "crumbtext here path", "aria-haspopup": "menu", onclick: path,
-                    span { "{here}" }
-                    IconView { icon: icons::CHEVRON_DOWN, size: 14.0 }
-                }
-            } else {
-                if behind {
-                    button { class: "crumbmore", title: "Folders above", "aria-haspopup": "menu", onclick: path, "…" }
-                    span { class: "sep", "›" }
-                }
-                for (i , (name , p)) in shown.into_iter().enumerate() {
-                    Fragment { key: "{i}",
-                        if i > 0 {
-                            span { class: "sep", "›" }
-                        }
-                        match p {
-                            Some(p) if i < last => rsx! {
-                                button { class: "crumb", title: "{name}", onclick: move |_| nav.go(p.clone()), "{name}" }
-                            },
-                            _ => rsx! {
-                                span { class: if i == last { "crumbtext here" } else { "crumbtext" }, title: "{name}", "{name}" }
-                            },
-                        }
+            if behind {
+                button { class: "crumbmore", title: "Folders above", "aria-haspopup": "menu", onclick: path, "…" }
+                span { class: "sep", "›" }
+            }
+            for (i , (name , p)) in shown.into_iter().enumerate() {
+                Fragment { key: "{i}",
+                    if i > 0 {
+                        span { class: "sep", "›" }
+                    }
+                    match p {
+                        Some(p) if i < last => rsx! {
+                            button { class: "crumb", title: "{name}", onclick: move |_| nav.go(p.clone()), "{name}" }
+                        },
+                        _ => rsx! {
+                            span { class: if i == last { "crumbtext here" } else { "crumbtext" }, title: "{name}", "{name}" }
+                        },
                     }
                 }
             }
@@ -742,29 +744,61 @@ fn DriveTopBar() -> Element {
         }
         shell.menu((x - 150.0).max(4.0), y + 16.0, rows);
     };
-    let up = (nav.up)().filter(|_| !searching);
-    let field = searches.then(|| {
-        rsx! {
-            SearchBox {}
-        }
-    });
-    // A phone's bar has no room for the connection: it says so under it.
-    let search = if away && shell.form() == FormFactor::Phone {
-        Some(rsx! {
-            div { class: "phonetop",
-                Connection {}
-                {field}
+    if shell.form() == FormFactor::Phone {
+        return rsx! {
+            phone::Bar {
+                space,
+                tools: rsx! {
+                    if lists {
+                        phone::Tool {
+                            icon: if grid { icons::LIST } else { icons::GRID },
+                            label: if grid { "List" } else { "Grid" },
+                            onpress: move |_| nav.set_view(if grid { View::List } else { View::Grid }),
+                        }
+                        phone::Tool {
+                            icon: SORT,
+                            label: "Sort",
+                            onpress: move |e: MouseEvent| {
+                                let p = e.client_coordinates();
+                                sort_menu(p.x, p.y);
+                            },
+                        }
+                    }
+                },
+                search: (searching || place == Place::Overview).then(|| rsx! {
+                    SearchBox {}
+                }),
+                // Its bar has no room for the connection: under it.
+                under: away.then(|| rsx! {
+                    div { class: "phonetop", Connection {} }
+                }),
             }
-        })
-    } else {
-        field
+        };
+    }
+    let up = (nav.up)().filter(|_| !searching);
+    let can_back = nav.can_step(false) || up.is_some();
+    let sort_button = rsx! {
+        div {
+            class: "tbwrap",
+            onclick: move |e: MouseEvent| {
+                let p = e.client_coordinates();
+                sort_menu(p.x, p.y);
+            },
+            ToolbarButton { icon: SORT, label: "Sort", on_press: move |()| {} }
+        }
     };
     rsx! {
         TopBar {
             lead: rsx! {
+                // One Back everywhere: a chevron, as in the family's other
+                // apps (app-shell's own is an arrow).
+                BarButton { icon: phone::BACK, label: "Back", disabled: !can_back, on_press: move |()| nav.back_or_up() }
+                BarButton { icon: icons::CHEVRON_RIGHT, label: "Forward", disabled: !nav.can_step(true), on_press: move |()| nav.step(true) }
                 PlaceCrumbs { key: "{space}", space: space.clone() }
             },
-            search,
+            search: searches.then(|| rsx! {
+                SearchBox {}
+            }),
             actions: rsx! {
                 if lists {
                     ToolbarGroup {
@@ -774,14 +808,7 @@ fn DriveTopBar() -> Element {
                             ToolbarButton { icon: COLUMNS, label: "Columns", active: columns, on_press: move |()| nav.set_view(View::Columns) }
                         }
                     }
-                    div {
-                        class: "tbwrap",
-                        onclick: move |e: MouseEvent| {
-                            let p = e.client_coordinates();
-                            sort_menu(p.x, p.y);
-                        },
-                        ToolbarButton { icon: SORT, label: "Sort", on_press: move |()| {} }
-                    }
+                    {sort_button}
                     ToolbarButton {
                         icon: icons::PANEL_RIGHT,
                         label: "Details",
@@ -794,34 +821,6 @@ fn DriveTopBar() -> Element {
                     Avatars { doc: spine_doc.clone() }
                 }
             },
-            phone_actions: rsx! {
-                if lists {
-                    ToolbarButton {
-                        icon: if grid { icons::LIST } else { icons::GRID },
-                        label: if grid { "List" } else { "Grid" },
-                        on_press: move |()| nav.set_view(if grid { View::List } else { View::Grid }),
-                    }
-                    div {
-                        class: "tbwrap",
-                        onclick: move |e: MouseEvent| {
-                            let p = e.client_coordinates();
-                            sort_menu(p.x, p.y);
-                        },
-                        ToolbarButton { icon: SORT, label: "Sort", on_press: move |()| {} }
-                    }
-                }
-            },
-            // With nowhere it came from, back is the folder above.
-            on_back: {
-                let up = up.clone();
-                move |()| match &up {
-                    Some(up) if !nav.can_step(false) => nav.go(up.clone()),
-                    _ => nav.step(false),
-                }
-            },
-            on_forward: move |()| nav.step(true),
-            can_back: nav.can_step(false) || up.is_some(),
-            can_forward: nav.can_step(true),
         }
     }
 }
@@ -1059,11 +1058,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
         .collect();
     apps.sort();
     apps.dedup();
-    let org_name = if space.is_empty() {
-        "Drive".to_string()
-    } else {
-        space.clone()
-    };
+    let org_name = phone::org_label(&space);
     let detail = if spaces.len() > 1 {
         format!("Drive · {} orgs", spaces.len())
     } else {
@@ -1077,7 +1072,7 @@ fn DriveSidebar(space: String, spaces: Vec<String>, on_space: EventHandler<Strin
                 .map(|sp| {
                     let s2 = sp.clone();
                     let item = MenuItem::call(
-                        sp.clone(),
+                        phone::org_label(sp),
                         Callback::new(move |()| on_space.call(s2.clone())),
                     );
                     if *sp == space { item.icon(CHECK) } else { item }

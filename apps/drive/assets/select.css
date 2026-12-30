@@ -28,11 +28,15 @@
 }
 @keyframes pickbar { from { opacity: 0; transform: translateY(8px); } }
 @media (prefers-reduced-motion: reduce) { .pickbar { animation: none; } }
-.pickcount { display: flex; flex-direction: column; justify-content: center; padding: 0 10px 0 4px; white-space: nowrap; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.pickcount { min-width: 0; display: flex; flex-direction: column; justify-content: center; padding: 0 10px 0 4px; white-space: nowrap; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.pickcount > * { overflow: hidden; text-overflow: ellipsis; }
 .pickcount b { font-size: 13.5px; font-weight: 650; }
 .pickcount i { font-style: normal; font-size: 12px; color: var(--ink-3); }
 .pickact { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 36px; height: 36px; padding: 0 10px; border-radius: 10px; color: var(--ink-2); font-size: 13.5px; font-weight: 600; white-space: nowrap; }
 .pickact:hover { background: var(--rule); color: var(--ink); }
+/* In a narrow pane the words give way, never the buttons. */
+.pickact > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pickact > :not(span) { flex: none; }
 /* The last row can be scrolled out from under it. */
 .tab:has(> .pickbar) .content > :is(.grid, .list) { padding-bottom: 84px; }
 /* A message with an Undo comes up at the window's foot: over the bar. */
@@ -63,14 +67,21 @@
   .pickact { min-width: 44px; height: 44px; }
   .pickmenu .pickact { height: 44px; }
   .tick { width: 24px; height: 24px; border-radius: 12px; }
-  .tagsheet .tagchip { height: 44px; border-radius: 22px; }
-  .tagsheet .tagx { width: 44px; height: 44px; }
-  .tagsheet .taginput, .tagsheet .tagopt { height: 44px; }
+  :is(.tagsheet, .many) .tagchip { height: 44px; border-radius: 22px; }
+  :is(.tagsheet, .many) .tagx { width: 44px; height: 44px; }
+  :is(.tagsheet, .many) :is(.taginput, .tagopt) { height: 44px; }
+  .many .tagadd { height: 44px; padding: 0 18px; border-radius: 22px; }
+  .many .ihead .x { width: 44px; height: 44px; }
+}
+/* Beside the details, a tablet has no room for the bar's words. */
+@media (max-width: 1100px) {
+  .tab.inspecting > .pickbar .pickact { padding: 0; }
+  .tab.inspecting > .pickbar .pickact > span { display: none; }
 }
 @media (max-width: 599px) {
   .pickbar { left: 8px; right: 8px; bottom: 10px; max-width: calc(100% - 16px); }
   .pickbar .pickact { padding: 0; }
   .pickbar .pickact.worded { padding: 0 8px; }
   .pickbar .pickact > span { display: none; }
-  .pickcount { min-width: 0; padding: 0 6px 0 2px; }
+  .pickcount { padding: 0 6px 0 2px; }
 }

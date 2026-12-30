@@ -11,12 +11,12 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::rc::Rc;
 
-use app_shell::ui::{IconView, Shell, icons, use_shell};
+use app_shell::ui::{FormFactor, IconView, Shell, icons, use_shell};
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 use drive_dioxus::{use_doc, use_drive};
-use drive_files::{files_doc, tree};
+use drive_files::{adopt, files_doc, space_doc, tree};
 
 use crate::browser::{
     Item, KindIcon, Nav, Sort, Src, View, copies_label, date, folder_place, human, icon,
@@ -34,11 +34,48 @@ const AROUND: f64 = 700.0;
 /// The rows drawn start and end on a multiple of this: a scroll of a few
 /// pixels draws nothing anew.
 const STEP: usize = 6;
-/// The grid's cells: the narrowest one, the gap, and the box around them
-/// (`.grid` in drive.css, which draws the first frame by the same numbers).
-const CELL: f64 = 124.0;
-const CELL_PHONE: f64 = 100.0;
-const GAP: f64 = 6.0;
+
+/// How a grid is laid out: its style sheets draw the first frame by the same
+/// numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cells {
+    /// The narrowest cell, and what is between two.
+    cell: f64,
+    gap: f64,
+    /// Beside the first and the last, and over the first row.
+    side: f64,
+    top: f64,
+}
+
+impl Cells {
+    /// `.grid` in drive.css.
+    const WIDE: Cells = Cells {
+        cell: 124.0,
+        gap: 6.0,
+        side: 14.0,
+        top: 10.0,
+    };
+    /// `.grid` in phone.css.
+    const PHONE: Cells = Cells {
+        cell: 96.0,
+        gap: 12.0,
+        side: 20.0,
+        top: 4.0,
+    };
+    /// `.grid.photos` in phone.css: edge to edge.
+    const PHOTOS: Cells = Cells {
+        cell: 110.0,
+        gap: 2.0,
+        side: 0.0,
+        top: 4.0,
+    };
+
+    /// How many cells stand side by side on a page this wide.
+    fn across(self, width: f64) -> usize {
+        let room = width - 2.0 * self.side + self.gap;
+        ((room / (self.cell + self.gap)).floor() as usize).max(1)
+    }
+}
 
 // ── the tab's scrolling box ─────────────────────────────────────────────
 
@@ -172,17 +209,6 @@ fn in_view(rows: usize, pitch: f64, before: f64, top: f64, height: f64) -> Range
     first.min(last)..last
 }
 
-/// How many cells stand side by side in a grid this wide.
-fn columns(width: f64) -> usize {
-    let phone = width < 600.0;
-    let (cell, pad) = if phone {
-        (CELL_PHONE, 16.0)
-    } else {
-        (CELL, 28.0)
-    };
-    (((width - pad + GAP) / (cell + GAP)).floor() as usize).max(1)
-}
-
 // ── their order ─────────────────────────────────────────────────────────
 
 /// Names as people order them: letters whatever their case, numbers by
@@ -254,6 +280,7 @@ pub fn Items(
     loading: bool,
 ) -> Element {
     let mut nav = use_nav();
+    let shell = use_shell();
     let sorted = use_memo(move || {
         let (sort, desc) = (nav.sort)();
         let mut list = items.read().clone();
@@ -263,8 +290,11 @@ pub fn Items(
         list
     });
     // What is picked follows the list, and the one item selected.
-    use_effect(move || select::keep_listed(nav, &sorted.read()));
+    use_effect(use_reactive!(|loading| {
+        select::keep_listed(nav, &sorted.read(), loading);
+    }));
     use_effect(move || select::follow_selected(nav));
+    use_drop(move || select::gone(nav, &sorted.peek()));
     let list = sorted.read().clone();
     if list.is_empty() {
         return rsx! {
@@ -276,10 +306,30 @@ pub fn Items(
         };
     }
     let grid = (nav.view)() == View::Grid;
+    let phone = shell.form() == FormFactor::Phone;
+    let photos = phone && grid && mostly_pictures(&list);
     rsx! {
         // Another view is another box: its rows are measured afresh.
-        Rows { key: "{grid}", with_at: show_at || list.iter().any(tells_where), list: Listed(list), show_at, grid }
+        Rows {
+            key: "{grid} {phone} {photos}",
+            with_at: show_at || list.iter().any(tells_where),
+            list: Listed(list),
+            show_at,
+            grid,
+            phone,
+            photos,
+        }
     }
+}
+
+/// Whether a folder is one of photos: they are looked at, not read.
+fn mostly_pictures(list: &[Item]) -> bool {
+    let pictures = list.iter().filter(|i| is_picture(i)).count();
+    pictures >= 3 && pictures * 4 >= list.len() * 3
+}
+
+fn is_picture(i: &Item) -> bool {
+    !i.dir && (i.kind.id == "image" || i.kind.parent == "image")
 }
 
 /// Whether an item says where it is even in its own folder (one an
@@ -305,6 +355,9 @@ fn Rows(
     /// Room for where an item is, under its name (every row is one height).
     with_at: bool,
     grid: bool,
+    phone: bool,
+    /// Pictures side by side, their names left to the one that is opened.
+    photos: bool,
 ) -> Element {
     let nav = use_nav();
     let page = nav.page;
@@ -320,11 +373,17 @@ fn Rows(
         })
     };
     // How much is in the Drive's folders is known without asking anyone.
-    let drive = use_doc(files_doc(&org));
-    let files = nav.within.read().is_none().then(|| drive.loro());
+    let (drive, reg) = (use_doc(files_doc(&org)), use_doc(space_doc(&org)));
+    let kept = use_memo(move || adopt::adoptions(&reg.loro()));
+    let files = nav.within.read().is_none().then(|| (drive.loro(), kept()));
     // One row's height with the gap after it, and how far down the page the
     // first row is: measured once drawn, close to it before that.
-    let mut pitch = use_signal(|| if grid { 171.0 } else { 40.0 });
+    let mut pitch = use_signal(|| match (grid, phone) {
+        (true, _) if photos => 131.0,
+        (true, _) => 171.0,
+        (false, true) => 66.0,
+        (false, false) => 40.0,
+    });
     let mut before = use_signal(|| 60.0);
     // Its left edge and width on the page (0: not measured yet), and its
     // head's height, 0 where it has none (a phone).
@@ -353,12 +412,17 @@ fn Rows(
     let band = select::use_band();
     let list = list.0;
     let len = list.len();
+    let cells = match (phone, photos) {
+        (_, true) => Cells::PHOTOS,
+        (true, _) => Cells::PHONE,
+        _ => Cells::WIDE,
+    };
     let across = use_memo(move || {
         let (width, _) = (page.size)();
         if !grid || width == 0.0 {
             1
         } else {
-            columns(width)
+            cells.across(width)
         }
     });
     // Its size unknown yet (the first frame): the grid is drawn as wide as
@@ -379,22 +443,22 @@ fn Rows(
     let shown = range();
     let above = shown.start as f64 * pitch();
     let below = rows.saturating_sub(shown.end) as f64 * pitch();
-    let gap = if grid { GAP } else { 0.0 };
+    let gap = if grid { cells.gap } else { 0.0 };
     let picked = select::marks(nav);
     let choosing = picked.choosing();
     let from = (shown.start * across).min(len);
     let to = (shown.end * across).min(len);
     // Where they all are, for a rectangle drawn over them (the paddings of
-    // `.grid` and `.list` in drive.css); it can begin anywhere down to the
+    // `.grid` and `.list` in their style sheets); it can begin anywhere down to the
     // window's foot, however short the list.
     let (page_width, height) = (page.size)();
     let rest = (height - before()).floor().max(0.0);
     let (left, width) = beside();
     let width = if width > 0.0 { width } else { page_width };
-    let (pad, side) = match (grid, page_width < 600.0) {
-        (true, true) => (8.0, 8.0),
-        (true, false) => (10.0, 14.0),
-        (false, _) => (6.0, 0.0),
+    let (pad, side) = match (grid, phone) {
+        (true, _) => (cells.top, cells.side),
+        (false, true) => (0.0, 0.0),
+        (false, false) => (6.0, 0.0),
     };
     let top = before() + pad + head();
     let tiles = Tiles {
@@ -416,8 +480,9 @@ fn Rows(
     rsx! {
         div {
             class: format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 if grid { "grid" } else { "list" },
+                if photos { " photos" } else { "" },
                 if with_at { " wheres" } else { "" },
                 if choosing { " choosing" } else { "" },
             ),
@@ -440,7 +505,7 @@ fn Rows(
                 want.set(None);
             },
             if !grid {
-                ListHead { on_height: move |height| head.set(height) }
+                ListHead { on_height: move |height: f64| head.set(height) }
             }
             if above > 0.0 {
                 div { class: "unseen", style: "height: {above - gap}px" }
@@ -455,6 +520,8 @@ fn Rows(
                     item: i,
                     space: space.clone(),
                     grid,
+                    phone,
+                    photo: photos,
                     show_at,
                     on_menu,
                     on_height: move |height: f64| {
@@ -472,12 +539,20 @@ fn Rows(
     }
 }
 
-/// How many things are in a folder of the Drive (`None`: not one of ours).
-fn holds(files: Option<&loro::LoroDoc>, i: &Item) -> Option<usize> {
+/// How many things are in a folder of the Drive (`None`: not one of ours),
+/// the folders on computers that show in it among them.
+fn holds(files: Option<&(loro::LoroDoc, Vec<adopt::Adoption>)>, i: &Item) -> Option<usize> {
+    let (files, kept) = files?;
     match &i.src {
         Src::Tree { id, .. } if i.dir => {
             let id = tree::parse_id(id)?;
-            Some(tree::count(files?, Some(id)))
+            let own = tree::count(files, Some(id));
+            if kept.is_empty() {
+                return Some(own);
+            }
+            let more = adopt::names_in(kept, &tree::path_of(files, id));
+            let new = |name: &str| tree::lookup(files, Some(id), name).is_none();
+            Some(own + more.iter().filter(|(name, _)| new(name)).count())
         }
         _ => None,
     }
@@ -569,6 +644,41 @@ fn Name(class: String, name: String) -> Element {
     }
 }
 
+/// The line under a name on a phone: where it is when that is what tells it
+/// apart, else how much it is and when it was changed.
+fn under_name(i: &Item, size: &str, at: Option<String>) -> String {
+    let said = at.map_or_else(
+        || {
+            let when = short_date(i.mtime);
+            let said: Vec<&str> = [size, &when]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            said.join(" · ")
+        },
+        |at| at,
+    );
+    if said.is_empty() {
+        i.kind.name.clone()
+    } else {
+        said
+    }
+}
+
+/// A day: without its year in this one, without its day before that.
+fn short_date(ms: i64) -> String {
+    let now = crate::host::date_parts(crate::host::now_ms()).2;
+    let full = date(ms);
+    let Some((day, year)) = full.rsplit_once(", ") else {
+        return full;
+    };
+    if year == now.to_string() {
+        return day.to_string();
+    }
+    let month = day.split(' ').next().unwrap_or_default();
+    format!("{month} {year}")
+}
+
 /// A folder in a new tab (the middle button, or its menu).
 fn open_in_tab(nav: Nav, shell: Shell, item: &Item) {
     if let Some(place) = folder_place(item) {
@@ -591,6 +701,9 @@ fn ItemCell(
     /// Ticks are out.
     choosing: bool,
     grid: bool,
+    phone: bool,
+    /// One of a grid of photos: only what is no picture says its name.
+    photo: bool,
     show_at: bool,
     /// How many things are in it, when that is known.
     holds: Option<usize>,
@@ -599,7 +712,7 @@ fn ItemCell(
     /// Its height as drawn.
     on_height: EventHandler<f64>,
 ) -> Element {
-    let mut nav = use_nav();
+    let nav = use_nav();
     let shell = app_shell::ui::use_shell();
     let hold = use_context::<Hold>();
     let i = item;
@@ -617,6 +730,7 @@ fn ItemCell(
         None => look::press(nav, shell, i.clone()),
     };
     let (down, press, tab, twice, menu) = (i.clone(), i.clone(), i.clone(), i.clone(), i.clone());
+    let more = i.clone();
     let size = match holds {
         Some(n) => inside(n),
         None if i.dir => String::new(),
@@ -632,6 +746,7 @@ fn ItemCell(
             class: "{class}",
             role: "option",
             "aria-selected": on,
+            "aria-label": photo.then(|| i.name.clone()),
             onmounted: move |e: MountedEvent| async move {
                 if let Ok(rect) = e.data().get_client_rect().await {
                     on_height.call(rect.size.height);
@@ -680,11 +795,35 @@ fn ItemCell(
                 }
             }
             KindIcon { icon: icon(&i.kind.icon), thumb, class: if sound { "sound" } else { "" } }
-            if grid {
+            if photo {
+                if !is_picture(&i) {
+                    Name { class: "cname", name: i.name.clone() }
+                }
+            } else if grid {
                 Name { class: "cname", name: i.name.clone() }
                 span { class: "csub", "{size}" }
                 if let Some(at) = at {
                     span { class: "cat", title: "{i.at}", "{at}" }
+                }
+            } else if phone {
+                span { class: "lname",
+                    Name { class: "nm", name: i.name.clone() }
+                    span { class: "lsub", {under_name(&i, &size, at)} }
+                }
+                if !choosing {
+                    button {
+                        class: "lmore",
+                        "aria-label": "More for {i.name}",
+                        "aria-haspopup": "menu",
+                        // The row under it is not pressed, or held.
+                        onpointerdown: move |e: PointerEvent| e.stop_propagation(),
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let p = e.client_coordinates();
+                            on_menu.call((more.clone(), (p.x, p.y)));
+                        },
+                        IconView { icon: icons::MORE, size: 20.0 }
+                    }
                 }
             } else {
                 span { class: "lname",
@@ -777,9 +916,55 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_counts_the_folders_on_computers_that_show_in_it() {
+        let d = loro::LoroDoc::new();
+        let band = tree::mkdir(&d, None, "Band").unwrap();
+        tree::mkdir(&d, Some(band), "Takes").unwrap();
+        let empty = tree::mkdir(&d, None, "Empty").unwrap();
+        let kept = |at: &str| adopt::Adoption {
+            at: at.into(),
+            location: "l1".into(),
+            sub: String::new(),
+            by: "d1".into(),
+            added: 1,
+        };
+        let kinds = drive_spine::kinds::Kinds::load(&loro::LoroDoc::new());
+        let folder = |id: loro::TreeID| Item {
+            name: "Band".into(),
+            dir: true,
+            size: 0,
+            mtime: 0,
+            kind: kinds.of_file("Band", true).clone(),
+            src: Src::Tree {
+                id: tree::id_string(id),
+                hash: String::new(),
+            },
+            at: String::new(),
+            online: true,
+            copies: 0,
+            kept: None,
+            available: None,
+        };
+        let own = (d.clone(), Vec::new());
+        assert_eq!(holds(Some(&own), &folder(band)), Some(1));
+        assert_eq!(holds(Some(&own), &folder(empty)), Some(0));
+        // One in a folder that is there, one beside it, one elsewhere.
+        let with = (
+            d,
+            ["Band/Takes/Old", "Band/Mixes", "Other"].map(kept).to_vec(),
+        );
+        assert_eq!(holds(Some(&with), &folder(band)), Some(2));
+        assert_eq!(holds(Some(&with), &folder(empty)), Some(0));
+        assert_eq!(holds(None, &folder(band)), None);
+    }
+
+    #[test]
     fn a_grid_has_as_many_columns_as_its_style_sheet_draws() {
-        assert_eq!(columns(390.0), 3);
-        assert_eq!(columns(834.0), 6);
-        assert_eq!(columns(80.0), 1);
+        assert_eq!(Cells::WIDE.across(834.0), 6);
+        assert_eq!(Cells::WIDE.across(80.0), 1);
+        for width in [360.0, 390.0, 430.0] {
+            assert_eq!(Cells::PHONE.across(width), 3, "{width}");
+            assert_eq!(Cells::PHOTOS.across(width), 3, "{width}");
+        }
     }
 }

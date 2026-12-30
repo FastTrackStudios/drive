@@ -280,15 +280,33 @@ fn held(nav: Nav, item: &Item) {
 }
 
 /// The list shows other items now: what is not among them is not picked.
-pub fn keep_listed(nav: Nav, list: &[Item]) {
-    // One picked thing stays, as its details do; a list with nothing in it
-    // is one still on its way.
+/// `loading`: they are still on their way.
+pub fn keep_listed(nav: Nav, list: &[Item], loading: bool) {
+    // One picked thing stays, as its details do.
     let was = nav.picked.peek().clone();
-    if list.is_empty() || (was.count() < 2 && !was.choosing) {
+    if was.count() < 2 && !was.choosing {
         return;
     }
-    if let Some(next) = now(nav).still_in(list) {
+    if list.is_empty() {
+        if !loading {
+            clear(nav);
+        }
+    } else if let Some(next) = now(nav).still_in(list) {
         put(nav, next, list);
+    }
+}
+
+/// The list is off the screen: a page without one has nothing to pick, and
+/// nothing out of sight stays picked.
+pub fn gone(mut nav: Nav, list: &Rc<Vec<Item>>) {
+    // Another page's list may be there already: it looks after itself.
+    if !Rc::ptr_eq(&listed(nav), list) {
+        return;
+    }
+    nav.visible.set(Rc::default());
+    let was = nav.picked.peek().clone();
+    if was.count() > 1 || was.choosing {
+        clear(nav);
     }
 }
 

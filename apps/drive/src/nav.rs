@@ -367,6 +367,36 @@ impl Nav {
         self.remember();
     }
 
+    /// Back to `p` when it was there just before, else there like anywhere:
+    /// a way back that stepping back again does not undo.
+    pub fn back_to(self, p: Place) {
+        let came_from = self.back.peek().last().map(|(at, _)| at.place.clone());
+        if came_from.as_ref() == Some(&p) {
+            self.step(false);
+        } else {
+            self.go(p);
+        }
+    }
+
+    /// Where Back leads: where it was, or with nowhere it came from the
+    /// place its own is in.
+    pub fn behind(&self) -> Option<At> {
+        let was = self.back.read().last().map(|(at, _)| at.clone());
+        was.or_else(|| {
+            let within = (self.within)();
+            (self.up)().map(|place| At { place, within })
+        })
+    }
+
+    /// Back, to [`Self::behind`].
+    pub fn back_or_up(self) {
+        let up = self.up.peek().clone();
+        match up {
+            Some(up) if !self.can_step(false) => self.go(up),
+            _ => self.step(false),
+        }
+    }
+
     /// Whether a file is open over the page.
     pub fn looking(&self) -> bool {
         (self.preview)() && self.selected.read().is_some()

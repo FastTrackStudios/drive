@@ -549,9 +549,20 @@ pub fn copies_label(i: &Item) -> Option<(String, &'static str)> {
     }
     Some(match i.copies {
         0 => ("uploading".into(), "warn"),
-        1 => ("1 copy".into(), "warn"),
+        // Nothing asks for more (`kept` says when something does).
+        1 => return None,
         n => (format!("{n} copies"), "ok"),
     })
+}
+
+/// A folder before anything of it is known: its rows come in where they
+/// will be, under the head's height.
+#[component]
+fn NotYet() -> Element {
+    rsx! {
+        FolderHead { amount: "" }
+        Waiting {}
+    }
 }
 
 /// The space's synced tree at a folder: upload here, make folders.
@@ -599,7 +610,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
                     button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
                 }
             } else {
-                Waiting {}
+                NotYet {}
             }
         };
     }
@@ -823,7 +834,13 @@ fn AdoptedFolder(space: String, path: String) -> Element {
                 button { class: "primary ghost", onclick: move |_| nav.go(Place::Drive(None)), "Open Drive" }
             }
         } else {
-            Failed { words: "This folder could not be read", on_again: move |()| listing.restart() }
+            Failed {
+                words: "This folder could not be read",
+                on_again: move |()| {
+                    listing.clear();
+                    listing.restart();
+                },
+            }
         }
     }
 }
@@ -958,7 +975,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
                     button { class: "primary ghost", onclick: move |_| nav.go(Place::Devices), "All computers" }
                 }
             } else {
-                Waiting {}
+                NotYet {}
             }
         };
     };
@@ -993,7 +1010,13 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
         }
         crate::working::PlaceState { space: space.clone(), location: loc.clone(), path: path.clone() }
         if failed {
-            Failed { words: "This folder could not be read", on_again: move |()| rows.restart() }
+            Failed {
+                words: "This folder could not be read",
+                on_again: move |()| {
+                    rows.clear();
+                    rows.restart();
+                },
+            }
         } else if nothing && out {
             Nothing { icon: "Folder", words: "This folder is left out of search",
                 button {
@@ -1024,21 +1047,25 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
 fn KindView(space: String, kind: String) -> Element {
     let spine_doc = use_doc(spine::SPINE);
     let reg = use_doc(space_doc(&space));
-    let rev = reg.rev();
+    let r = reg.loro();
+    // Both are asked again once a computer has sent what it has now.
+    let built = space::locations(&r)
+        .iter()
+        .fold(0u64, |sum, l| sum.wrapping_add(l.built as u64));
     let own = crate::catalog::use_own_files(&space);
     let kinds = Kinds::load(&spine_doc.loro());
     let exts = kinds.extensions_of(&kind);
-    let mut rows = crate::page::use_answer::<Value>(
+    let (answer, again) = crate::page::use_answer::<Value>(
         format!(
             "/search?space={}&exts={}&limit={LISTED}",
             enc(&space),
             enc(&exts.join(","))
         ),
-        0,
+        built,
     );
     // The list ends at a limit; how many there are is the totals' to say.
-    let stats = crate::page::use_answer::<Value>(format!("/stats?space={}", enc(&space)), rev);
-    let r = reg.loro();
+    let (stats, _) =
+        crate::page::use_answer::<Value>(format!("/stats?space={}", enc(&space)), built);
     let up = online(&reg);
     let family: Vec<String> = kinds.family(&kind).iter().map(|k| k.id.clone()).collect();
     let mut items: Vec<Item> = own
@@ -1047,7 +1074,6 @@ fn KindView(space: String, kind: String) -> Element {
         .map(|(p, e)| tree_item(e, p, &r, &up, &kinds))
         .collect();
     let mine = items.len();
-    let answer = rows();
     let found = answer.as_ref().and_then(|a| a.as_ref());
     items.extend(
         found
@@ -1059,7 +1085,7 @@ fn KindView(space: String, kind: String) -> Element {
     // A file kept on several computers is one file.
     let items = crate::results::once(items, crate::results::Same::Named);
     let k = kinds.get(&kind).clone();
-    let total = stats().flatten().map(|v| {
+    let total = stats.flatten().map(|v| {
         let of = |e: &String| v["exts"][e.as_str()][0].as_u64().unwrap_or(0) as usize;
         mine + exts.iter().map(of).sum::<usize>()
     });
@@ -1070,7 +1096,7 @@ fn KindView(space: String, kind: String) -> Element {
             span { class: "fbadges" }
         }
         if matches!(answer, Some(None)) {
-            Failed { words: "Drive can't be reached", on_again: move |()| rows.restart() }
+            Failed { words: crate::page::UNREACHABLE, on_again: again }
         } else if answer.is_none() && items.is_empty() {
             div { class: "pg",
                 crate::common::Waiting { rows: 8 }
@@ -1226,8 +1252,10 @@ pub fn Inspector(space: String) -> Element {
     };
     let away = look::lookable(&item) && download.is_none() && !item.online;
     let big_thumb = sidecar_url(&item, &space, drive_sidecars::Kind::Thumb1024);
-    rsx! {
-        aside { class: "inspector",
+    let page = rsx! {
+        // Another item is another page: at its top, and with none of the
+        // words begun on the last one.
+        aside { key: "{item.key()}", class: "inspector",
             div { class: "ihead",
                 button { class: "x", title: "Close", onclick: move |_| nav.selected.set(None), "✕" }
             }
@@ -1290,7 +1318,9 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 if let Src::Doc { peers, .. } = &item.src {
-                    Row { k: "Open now", v: format!("{peers}") }
+                    if *peers > 0 {
+                        Row { k: "Open now", v: format!("{peers}") }
+                    }
                 }
                 match item.src.clone() {
                     Src::Index { sampled, .. } if !item.dir && !sampled.is_empty() => rsx! {
@@ -1326,6 +1356,9 @@ pub fn Inspector(space: String) -> Element {
                 ItemComments { space: space.clone(), item: item.clone(), player }
             }
         }
+    };
+    rsx! {
+        {page}
     }
 }
 
@@ -1494,7 +1527,14 @@ const onKey = (e) => {
     if (on) on.scrollIntoView({ block: 'nearest' });
   }));
 };
-const onBack = () => { if (!history.state?.driveLook) dioxus.send('Back:1'); };
+const onBack = () => {
+  if (history.state?.driveLook) return;
+  const ours = window.__driveLookGone;
+  window.__driveLookGone = false;
+  // Another file is open by now, or words are half written: still a step.
+  if (open() && (ours || open().querySelector('.dv-edit'))) history.pushState({ ...history.state, driveLook: true }, '');
+  else if (!ours) dioxus.send('Back:1');
+};
 // Zoomed in with two fingers, one finger moves the photo about.
 const onZoom = () => document.body.toggleAttribute('data-zoomed', visualViewport.scale > 1.02);
 for (const [on, name, f] of window.__driveQuickLook || []) on.removeEventListener(name, f);
@@ -1509,7 +1549,8 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
     const at = e.touches[0];
     const cell = at.target.closest?.('[role="option"]');
     if (e.touches.length > 1 || !cell) return;
-    from = at;
+    // Copied: an iPhone moves the very touch it gave along with the finger.
+    from = { clientX: at.clientX, clientY: at.clientY };
     wait = setTimeout(() => {
       held = true;
       const { clientX, clientY } = from;
@@ -1525,7 +1566,9 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'Mac
   heard.push([window, 'touchstart', down], [window, 'touchmove', move], [window, 'touchend', up], [window, 'touchcancel', let_go]);
 }
 window.__driveQuickLook = heard;
-for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: name !== 'touchend' });
+// Only a finger on its way is just watched: the others stop what the page
+// would do on its own (an arrow key scrolls it, a tap presses).
+for (const [on, name, f] of heard) on.addEventListener(name, f, { passive: ['touchstart', 'touchmove'].includes(name) });
 await new Promise(() => {});
 "#;
 
@@ -1533,8 +1576,9 @@ await new Promise(() => {});
 /// (a phone's back gesture too) and does not leave Drive.
 const LOOK_OPENED_JS: &str =
     "if (!history.state?.driveLook) history.pushState({ ...history.state, driveLook: true }, '')";
-/// Closed another way: that step is taken back.
-const LOOK_CLOSED_JS: &str = "if (history.state?.driveLook) history.back()";
+/// Closed another way: that step is taken back, and is not the person's.
+const LOOK_CLOSED_JS: &str =
+    "if (history.state?.driveLook) { window.__driveLookGone = true; history.back() }";
 
 /// Quick Look on the active tab.
 pub fn use_quick_look(navs: crate::nav::Navs) {
@@ -1850,7 +1894,7 @@ pub fn Preview(space: String) -> Element {
     let changing = use_signal(|| None::<String>);
     let mut saved = use_signal(|| None::<String>);
     let mut editing = use_signal(|| None::<String>);
-    // Gone from it with the browser's Back: nothing is edited any more.
+    // Left another way than by Save or Cancel: nothing is edited any more.
     use_effect(move || {
         if !(nav.preview)() {
             if editing.peek().is_some() {
@@ -2115,6 +2159,7 @@ fn ShareLink(hash: String, name: String) -> Element {
     // The link copied, not just "something was": the same panel showing
     // another file's link says "Copy link" again (drive#64).
     let mut copied = use_signal(|| None::<String>);
+    let shell = app_shell::ui::use_shell();
     let done = copied().as_deref() == Some(url.as_str());
     rsx! {
         button {
@@ -2122,6 +2167,8 @@ fn ShareLink(hash: String, name: String) -> Element {
             onclick: move |_| {
                 if crate::host::copy_text(&url) {
                     copied.set(Some(url.clone()));
+                } else {
+                    shell.toast("The link could not be copied");
                 }
             },
             if done { "Copied" } else { "Copy link" }
@@ -2241,7 +2288,11 @@ fn TreeCopies(reg: Doc, hash: String, up: Vec<String>) -> Element {
     };
     let holders: Vec<(bool, String)> = space::holders(&r, &hash)
         .iter()
-        .map(|(who, _)| (who == "node" || up.contains(who), name_of(who)))
+        .map(|(who, _)| {
+            // A disk or a bucket is there while the computer it is on is.
+            let on = who == "node" || up.contains(&look::runner(&r, who));
+            (on, name_of(who))
+        })
         .collect();
     let on: Vec<String> = holders.iter().map(|(_, name)| name.clone()).collect();
     if on.is_empty() {

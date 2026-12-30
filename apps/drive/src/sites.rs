@@ -11,7 +11,7 @@ use drive_files::sites::{self, Site};
 use drive_files::{files_doc, space, space_doc, tree};
 
 use crate::common::{Nothing, Waiting, counted};
-use crate::page::Head;
+use crate::page::{Head, NotYet};
 
 /// Where themes live, by convention (`drive-agent site theme-init`).
 const THEMES: &str = "Sites/Themes";
@@ -70,7 +70,7 @@ pub fn SitesPage(space: String) -> Element {
                 NewSite { space: space.clone(), on_done: move |_| adding.set(false) }
             }
             if !known {
-                Waiting { rows: 3 }
+                NotYet { doc: reg.clone(), rows: 3 }
             } else if listed.is_empty() && !adding() {
                 Nothing { icon: "Globe", words: "No sites yet",
                     button { class: "primary", onclick: move |_| adding.set(true), "New site" }
@@ -336,7 +336,7 @@ fn SiteCard(space: String, id: String, title: String) -> Element {
                 }
                 if !site.overrides.is_empty() {
                     div { class: "siterow",
-                        span { class: "ik", "Overrides" }
+                        span { class: "ik", "Own look" }
                         span { "{site.overrides}" }
                     }
                 }

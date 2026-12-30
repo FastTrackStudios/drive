@@ -18,9 +18,16 @@ pub use native::*;
 pub enum Dragged {
     /// They are over it (`true`), or no longer.
     Over(bool),
-    /// They were let go on it: each file, and its path in the folders it
-    /// came in (`Album/Drums/kick.wav`; its name when it came alone).
-    Dropped(Vec<(LocalFile, String)>),
+    /// They were let go on it. Reading their folders may take a while; the
+    /// files follow as [`Dragged::Dropped`], one for each of these, in turn.
+    LetGo,
+    Dropped {
+        /// Each file, and its path in the folders it came in
+        /// (`Album/Drums/kick.wav`; its name when it came alone).
+        files: Vec<(LocalFile, String)>,
+        /// How many the browser could not read.
+        missed: usize,
+    },
 }
 
 /// `encodeURIComponent`: everything but `A-Z a-z 0-9 - _ . ! ~ * ' ( )`

@@ -4,8 +4,8 @@
 
 use app_shell::ui::use_shell;
 use dioxus::prelude::*;
-use drive_dioxus::Doc;
 use drive_dioxus::comments::ago;
+use drive_dioxus::{Doc, Status, use_drive};
 use drive_files::projects::{self as proj, Part};
 use drive_files::space;
 use loro::LoroDoc;
@@ -414,10 +414,24 @@ fn theirs(x: Shared) -> Card {
     }
 }
 
+/// Whether there is no connection. Each new try says "connecting" for a
+/// moment: still none.
+pub fn use_lost() -> bool {
+    let status = use_drive().status;
+    let mut lost = use_signal(|| false);
+    use_effect(move || match status() {
+        Status::Offline => lost.set(true),
+        Status::Online => lost.set(false),
+        Status::Connecting => {}
+    });
+    lost()
+}
+
 /// Every project of the org, and those others share with it, by name.
 #[component]
 pub fn ProjectsPage(space: String) -> Element {
     let from = use_sources(&space);
+    let lost = use_lost();
     let mut find = use_signal(String::new);
     let mut room = use_signal(|| AT_ONCE);
     let org = space.clone();
@@ -433,7 +447,12 @@ pub fn ProjectsPage(space: String) -> Element {
         .collect();
     cards.sort_by_key(|c| c.name.to_lowercase());
     let all = cards.len();
-    let wanted = find().trim().to_lowercase();
+    // What was typed counts while there is a field to see it in.
+    let wanted = if all > MANY {
+        find().trim().to_lowercase()
+    } else {
+        String::new()
+    };
     cards.retain(|c| c.name.to_lowercase().contains(&wanted));
     let found = cards.len();
     rsx! {
@@ -463,6 +482,8 @@ pub fn ProjectsPage(space: String) -> Element {
                     Nothing { icon: "Package", words: "No projects yet",
                         NewProject { reg: from.reg.clone() }
                     }
+                } else if lost {
+                    Nothing { icon: "Package", words: "Offline" }
                 } else {
                     Waiting {}
                 }
@@ -553,7 +574,14 @@ fn NewProject(reg: Doc) -> Element {
     });
     if !naming() {
         return rsx! {
-            button { class: "primary newproj", onclick: move |_| naming.set(true), "New project" }
+            button {
+                class: "primary newproj",
+                onclick: move |_| {
+                    name.set(String::new());
+                    naming.set(true);
+                },
+                "New project"
+            }
         };
     }
     rsx! {
@@ -567,6 +595,8 @@ fn NewProject(reg: Doc) -> Element {
                 },
                 oninput: move |e: FormEvent| name.set(e.value()),
                 onkeydown: move |e: KeyboardEvent| match e.key().to_string().as_str() {
+                    // Part of writing a word, in an input method.
+                    _ if e.is_composing() => {}
                     "Enter" => make.call(()),
                     "Escape" => naming.set(false),
                     _ => {}
