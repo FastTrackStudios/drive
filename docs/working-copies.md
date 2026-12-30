@@ -10,6 +10,14 @@ drive own --all                 # every folder adopted from this device
 drive working                   # every working copy: drive:PATH ←→ DEVICE:FOLDER
 ```
 
+`drive own` says every ten seconds what is still to be sent. In the app,
+"Keep in Drive…" on a folder of any computer that is on
+([browse.md](browse.md)) does `drive adopt` and `drive own` there in one
+step (`crates/drive-agent/src/keep.rs`). The computer checks the folder
+before it answers, and refuses one inside or around a location, a working
+copy or a storage's folder, a whole disk, the home folder, a system
+folder, and a path the Drive has already.
+
 ## How it differs from adopting
 
 An adoption ([adopt.md](adopt.md)) only points: the files stay outside

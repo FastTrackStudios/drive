@@ -161,6 +161,8 @@ mod indexes;
 #[cfg(feature = "mount")]
 mod inodes;
 mod kache;
+mod keep;
+mod linked;
 mod locate;
 mod location_ignore;
 mod location_rm;
@@ -1254,7 +1256,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             }
             let mut failed = 0;
             for at in targets {
-                match a.own(&at).await {
+                match own_saying_how_far(&a, &at).await {
                     Ok((w, r)) => {
                         let folder = a.working_folder(&w).map(|p| p.display().to_string()).unwrap_or_default();
                         out(format!(
@@ -2399,6 +2401,34 @@ async fn start(dir: &Path) -> Result<Agent, String> {
 async fn settle(a: &Agent) {
     if a.drive.is_online() {
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+}
+
+/// `drive own` of the folder adopted at `at`, with a line now and then of
+/// what is still to go: a big folder takes hours to send.
+async fn own_saying_how_far(
+    a: &Agent,
+    at: &str,
+) -> Result<(drive_files::working::WorkingCopy, working::Reconciled), String> {
+    let path = drive_files::adopt::logical_path(at)?;
+    let owning = a.own(at);
+    tokio::pin!(owning);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is at once.
+    tick.tick().await;
+    let mut said = None;
+    loop {
+        tokio::select! {
+            done = &mut owning => return done,
+            _ = tick.tick() => {
+                let left = a.left_to_send(&path).await;
+                if let Some((files, bytes)) = left.filter(|_| left != said) {
+                    out(format!("{path}: sending {files} files ({})", human(bytes)));
+                }
+                said = left;
+            }
+        }
     }
 }
 

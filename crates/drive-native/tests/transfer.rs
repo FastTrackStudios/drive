@@ -51,6 +51,13 @@ fn noise(n: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Whether `file` takes long to hash: until its folder has a `go` in it.
+fn is_slow(file: &std::path::Path) -> bool {
+    file.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("slow"))
+        && !file.with_file_name("go").exists()
+}
+
 /// A device serving `folder` (as its root `/Volumes/dev-drive`, and as
 /// the location `loc-1`).
 async fn device(
@@ -142,6 +149,9 @@ async fn device(
                 );
                 if fresh {
                     asked_fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                while file.as_deref().is_some_and(is_slow) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 let got = match &file {
                     Some(f) if fresh => Some(prov.provide_fresh(f).await),
@@ -315,6 +325,77 @@ async fn a_file_changed_in_place_is_hashed_again() {
     assert_eq!(st, 200);
     assert!(body.unwrap() == after);
     assert_eq!(fresh_asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A shared file still being hashed on its computer (drive#290): the
+/// link's page has its download wait, an ask says "not yet", and once it is
+/// hashed it is ready and downloads.
+#[tokio::test]
+async fn a_shared_file_being_hashed_says_not_yet_and_then_downloads() {
+    use drive_files::index::{IndexEntry, LocationIndex, encode};
+    use drive_files::projects;
+    let (url, _data) = node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Memos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let session = noise(300_007);
+    std::fs::write(folder.join("slow.zip"), &session).unwrap();
+    let (d, _p, _) = device(&url, dir.path(), folder.clone()).await;
+    let index = LocationIndex {
+        location: "loc-1".into(),
+        root: String::new(),
+        built: 1,
+        entries: vec![IndexEntry {
+            path: "slow.zip".into(),
+            dir: false,
+            size: session.len() as u64,
+            mtime: 1,
+            sampled: String::new(),
+        }],
+    };
+    let put = reqwest::Client::new()
+        .put(format!("{url}/index/home/loc-1"))
+        .body(encode(&index))
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success());
+    let space = drive_files::space_doc("home");
+    let reg = d.open(&space).await;
+    let song = projects::add_project(&reg, "Song A", "MusicRecording").unwrap();
+    let part = projects::add_part(&reg, &song, "Session", "loc-1", "").unwrap();
+    let token = "11111111-1111-4111-8111-111111111111";
+    projects::add_share(&reg, token, &song, &[], "t").unwrap();
+    d.commit(&space);
+
+    let link = format!("{url}/s/home/{token}");
+    let mut page = String::new();
+    for _ in 0..100 {
+        let (st, _, body) = get(link.clone(), None).await;
+        if st == 200 {
+            page = String::from_utf8(body).unwrap();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let file = format!("part={part}&path=slow.zip");
+    let waits = format!("data-ready=\"/s/home/{token}/ready?{file}\"");
+    assert!(page.contains(&waits), "{page}");
+
+    let ready = format!("{link}/ready?{file}");
+    let (st, _, _) = get(ready.clone(), None).await;
+    assert_eq!(st, 202, "still being hashed");
+    std::fs::write(folder.join("go"), b"").unwrap();
+    let mut st = 202;
+    for _ in 0..10 {
+        if st == 202 {
+            (st, _, _) = get(ready.clone(), None).await;
+        }
+    }
+    assert_eq!(st, 200);
+    let (st, _, body) = get(format!("{link}/file?{file}"), None).await;
+    assert_eq!(st, 200);
+    assert!(body == session);
 }
 
 fn blake3_hex(b: &[u8]) -> String {

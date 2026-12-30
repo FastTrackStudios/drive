@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use drive_files::space;
+use drive_files::{projects, space};
 use drive_native::Event;
 use notify::Watcher;
 use tokio::sync::mpsc;
@@ -182,6 +182,9 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
     // This device's locations' ignore lists as last seen: one changed
     // (here or from another device) is walked again soon.
     let mut ignored = my_ignores(&a);
+    // The share links as last seen: one made or changed has its files
+    // hashed, and kept on the node if it asks for that, at once.
+    let mut links = projects::all_shares(&a.space);
 
     // File rules (crate::rules): after a location is indexed, on their
     // schedules and when asked; the first pass catches what changed while
@@ -248,26 +251,19 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                     let (a, lock, fresh) = (a.clone(), indexing.clone(), fresh_tx.clone());
                     tokio::spawn(async move {
                         let index = matches!(ask, drive_proto::Browse::Index { .. });
+                        let keep = matches!(ask, drive_proto::Browse::Keep { .. });
                         let r = a.answer_browse(ask).await;
                         let added = match (&r, index) {
                             (Ok(drive_proto::Browsed::Key(id)), true) => Some(id.clone()),
                             _ => None,
                         };
                         a.drive.browsed(req, r);
-                        // A folder made a location from a browser: index it now,
-                        // then watch it (or the full pass every ten minutes
-                        // keeps it, if it is not watched).
+                        // A folder made a location from a browser.
                         if let Some(loc) = added.and_then(|id| a.my_locations().into_iter().find(|l| l.id == id)) {
-                            let r = {
-                                let _pass = lock.lock().await;
-                                a.index_location(&loc).await
-                            };
-                            match r {
-                                Ok(_) => {
-                                    let _ = fresh.send(loc.id.clone());
-                                }
-                                Err(e) => tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index"),
-                            }
+                            index_new(&a, &lock, &fresh, &loc).await;
+                        }
+                        if keep {
+                            crate::keep::run(&a, &lock, &fresh).await;
                         }
                     });
                 }
@@ -304,6 +300,12 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
                         watchers.forget(&id);
                         tracing::info!(location.id = %id, "a location's ignores changed: it is walked again");
                         pending.insert(id, tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    let now_links = projects::all_shares(&a.space);
+                    if now_links != links {
+                        links = now_links;
+                        a.hash_soon.notify_one();
+                        last_place = tokio::time::Instant::now() - Duration::from_secs(3600);
                     }
                     // A location made here by another process (`drive
                     // adopt`, `drive location add`): watched from now on.
@@ -519,6 +521,28 @@ pub async fn serve(a: Arc<Agent>, view: Arc<RwLock<View>>) {
         }
     }
     drop(watchers);
+}
+
+/// Index a location just made, then watch it (or the full pass every ten
+/// minutes keeps it, if it is not watched).
+pub(crate) async fn index_new(
+    a: &Agent,
+    indexing: &tokio::sync::Mutex<()>,
+    fresh: &mpsc::UnboundedSender<String>,
+    loc: &space::Location,
+) {
+    let indexed = {
+        let _pass = indexing.lock().await;
+        a.index_location(loc).await
+    };
+    match indexed {
+        Ok(_) => {
+            let _ = fresh.send(loc.id.clone());
+        }
+        Err(e) => {
+            tracing::warn!(location.name = %loc.name, error = %e, "a new location did not index");
+        }
+    }
 }
 
 /// A background pass that runs one at a time: [`Busy::claim`] it, and
@@ -994,10 +1018,11 @@ fn ignores_changed(
     out
 }
 
-/// Hash this device's media ahead of the node's first ask, a pass every
-/// ten minutes (the index lock held, as other whole-location readers do),
-/// and once a day let go of served files that are gone. Nothing when the
-/// device doesn't serve files over iroh.
+/// Hash what share links show and this device's media ahead of the node's
+/// first ask, a pass every ten minutes and when a link is made (the index
+/// lock held, as other whole-location readers do), and once a day let go
+/// of served files that are gone. Nothing when the device doesn't serve
+/// files over iroh.
 async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
     const EVERY: Duration = Duration::from_secs(600);
     const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1026,11 +1051,17 @@ async fn serve_ahead(a: Arc<Agent>, indexing: Arc<tokio::sync::Mutex<()>>) {
                     transfer.ahead_files = got.files,
                     transfer.ahead_bytes = got.bytes,
                     transfer.ahead_failed = got.failed,
-                    "media hashed ahead for serving"
+                    "files hashed ahead for serving"
                 );
             }
+            if got.more {
+                continue;
+            }
         }
-        tokio::time::sleep(EVERY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(EVERY) => {}
+            _ = a.hash_soon.notified() => {}
+        }
     }
 }
 

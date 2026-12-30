@@ -118,6 +118,19 @@ impl Agent {
     }
 
     async fn adopt_inner(&self, folder: &Path, at: &str) -> Result<Adopted, String> {
+        let mut done = self.map_folder(folder, at)?;
+        if done.new_location {
+            done.indexed = Some(self.index_location(&done.location).await);
+        }
+        if let Some(Err(e)) = &done.indexed {
+            tracing::warn!(location.name = %done.location.name, error = %e, "an adopted folder is indexed on the agent's next pass");
+        }
+        Ok(done)
+    }
+
+    /// [`Agent::adopt`] without a new location's first index (`indexed` is
+    /// `None`), which may take long: only the registry and the tree.
+    pub(crate) fn map_folder(&self, folder: &Path, at: &str) -> Result<Adopted, String> {
         let at = adopt::logical_path(at)?;
         let real =
             std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -192,19 +205,11 @@ impl Agent {
         };
         adopt::adopt(&self.space, &adoption).map_err(|e| e.to_string())?;
         self.commit_space();
-        let indexed = if new_location {
-            Some(self.index_location(&location).await)
-        } else {
-            None
-        };
-        if let Some(Err(e)) = &indexed {
-            tracing::warn!(location.name = %location.name, error = %e, "an adopted folder is indexed on the agent's next pass");
-        }
         Ok(Adopted {
             adoption,
             location,
             new_location,
-            indexed,
+            indexed: None,
         })
     }
 
@@ -417,7 +422,7 @@ pub fn list_disk(path: &Path) -> Result<Vec<Row>, String> {
 
 /// Whether a path is inside one of Drive's own mounts (adopting from
 /// there would map Drive into itself).
-fn on_drive_mount(path: &Path) -> bool {
+pub(crate) fn on_drive_mount(path: &Path) -> bool {
     crate::disks::holding(path)
         .is_some_and(|d| d.fs.starts_with("fuse.drive") || d.name.starts_with("drive"))
 }

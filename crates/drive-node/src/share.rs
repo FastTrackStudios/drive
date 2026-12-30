@@ -10,8 +10,13 @@
 //! 4. the computer that holds the part, if it is on;
 //! 5. any other computer with a copy that is on.
 //!
-//! Nothing is uploaded ahead of time: what is not kept available travels
-//! from the computer that has it, through the node, when it is asked for.
+//! What is not kept available travels from the computer that has it, through
+//! the node, when it is asked for. A link that keeps its files on the server
+//! ([`Share::keep`]) has them kept available while it works, by the
+//! computers that have them.
+//!
+//! A file still being hashed there when it is first asked for: [`ready()`].
+//! What of a project is on one computer only: [`only_on()`].
 //!
 //! A part of the org's Drive tree (`location == TREE`: a folder, or one
 //! file) offers the tree's files under its path, by their tree paths
@@ -35,6 +40,13 @@ use futures::StreamExt;
 use crate::catalog::Catalog;
 use crate::store::Found;
 use crate::zipstream;
+
+mod only_on;
+mod ready;
+
+pub use only_on::only_on;
+use ready::READY_JS;
+pub use ready::{Preparing, ready};
 
 /// A share, resolved: its project, and every file it offers.
 struct Resolved {
@@ -176,10 +188,20 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
         tracing::info!(share.space = %space_id, "an expired share link was asked for");
         return Err(StatusCode::NOT_FOUND);
     }
-    let mut project = all
+    let project = all
         .into_iter()
         .find(|p| p.id == share.project)
         .ok_or(StatusCode::NOT_FOUND)?;
+    offered(c, space_id, share, project).await
+}
+
+/// What a share of `project` offers now.
+async fn offered(
+    c: &Catalog,
+    space_id: &str,
+    share: Share,
+    mut project: Project,
+) -> Result<Resolved, StatusCode> {
     // A part in another org's location only when that org lends it to
     // this project (drive#52): otherwise it is not this link's to give.
     let mut lent = HashMap::new();
@@ -208,11 +230,7 @@ async fn resolve(c: &Catalog, space_id: &str, token: &str) -> Result<Resolved, S
         .rooms
         .peek(&drive_spine::spine_doc(space_id), Kinds::load)
         .await;
-    let allowed: Vec<String> = share
-        .kinds
-        .iter()
-        .flat_map(|k| kinds.family(k).into_iter().map(|x| x.id.clone()))
-        .collect();
+    let allowed = kinds.families(&share.kinds);
     // A file inside two parts (Mixes inside the song's folder) is listed
     // once, under the most specific part.
     let mut parts: Vec<&Part> = project.parts.iter().collect();
@@ -518,6 +536,8 @@ pub async fn page(
                 format!("{href}&inline=1")
             };
             let fast = r.kept(p, f).is_some();
+            // From a computer: its download may have to wait for it.
+            let waits = ok && !fast && !p.in_tree();
             // Review: a player for audio and video (when reachable), and the
             // file's comments (when enabled on the link, even if the host
             // computer is currently off).
@@ -560,7 +580,16 @@ pub async fn page(
                 String::new()
             };
             let label = if ok && r.share.download {
-                format!("<a href=\"{href}\">{}</a>", esc(p.relative(&f.path)))
+                let ready = if waits {
+                    format!(
+                        " data-ready=\"{base}/ready?part={}&path={}\"",
+                        enc(&p.id),
+                        enc(&f.path)
+                    )
+                } else {
+                    String::new()
+                };
+                format!("<a href=\"{href}\"{ready}>{}</a>", esc(p.relative(&f.path)))
             } else {
                 esc(p.relative(&f.path))
             };
@@ -570,6 +599,8 @@ pub async fn page(
                 human(f.size.max(0) as u64),
                 if fast {
                     "<span class=tag>ready</span>"
+                } else if waits {
+                    "<span class=\"tag state\" role=status hidden></span>"
                 } else if ok {
                     ""
                 } else {
@@ -581,6 +612,9 @@ pub async fn page(
     }
     if r.share.comments {
         body.push_str(&format!("<script>{REVIEW_JS}</script>"));
+    }
+    if reach > 0 {
+        body.push_str(&format!("<script>{READY_JS}</script>"));
     }
     Html(shell(&r.project.name, &body)).into_response()
 }

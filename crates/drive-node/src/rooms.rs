@@ -105,6 +105,8 @@ pub struct Rooms {
     pub blob_source: BlobSourceCell,
     /// The share links whose holders are connected.
     guests: guests::Guests,
+    /// The share links' files being made ready to download.
+    pub(crate) preparing: crate::share::Preparing,
 }
 
 /// What can bring the node a blob it does not hold, by its hash: the
@@ -165,6 +167,7 @@ impl Rooms {
             rules_tick_ms: AtomicI64::new(0),
             transfer: std::sync::OnceLock::new(),
             blob_source: BlobSourceCell::default(),
+            preparing: Default::default(),
         }
     }
 

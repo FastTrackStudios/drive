@@ -1353,6 +1353,7 @@ fn routes_are_classed_for_a_guest() {
     assert_eq!(class(Method::GET, "/sites/demo/x/"), Open);
     assert_eq!(class(Method::GET, "/sidecar/key/waveform"), Open);
     assert_eq!(class(Method::GET, "/fetch/demo/x"), Deny);
+    assert_eq!(class(Method::GET, "/only-on"), Deny);
 }
 
 /// A browser's websocket to the node, behind a proxy that says who it is for.

@@ -905,6 +905,20 @@ pub fn holders(doc: &LoroDoc, hash: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// How many of `hashes` a holder has: one look each, so a folder of many
+/// thousand files is counted cheaply.
+pub fn count_held<'a>(
+    doc: &LoroDoc,
+    holder: &str,
+    hashes: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let Some(held) = child(&doc.get_map("holdings"), holder) else {
+        return 0;
+    };
+    let has = |hash: &&str| held.get(hash).is_some();
+    hashes.into_iter().filter(has).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,8 +984,14 @@ mod tests {
                 ("second".to_string(), "pinned".to_string())
             ]
         );
+        assert_eq!(
+            count_held(&d, "second", [h.as_str(), "other", h.as_str()]),
+            2
+        );
+        assert_eq!(count_held(&d, "third", [h.as_str()]), 0);
         set_held(&d, "second", &h, None).unwrap();
         assert_eq!(holders(&d, &h).len(), 1);
+        assert_eq!(count_held(&d, "second", [h.as_str()]), 0);
     }
 
     #[test]

@@ -145,8 +145,18 @@ need CORS and CORP on the bucket for a COEP page.
 |---|---|
 | `GET /s/{space}/{token}/grant` | `{space, project:{id,name}, level, person, kinds, download, comments, expires, files:[{part,label,path,name,size,mtime}]}`, `no-store`. Unknown or expired: `404` |
 | `GET /s/{space}/{token}/file?part=&path=` | one of the link's files, `Range` honoured (`inline=1` streams media even with downloads off) |
+| `GET /s/{space}/{token}/ready?part=&path=` | whether that file's download would start now: `200`; `202`: its computer is still hashing it, ask again; `503`: every computer that has it is off |
 | `GET/POST /s/{space}/{token}/comments` | when the level is `comment` or `edit` |
 | `GET /s/{space}/{token}` | the plain page (a browser with no app) |
+
+A link's files travel from the computers that have them when they are
+asked for, so they download only while those are on. Its maker sees whose
+(`GET /only-on?space=&project=&kinds=`, members only: per computer, the
+files it alone has), and can tick "Keep on the server"
+(`projects::set_share_keep`; off unless ticked): the agents then keep the
+link's files on the node until it runs out or is taken back, never in a
+public storage. The blobs stay on the node after that, as any blob does;
+the link's files are no longer listed as kept.
 
 A link is made in the org's registry with `projects::add_share_grant`
 (level, person, expiry, downloads). Studio's "Share" dialog writes it
