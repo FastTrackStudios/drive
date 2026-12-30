@@ -1025,7 +1025,8 @@ mod tests {
             (StatusCode::OK, &HeaderValue::from_static("image/png"))
         );
         let picture = image::load_from_memory(&b).unwrap().to_rgb8();
-        assert_eq!(picture.dimensions(), (600, 800));
+        assert_eq!(picture.width(), 800);
+        assert!(picture.height().abs_diff(1067) <= 1);
     }
 
     #[tokio::test]

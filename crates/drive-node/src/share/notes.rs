@@ -1093,7 +1093,7 @@ mod tests {
         let ids = |d: &LoroDoc| -> Vec<String> {
             shown(d, LINK).into_iter().map(|t| t.root.id).collect()
         };
-        assert_eq!(ids(&d), [here.clone()]);
+        assert_eq!(ids(&d), std::slice::from_ref(&here));
         comments::show(&d, &ours, true).unwrap();
         assert_eq!(ids(&d), [here.clone(), ours.clone()]);
         // A reply belongs to the root of a thread shown; others are not
@@ -1429,10 +1429,7 @@ mod tests {
         assert_eq!(w.post(&mut dana, "comments", reply).await.0, 200);
     }
 
-    #[tokio::test]
-    async fn a_verdict_is_ones_own_and_of_one_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let w = world(dir.path(), "notes-verdict").await;
+    async fn allow_approval(w: &World) {
         let link = Link {
             token: w.token.clone(),
             scope: Scope::Project,
@@ -1447,6 +1444,13 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_verdict_is_ones_own_and_of_one_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = world(dir.path(), "notes-verdict").await;
+        allow_approval(&w).await;
         let (mut dana, mut kim) = (Browser::default(), Browser::default());
         let state = |s: &str| json!({ "state": s });
         let (s, v) = w.post(&mut dana, "review", state("changes")).await;
@@ -1557,8 +1561,13 @@ mod tests {
             w.post(&mut dana, "comments", json!({ "body": body })).await;
         }
         assert_eq!(w.inbox().await, ["Dana left a note on Mix v2.wav"]);
-        w.post(&mut dana, "review", json!({ "state": "approved" }))
-            .await;
+        let approve = json!({"state": "approved"});
+        assert_eq!(
+            w.post(&mut dana, "review", approve.clone()).await.0,
+            APPROVING_OFF.0
+        );
+        allow_approval(&w).await;
+        assert_eq!(w.post(&mut dana, "review", approve).await.0, StatusCode::OK);
         assert_eq!(
             w.inbox().await,
             ["Dana approved Mix v2.wav", "Dana left a note on Mix v2.wav"]

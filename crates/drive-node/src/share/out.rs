@@ -553,10 +553,23 @@ async fn added(c: &Catalog, org: &str, token: &str, v: &Version) -> Result<(), N
         return Err(bad("A project's link shows its files as they are."));
     }
     let spot = place(c, org, &v.location, &v.path).await?;
+    let id = tree_id(c, org, &spot).await?;
     if link.spots().contains(&&spot) {
+        if let Some(bound) = link.tree_ids.get(&spot.path)
+            && id.as_ref().is_some_and(|id| id != bound)
+        {
+            return Err(bad(
+                "An earlier version used that name. Rename this file and try again.",
+            ));
+        }
         return Ok(());
     }
-    let id = tree_id(c, org, &spot).await?;
+    if id
+        .as_ref()
+        .is_some_and(|id| link.tree_ids.values().any(|bound| bound == id))
+    {
+        return Ok(());
+    }
     c.rooms
         .edit(&links::links_doc(org), AUTHOR, |d| {
             if let Some(id) = id

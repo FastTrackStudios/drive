@@ -724,6 +724,7 @@ fn Existing(
 fn MadeLink(made: Made) -> Element {
     let sending = use_sending();
     let can_share = drive_dioxus::env::can_share_url();
+    let address = made.url.clone();
     rsx! {
         div { class: "send",
             input {
@@ -739,7 +740,7 @@ fn MadeLink(made: Made) -> Element {
             div { class: "sendfoot",
                 CopyLink { url: made.url.clone(), strong: true }
                 if can_share {
-                    button { class: "primary ghost", "aria-label": "Share link", onclick: move |_| { drive_dioxus::env::share_url(&made.url); }, IconView { icon: SEND, size: 22.0 } }
+                    button { class: "primary ghost", "aria-label": "Share link", onclick: move |_| { drive_dioxus::env::share_url(&address); }, IconView { icon: SEND, size: 22.0 } }
                 }
                 button { class: "primary ghost", onclick: move |_| sending.close(), "Done" }
             }

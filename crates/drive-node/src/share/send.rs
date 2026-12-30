@@ -680,6 +680,33 @@ async fn open(
     }
 }
 
+fn guarded(
+    c: &Catalog,
+    space: &str,
+    token: &str,
+    h: &HeaderMap,
+    inline: bool,
+    res: Response,
+) -> Response {
+    let (rooms, space, token, headers) = (
+        c.rooms.clone(),
+        space.to_owned(),
+        token.to_owned(),
+        h.clone(),
+    );
+    super::stream::guarded(res, move || {
+        let (rooms, space, token, headers) =
+            (rooms.clone(), space.clone(), token.clone(), headers.clone());
+        async move {
+            let Some((link, used)) = super::link_of(&rooms, &space, &token).await else {
+                return false;
+            };
+            (link.download || inline)
+                && gate::check(&link, used, drive_files::now_ms(), &headers).is_ok()
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,31 +756,4 @@ mod tests {
                 .all(|(a, b)| p.contains(&(a.to_string(), b.to_string())))
         );
     }
-}
-
-fn guarded(
-    c: &Catalog,
-    space: &str,
-    token: &str,
-    h: &HeaderMap,
-    inline: bool,
-    res: Response,
-) -> Response {
-    let (rooms, space, token, headers) = (
-        c.rooms.clone(),
-        space.to_owned(),
-        token.to_owned(),
-        h.clone(),
-    );
-    super::stream::guarded(res, move || {
-        let (rooms, space, token, headers) =
-            (rooms.clone(), space.clone(), token.clone(), headers.clone());
-        async move {
-            let Some((link, used)) = super::link_of(&rooms, &space, &token).await else {
-                return false;
-            };
-            (link.download || inline)
-                && gate::check(&link, used, drive_files::now_ms(), &headers).is_ok()
-        }
-    })
 }

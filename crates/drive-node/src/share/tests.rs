@@ -1186,6 +1186,12 @@ async fn the_same_chart_after_a_move() {
         })
         .await
         .unwrap();
+    let url = format!("/links/{SPACE}/{token}/version");
+    let replacement = json!({"location":projects::TREE, "path":CHART});
+    assert_eq!(
+        w.app("sam", Method::POST, &url, replacement).await.status,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(names(&w.shown(&token).await), ["New name.txt"]);
     assert_eq!(
         w.get(&at(&token, &mix("New name.txt"))).await.text(),
