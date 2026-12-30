@@ -1198,3 +1198,89 @@ async fn the_same_chart_after_a_move() {
         "Am F C G"
     );
 }
+
+#[tokio::test]
+async fn the_requests_of_a_visit_are_grouped_by_route() {
+    use tracing_subscriber::fmt::format::FmtSpan;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("visit.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_span_events(FmtSpan::FULL)
+        .with_writer(std::fs::File::create(&log).unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let w = world(dir.path()).await;
+    let token = w.link_to(V1, json!({"comments":true,"approve":true})).await;
+    let item = format!("?part=f&path={V1}");
+    for suffix in [
+        "",
+        "/data",
+        "/zip",
+        "/grant",
+        "/comments",
+        "/file",
+        "/peaks",
+        "/pages",
+        "/page",
+        "/thumb",
+    ] {
+        let url = at(&token, &format!("{suffix}{item}"));
+        let reply = w.get(&url).await;
+        if suffix.is_empty() {
+            assert_eq!(reply.headers["referrer-policy"], "no-referrer");
+        }
+        let _ = w
+            .get(&at(&token, &format!("{suffix}?part=gone&path=none")))
+            .await;
+    }
+    let _ = w.unlock(&token, "words").await;
+    for action in [
+        "comments",
+        "comments/edit",
+        "comments/done",
+        "comments/delete",
+        "review",
+    ] {
+        let body = json!({"part":"f", "path":V1,"body":"Good","name":"Dana","id":"unknown","state":"approved"});
+        let req = Request::post(at(&token, &format!("/{action}")))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let _ = whole(w.open(req).await).await;
+    }
+    let _ = w.list().await;
+    let _ = w.change(&token, json!({"title":"Mix"})).await;
+    let link = format!("/links/{SPACE}/{token}");
+    let _ = w
+        .app(
+            "sam",
+            Method::POST,
+            &format!("{link}/version"),
+            json!({"location":"desk","path":V2}),
+        )
+        .await;
+    let _ = w.app("sam", Method::DELETE, &link, Value::Null).await;
+    assert!(!w.get(&at(&token, "/data")).await.status.is_success());
+    let signed = w
+        .app(
+            "sam",
+            Method::POST,
+            &format!("/media/sign?space={SPACE}"),
+            json!({"hash":drive_files::hash::of_bytes(b"Am F C G")}),
+        )
+        .await
+        .json();
+    let media = signed["url"].as_str().unwrap();
+    assert_eq!(w.get(media).await.status, StatusCode::OK);
+    assert_eq!(
+        w.get(&format!("{media}x")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let captured = std::fs::read_to_string(log).unwrap();
+    for route in ["/s/{}/{}", "/links/{}/{}", "/m/{}"] {
+        assert!(captured.contains(route), "missing route {route}");
+    }
+    assert!(!captured.contains(&token));
+    assert!(!captured.contains(media.strip_prefix("/m/").unwrap()));
+}

@@ -396,13 +396,13 @@ pub async fn http_bytes(
     } else {
         url.to_string()
     };
-    let path = full.split('?').next().unwrap_or(&full).to_string();
+    let path = drive_proto::route_of(&full);
     let span = tracing::info_span!(
         "drive.http",
-        otel.name = %format!("{method} {}", crate::env::route_of(&path)),
+        otel.name = %format!("{method} {path}"),
         otel.kind = "client",
         http.request.method = %method,
-        url.full = %path,
+        url.path = %path,
         http.response.status_code = tracing::field::Empty,
     );
     let method = reqwest::Method::from_bytes(method.as_bytes()).ok()?;

@@ -121,10 +121,10 @@ pub async fn relay(
 
 /// Each request as a span, under the caller's trace when it sent one.
 pub async fn requests(req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
+    let path = drive_proto::route_of(req.uri().path());
     let span = tracing::info_span!(
         "http.request",
-        otel.name = %format!("{} {}", req.method(), route_of(&path)),
+        otel.name = %format!("{} {}", req.method(), path),
         http.request.method = %req.method(),
         url.path = %path,
         http.response.status_code = tracing::field::Empty,
@@ -134,49 +134,6 @@ pub async fn requests(req: Request, next: Next) -> Response {
     let res = next.run(req).instrument(span.clone()).await;
     span.record("http.response.status_code", res.status().as_u16());
     res
-}
-
-/// A path with its ids folded (`/fetch/{space}/{location}`), so the
-/// traces of one route group together.
-fn route_of(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    let keep = |p: &str| {
-        matches!(
-            p,
-            "" | "api"
-                | "studio"
-                | "search"
-                | "list"
-                | "fetch"
-                | "orgs"
-                | "shared"
-                | "blobs"
-                | "browse"
-                | "sidecar"
-                | "sidecars"
-                | "copies"
-                | "sync"
-                | "health"
-                | "members"
-                | "index"
-                | "s"
-                | "sites"
-                | "otlp"
-                | "v1"
-                | "traces"
-        )
-    };
-    parts
-        .iter()
-        .map(|p| {
-            if keep(p) {
-                (*p).to_string()
-            } else {
-                "{}".to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 struct HeaderMap<'a>(&'a axum::http::HeaderMap);
@@ -192,7 +149,7 @@ impl opentelemetry::propagation::Extractor for HeaderMap<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::route_of;
+    use drive_proto::route_of;
 
     #[test]
     fn routes_fold_their_ids() {
@@ -202,5 +159,10 @@ mod tests {
             "/studio/api/fetch/{}/{}"
         );
         assert_eq!(route_of("/blobs/abc123"), "/blobs/{}");
+        assert_eq!(
+            route_of("https://localhost/links/band/abc?x=1"),
+            "/links/{}/{}"
+        );
+        assert_eq!(route_of("/m/abc#abc"), "/m/{}");
     }
 }
