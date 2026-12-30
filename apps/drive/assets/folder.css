@@ -56,6 +56,15 @@ button.fbadge:hover { background: var(--surface-2); color: var(--ink); }
   .fhead .fnew, .fhead .newfolder, .fhead .uploadbtn { display: none; }
 }
 
+/* Half a window: how much is in it stands over the badges and the buttons. */
+@media (min-width: 600px) {
+  @container files (max-width: 460px) {
+    .fhead { flex-wrap: wrap; align-content: center; gap: 6px 8px; height: auto; padding-top: 12px; }
+    .famount { flex: 1 0 100%; }
+    .fhead .newfolder { flex: 0 1 180px; min-width: 0; }
+  }
+}
+
 /* A long name: its start may be cut short, its end always shows (what
    tells two takes apart). Two lines in the grid, one in the list. */
 .cname.cut { display: flex; flex-direction: column; align-items: center; width: 100%; }
