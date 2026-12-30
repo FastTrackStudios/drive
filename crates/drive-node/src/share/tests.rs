@@ -1201,6 +1201,21 @@ async fn the_same_chart_after_a_move() {
 
 #[tokio::test]
 async fn the_requests_of_a_visit_are_grouped_by_route() {
+    // Capture spawned work as well as the request itself. The process-wide
+    // subscriber and its callsite cache belong only to this visit.
+    const VISIT: &str = "DRIVE_TEST_VISIT";
+    if std::env::var_os(VISIT).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "share::tests::the_requests_of_a_visit_are_grouped_by_route",
+            ])
+            .env(VISIT, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     use tracing_subscriber::fmt::format::FmtSpan;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("visit.log");
@@ -1209,7 +1224,7 @@ async fn the_requests_of_a_visit_are_grouped_by_route() {
         .with_span_events(FmtSpan::FULL)
         .with_writer(std::fs::File::create(&log).unwrap())
         .finish();
-    let _trace = tracing::subscriber::set_default(subscriber);
+    tracing::subscriber::set_global_default(subscriber).unwrap();
     let w = world(dir.path()).await;
     let token = w.link_to(V1, json!({"comments":true,"approve":true})).await;
     let item = format!("?part=f&path={V1}");

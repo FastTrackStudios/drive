@@ -94,17 +94,21 @@ fn enc(s: &str) -> String {
     out
 }
 
-/// A size as people say it: 43 MB, 4.20 GB.
+/// A size in three figures: `986 B`, `4.2 KB`, `187 MB`, `1.02 TB`.
 pub(crate) fn human(n: u64) -> String {
-    let f = n as f64;
-    match n {
-        0..1_000 => format!("{n} B"),
-        1_000..1_000_000 => format!("{:.0} KB", f / 1e3),
-        1_000_000..10_000_000 => format!("{:.1} MB", f / 1e6),
-        10_000_000..1_000_000_000 => format!("{:.0} MB", f / 1e6),
-        1_000_000_000..10_000_000_000 => format!("{:.2} GB", f / 1e9),
-        _ => format!("{:.1} GB", f / 1e9),
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let (mut size, mut unit) = (n as f64, 0);
+    while size >= 1000.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
     }
+    let places = match unit {
+        0 => 0,
+        4 => 2,
+        _ if size < 99.95 => 1,
+        _ => 0,
+    };
+    format!("{size:.places$} {}", UNITS[unit])
 }
 
 fn said<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -284,7 +288,7 @@ mod tests {
         );
         assert!(html.contains("<title>Night Drive</title>"));
         assert!(html.contains(r#"content="Sam sent you Night Drive""#));
-        assert!(html.contains(r#"content="2 files, 43 MB""#));
+        assert!(html.contains(r#"content="2 files, 41.0 MB""#));
         assert!(html.contains(r#"href="/s/band/t0k3n/file?part=f&amp;path=Mixes%2Fa%20b.wav""#));
         assert!(!html.contains("{{"), "every gap is filled");
     }
@@ -321,11 +325,11 @@ mod tests {
     fn sizes_read_like_the_page_says_them() {
         let all = [
             (12, "12 B"),
-            (1_800, "2 KB"),
-            (6_100_000, "6.1 MB"),
-            (84_200_000, "84 MB"),
-            (4_200_000_000, "4.20 GB"),
-            (41_300_000_000, "41.3 GB"),
+            (1_800, "1.8 KB"),
+            (6_086_222, "5.8 MB"),
+            (84_200_000, "80.3 MB"),
+            (4_200_000_000, "3.9 GB"),
+            (41_300_000_000, "38.5 GB"),
         ];
         for (n, s) in all {
             assert_eq!(human(n), s);

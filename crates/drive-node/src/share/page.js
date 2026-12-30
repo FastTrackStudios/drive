@@ -44,7 +44,12 @@ const clock = s => {
   const m = Math.floor(s / 60), two = n => String(n).padStart(2, '0');
   return m < 60 ? `${m}:${two(s % 60)}` : `${Math.floor(m / 60)}:${two(m % 60)}:${two(s % 60)}`;
 };
-const size = n => n < 1e3 ? n + ' B' : n < 1e6 ? Math.round(n / 1e3) + ' KB' : n < 1e9 ? (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + ' MB' : (n / 1e9).toFixed(n < 1e10 ? 2 : 1) + ' GB';
+const size = n => {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i === 4 ? 2 : i && n < 99.95 ? 1 : 0) + ' ' + units[i];
+};
 const day = ms => { const d = new Date(ms), o = { day: 'numeric', month: 'short' }; if (d.getFullYear() !== new Date().getFullYear()) o.year = 'numeric'; return d.toLocaleDateString(undefined, o); };
 const when = ms => { const s = (Date.now() - ms) / 1000; return s < 60 ? 'just now' : s < 3600 ? Math.floor(s / 60) + ' min' : s < 86400 ? Math.floor(s / 3600) + ' h' : day(ms); };
 const files = n => n === 1 ? '1 file' : n + ' files';
