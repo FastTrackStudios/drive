@@ -109,7 +109,7 @@ impl Agent {
             .map_or(Role::Workstation, |d| Role::of(&d.roles))
     }
 
-    fn cached(&self) -> HashMap<String, i64> {
+    fn cached_blobs(&self) -> HashMap<String, i64> {
         let ms = |t: std::io::Result<std::time::SystemTime>| {
             t.ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -143,7 +143,7 @@ impl Agent {
             .filter(|(_, e)| !e.hash.is_empty() && self.is_pinned(e))
             .map(|(_, e)| e.hash.clone())
             .collect();
-        let cached = self.cached();
+        let cached = self.cached_blobs();
         let space_doc = self.space.clone();
         let holders = move |h: &str| space::holders(&space_doc, h);
         let p = placement::plan(&Inputs {
