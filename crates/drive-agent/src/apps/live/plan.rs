@@ -143,8 +143,8 @@ impl Plan {
         }
         fronts.retain(|w| self.sizes[w.file as usize] > 0);
         out.extend(fronts.into_iter().filter(&mut fresh));
-        out.extend(coming.into_iter().filter(|w| fresh(*w)).copied());
-        out.extend(gone.into_iter().filter(|w| fresh(*w)).copied());
+        out.extend(coming.into_iter().filter(|w| fresh(w)).copied());
+        out.extend(gone.into_iter().filter(|w| fresh(w)).copied());
         if !self.parts_only {
             for (file, size) in self.sizes.iter().enumerate() {
                 let last = (chunks(*size) as u32).saturating_sub(1);
