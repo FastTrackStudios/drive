@@ -13,7 +13,7 @@ use iroh::endpoint::{ReadError, RecvStream};
 use tokio::task::JoinSet;
 
 use super::file::{Asked, LiveFile};
-use super::plan::{RUN_MOST, Want};
+use super::plan::{RUN_MOST, UNPLAYED, Want};
 use super::{Live, Order, Origin, Rate, Track};
 use crate::apps::peer::{Answer, Ask, UNKNOWN};
 
@@ -81,15 +81,19 @@ fn load_for(rate: u64) -> u64 {
     }
 }
 
-/// What plays sooner from `at` on goes first; what has been played by, or
-/// never is, last.
-fn rank_of(w: &Want, at: u64) -> i32 {
+/// The rank of `n` chunks from `w` on: what plays sooner goes first; what
+/// has been played by `at`, or never is, last. It is by where they play,
+/// counted from `from`, not by how soon that is now: what is asked for later
+/// then never overtakes what plays before it and still waits.
+fn rank_of(w: &Want, n: u32, at: u64, from: u64) -> i32 {
     const LAST: i32 = 1_000_000;
-    if w.over() <= at {
+    // (Played by to its end: one the playhead is in is needed most.)
+    let over = w.due.saturating_add(w.ms.saturating_mul(n.into()));
+    if w.due == UNPLAYED || over <= at {
         return -LAST;
     }
-    let ms = w.due.saturating_sub(at);
-    -i32::try_from(ms / 250).unwrap_or(LAST).min(LAST)
+    let ms = w.due.saturating_sub(from);
+    -i32::try_from(ms / 250).unwrap_or(LAST).min(LAST - 1)
 }
 
 impl Live {
@@ -157,7 +161,7 @@ impl Live {
                 track: t.clone(),
                 origin,
                 chunks: w.chunk..end,
-                rank: rank_of(w, at),
+                rank: rank_of(w, end - w.chunk, at, order.from),
                 _asked: t.live.ask(w.chunk, end),
             });
         }
@@ -575,7 +579,28 @@ mod tests {
 
     #[test]
     fn what_plays_sooner_goes_first_and_what_has_been_played_last() {
-        let rank = |due: u64| {
+        let want = |due: u64| Want {
+            file: 0,
+            chunk: 0,
+            last: 0,
+            due,
+            ms: 200,
+        };
+        let rank = |due: u64| rank_of(&want(due), 1, 10_000, 10_000);
+        assert_eq!(rank(10_000), 0);
+        assert_eq!(rank(9_900), 0, "it is playing");
+        assert!(rank(10_500) > rank(15_000));
+        assert!(rank(15_000) > rank(9_000), "played by");
+        assert_eq!(rank(9_000), rank(UNPLAYED));
+        // The first of these five has been played by, the others not.
+        assert_eq!(rank_of(&want(9_500), 5, 10_000, 10_000), 0);
+    }
+
+    /// The line is slower than the song: the playhead comes closer to what
+    /// is asked for.
+    #[test]
+    fn what_is_asked_for_later_never_overtakes_what_plays_before_it() {
+        let ask = |due: u64, at: u64| {
             let w = Want {
                 file: 0,
                 chunk: 0,
@@ -583,12 +608,8 @@ mod tests {
                 due,
                 ms: 200,
             };
-            rank_of(&w, 10_000)
+            rank_of(&w, 1, at, 0)
         };
-        assert_eq!(rank(10_000), 0);
-        assert_eq!(rank(9_900), 0, "it is playing");
-        assert!(rank(10_500) > rank(15_000));
-        assert!(rank(15_000) > rank(9_000), "played by");
-        assert_eq!(rank(9_000), rank(super::super::plan::UNPLAYED));
+        assert!(ask(8_000, 0) >= ask(9_000, 7_500));
     }
 }
