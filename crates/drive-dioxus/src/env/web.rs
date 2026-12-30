@@ -89,6 +89,13 @@ pub fn go(url: &str) {
     }
 }
 
+/// `url` in a tab of its own.
+pub fn open_beside(url: &str) {
+    if let Some(w) = web_sys::window() {
+        let _ = w.open_with_url_and_target(url, "_blank");
+    }
+}
+
 pub fn replace(url: &str) {
     if let Some(l) = location() {
         let _ = l.replace(url);
@@ -379,6 +386,40 @@ pub async fn put_file(
     }
     let status = sending.xhr.status().ok()?;
     (status != 0).then_some(status)
+}
+
+/// Gives a function that lets go, or nothing when others were at it all the
+/// time. Where the browser has no locks (a plain http address) everybody
+/// goes ahead.
+const ALONE: &str = r#"(function (name, wait) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  return new Promise((got) => {
+    const stop = new AbortController();
+    const late = setTimeout(() => stop.abort(), wait);
+    navigator.locks.request(name, { signal: stop.signal }, () => {
+      clearTimeout(late);
+      return new Promise((done) => got(() => done()));
+    }).catch(() => got(null));
+  });
+})"#;
+
+/// While it is there, no other window of this address has the one of its
+/// name.
+pub struct Alone(js_sys::Function);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let _ = self.0.call0(&JsValue::NULL);
+    }
+}
+
+/// Wait at most `wait_ms` to be the only window at `name`.
+pub async fn alone(name: &str, wait_ms: u32) -> Option<Alone> {
+    let ask: js_sys::Function = js_sys::eval(ALONE).ok()?.dyn_into().ok()?;
+    let asked = ask.call2(&JsValue::NULL, &name.into(), &wait_ms.into());
+    let asked: js_sys::Promise = asked.ok()?.dyn_into().ok()?;
+    let let_go = wasm_bindgen_futures::JsFuture::from(asked).await.ok()?;
+    Some(Alone(let_go.dyn_into().ok()?))
 }
 
 /// While `on`, the browser asks before the page goes (closed, reloaded,

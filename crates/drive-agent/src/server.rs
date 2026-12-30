@@ -61,7 +61,7 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
                 };
                 if !asked.settings.flag(name, || it.next().cloned())? {
                     return Err(format!(
-                        "unknown flag {a} (the server's: --server-listen, --server-data, --server-org, --server-issuer, --server-relay, --server-app, --server-space-org, --server-backup-to, --server-no-backfill, --server-no-iroh, --server-iroh-local)"
+                        "unknown flag {a} (the server's: --server-listen, --server-data, --server-org, --server-issuer, --server-relay, --server-app, --server-space-org, --server-backup-to, --server-no-backfill, --server-signed-reads, --server-no-iroh, --server-iroh-local)"
                     ));
                 }
             }

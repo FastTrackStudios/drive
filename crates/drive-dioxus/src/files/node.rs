@@ -7,7 +7,7 @@ use drive_files::{hash, space, tree};
 
 use super::{Picked, SaveTo};
 use crate::loro::{LoroDoc, LoroResult, TreeID};
-use crate::{Doc, auth, env, use_doc, use_drive};
+use crate::{Doc, auth, use_doc, use_drive};
 
 const NO_ANSWER: &str = "The Drive could not be reached.";
 
@@ -35,7 +35,7 @@ pub fn use_node_files() -> NodeFiles {
 impl NodeFiles {
     /// A picked file's bytes. An error is a sentence for a person.
     pub async fn read(&self, file: &Picked) -> Result<Vec<u8>, String> {
-        match ask("GET", &format!("/blobs/{}", file.hash), None).await {
+        match auth::request("GET", &format!("/blobs/{}", file.hash), None, None).await {
             Some((200, bytes)) => Ok(bytes),
             Some((404, _)) => Err(format!("{} has not reached the Drive yet.", file.name)),
             Some((status, _)) => Err(format!("The Drive refused it ({status}).")),
@@ -48,7 +48,7 @@ impl NodeFiles {
     /// this goes beside theirs.
     pub async fn save(&self, to: &SaveTo, bytes: Vec<u8>) -> Result<Picked, String> {
         let (hash, size) = (hash::of_bytes(&bytes), bytes.len() as u64);
-        match ask("PUT", &format!("/blobs/{hash}"), Some(bytes)).await {
+        match auth::request("PUT", &format!("/blobs/{hash}"), None, Some(bytes)).await {
             Some((200..300, _)) => {}
             Some((status, _)) => return Err(format!("The Drive refused it ({status}).")),
             None => return Err(NO_ANSWER.into()),
@@ -73,16 +73,6 @@ impl NodeFiles {
             here: false,
         })
     }
-}
-
-/// One request to the node, signed in when this person is.
-async fn ask(method: &str, url: &str, body: Option<Vec<u8>>) -> Option<(u16, Vec<u8>)> {
-    let bearer = auth::bearer();
-    let headers: Vec<(&str, &str)> = bearer
-        .iter()
-        .map(|b| ("authorization", b.as_str()))
-        .collect();
-    env::http_bytes(method, url, &headers, body).await
 }
 
 /// Put content that the node has into the tree: over the file it replaces

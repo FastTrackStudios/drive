@@ -251,6 +251,8 @@ pub async fn put(
     match store.put_checked(&hash, body.to_vec()).await {
         Ok(()) => {
             tracing::info!(media.hash = %hash, media.size = size, "a blob is in the media store");
+            let org = q.get("space").map_or("", String::as_str);
+            crate::reads::note_put(&r.catalog.rooms.store, &hash, [org]).await;
             (
                 StatusCode::CREATED,
                 axum::Json(serde_json::json!({ "hash": hash, "size": size })),

@@ -1458,8 +1458,9 @@ fn no_thumb(url: &str) -> bool {
 /// icon stays.
 #[component]
 pub fn KindIcon(icon: String, thumb: Option<String>, #[props(default)] class: String) -> Element {
-    // A phone's web view reaches no node: the picture itself, once it is here.
-    #[cfg(feature = "mobile")]
+    // A phone's web view reaches no node, and an image of a native app says
+    // not who is signed in: the picture itself, once it is here.
+    #[cfg(any(feature = "mobile", feature = "native"))]
     let thumb = crate::pictures::use_picture(thumb);
     let mut loaded = use_signal(|| false);
     let mut failed = use_signal(|| false);
@@ -1743,7 +1744,8 @@ impl EditsHere {
     /// when the preview it came from is closed.
     fn send(self, file: String, files: Doc, reg: Doc) {
         let mut all = self.0;
-        dioxus::core::spawn_forever(async move {
+        drive_dioxus::env::set_unfinished("edits", true);
+        drive_dioxus::auth::spawn_forever(async move {
             loop {
                 // (On its own line: the look at the list ends before the wait.)
                 let next = all.peek().first(&file);
@@ -1763,6 +1765,7 @@ impl EditsHere {
                     }
                 }
             }
+            drive_dioxus::env::set_unfinished("edits", all.peek().any());
         });
     }
 }
@@ -1900,6 +1903,13 @@ pub fn Preview(space: String) -> Element {
     let changing = use_signal(|| None::<String>);
     let mut saved = use_signal(|| None::<String>);
     let mut editing = use_signal(|| None::<String>);
+    // (Two beside each other each have their own.)
+    let editor = use_hook(|| Rc::new(format!("editor {}", crate::host::random())));
+    use_effect({
+        let editor = editor.clone();
+        move || drive_dioxus::env::set_unfinished(&editor, editing().is_some())
+    });
+    use_drop(move || drive_dioxus::env::set_unfinished(&editor, false));
     // Left another way than by Save or Cancel: nothing is edited any more.
     use_effect(move || {
         if !(nav.preview)() {
@@ -2143,8 +2153,10 @@ fn Opened(
                 (files.clone(), reg.clone(), file.clone(), item.clone());
             let base = made_from();
             changing.set(Some(item.key()));
+            let pages_of = format!("pages {}", item.key());
+            drive_dioxus::env::set_unfinished(&pages_of, true);
             // (To its end, also when the file is closed meanwhile.)
-            dioxus::core::spawn_forever(async move {
+            drive_dioxus::auth::spawn_forever(async move {
                 let name = item.name.clone();
                 let said = match edit_pdf(&base, &pages).await {
                     Ok((hash, size)) => {
@@ -2167,6 +2179,7 @@ fn Opened(
                     Err(e) => format!("{name} was not changed: {e}"),
                 };
                 let _ = changing.try_write().map(|mut c| *c = None);
+                drive_dioxus::env::set_unfinished(&pages_of, false);
                 shell.toast(said);
             });
         })

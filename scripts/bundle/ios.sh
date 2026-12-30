@@ -72,6 +72,8 @@ out="$target_dir/dx/drive-app/$profile/ios"
 rm -rf "$out"
 
 cd "$ROOT/apps/drive"
+# What it calls itself to the node.
+export DRIVE_APP_VERSION="${MARKETING_VER:-$(app_version)}"
 DX_NO_RUSTC_WRAPPER=1 "$dx" bundle --platform ios --target "$target" --package-types ios \
     --package drive-app --bin drive-app --no-default-features --features mobile ${flags[@]+"${flags[@]}"} >&2
 

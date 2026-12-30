@@ -45,6 +45,18 @@ pub async fn sleep(ms: u32) {
     platform::sleep(ms).await;
 }
 
+/// Run `fut` to its end by itself, whatever becomes of who began it.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn(fut: impl std::future::Future<Output = ()> + 'static) {
+    platform::spawn(fut);
+}
+
+/// Run `fut` to its end by itself, whatever becomes of who began it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn(fut: impl std::future::Future<Output = ()> + Send + 'static) {
+    platform::spawn(fut);
+}
+
 /// Where a native build keeps its copies of documents and who it is, when
 /// set before connecting (default: `DRIVE_CLIENT_DIR`, else the user's data
 /// folder). A browser keeps them in its own storage.

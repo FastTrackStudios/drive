@@ -89,6 +89,11 @@ impl Edits {
         false
     }
 
+    /// Whether there is anything the Drive does not have yet.
+    pub fn any(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// What to say about `file`: nothing on its way, sending, or why not.
     #[cfg_attr(feature = "mobile", allow(dead_code))] // (No editors on a phone.)
     pub fn state(&self, file: &str) -> Option<Result<(), String>> {

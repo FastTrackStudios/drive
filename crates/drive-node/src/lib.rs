@@ -12,6 +12,7 @@ mod holdings;
 mod keeper;
 pub mod media;
 pub mod migrate;
+mod reads;
 pub mod rooms;
 pub mod rules;
 pub mod sandbox;
@@ -35,6 +36,8 @@ mod members_tests;
 
 #[cfg(test)]
 mod org_tests;
+#[cfg(test)]
+mod reads_tests;
 
 pub mod telemetry;
 
@@ -77,6 +80,10 @@ pub struct Options {
     /// Make missing sidecars of the files the node keeps in the background
     /// (on by default; `--no-backfill` turns it off).
     pub no_backfill: bool,
+    /// A file's content address is read by people signed in only
+    /// (`--signed-reads`); otherwise such reads are answered and counted
+    /// (`GET /status`, `open_reads`).
+    pub signed_reads: bool,
     /// How the node's iroh endpoint reaches devices (docs/transfer.md):
     /// its relays (`--relay`; default ours, then n0's), or none at all
     /// (`--iroh-local`); `--no-iroh` runs none and fetches every file the
@@ -361,7 +368,7 @@ async fn guard(
         return (StatusCode::FORBIDDEN, "not a member of any org").into_response();
     }
     // Writing a blob needs a sign-in (and org membership above); reading
-    // one needs nothing (share links hand out its URL).
+    // one needs nothing.
     let blob = req.uri().path().starts_with("/blobs/");
     if blob {
         return next.run(req).await;
@@ -499,6 +506,9 @@ pub(crate) async fn build(
     }
     // The issuer's signing keys are kept with the data, so sign-ins are
     // checked after a restart with the issuer unreachable (docs/auth.md).
+    if opts.signed_reads && opts.issuer.is_none() {
+        tracing::warn!("--signed-reads does nothing on a node without an issuer: everybody reads");
+    }
     let auth = auth::Auth::keys_at(opts.issuer.clone(), data.join("issuer-keys.json"));
     // The sandbox's space must be nobody's: its documents live in memory
     // only, and a stored one of the same space would be hidden by them.
@@ -789,6 +799,10 @@ pub(crate) async fn build(
                     rooms.clone(),
                     guard_sidecars,
                 ))
+                .layer(axum::middleware::from_fn_with_state(
+                    (rooms.clone(), opts.signed_reads),
+                    reads::layer,
+                ))
                 // A sidecar `PUT` is read whole (`Bytes`): thumbnails,
                 // waveforms, previews and text extracts, tens of MB at most.
                 .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
@@ -799,6 +813,10 @@ pub(crate) async fn build(
                 .layer(axum::middleware::from_fn_with_state(
                     rooms.clone(),
                     guard_writes,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    (rooms.clone(), opts.signed_reads),
+                    reads::layer,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     rooms.clone(),
@@ -1011,7 +1029,7 @@ pub(crate) async fn get_blob_ranged(
     }
     h.insert(
         "cache-control",
-        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        axum::http::HeaderValue::from_static(reads::CACHED),
     );
     match query.0.get("name") {
         Some(name) => file_headers(h, name, wants_inline(&query.0)),
@@ -1218,7 +1236,7 @@ pub(crate) async fn get_blob(
     }
     let _ = h.insert(
         "cache-control",
-        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        axum::http::HeaderValue::from_static(reads::CACHED),
     );
     match q.get("name") {
         Some(name) => file_headers(h, name, wants_inline(&q)),
