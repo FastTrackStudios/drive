@@ -512,7 +512,7 @@ mod tests {
         assert!(!away.warn);
 
         let level = stands(Some(Status::default()), &Around::default()).unwrap();
-        assert_eq!(level.text, "Up to date · every change is on the node");
+        assert_eq!(level.text, "Up to date · safe to shut down");
         assert_eq!(level.class("status"), "status stands");
         // Files on their way are nothing to worry about; files that left
         // with their computer are.
