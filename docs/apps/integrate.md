@@ -6,6 +6,7 @@ small app does all of it and is there to copy from:
 [`crates/drive-dioxus/examples/notes.rs`](../../crates/drive-dioxus/examples/notes.rs).
 
 ![The example app: a note, a mix opened from Drive, its state, tags and comments](notes.png)
+
 Written 2026-12-29.
 
 | An app wants | It writes |
