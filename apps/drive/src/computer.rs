@@ -3,7 +3,7 @@
 
 use dioxus::prelude::*;
 use drive_dioxus::use_doc;
-use drive_files::{space, space_doc};
+use drive_files::{space, space_doc, trash};
 
 use crate::browse::{root_icon, use_roots};
 use crate::browser::{device_icon, icon, online, s};
@@ -58,8 +58,8 @@ pub fn ComputerPage(space: String, id: String) -> Element {
             if !bare {
                 h2 { class: "sec", "Folders" }
                 div { class: "placerows",
-                    for l in folders {
-                        FolderRow { key: "{l.id}", l }
+                    for (l, held) in folders.into_iter().map(|l| (l.clone(), Held::of(&registry, &l))) {
+                        FolderRow { key: "{l.id}", l, held }
                     }
                 }
             }
@@ -72,9 +72,41 @@ pub fn ComputerPage(space: String, id: String) -> Element {
     }
 }
 
-/// One of its folders that Drive knows.
+/// What lies in a folder's trash, where to look at it, and whether it takes
+/// so much of its disk that a person should know.
+#[derive(Clone, PartialEq)]
+struct Held {
+    trash: trash::Trash,
+    at: Option<Place>,
+    too_big: bool,
+}
+
+impl Held {
+    /// `None`: nothing in it, or its computer never said.
+    fn of(registry: &loro::LoroDoc, l: &space::Location) -> Option<Self> {
+        let trash = trash::of(registry, &l.id).filter(|t| t.files > 0)?;
+        let at = trash::disk(registry, l).map(|disk| {
+            let under = l.path.strip_prefix(disk.mount.trim_end_matches('/'));
+            let folder = under.unwrap_or_default().trim_matches('/');
+            Place::Volume {
+                device: l.device.clone(),
+                root: disk.mount.clone(),
+                path: format!("{folder}/.drive-trash")
+                    .trim_matches('/')
+                    .to_string(),
+            }
+        });
+        Some(Self {
+            trash,
+            at,
+            too_big: trash::too_big(registry, l, trash),
+        })
+    }
+}
+
+/// One of its folders that Drive knows, its trash under it.
 #[component]
-fn FolderRow(l: space::Location) -> Element {
+fn FolderRow(l: space::Location, held: Option<Held>) -> Element {
     let nav = use_nav();
     let to = Place::Location {
         loc: l.id.clone(),
@@ -98,6 +130,33 @@ fn FolderRow(l: space::Location) -> Element {
             if files > 0 {
                 span { class: "count", "{holds}" }
             }
+        }
+        if let Some(held) = held {
+            TrashRow { held }
+        }
+    }
+}
+
+/// How much lies in a folder's trash: Drive never empties it by itself.
+#[component]
+fn TrashRow(held: Held) -> Element {
+    let nav = use_nav();
+    let Held { trash, at, too_big } = held;
+    let files = counted(usize::try_from(trash.files).unwrap_or(0), "file");
+    let size = human(u64::try_from(trash.bytes).unwrap_or(0));
+    let shut = at.is_none();
+    rsx! {
+        button {
+            class: "placerow",
+            disabled: shut,
+            onclick: move |_| {
+                if let Some(at) = at.clone() {
+                    nav.go(at);
+                }
+            },
+            img { src: icon("Trash"), alt: "" }
+            span { class: "pmain", b { "Trash" } }
+            span { class: if too_big { "count warn" } else { "count" }, "{files} · {size}" }
         }
     }
 }

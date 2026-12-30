@@ -93,7 +93,10 @@ pub fn line(held: Option<Trash>, human: impl Fn(u64) -> String, now: i64) -> Opt
         1 => "the first yesterday".to_string(),
         n => format!("the first {n} days ago"),
     };
-    Some(format!("{files}, {}, {since}", human(held.bytes.max(0) as u64)))
+    Some(format!(
+        "{files}, {}, {since}",
+        human(held.bytes.max(0) as u64)
+    ))
 }
 
 #[cfg(test)]
@@ -133,7 +136,10 @@ mod tests {
             oldest: 2 * DAY,
         };
         let says = line(Some(held), human, 90 * DAY);
-        assert_eq!(says.as_deref(), Some("412 files, 38 B, the first 88 days ago"));
+        assert_eq!(
+            says.as_deref(),
+            Some("412 files, 38 B, the first 88 days ago")
+        );
         assert_eq!(line(Some(Trash::default()), human, DAY), None);
         assert_eq!(line(None, human, DAY), None);
     }

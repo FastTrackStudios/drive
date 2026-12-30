@@ -58,14 +58,18 @@ pub fn of(doc: &LoroDoc, location: &str) -> Option<Trash> {
     })
 }
 
-/// Whether a trash is worth emptying: it holds more than a quarter of what
-/// is free on its disk (the one the location's path is on).
-pub fn too_big(doc: &LoroDoc, location: &Location, trash: Trash) -> bool {
-    let disk = space::volumes(doc)
+/// The disk a location's path is on, of those its computer has told of.
+pub fn disk(doc: &LoroDoc, location: &Location) -> Option<space::Volume> {
+    space::volumes(doc)
         .into_iter()
         .filter(|v| v.device == location.device && v.total > 0 && on(&location.path, &v.mount))
-        .max_by_key(|v| v.mount.len());
-    disk.is_some_and(|v| trash.bytes > v.free / 4)
+        .max_by_key(|v| v.mount.len())
+}
+
+/// Whether a trash is worth emptying: it holds more than a quarter of what
+/// is free on its disk.
+pub fn too_big(doc: &LoroDoc, location: &Location, trash: Trash) -> bool {
+    disk(doc, location).is_some_and(|v| trash.bytes > v.free / 4)
 }
 
 /// Whether `path` is `mount` or under it.
