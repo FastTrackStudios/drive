@@ -1464,15 +1464,17 @@ mod tests {
             doc.get_map("held").insert(&format!("blob{i}"), i).unwrap();
             drive.commit(id);
             drive.save_now();
-            // The first save (a snapshot) is written before the next is
-            // asked, so the next can be a change after it. (A busy disk may
-            // take seconds; asked before, the next is whole and replaces it.)
-            for _ in 0..3000 {
-                if pieces() == i as usize + 1 {
+            // Each save is written, and known to be, before the next is
+            // asked: the file is there a moment before its writer says so,
+            // and a save asked in between is whole again.
+            let written = || pieces() == i as usize + 1 && !platform::wants_snapshot(id);
+            for _ in 0..1000 {
+                if written() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            assert!(written(), "save {i}: {} pieces", pieces());
         }
         assert_eq!(pieces(), 30, "a snapshot and 29 changes");
         let snapshot = std::fs::metadata(&file).unwrap().len();
