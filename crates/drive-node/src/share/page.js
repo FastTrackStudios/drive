@@ -382,11 +382,18 @@ function brief(name) {
   const known = SHORT.find(k => k[0].test(name)), n = (name.match(/\d+\s*$/) || [''])[0].trim();
   return ((known ? known[1] : [...name].slice(0, 2).join('').toUpperCase()) + (n ? ' ' + n : '')).trim();
 }
+// Prefer the song's own colours. WAV cues may carry just a name.
+function sectionColour(s) {
+  if (Array.isArray(s.rgb) && s.rgb.length === 3 && s.rgb.every(v => Number.isInteger(v) && v >= 0 && v <= 255))
+    return 'rgb(' + s.rgb.join(',') + ')';
+  const palette = { IN: '#33506f', VS: '#1f6b52', CH: '#2b57a8', BR: '#6b4bb0', OUT: '#33506f', PC: '#84632d', SO: '#a94f61' };
+  return palette[brief(s.name || '').split(' ')[0]] || '#536476';
+}
 /** The song's parts: under the wave when there is room, beside the thumb on a phone. */
 function strip() {
   document.querySelectorAll('.secs').forEach(x => x.remove());
   const all = sections(), len = P.len(), home = wide.matches ? $('.wave') : $('.bar'); if (!all.length || !len || !home) return;
-  const el = h('.secs', {}, ...all.map(s => h('button', { style: `left:${s.at / len * 100}%;width:calc(${(s.end - s.at) / len * 100}% - 3px)`, 'aria-label': `${s.name || 'Section'} at ${clock(s.at)}`, title: s.name, onclick: () => P.seek(s.at) }, h('span', {}, s.name), h('u'))));
+  const el = h('.secs', {}, ...all.map(s => h('button', { style: `--section:${sectionColour(s)};left:${s.at / len * 100}%;width:calc(${(s.end - s.at) / len * 100}% - 3px)`, 'aria-label': `${s.name || 'Section'} at ${clock(s.at)}`, title: s.name, onclick: () => P.seek(s.at) }, h('span', {}, s.name), h('u'))));
   if (wide.matches) home.append(el); else home.insertBefore(el, $('.tr'));
   const names = [...el.querySelectorAll('span')], over = (t, room) => t.offsetWidth > t.parentNode.clientWidth - room;
   if (names.some(t => over(t, 4))) {

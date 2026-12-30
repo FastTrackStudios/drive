@@ -87,7 +87,8 @@ h1, h2, p { margin: 0; }
 .secs button { position: absolute; top: 0; bottom: 0; font-size: 12.5px; font-weight: 500; line-height: 16px; color: var(--ink-3); overflow: hidden; white-space: nowrap; text-align: left; padding: 4px 0 10px; }
 .secs button::after { content: ""; position: absolute; inset: -8px 0; }
 .secs button::before, .secs u { content: ""; position: absolute; left: 0; bottom: 4px; height: 3px; border-radius: 2px; width: 100%; background: rgba(255, 255, 255, .15); }
-.secs u { width: 0; background: var(--ink); }
+.secs button::before { background: var(--section); }
+.secs u { width: 0; background: color-mix(in srgb, var(--section) 45%, white); }
 .secs.brief button { font-size: 11px; letter-spacing: 0; }
 .secs button:last-of-type { overflow: visible; }
 .secs button.on { color: var(--ink); }
