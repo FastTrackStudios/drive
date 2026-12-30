@@ -26,7 +26,8 @@ pub fn date_parts(ms: f64) -> (u32, u32, i64) {
     super::date_parts_utc(ms)
 }
 
-/// (hour, minute): not known here (no time zone database).
+/// (hour, minute): not known here, where the time zone is not, and a clock
+/// hours off is worse than none.
 pub fn clock(_ms: f64) -> Option<(u32, u32)> {
     None
 }

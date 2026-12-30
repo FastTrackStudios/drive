@@ -546,6 +546,7 @@ fn Editor(
                     },
                 }
             }
+            crate::history::DocHistory { id: id.clone() }
         }
     }
 }
