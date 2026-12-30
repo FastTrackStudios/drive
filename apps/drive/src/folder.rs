@@ -68,15 +68,6 @@ pub fn files_and_size(files: usize, bytes: u64) -> String {
     }
 }
 
-/// How many files a list has, which may have been cut short: `500+ files`.
-pub fn at_least(files: usize, cut: bool) -> String {
-    if cut {
-        format!("{}+ files", number(files))
-    } else {
-        counted(files, "file")
-    }
-}
-
 /// How much is in a folder of the Drive, under its name.
 pub fn inside(things: usize) -> String {
     if things == 0 {
@@ -388,9 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_cut_short_does_not_pretend_to_be_whole() {
-        assert_eq!(at_least(499, false), "499 files");
-        assert_eq!(at_least(500, true), "500+ files");
+    fn a_folder_says_what_is_in_it() {
         assert_eq!(inside(0), "Empty");
         assert_eq!(inside(1), "1 item");
     }

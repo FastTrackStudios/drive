@@ -1,27 +1,43 @@
-//! Rules in the browser (docs/rules.md): the list (on/off, dry run or
-//! live), a rule's page (what it would do on each device, its recent
-//! actions with Undo) and the editor (scope, trigger, conditions,
-//! actions), a sheet on a phone. The model and the evaluator are
+//! Rules in the browser (docs/rules.md): the list (each rule as a
+//! sentence, with its switch), a rule's page (what it would do on each
+//! computer, what it did, with Undo) and the editor (scope, trigger,
+//! conditions, actions), beside the rest where there is room and in a
+//! sheet where there is not. The model and the evaluator are
 //! `drive_rules`: the Drive tree's dry run is worked out here, in the
 //! browser, with the same code the node runs; each device's comes from
-//! its agent through the journal.
+//! its agent through the journal. The words are `rule_words`'.
 
+use app_shell::gestures::Detent;
+use app_shell::ui::{Sheet, use_shell};
 use dioxus::prelude::*;
-use drive_dioxus::{use_doc, use_drive};
+use drive_dioxus::{Doc, use_doc, use_drive};
 use drive_files::{files_doc, projects, space, space_doc, tree};
 use drive_rules::eval::{self, Facts, Item, Matcher};
 use drive_rules::journal::{self, Row, Status};
 use drive_rules::{
-    Action, Cmp, Condition, DateOf, Dest, DeviceInfo, Devices, Group, LocInfo, Mode,
-    Place as RulePlace, Range, Rule, Runner, Test, Text, TextOp, Unit, World, doc,
+    Action, Cmp, Condition, DateOf, Dest, Devices, Group, Mode, Place as RulePlace, Range, Rule,
+    Runner, Test, Text, TextOp, Unit, World, doc,
 };
 use drive_spine::kinds::Kinds;
 use drive_spine::tags::Library;
 
 use crate::browser::Place;
+use crate::common::{Nothing, Waiting, counted, number};
 use crate::nav::use_nav;
+use crate::results::{arrived, use_offline};
+use crate::rule_words::{Names, Tally, capital, plain};
 
 pub const STYLE: Asset = asset!("/assets/rules.css");
+
+/// From this width on a rule is edited in its page, else in a sheet.
+const BESIDE: f64 = 1024.0;
+
+/// How far (ms) the clocks of two computers may be apart: an answer dated
+/// this little before its question is still its answer.
+const CLOCKS_APART: i64 = 10_000;
+
+/// The rows of a dry run shown before "Show more".
+const FIRST_ROWS: usize = 8;
 
 fn now() -> i64 {
     crate::host::now_ms() as i64
@@ -38,33 +54,25 @@ pub fn me() -> String {
 }
 
 fn ago(ms: i64) -> String {
-    if ms == 0 {
-        return "never".into();
-    }
     let s = ((now() - ms) / 1000).max(0);
     match s {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
+        86400..172_800 => "yesterday".into(),
         _ => format!("{} days ago", s / 86400),
     }
 }
 
-/// Names of devices by id (the node is "the Drive").
-fn device_names(reg: &loro::LoroDoc) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = space::devices(reg)
-        .into_iter()
-        .map(|d| (d.id, d.name))
-        .collect();
-    v.push(("node".into(), "Drive (node)".into()));
-    v
-}
-
-fn name_of(names: &[(String, String)], id: &str) -> String {
+/// The names the rules of a space speak of.
+fn use_names(space: &str) -> Names {
+    let reg = use_doc(space_doc(space));
+    let tags = use_doc(drive_spine::tags::tags_doc(space));
+    let spine = use_doc(drive_spine::spine_doc(space));
+    let offline = use_offline();
+    let mut names = Names::load(&reg.loro(), &tags.loro(), &Kinds::load(&spine.loro()));
+    names.here = arrived(&reg, offline) && arrived(&tags, offline);
     names
-        .iter()
-        .find(|(i, _)| i == id)
-        .map_or_else(|| id.to_string(), |(_, n)| n.clone())
 }
 
 // ── the list ────────────────────────────────────────────────────────────
@@ -73,15 +81,17 @@ fn name_of(names: &[(String, String)], id: &str) -> String {
 pub fn RulesPage(space: String) -> Element {
     let rules_doc = use_doc(doc::rules_doc(&space));
     let journal = use_doc(journal::journal_doc(&space));
-    let reg = use_doc(space_doc(&space));
+    let names = use_names(&space);
     let nav = use_nav();
     let by = me();
+    let offline = use_offline();
+    let here = arrived(&rules_doc, offline);
+    let heard = arrived(&journal, offline);
     let rules = doc::rules(&rules_doc.loro());
-    let names = device_names(&reg.loro());
     let jd = journal.loro();
     let new_rule = {
         let rules_doc = rules_doc.clone();
-        move |_| {
+        use_callback(move |()| {
             let r = Rule {
                 name: "New rule".into(),
                 ..Rule::default()
@@ -90,44 +100,54 @@ pub fn RulesPage(space: String) -> Element {
             if let Some(id) = id {
                 nav.go(Place::Rule(id));
             }
-        }
+        })
     };
     rsx! {
         section { class: "pane wide rules",
             div { class: "panehead",
                 h1 { "Rules" }
-                span { class: "count", "{rules.len()}" }
-                button { class: "primary", onclick: new_rule, "New rule" }
+                if !rules.is_empty() {
+                    button { class: "primary", onclick: move |_| new_rule.call(()), "New rule" }
+                }
             }
-            p { class: "hint",
-                "A rule takes the files it matches, on the devices and in the places it names, and does its actions to them. Every rule starts off and as a dry run: it says what it would do, and changes nothing until you make it live."
-            }
-            if rules.is_empty() {
-                p { class: "empty", "No rules yet." }
+            if rules.is_empty() && !here {
+                Waiting {}
+            } else if rules.is_empty() {
+                Nothing { icon: "Sync", words: "No rules yet",
+                    button { class: "primary", onclick: move |_| new_rule.call(()), "New rule" }
+                }
             }
             div { class: "rulelist",
                 for r in rules {
                     {
                         let runs = journal::runs(&jd, &r.id);
-                        let matched: usize = runs.iter().map(|x| x.matched).sum();
-                        let last = runs.iter().map(|x| x.at).max().unwrap_or(0);
-                        let summary = if runs.is_empty() {
-                            "not run yet".to_string()
-                        } else {
-                            format!(
-                                "{matched} file(s) match on {} · {}",
-                                runs.iter().map(|x| name_of(&names, &x.device)).collect::<Vec<_>>().join(", "),
-                                ago(last)
-                            )
-                        };
+                        let previews = journal::previews(&jd, &r.id);
+                        let last = runs
+                            .iter()
+                            .map(|x| x.at)
+                            .chain(previews.iter().map(|p| p.at))
+                            .max()
+                            .unwrap_or(0);
+                        let mut said = Vec::new();
+                        if r.mode == Mode::DryRun {
+                            said.push("Preview only".to_string());
+                        }
+                        match names.outcome(&r, &previews, &runs) {
+                            Some(o) => said.extend([o, ago(last)]),
+                            None if heard => said.push("Not run yet".into()),
+                            None => {}
+                        }
+                        let outcome = said.join(" · ");
+                        let sentence = names.sentence(&r);
                         let id = r.id.clone();
                         rsx! {
                             div { key: "{r.id}", class: "rulerow",
                                 button { class: "rulename", onclick: move |_| nav.go(Place::Rule(id.clone())),
                                     span { class: "title", "{r.name}" }
-                                    span { class: "sub", "{r.actions.len()} action(s) · {summary}" }
+                                    span { class: "says", "{sentence}" }
+                                    span { class: "sub", "{outcome}" }
                                 }
-                                Switches { space: space.clone(), rule: r.clone() }
+                                OnOff { space: space.clone(), rule: r.clone() }
                             }
                         }
                     }
@@ -137,58 +157,67 @@ pub fn RulesPage(space: String) -> Element {
     }
 }
 
-/// A rule's on/off switch and its dry run / live choice. Going live asks
-/// first.
+/// A rule's switch.
 #[component]
-fn Switches(space: String, rule: Rule) -> Element {
+fn OnOff(space: String, rule: Rule) -> Element {
+    let rules_doc = use_doc(doc::rules_doc(&space));
+    let (id, on) = (rule.id.clone(), rule.enabled);
+    rsx! {
+        button {
+            class: if on { "onoff on" } else { "onoff" },
+            role: "switch",
+            "aria-checked": if on { "true" } else { "false" },
+            "aria-label": "{rule.name}",
+            title: if on { "On" } else { "Off" },
+            onclick: move |_| {
+                rules_doc.edit(|d| doc::set_enabled(d, &id, !on).ok());
+            },
+            i {}
+        }
+    }
+}
+
+/// Whether a rule only says what it would do, or does it. Letting it
+/// change files asks first.
+#[component]
+fn ModePick(space: String, rule: Rule) -> Element {
     let rules_doc = use_doc(doc::rules_doc(&space));
     let mut confirming = use_signal(|| false);
-    let id = rule.id.clone();
-    let on = rule.enabled;
     let live = rule.mode == Mode::Live;
-    let toggle = {
-        let (rd, id) = (rules_doc.clone(), id.clone());
-        move |_| {
-            rd.edit(|d| doc::set_enabled(d, &id, !on).ok());
-        }
-    };
-    let dry = {
-        let (rd, id) = (rules_doc.clone(), id.clone());
-        move |_| {
-            confirming.set(false);
-            rd.edit(|d| doc::set_mode(d, &id, Mode::DryRun).ok());
-        }
-    };
-    let go_live = {
-        let (rd, id) = (rules_doc.clone(), id.clone());
-        move |_| {
-            confirming.set(false);
-            rd.edit(|d| doc::set_mode(d, &id, Mode::Live).ok());
-        }
-    };
+    let id = rule.id.clone();
+    let set = use_callback(move |mode: Mode| {
+        rules_doc.edit(|d| doc::set_mode(d, &id, mode).ok());
+    });
     rsx! {
-        div { class: "switches",
+        div { class: "segmented",
             button {
-                class: if on { "toggle on" } else { "toggle" },
-                title: if on { "On: runs on its triggers" } else { "Off: does not run" },
-                onclick: toggle,
-                span { class: "knob" }
-                span { class: "lbl", if on { "On" } else { "Off" } }
+                class: if live { "mode-button" } else { "mode-button on" },
+                "aria-pressed": if live { "false" } else { "true" },
+                onclick: move |_| {
+                    confirming.set(false);
+                    set.call(Mode::DryRun);
+                },
+                "Preview only"
             }
-            div { class: "segmented",
-                button { class: if !live { "mode-button on" } else { "mode-button" }, onclick: dry, "Dry run" }
+            button {
+                class: if live { "mode-button on golive" } else { "mode-button" },
+                "aria-pressed": if live { "true" } else { "false" },
+                onclick: move |_| if !live { confirming.set(true) },
+                "Change files"
+            }
+        }
+        if confirming() && !live {
+            div { class: "confirm",
+                span { "Let “{rule.name}” change files?" }
                 button {
-                    class: if live { "mode-button on golive" } else { "mode-button" },
-                    onclick: move |_| if !live { confirming.set(true) },
-                    "Live"
+                    class: "primary small",
+                    onclick: move |_| {
+                        confirming.set(false);
+                        set.call(Mode::Live);
+                    },
+                    "Change files"
                 }
-            }
-            if confirming() {
-                div { class: "confirm",
-                    span { "Make it live? It will change files where it runs." }
-                    button { class: "primary small", onclick: go_live, "Make live" }
-                    button { class: "primary ghost small", onclick: move |_| confirming.set(false), "Cancel" }
-                }
+                button { class: "primary ghost small", onclick: move |_| confirming.set(false), "Cancel" }
             }
         }
     }
@@ -200,13 +229,14 @@ fn Switches(space: String, rule: Rule) -> Element {
 pub fn RulePage(space: String, id: String) -> Element {
     let rules_doc = use_doc(doc::rules_doc(&space));
     let journal = use_doc(journal::journal_doc(&space));
-    let reg = use_doc(space_doc(&space));
+    let names = use_names(&space);
     let nav = use_nav();
+    let shell = use_shell();
+    let offline = use_offline();
     let by = me();
     let mut editing = use_signal(|| false);
     let mut draft = use_signal(Rule::default);
     let mut removing = use_signal(|| false);
-    let phone = app_shell::ui::use_shell().form() == app_shell::ui::FormFactor::Phone;
     let mut auto_opened = use_signal(|| false);
     {
         let (rd, id) = (rules_doc.clone(), id.clone());
@@ -223,12 +253,28 @@ pub fn RulePage(space: String, id: String) -> Element {
             }
         });
     }
+    let save = {
+        let (rd, by) = (rules_doc.clone(), by.clone());
+        use_callback(move |()| {
+            let r = draft.peek().clone();
+            rd.edit(|d| doc::save(d, &r, &by, now()).ok());
+            editing.set(false);
+        })
+    };
     let Some(rule) = doc::rule(&rules_doc.loro(), &id) else {
         return rsx! {
-            section { class: "pane", p { class: "empty", "This rule is gone (or still loading)." } }
+            section { class: "pane wide rules",
+                if arrived(&rules_doc, offline) {
+                    Nothing { icon: "Sync", words: "This rule was removed",
+                        button { class: "primary ghost", onclick: move |_| nav.go(Place::Rules), "All rules" }
+                    }
+                } else {
+                    Waiting {}
+                }
+            }
         };
     };
-    let names = device_names(&reg.loro());
+    let beside = shell.viewport().0 >= BESIDE;
     let problem = Matcher::new(&rule).err().map(|e| e.to_string());
     let feeds = eval::feeds_itself(&rule);
     let ask = {
@@ -245,14 +291,6 @@ pub fn RulePage(space: String, id: String) -> Element {
             editing.set(true);
         }
     };
-    let save = {
-        let (rd, by) = (rules_doc.clone(), by.clone());
-        move |_| {
-            let r = draft();
-            rd.edit(|d| doc::save(d, &r, &by, now()).ok());
-            editing.set(false);
-        }
-    };
     let remove = {
         let (rd, id) = (rules_doc.clone(), id.clone());
         move |_| {
@@ -261,23 +299,28 @@ pub fn RulePage(space: String, id: String) -> Element {
         }
     };
     let live = rule.enabled && rule.mode == Mode::Live;
-    let editor = rsx! {
-        RuleEditor { space: space.clone(), draft }
-        div { class: "editorfoot",
-            button { class: "primary", onclick: save, "Save" }
-            button { class: "primary ghost", onclick: move |_| editing.set(false), "Cancel" }
-        }
-    };
+    // Asked for a run that nobody has answered: said, or a press seems to
+    // have done nothing.
+    let unanswered = doc::request(&rules_doc.loro(), &id)
+        .map(|r| r.at)
+        .filter(|at| {
+            journal::runs(&journal.loro(), &id)
+                .iter()
+                .all(|r| r.at + CLOCKS_APART < *at)
+        });
+    let sentence = names.sentence(&rule);
     rsx! {
         section { class: "pane wide rules",
             div { class: "panehead rulehead",
                 button { class: "back", onclick: move |_| nav.go(Place::Rules), "‹ Rules" }
                 h1 { "{rule.name}" }
+                OnOff { space: space.clone(), rule: rule.clone() }
             }
+            p { class: "rulesays", "{sentence}" }
             div { class: "rulebar",
-                Switches { space: space.clone(), rule: rule.clone() }
+                ModePick { space: space.clone(), rule: rule.clone() }
                 div { class: "actions",
-                    button { class: "primary ghost", onclick: move |_| ask(false), "Dry run now" }
+                    button { class: "primary ghost", onclick: move |_| ask(false), "Preview now" }
                     if live {
                         button { class: "primary", onclick: move |_| ask2(true), "Run now" }
                     }
@@ -289,226 +332,223 @@ pub fn RulePage(space: String, id: String) -> Element {
             }
             if removing() {
                 div { class: "confirm",
-                    span { "Remove this rule? What it already did stays in the journal." }
+                    span { "Remove “{rule.name}”? This cannot be undone." }
                     button { class: "primary small", onclick: remove, "Remove" }
                     button { class: "primary ghost small", onclick: move |_| removing.set(false), "Cancel" }
                 }
             }
+            if let Some(at) = unanswered {
+                p { class: "ruleasked", role: "status", "Asked {ago(at)}, no answer yet" }
+            }
             if let Some(p) = problem {
-                p { class: "searcherr", "It cannot run as written: {p}" }
+                p { class: "searcherr", "It cannot run: {p}" }
             }
             if feeds {
-                p { class: "hint warn", "It copies or moves into a place it looks at. A rule never takes what it made, so it cannot loop, but check the dry run." }
+                p { class: "ruleasked warn", "It puts files in a place it takes them from" }
             }
-            RuleSummary { space: space.clone(), rule: rule.clone() }
-            if editing() && !phone {
-                div { class: "reditor", {editor} }
-            }
-            if phone {
-                app_shell::ui::Sheet {
-                    open: editing(),
-                    title: "Edit rule",
-                    detent: app_shell::gestures::Detent::Large,
-                    detents: vec![app_shell::gestures::Detent::Large],
-                    render: {
-                        let (space, rd, by) = (space.clone(), rules_doc.clone(), by.clone());
-                        Callback::new(move |()| {
-                            let (rd, by) = (rd.clone(), by.clone());
-                            rsx! {
-                                div { class: "reditor insheet",
-                                    RuleEditor { space: space.clone(), draft }
-                                    div { class: "editorfoot",
-                                        button {
-                                            class: "primary",
-                                            onclick: move |_| {
-                                                let r = draft();
-                                                rd.edit(|d| doc::save(d, &r, &by, now()).ok());
-                                                editing.set(false);
-                                            },
-                                            "Save"
-                                        }
-                                        button { class: "primary ghost", onclick: move |_| editing.set(false), "Cancel" }
-                                    }
-                                }
-                            }
-                        })
-                    },
-                    on_close: move |()| editing.set(false),
+            if editing() && beside {
+                div { class: "reditor",
+                    EditorForm { space: space.clone(), draft, on_save: save, on_cancel: move |()| editing.set(false) }
                 }
             }
-            h2 { class: "rulesec", "What it would do" }
-            Previews { space: space.clone(), rule: rule.clone(), names: names.clone() }
+            Sheet {
+                open: editing() && !beside,
+                title: "Edit rule",
+                detent: Detent::Large,
+                detents: vec![Detent::Large],
+                render: {
+                    let space = space.clone();
+                    Callback::new(move |()| rsx! {
+                        div { class: "reditor insheet",
+                            EditorForm { space: space.clone(), draft, on_save: save, on_cancel: move |()| editing.set(false) }
+                        }
+                    })
+                },
+                on_close: move |()| editing.set(false),
+            }
+            if !rule.actions.is_empty() {
+                h2 { class: "rulesec", "What it would do" }
+                Previews { space: space.clone(), rule: rule.clone() }
+            }
             h2 { class: "rulesec", "What it did" }
-            Journal { rule: rule.id.clone(), names, journal: journal.clone() }
+            Journal { space: space.clone(), rule: rule.clone(), journal: journal.clone() }
         }
     }
 }
 
-/// The rule in words.
+/// The editor with its Save and Cancel.
 #[component]
-fn RuleSummary(space: String, rule: Rule) -> Element {
-    let reg = use_doc(space_doc(&space));
-    let tags = use_doc(drive_spine::tags::tags_doc(&space));
-    let ctx = Ctx::load(&reg.loro(), &tags.loro());
-    let devices = match &rule.scope.devices {
-        Devices::All => "every device".to_string(),
-        Devices::Roles(r) => format!("devices that are {}", r.join(" or ")),
-        Devices::Named(ids) => ids
-            .iter()
-            .map(|i| ctx.device(i))
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    let places = if rule.scope.places.is_empty() {
-        "everything".to_string()
-    } else {
-        rule.scope
-            .places
-            .iter()
-            .map(|p| ctx.place(p))
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
-    let trigger = {
-        let mut t = Vec::new();
-        if rule.trigger.on_change {
-            t.push("when files change".to_string());
-        }
-        if rule.trigger.every_minutes > 0 {
-            t.push(format!("every {} min", rule.trigger.every_minutes));
-        }
-        t.push("on Run now".into());
-        t.join(", ")
-    };
-    let conds: Vec<String> = rule
-        .when
-        .groups
-        .iter()
-        .map(|g| {
-            g.conditions
-                .iter()
-                .map(|c| ctx.condition(c))
-                .collect::<Vec<_>>()
-                .join(if g.all { " and " } else { " or " })
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-    let when = if conds.is_empty() {
-        "every file in scope".to_string()
-    } else if conds.len() == 1 {
-        conds[0].clone()
-    } else {
-        conds
-            .iter()
-            .map(|c| format!("({c})"))
-            .collect::<Vec<_>>()
-            .join(if rule.when.all { " and " } else { " or " })
-    };
+fn EditorForm(
+    space: String,
+    draft: Signal<Rule>,
+    on_save: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
     rsx! {
-        div { class: "rulesummary",
-            div { span { class: "k", "Runs on" } span { "{devices}" } }
-            div { span { class: "k", "Looks at" } span { "{places}" } }
-            div { span { class: "k", "When" } span { "{trigger}" } }
-            div { span { class: "k", "Takes" } span { "{when}" } }
-            div { span { class: "k", "Does" }
-                ol {
-                    for (i , a) in rule.actions.iter().enumerate() {
-                        li { key: "{i}", "{ctx.action(a)}" }
-                    }
-                    if rule.actions.is_empty() {
-                        li { class: "muted", "nothing yet" }
-                    }
-                }
-            }
+        RuleEditor { space, draft }
+        div { class: "editorfoot",
+            button { class: "primary", onclick: move |_| on_save.call(()), "Save" }
+            button { class: "primary ghost", onclick: move |_| on_cancel.call(()), "Cancel" }
         }
     }
 }
 
 /// Each place's dry run: the Drive tree's worked out here, each device's
-/// from its agent.
+/// from its agent. Places with nothing for the rule share one line.
 #[component]
-fn Previews(space: String, rule: Rule, names: Vec<(String, String)>) -> Element {
+fn Previews(space: String, rule: Rule) -> Element {
     let journal = use_doc(journal::journal_doc(&space));
     let files = use_doc(files_doc(&space));
     let reg = use_doc(space_doc(&space));
     let tags = use_doc(drive_spine::tags::tags_doc(&space));
     let spine = use_doc(drive_spine::spine_doc(&space));
-    let previews = journal::previews(&journal.loro(), &rule.id);
-    let drive_rows: Option<(usize, Vec<Row>)> = eval::covers_drive(&rule).then(|| {
-        drive_preview(
+    let names = use_names(&space);
+    let offline = use_offline();
+    let drive = eval::covers_drive(&rule);
+    let here = arrived(&journal, offline)
+        && (!drive
+            || [&files, &reg, &tags, &spine]
+                .iter()
+                .all(|d| arrived(d, offline)));
+    if !here {
+        return rsx! { Waiting { rows: 3 } };
+    }
+    // Each place: its id, when it was worked out (0: just now), how many
+    // files match, and the first of them.
+    let mut found: Vec<(String, i64, usize, Vec<Row>)> =
+        journal::previews(&journal.loro(), &rule.id)
+            .into_iter()
+            .filter(|p| p.device != "node")
+            .map(|p| (p.device, p.at, p.matched, p.rows))
+            .collect();
+    if drive {
+        let (n, rows) = drive_preview(
             &rule,
             &files.loro(),
             &reg.loro(),
             &tags.loro(),
             &spine.loro(),
-        )
-    });
-    let device_previews: Vec<_> = previews
-        .into_iter()
-        .filter(|p| p.device != "node")
+        );
+        found.push(("node".into(), 0, n, rows));
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.2));
+    let none: Vec<String> = found
+        .iter()
+        .filter(|f| f.2 == 0)
+        .map(|f| names.device(&f.0))
         .collect();
+    let nowhere = match (found.is_empty(), none.len() == found.len()) {
+        (true, _) => "Not run yet".to_string(),
+        (_, true) => "No files match".to_string(),
+        _ if none.is_empty() => String::new(),
+        _ => format!("No files match on {}", none.join(", ")),
+    };
     rsx! {
         div { class: "rprevs",
-            if let Some((n, rows)) = drive_rows {
-                PreviewBlock { title: "The Drive (worked out here)", when: "now".to_string(), matched: n, rows }
-            }
-            for p in device_previews.iter() {
+            for (device , at , matched , rows) in found.into_iter().filter(|f| f.2 > 0) {
                 PreviewBlock {
-                    key: "{p.device}",
-                    title: name_of(&names, &p.device),
-                    when: ago(p.at),
-                    matched: p.matched,
-                    rows: p.rows.clone(),
+                    key: "{device}",
+                    title: capital(&names.device(&device)),
+                    when: if at == 0 { String::new() } else { ago(at) },
+                    says: names.adds_up(&rule, Tally::of(matched, &rows), ""),
+                    matched,
+                    rows,
                 }
             }
-            if device_previews.is_empty() {
-                p { class: "hint",
-                    "No device has run it yet. “Dry run now” asks every device it runs on (each answers when it is on)."
-                }
+            if !nowhere.is_empty() {
+                p { class: "nowhere", "{nowhere}" }
             }
         }
     }
 }
 
+/// A file by its name, and the way to it below, which wraps at its
+/// slashes.
 #[component]
-fn PreviewBlock(title: String, when: String, matched: usize, rows: Vec<Row>) -> Element {
+fn FileAt(item: Item) -> Element {
+    let folder = item.folder().replace('/', "/\u{200b}");
+    rsx! {
+        div { class: "fileat", title: "{item.path()}",
+            b { "{item.name()}" }
+            if !folder.is_empty() {
+                span { "{folder}" }
+            }
+        }
+    }
+}
+
+/// How a row of a dry run comes out: to be done first, then what is held
+/// back, then what is done already.
+fn turn(r: &Row) -> u8 {
+    if r.steps.iter().any(|s| !s.noop && s.blocked.is_none()) {
+        0
+    } else if r.steps.iter().any(|s| s.blocked.is_some()) {
+        1
+    } else {
+        2
+    }
+}
+
+#[component]
+fn PreviewBlock(
+    title: String,
+    when: String,
+    says: String,
+    matched: usize,
+    rows: Vec<Row>,
+) -> Element {
     let mut all = use_signal(|| false);
+    let mut rows = rows;
+    rows.sort_by_key(turn);
+    // One and the same for every file is said once, above.
+    let same = rows
+        .iter()
+        .all(|r| r.steps.len() == 1 && r.steps[0].says == rows[0].steps[0].says);
     let shown = if all() {
         rows.len()
     } else {
-        rows.len().min(20)
+        rows.len().min(FIRST_ROWS)
     };
     let more = rows.len() - shown;
+    let untold = if more == 0 {
+        matched.saturating_sub(rows.len())
+    } else {
+        0
+    };
     rsx! {
         div { class: "preview",
             div { class: "prevhead",
                 span { class: "title", "{title}" }
-                span { class: "chip", "{matched} match" }
-                span { class: "when", "{when}" }
-            }
-            if rows.is_empty() {
-                p { class: "empty", "Nothing matches." }
+                span { class: "adds", "{says}" }
+                if !when.is_empty() {
+                    span { class: "when", "{when}" }
+                }
             }
             for (i , r) in rows.iter().take(shown).enumerate() {
-                div { key: "{i}", class: "prevrow",
-                    div { class: "path", "{r.item.path()}" }
-                    for (j , s) in r.steps.iter().enumerate() {
-                        div {
-                            key: "{j}",
-                            class: if s.blocked.is_some() { "step held" } else if s.noop { "step noop" } else { "step" },
-                            span { class: "arrow", "→" }
-                            span { "{s.says}" }
-                            if let Some(b) = &s.blocked {
-                                span { class: "why", "held back: {b}" }
-                            } else if s.noop {
-                                span { class: "why", "already so" }
+                div { key: "{i}", class: if turn(r) == 2 { "prevrow already" } else { "prevrow" },
+                    FileAt { item: r.item.clone() }
+                    for s in r.steps.iter() {
+                        if !same || s.noop || s.blocked.is_some() {
+                            div {
+                                class: if s.blocked.is_some() { "step held" } else if s.noop { "step noop" } else { "step" },
+                                if !same {
+                                    span { "{capital(&plain(&s.says))}" }
+                                }
+                                if let Some(b) = &s.blocked {
+                                    span { class: "why", "Held back: {plain(b)}" }
+                                } else if s.noop {
+                                    span { class: "why", "Already done" }
+                                }
                             }
                         }
                     }
                 }
             }
             if more > 0 {
-                button { class: "primary ghost small", onclick: move |_| all.set(true), "Show {more} more" }
+                button { class: "primary ghost small", onclick: move |_| all.set(true), "Show {number(more)} more" }
+            }
+            if untold > 0 {
+                p { class: "nowhere", "and {counted(untold, \"file\")} more" }
             }
         }
     }
@@ -527,14 +567,14 @@ fn drive_preview(
     };
     let kinds = Kinds::load(spine);
     let lib = Library::load(tags);
-    let ctx = Ctx::load(reg, tags);
+    let names = Names::load(reg, tags, &kinds);
     let projs = projects::projects(reg);
     let w = World {
         now: now(),
         kinds: &kinds,
         tags: &lib,
-        devices: &ctx.devices,
-        locations: &ctx.locations,
+        devices: &names.devices,
+        locations: &names.locations,
         projects: &projs,
         runner: Runner::Node,
     };
@@ -570,67 +610,101 @@ fn drive_preview(
     (n, rows)
 }
 
+/// A step's outcome in a word; nothing for what simply went well.
+fn status_word(s: Status) -> &'static str {
+    match s {
+        Status::Done => "",
+        Status::Failed => "Failed",
+        Status::Waiting => "Waiting",
+        Status::Skipped => "Held back",
+        Status::Undone => "Undone",
+        Status::UndoRefused => "Could not undo",
+    }
+}
+
 /// What the rule did, with Undo.
 #[component]
-fn Journal(rule: String, names: Vec<(String, String)>, journal: drive_dioxus::Doc) -> Element {
+fn Journal(space: String, rule: Rule, journal: Doc) -> Element {
+    let names = use_names(&space);
+    let offline = use_offline();
     let entries: Vec<_> = journal::entries(&journal.loro())
         .into_iter()
-        .filter(|e| e.rule == rule)
+        .filter(|e| e.rule == rule.id)
         .take(100)
         .collect();
-    let runs = journal::runs(&journal.loro(), &rule);
+    // The runs worth a line: those that changed something, or could not.
+    let runs: Vec<(String, String, bool)> = journal::runs(&journal.loro(), &rule.id)
+        .into_iter()
+        .filter(|r| !r.error.is_empty() || (r.live && r.done + r.failed + r.waiting > 0))
+        .map(|r| {
+            let bad = !r.error.is_empty();
+            let said = if bad {
+                format!("Could not run: {}", plain(&r.error))
+            } else {
+                names.ran(&rule, r.done, r.failed, r.waiting)
+            };
+            let said = format!("{said} · {}", ago(r.at));
+            (capital(&names.device(&r.device)), said, bad)
+        })
+        .collect();
+    if entries.is_empty() && runs.is_empty() {
+        return if arrived(&journal, offline) {
+            rsx! { p { class: "nowhere", "Nothing changed yet" } }
+        } else {
+            rsx! { Waiting { rows: 3 } }
+        };
+    }
     rsx! {
-        div { class: "runs",
-            for r in runs.iter() {
-                div { key: "{r.device}", class: "runline",
-                    span { class: "title", "{name_of(&names, &r.device)}" }
-                    span { class: if r.live { "chip warn" } else { "chip" }, if r.live { "ran live" } else { "dry run" } }
-                    span { class: "when", "{ago(r.at)}" }
-                    span { "{r.matched} matched · {r.done} done · {r.waiting} waiting · {r.failed} failed · {r.skipped} held back" }
-                    if !r.error.is_empty() {
-                        span { class: "why", "{r.error}" }
+        if !runs.is_empty() {
+            div { class: "runs",
+                for (device , said , bad) in runs {
+                    div { key: "{device}", class: "runline",
+                        span { class: "title", "{device}" }
+                        span { class: if bad { "why" } else { "" }, "{said}" }
                     }
                 }
             }
-        }
-        if entries.is_empty() {
-            p { class: "empty", "It has not changed anything yet." }
         }
         div { class: "journal",
             for e in entries {
                 {
                     let status = e.status.unwrap_or(Status::Done);
-                    let undoable = (e.undo.possible() && matches!(status, Status::Done | Status::UndoRefused)) || status == Status::Waiting;
+                    let can_undo = (e.undo.possible() && matches!(status, Status::Done | Status::UndoRefused)) || status == Status::Waiting;
                     let asked = e.undo_requested > 0;
                     let id = e.id.clone();
                     let j = journal.clone();
-                    let waiting_for = (status == Status::Waiting && !e.for_device.is_empty())
-                        .then(|| name_of(&names, &e.for_device));
+                    let word = match status {
+                        Status::Waiting if !e.for_device.is_empty() => format!("Waiting for {}", names.device(&e.for_device)),
+                        s => status_word(s).to_string(),
+                    };
+                    let device = names.device(&e.device);
+                    let at = format!("{} · {}", capital(&device), ago(e.at));
                     rsx! {
                         div { key: "{e.id}", class: "jrow",
                             div { class: "jmain",
-                                span { class: "chip {status.id()}", "{status.id()}" }
-                                span { class: "path", {e.before.as_ref().map(|b| b.path().to_string()).unwrap_or_default()} }
-                                span { "→ {e.says}" }
-                            }
-                            div { class: "jmeta",
-                                span { "{name_of(&names, &e.device)} · {ago(e.at)}" }
-                                if let Some(d) = waiting_for {
-                                    span { class: "why", "waiting for {d} (it fetches the copy when it is on)" }
+                                if let Some(item) = e.before.clone() {
+                                    FileAt { item }
+                                }
+                                div { class: "jsays",
+                                    span { "{capital(&plain(&e.says))}" }
+                                    if !word.is_empty() {
+                                        span { class: "chip {status.id()}", "{word}" }
+                                    }
                                 }
                                 if !e.error.is_empty() {
-                                    span { class: "why", "{e.error}" }
+                                    div { class: "why", "{plain(&e.error)}" }
                                 }
-                                if asked {
-                                    span { class: "chip", "undo asked" }
-                                } else if undoable {
-                                    button {
-                                        class: "primary ghost small",
-                                        onclick: move |_| {
-                                            j.edit(|d| journal::request_undo(d, &id, now()).ok());
-                                        },
-                                        "Undo"
-                                    }
+                                div { class: "jmeta", "{at}" }
+                            }
+                            if asked {
+                                span { class: "undoing", "Undoing on {device}" }
+                            } else if can_undo {
+                                button {
+                                    class: "primary ghost small",
+                                    onclick: move |_| {
+                                        j.edit(|d| journal::request_undo(d, &id, now()).ok());
+                                    },
+                                    "Undo"
                                 }
                             }
                         }
@@ -638,200 +712,6 @@ fn Journal(rule: String, names: Vec<(String, String)>, journal: drive_dioxus::Do
                 }
             }
         }
-        p { class: "hint",
-            "Undo is done by the device that holds the file, when it is on. It refuses when the file changed since, or when the rule is live and would do it again at once."
-        }
-    }
-}
-
-// ── words for places, conditions and actions ────────────────────────────
-
-struct Ctx {
-    devices: Vec<DeviceInfo>,
-    locations: Vec<LocInfo>,
-    projects: Vec<(String, String)>,
-    tags: Vec<(String, String)>,
-}
-
-impl Ctx {
-    fn load(reg: &loro::LoroDoc, tags: &loro::LoroDoc) -> Ctx {
-        let lib = Library::load(tags);
-        Ctx {
-            devices: space::devices(reg)
-                .into_iter()
-                .map(|d| DeviceInfo {
-                    id: d.id,
-                    name: d.name,
-                    roles: d.roles,
-                })
-                .collect(),
-            locations: space::locations(reg)
-                .into_iter()
-                .map(|l| LocInfo {
-                    id: l.id,
-                    name: l.name,
-                    device: l.device,
-                    in_storage: !l.storage.is_empty(),
-                })
-                .collect(),
-            projects: projects::projects(reg)
-                .into_iter()
-                .map(|p| (p.id, p.name))
-                .collect(),
-            tags: lib
-                .all()
-                .into_iter()
-                .map(|t| (t.id.clone(), lib.label(&t.id)))
-                .collect(),
-        }
-    }
-
-    fn device(&self, id: &str) -> String {
-        self.devices
-            .iter()
-            .find(|d| d.id == id)
-            .map_or_else(|| id.to_string(), |d| d.name.clone())
-    }
-
-    fn location(&self, id: &str) -> String {
-        self.locations.iter().find(|l| l.id == id).map_or_else(
-            || id.to_string(),
-            |l| format!("{} on {}", l.name, self.device(&l.device)),
-        )
-    }
-
-    fn project(&self, id: &str) -> String {
-        self.projects
-            .iter()
-            .find(|(i, _)| i == id)
-            .map_or_else(|| id.to_string(), |(_, n)| n.clone())
-    }
-
-    fn tag(&self, id: &str) -> String {
-        self.tags
-            .iter()
-            .find(|(i, _)| i == id)
-            .map_or_else(|| id.to_string(), |(_, n)| n.clone())
-    }
-
-    fn place(&self, p: &RulePlace) -> String {
-        match p {
-            RulePlace::Location { location, path } if path.is_empty() => self.location(location),
-            RulePlace::Location { location, path } => {
-                format!("{}: {path}", self.location(location))
-            }
-            RulePlace::Drive { path } if path.is_empty() => "the whole Drive".into(),
-            RulePlace::Drive { path } => format!("the Drive: {path}"),
-            RulePlace::Project { project } => format!("project {}", self.project(project)),
-            RulePlace::Tag { tag } => format!("tagged {}", self.tag(tag)),
-        }
-    }
-
-    fn dest(&self, d: &Dest) -> String {
-        match d {
-            Dest::Location { location, path } => format!("{} / {path}", self.location(location)),
-            Dest::Drive { path } => format!("the Drive / {path}"),
-        }
-    }
-
-    fn condition(&self, c: &Condition) -> String {
-        let t = |t: &Text| format!("{} “{}”", t.op.label(), t.value);
-        let s = match &c.test {
-            Test::Name { text } => format!("name {}", t(text)),
-            Test::Path { text } => format!("path {}", t(text)),
-            Test::Extension { any } => format!("extension is {}", any.join(", ")),
-            Test::Kind { kind, family } => {
-                format!(
-                    "kind is {kind}{}",
-                    if *family { " (or under it)" } else { "" }
-                )
-            }
-            Test::Size { cmp, bytes } => format!("size {} {}", cmp.label(), human(*bytes)),
-            Test::Date { of, range } => format!("{} {}", of.id(), range_words(range)),
-            Test::Tag { tag } => format!("tagged {}", self.tag(tag)),
-            Test::Field { name, text } => format!("{name} {}", t(text)),
-            Test::Project { project } if project.is_empty() => "in a project".into(),
-            Test::Project { project } => format!("in project {}", self.project(project)),
-            Test::Copies { cmp, n } => format!("copies {} {n}", cmp.label()),
-            Test::HeldBy { device } => format!("held by {}", self.device(device)),
-        };
-        if c.not { format!("not ({s})") } else { s }
-    }
-
-    fn action(&self, a: &Action) -> String {
-        match a {
-            Action::AddTags { tags } => {
-                format!(
-                    "tag {}",
-                    tags.iter()
-                        .map(|t| self.tag(t))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-            Action::RemoveTags { tags } => {
-                format!(
-                    "untag {}",
-                    tags.iter()
-                        .map(|t| self.tag(t))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-            Action::SetField { name, value } => format!("set {name} to “{value}”"),
-            Action::AddToProject { project } => format!("add to project {}", self.project(project)),
-            Action::Copy { to, name } => format!(
-                "copy to {}{}",
-                self.dest(to),
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" as “{name}”")
-                }
-            ),
-            Action::Move { to, name } => format!(
-                "move to {}{}",
-                self.dest(to),
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" as “{name}”")
-                }
-            ),
-            Action::Rename { name } => format!("rename to “{name}”"),
-            Action::Sidecars {
-                thumbnail,
-                waveform,
-            } => format!(
-                "make {}",
-                match (thumbnail, waveform) {
-                    (true, true) => "a thumbnail and a waveform",
-                    (true, false) => "a thumbnail",
-                    (false, true) => "a waveform",
-                    _ => "nothing",
-                }
-            ),
-            Action::HighlyAvailable => "keep it highly available".into(),
-            Action::Trash => "move it to the Drive's Trash".into(),
-        }
-    }
-}
-
-fn human(n: u64) -> String {
-    match n {
-        0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{:.0} KB", n as f64 / 1024.0),
-        1_048_576..1_073_741_824 => format!("{:.0} MB", n as f64 / 1_048_576.0),
-        _ => format!("{:.1} GB", n as f64 / 1_073_741_824.0),
-    }
-}
-
-fn range_words(r: &Range) -> String {
-    match r {
-        Range::InLast { n, unit } => format!("in the last {n} {}", unit.id()),
-        Range::OlderThan { n, unit } => format!("more than {n} {} ago", unit.id()),
-        Range::Before { day } => format!("before {day}"),
-        Range::After { day } => format!("on or after {day}"),
     }
 }
 
@@ -848,7 +728,7 @@ const TESTS: [(&str, &str); 11] = [
     ("field", "Field"),
     ("project", "Project"),
     ("copies", "Copies"),
-    ("held-by", "Held by"),
+    ("held-by", "Kept on"),
 ];
 
 fn test_id(t: &Test) -> &'static str {
@@ -917,9 +797,9 @@ const ACTIONS: [(&str, &str); 10] = [
     ("copy", "Copy to"),
     ("move", "Move to"),
     ("rename", "Rename"),
-    ("sidecars", "Make sidecars"),
-    ("available", "Keep highly available"),
-    ("trash", "Drive Trash (Drive files only)"),
+    ("sidecars", "Make previews"),
+    ("available", "Keep reachable"),
+    ("trash", "Move to the Drive's Trash"),
 ];
 
 fn new_action(id: &str) -> Action {
@@ -971,22 +851,23 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
     let reg = use_doc(space_doc(&space));
     let tags = use_doc(drive_spine::tags::tags_doc(&space));
     let spine = use_doc(drive_spine::spine_doc(&space));
-    let ctx = Ctx::load(&reg.loro(), &tags.loro());
+    let kinds = Kinds::load(&spine.loro());
+    let names = Names::load(&reg.loro(), &tags.loro(), &kinds);
     let lists = Lists {
-        devices: ctx
+        devices: names
             .devices
             .iter()
             .map(|d| (d.id.clone(), d.name.clone()))
             .collect(),
-        locations: ctx
+        locations: names
             .locations
             .iter()
             .filter(|l| !l.in_storage)
-            .map(|l| (l.id.clone(), ctx.location(&l.id)))
+            .map(|l| (l.id.clone(), names.location(&l.id)))
             .collect(),
-        projects: ctx.projects.clone(),
-        tags: ctx.tags.clone(),
-        kinds: Kinds::load(&spine.loro())
+        projects: names.projects.clone(),
+        tags: names.tags.clone(),
+        kinds: kinds
             .all()
             .iter()
             .filter(|k| k.doc_prefix.is_empty())
@@ -1017,29 +898,43 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
                         "When files change"
                     }
                     label { class: "check",
-                        "Every"
                         input {
-                            class: "num",
-                            r#type: "number",
-                            min: "0",
-                            value: "{r.trigger.every_minutes}",
-                            oninput: move |e| draft.write().trigger.every_minutes = e.value().parse().unwrap_or(0),
+                            r#type: "checkbox",
+                            checked: r.trigger.every_minutes > 0,
+                            onchange: move |e| draft.write().trigger.every_minutes = if e.checked() { 60 } else { 0 },
                         }
-                        "minutes (0: no schedule)"
+                        "On a schedule"
+                    }
+                    if r.trigger.every_minutes > 0 {
+                        label { class: "check",
+                            "every"
+                            input {
+                                class: "num",
+                                r#type: "number",
+                                min: "1",
+                                value: "{r.trigger.every_minutes}",
+                                onchange: move |e| draft.write().trigger.every_minutes = e.value().parse::<u32>().unwrap_or(60).max(1),
+                            }
+                            "minutes"
+                        }
                     }
                 }
-                p { class: "hint", "Run now works whatever these say." }
             }
             fieldset {
                 legend { "Which files" }
-                div { class: "row",
-                    "Match"
-                    select {
-                        onchange: move |e| draft.write().when.all = e.value() == "all",
-                        option { value: "all", selected: r.when.all, "all" }
-                        option { value: "any", selected: !r.when.all, "any" }
+                if r.when.groups.len() > 1 {
+                    div { class: "row",
+                        "Match"
+                        select {
+                            onchange: move |e| draft.write().when.all = e.value() == "all",
+                            option { value: "all", selected: r.when.all, "all" }
+                            option { value: "any", selected: !r.when.all, "any" }
+                        }
+                        "of these groups"
                     }
-                    "of these groups"
+                }
+                if r.when.groups.is_empty() {
+                    span { class: "muted", "Every file" }
                 }
                 for (gi , g) in r.when.groups.iter().enumerate() {
                     div { key: "{gi}", class: "rgroup",
@@ -1093,9 +988,6 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
                     },
                     "+ Group"
                 }
-                if r.when.groups.is_empty() {
-                    p { class: "hint", "No conditions: every file in its places matches." }
-                }
             }
             fieldset {
                 legend { "Do" }
@@ -1109,9 +1001,6 @@ fn RuleEditor(space: String, draft: Signal<Rule>) -> Element {
                     for (id , label) in ACTIONS {
                         option { key: "{id}", value: "{id}", "{label}" }
                     }
-                }
-                p { class: "hint",
-                    "Names and folders may use {{name}} {{ext}} {{year}} {{month}} {{day}} {{kind}} {{project}} {{device}}. Copies never overwrite (a taken name gets “ (2)”). Moves and renames of a computer's files only happen on devices that allow them, as a checked copy with the original kept in .drive-trash."
                 }
             }
             if let Some(p) = problem {
@@ -1144,7 +1033,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
     };
     rsx! {
         div { class: "row",
-            "Devices"
+            "Computers"
             select {
                 onchange: move |e| {
                     draft.write().scope.devices = match e.value().as_str() {
@@ -1155,7 +1044,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
                 },
                 option { value: "all", selected: mode == "all", "All" }
                 option { value: "roles", selected: mode == "roles", "By role" }
-                option { value: "named", selected: mode == "named", "These devices" }
+                option { value: "named", selected: mode == "named", "Picked ones" }
             }
         }
         if mode != "all" {
@@ -1189,7 +1078,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
         div { class: "places",
             "Places"
             if r.scope.places.is_empty() {
-                span { class: "muted", " everything" }
+                span { class: "muted", " Everywhere" }
             }
             for (pi , p) in r.scope.places.iter().enumerate() {
                 div { key: "{pi}", class: "row",
@@ -1201,7 +1090,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
                                         *location = e.value();
                                     }
                                 },
-                                {select_opts(&lists.locations, &location, "a location…")}
+                                {select_opts(&lists.locations, &location, "a folder…")}
                             }
                             input {
                                 placeholder: "folder inside (empty: all of it)",
@@ -1275,7 +1164,7 @@ fn ScopeEditor(draft: Signal<Rule>, lists: Lists) -> Element {
                         draft.write().scope.places.push(p);
                     }
                 },
-                option { value: "location", "A location (a computer's folder)" }
+                option { value: "location", "A computer's folder" }
                 option { value: "drive", "A Drive folder" }
                 option { value: "project", "A project" }
                 option { value: "tag", "Things with a tag" }
@@ -1400,7 +1289,7 @@ fn ConditionRow(
                         move |e: FormEvent| put(Test::Kind { kind: kind.clone(), family: e.checked() })
                     },
                 }
-                "or under it"
+                "or a kind of it"
             }
         },
         Test::Size { cmp, bytes } => rsx! {
@@ -1525,7 +1414,7 @@ fn ConditionRow(
         Test::HeldBy { device } => rsx! {
             select {
                 onchange: move |e| put(Test::HeldBy { device: e.value() }),
-                {select_opts(&lists.devices, &device, "a device…")}
+                {select_opts(&lists.devices, &device, "a computer…")}
             }
         },
     };
@@ -1580,12 +1469,12 @@ fn dest_editor(to: Dest, lists: &Lists, mut set: impl FnMut(Dest) + Clone + 'sta
                 Dest::Location { location: String::new(), path: p2.clone() }
             }),
             option { value: "drive", selected: where_ == "drive", "the Drive" }
-            option { value: "location", selected: where_ == "location", "a location" }
+            option { value: "location", selected: where_ == "location", "a computer's folder" }
         }
         if where_ == "location" {
             select {
                 onchange: move |e| set2(Dest::Location { location: e.value(), path: p3.clone() }),
-                {select_opts(&lists.locations, &location, "a location…")}
+                {select_opts(&lists.locations, &location, "a folder…")}
             }
         }
         input {
@@ -1637,6 +1526,31 @@ fn tag_picker(
     }
 }
 
+/// A picker for what a new name can be made of, put at its end.
+#[component]
+fn NamePart(on_pick: EventHandler<String>) -> Element {
+    rsx! {
+        drive_dioxus::ui::AddPick {
+            class: "part",
+            prompt: "+ Part…",
+            on_pick,
+            for (part , label) in [
+                ("{name}", "The name it has"),
+                (".{ext}", "Its ending"),
+                ("{year}", "Year"),
+                ("{month}", "Month"),
+                ("{day}", "Day"),
+                ("{kind}", "Kind"),
+                ("{project}", "Project"),
+                ("{device}", "Computer"),
+            ]
+            {
+                option { key: "{label}", value: part, "{label}" }
+            }
+        }
+    }
+}
+
 #[component]
 fn ActionRow(draft: Signal<Rule>, ai: usize, action: Action, lists: Lists) -> Element {
     let mut put = move |a: Action| {
@@ -1659,7 +1573,7 @@ fn ActionRow(draft: Signal<Rule>, ai: usize, action: Action, lists: Lists) -> El
             let (n2, v2) = (name.clone(), value.clone());
             rsx! {
                 input { class: "short", placeholder: "field", value: "{name}", oninput: move |e| put(Action::SetField { name: e.value(), value: v2.clone() }) }
-                input { placeholder: "value (a template)", value: "{value}", oninput: move |e| put(Action::SetField { name: n2.clone(), value: e.value() }) }
+                input { placeholder: "value", value: "{value}", oninput: move |e| put(Action::SetField { name: n2.clone(), value: e.value() }) }
             }
         }
         Action::AddToProject { project } => rsx! {
@@ -1671,6 +1585,7 @@ fn ActionRow(draft: Signal<Rule>, ai: usize, action: Action, lists: Lists) -> El
         Action::Copy { to, name } | Action::Move { to, name } => {
             let copy = matches!(action, Action::Copy { .. });
             let (n2, to2) = (name.clone(), to.clone());
+            let (n3, to3) = (name.clone(), to.clone());
             let mk = move |to: Dest, name: String| {
                 if copy {
                     Action::Copy { to, name }
@@ -1685,11 +1600,16 @@ fn ActionRow(draft: Signal<Rule>, ai: usize, action: Action, lists: Lists) -> El
                     value: "{name}",
                     oninput: move |e| put(mk(to2.clone(), e.value())),
                 }
+                NamePart { on_pick: move |part: String| put(mk(to3.clone(), format!("{n3}{part}"))) }
             }
         }
-        Action::Rename { name } => rsx! {
-            input { value: "{name}", oninput: move |e| put(Action::Rename { name: e.value() }) }
-        },
+        Action::Rename { name } => {
+            let n2 = name.clone();
+            rsx! {
+                input { value: "{name}", oninput: move |e| put(Action::Rename { name: e.value() }) }
+                NamePart { on_pick: move |part: String| put(Action::Rename { name: format!("{n2}{part}") }) }
+            }
+        }
         Action::Sidecars {
             thumbnail,
             waveform,
@@ -1703,12 +1623,7 @@ fn ActionRow(draft: Signal<Rule>, ai: usize, action: Action, lists: Lists) -> El
                 "waveform"
             }
         },
-        Action::HighlyAvailable => rsx! {
-            span { class: "muted", "on the node, and public storage once there is one" }
-        },
-        Action::Trash => rsx! {
-            span { class: "muted", "a folder, never a deletion; not offered for a computer's files" }
-        },
+        Action::HighlyAvailable | Action::Trash => rsx! {},
     };
     let n = draft().actions.len();
     rsx! {
