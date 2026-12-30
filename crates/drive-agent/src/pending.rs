@@ -51,6 +51,14 @@ pub struct InPlace {
     pub mtime: i64,
 }
 
+impl InPlace {
+    /// Whether the file is still there as it was.
+    pub fn is_there(&self) -> bool {
+        crate::working::disk_now(&self.path)
+            .is_some_and(|d| d.size == self.size && d.mtime == self.mtime)
+    }
+}
+
 impl Item {
     /// What the mount's `user.drive.upload` shows.
     pub fn describe(&self) -> String {
@@ -131,9 +139,58 @@ impl Pending {
     }
 
     /// Queue `hash`, whose bytes are a working copy's file in place
-    /// ([`Pending::add`] otherwise). Already queued: left as it is.
+    /// ([`Pending::add`] otherwise). Already queued from a file that is not
+    /// there as it was any more (its folder was renamed): sent from this one.
     pub fn add_in_place(&self, hash: &str, size: u64, file: InPlace) -> Result<(), String> {
-        self.queue(hash, size, Some(file))
+        match self.get(hash) {
+            Some(queued) if queued.in_place.as_ref().is_some_and(|f| !f.is_there()) => {
+                self.write(&Item {
+                    in_place: Some(file),
+                    next: 0,
+                    ..queued
+                })?;
+                self.kick.notify_one();
+                Ok(())
+            }
+            _ => self.queue(hash, size, Some(file)),
+        }
+    }
+
+    /// A working copy's file, or a folder of them, is now at `to`: what waits to be sent from under `from` is sent from there.
+    pub fn moved(&self, from: &Path, to: &Path) {
+        for item in self.list() {
+            let Some(file) = &item.in_place else { continue };
+            let Ok(rest) = file.path.strip_prefix(from) else {
+                continue;
+            };
+            let path = match rest.as_os_str().is_empty() {
+                true => to.to_path_buf(),
+                false => to.join(rest),
+            };
+            let moved = InPlace {
+                path,
+                ..file.clone()
+            };
+            if moved.is_there()
+                && let Err(e) = self.write(&Item {
+                    in_place: Some(moved),
+                    ..item.clone()
+                })
+            {
+                tracing::warn!(blob.hash = %item.hash, error = %e, "a pending upload's new place could not be recorded");
+            }
+        }
+    }
+
+    /// Off the queue because `file` is not there as it was any more, unless
+    /// it is sent from another place by now.
+    pub fn let_go(&self, hash: &str, file: &InPlace) {
+        if self
+            .get(hash)
+            .is_some_and(|i| i.in_place.as_ref() == Some(file))
+        {
+            self.done(hash);
+        }
     }
 
     fn queue(&self, hash: &str, size: u64, in_place: Option<InPlace>) -> Result<(), String> {
@@ -208,10 +265,14 @@ impl Pending {
     }
 
     /// The blobs due for a try now, and how long until the next one after
-    /// them is (none: nothing else waits).
+    /// them is (none: nothing else waits). A time further off than the
+    /// longest wait was written while the clock was ahead: due too.
     pub fn due(&self, now: i64) -> (Vec<Item>, Option<Duration>) {
-        let (due, later): (Vec<Item>, Vec<Item>) =
-            self.list().into_iter().partition(|i| i.next <= now);
+        let latest = now + MAX_WAIT.as_millis() as i64;
+        let (due, later): (Vec<Item>, Vec<Item>) = self
+            .list()
+            .into_iter()
+            .partition(|i| i.next <= now || i.next > latest);
         let next = later
             .iter()
             .map(|i| Duration::from_millis((i.next - now).max(0) as u64))
@@ -229,7 +290,7 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        sync_file(&f)?;
         std::fs::rename(&tmp, dest)?;
         sync_dir(dest)
     })();
@@ -243,9 +304,46 @@ pub(crate) fn write_durably(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// the disk.
 pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     match path.parent() {
-        Some(d) => std::fs::File::open(d)?.sync_all(),
+        Some(d) => sync_folder(d),
         None => Ok(()),
     }
+}
+
+/// A folder's own list of names, on the disk. Done when its file system
+/// does not know how (some network shares): there is nothing more to ask.
+pub(crate) fn sync_folder(dir: &Path) -> std::io::Result<()> {
+    match sync_file(&std::fs::File::open(dir)?) {
+        Err(e) if is_unsupported(&e) => Ok(()),
+        r => r,
+    }
+}
+
+/// A file's bytes, on the disk: as far as its file system can (macOS asks
+/// for the drive's own cache to be emptied too, which shares refuse).
+pub(crate) fn sync_file(f: &std::fs::File) -> std::io::Result<()> {
+    match f.sync_all() {
+        #[cfg(unix)]
+        Err(e) if is_unsupported(&e) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for as long as `f` is.
+            match unsafe { libc::fsync(f.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+        r => r,
+    }
+}
+
+fn is_unsupported(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let known = matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+    );
+    #[cfg(not(unix))]
+    let known = true;
+    known || e.kind() == std::io::ErrorKind::Unsupported
 }
 
 #[cfg(test)]
@@ -300,6 +398,54 @@ mod tests {
         assert!(next.is_some_and(|n| n <= Duration::from_secs(3)));
         let (due, _) = q.due(now + 3_000);
         assert_eq!(due.len(), 1, "due again after it");
+    }
+
+    /// A folder renamed while its files wait to be sent: they are sent from
+    /// where they are now, and letting go of the old place does not undo it.
+    #[test]
+    fn a_queued_file_is_sent_from_where_its_folder_went() {
+        let t = tempfile::tempdir().unwrap();
+        let q = Pending::new(t.path());
+        let (old, new) = (t.path().join("Take 1"), t.path().join("Take 2"));
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a.wav"), b"a").unwrap();
+        let d = crate::working::disk_now(&old.join("a.wav")).unwrap();
+        let at = |dir: &Path| InPlace {
+            path: dir.join("a.wav"),
+            size: d.size,
+            mtime: d.mtime,
+        };
+        q.add_in_place(&h(6), 1, at(&old)).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        q.moved(&old, &new);
+        assert_eq!(q.get(&h(6)).unwrap().in_place, Some(at(&new)));
+        q.let_go(&h(6), &at(&old));
+        assert!(q.has(&h(6)), "it is sent from the new place");
+        q.let_go(&h(6), &at(&new));
+        assert!(!q.has(&h(6)));
+
+        // Not told of the rename: queued again from the new place, it goes.
+        q.add_in_place(&h(7), 1, at(&old)).unwrap();
+        q.add_in_place(&h(7), 1, at(&new)).unwrap();
+        assert_eq!(q.get(&h(7)).unwrap().in_place, Some(at(&new)));
+    }
+
+    #[test]
+    fn a_try_put_off_by_a_clock_that_was_ahead_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Pending::new(dir.path());
+        let now = drive_files::now_ms();
+        let half = MAX_WAIT.as_millis() as i64 / 2;
+        for (n, next) in [(1, now + 365 * 24 * 3600 * 1000), (2, now + half)] {
+            q.add(&h(n), 1).unwrap();
+            let mut item = q.get(&h(n)).unwrap();
+            item.next = next;
+            q.write(&item).unwrap();
+        }
+        let (due, wait) = q.due(now);
+        let due: Vec<String> = due.into_iter().map(|i| i.hash).collect();
+        assert_eq!(due, [h(1)]);
+        assert_eq!(wait, Some(Duration::from_millis(half as u64)));
     }
 
     #[test]

@@ -113,6 +113,30 @@ async fn rm_is_refused_while_a_folder_is_adopted_from_the_location() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn rm_is_refused_while_the_location_holds_a_working_copy() {
+    let (url, _node_dir) = node().await;
+    let (dir, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = device(&url, dir.path(), "studio", "Studio PC").await;
+    let songs = songs(disk.path());
+    let before = snapshot(&songs);
+    let id = a.adopt(&songs, "Studio/Songs").await.unwrap().location.id;
+    let (w, _) = a.own("Studio/Songs").await.unwrap();
+
+    let e = a.remove_location(&id, false).await.err().expect("refused");
+    assert!(e.contains("Studio/Songs") && e.contains("--force"), "{e}");
+    let folder = std::fs::canonicalize(&songs).unwrap();
+    assert_eq!(a.working_folder(&w).unwrap(), folder, "still synced");
+
+    // Asked for: the binding goes with it, the files stay on both sides.
+    let r = a.remove_location(&id, true).await.unwrap();
+    assert_eq!(r.unsynced, ["Studio/Songs"]);
+    assert!(a.my_working_copies().is_empty());
+    let kept = drive_files::tree::resolve(&a.files, "Studio/Songs/Song B/notes.txt");
+    assert!(matches!(kept, Some(Some(_))), "in the Drive");
+    assert_eq!(snapshot(&songs), before, "the folder's files were touched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_devices_location_needs_force() {
     let (url, _node_dir) = node().await;
     let (da, db, disk) = (

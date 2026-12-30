@@ -19,8 +19,10 @@
 //! [`Client`] lives (its lease): the agent never evicts it. Dropping the
 //! client (or the process ending) ends every lease it held.
 
+mod opening;
 mod private;
 pub mod proto;
+mod saving;
 
 pub use private::write_private;
 
@@ -32,11 +34,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use opening::{Opening, Step};
 pub use proto::{
-    Event, FileProgress, FileState, FpChanges, FpFetched, FpItem, FpPage, Holder, How, LocalFile,
-    OpenOptions, Pin, Priority, Progress, Resolved, Started, Status, Warm,
+    AgentInfo, Event, FileProgress, FileState, FpChanges, FpFetched, FpItem, FpPage, Holder, How,
+    Kept, LocalFile, OpenOptions, Pin, Priority, Progress, Resolved, SaveAs, SaveState, SaveStatus,
+    Saved, Started, Status, Warm,
 };
 use proto::{Message, Op, PortFile, Request};
+pub use saving::StateWatch;
 
 /// The socket's name in the agent's folder.
 pub const SOCKET: &str = "app.sock";
@@ -254,8 +259,11 @@ fn read_loop(inner: Arc<Inner>, conn: Conn) {
                 let (id, last) = match &ev {
                     Event::Progress(p) => (p.job, false),
                     Event::Done(p) => (p.job, true),
-                    Event::Changed { watch, .. } => (*watch, false),
-                    Event::Gone { watch, .. } => (*watch, false),
+                    Event::Changed { watch, .. }
+                    | Event::Gone { watch, .. }
+                    | Event::Unreachable { watch, .. }
+                    | Event::Reachable { watch, .. }
+                    | Event::State { watch, .. } => (*watch, false),
                 };
                 let mut subs = inner.subs.lock().expect("subs");
                 if let Some(tx) = subs.get(&id)
@@ -278,6 +286,7 @@ pub struct Client {
     inner: Arc<Inner>,
     reader: Option<std::thread::JoinHandle<()>>,
     timeout: Option<Duration>,
+    agent: AgentInfo,
 }
 
 impl Client {
@@ -322,10 +331,11 @@ impl Client {
         let reader = std::thread::Builder::new()
             .name("drive-local".into())
             .spawn(move || read_loop(r, read))?;
-        let client = Client {
+        let mut client = Client {
             inner,
             reader: Some(reader),
             timeout: None,
+            agent: AgentInfo::default(),
         };
         match client.inner.call_value(
             Op::Hello {
@@ -334,11 +344,26 @@ impl Client {
             },
             Some(Duration::from_secs(10)),
         ) {
-            Ok(_) => Ok(client),
+            Ok(v) => {
+                client.agent = serde_json::from_value(v).unwrap_or_default();
+                Ok(client)
+            }
             Err(Error::Failed(why)) => Err(Error::Refused(why)),
             Err(Error::Closed) => Err(Error::Refused("the agent closed the connection".into())),
             Err(e) => Err(e),
         }
+    }
+
+    /// The agent at the other end: its version, this computer's name, and
+    /// what it can do.
+    pub fn agent(&self) -> &AgentInfo {
+        &self.agent
+    }
+
+    /// Whether the agent answers `what` ([`proto::can`]). An agent older
+    /// than the app does not, and would never answer it.
+    pub fn can(&self, what: &str) -> bool {
+        self.agent.can.iter().any(|c| c == what)
     }
 
     /// Any request, its answer as JSON (a bridge to another language
@@ -368,6 +393,10 @@ impl Client {
     /// A file as a local path: this device's own file where it is, else a
     /// verified copy in the agent's cache (fetched now if needed). Held
     /// pinned while this client lives.
+    ///
+    /// This blocks until every byte is here. For a file that may be on
+    /// another computer use [`Client::open_progress`]: it says how far it
+    /// is, and can be given up.
     pub fn open(&self, target: &str) -> Result<LocalFile> {
         self.open_with(target, OpenOptions::new())
     }
@@ -377,6 +406,14 @@ impl Client {
             target: target.to_string(),
             opts,
         })
+    }
+
+    /// Open one file and be told how it goes: [`Opening::next`] gives a
+    /// step at least four times a second while bytes come, and the file
+    /// once it is here. Dropped or cancelled, the fetch stops; what came is
+    /// kept, and the next open goes on from there.
+    pub fn open_progress(&self, target: &str) -> Result<Opening> {
+        Opening::start(self, target)
     }
 
     /// Many files in one call (a session's media list), in order; each
@@ -469,6 +506,21 @@ impl Job {
 
     pub fn recv_timeout(&self, t: Duration) -> Option<Event> {
         self.rx.recv_timeout(t).ok()
+    }
+
+    /// The next event within `t` (`None`: none came); an error once the
+    /// connection to the agent is gone.
+    pub(crate) fn next_event(&self, t: Duration) -> Result<Option<Event>> {
+        match self.rx.recv_timeout(t) {
+            Ok(e) => Ok(Some(e)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(Error::Closed),
+        }
+    }
+
+    /// Ask the agent to stop it, without waiting for the answer.
+    pub(crate) fn cancel_soon(&self) {
+        let _ = self.inner.send(Op::Cancel { job: self.id });
     }
 
     /// Wait for the end: the last progress.

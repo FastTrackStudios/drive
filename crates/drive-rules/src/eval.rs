@@ -233,6 +233,17 @@ pub fn covers_location(rule: &Rule, location: &str, projects: &[Project]) -> boo
         })
 }
 
+/// Whether a rule tells files by their dates, so that a wrong clock (this
+/// computer's, or the one that saved the file) would make it act on the
+/// wrong ones ([`crate::clock`]).
+pub fn tests_dates(rule: &Rule) -> bool {
+    rule.when
+        .groups
+        .iter()
+        .flat_map(|g| &g.conditions)
+        .any(|c| matches!(c.test, Test::Date { .. }))
+}
+
 fn within(path: &str, folder: &str) -> bool {
     let folder = folder.trim_matches('/');
     folder.is_empty() || path == folder || path.starts_with(&format!("{folder}/"))

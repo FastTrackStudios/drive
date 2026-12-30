@@ -974,6 +974,13 @@ pub fn holders(doc: &LoroDoc, hash: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every blob a holder has, however it holds it.
+pub fn held_by(doc: &LoroDoc, holder: &str) -> Vec<String> {
+    child(&doc.get_map("holdings"), holder)
+        .map(|m| m.keys().map(|h| h.to_string()).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,8 +1046,10 @@ mod tests {
                 ("second".to_string(), "pinned".to_string())
             ]
         );
+        assert_eq!(held_by(&d, "nas"), [h.clone()]);
         set_held(&d, "second", &h, None).unwrap();
         assert_eq!(holders(&d, &h).len(), 1);
+        assert!(held_by(&d, "second").is_empty() && held_by(&d, "gone").is_empty());
     }
 
     #[test]

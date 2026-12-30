@@ -174,7 +174,13 @@ version of the file): over iroh straight from that computer (checked
 against the file's full BLAKE3) when it speaks protocol 4 with `provide`,
 else from the node's `/fetch` with `Range` from where the partial stops.
 A pass that stops resumes the file on the next one; the finished partial
-is renamed into the mirror.
+is checked against the index's sampled hash (one put together from two
+versions is dropped), gets the original's modified time and is renamed into
+the mirror. A mirrored file is taken again when its size or its content is
+no longer what the index says; the modified time tells without reading it.
+A file that cannot be copied is counted (`drive place` says how many) and
+tried again on the next pass, and the ones after it are copied; the pass
+stops only when the computer is gone or nothing has come for five minutes.
 
 ## Relays
 
@@ -260,6 +266,8 @@ tailnet when possible, through the relay otherwise.
 | `apps::tests::a_device_that_cannot_be_reached_directly_is_read_through_the_node` | its endpoint gone: the read falls back to the node in time |
 | `apps::tests::a_version_3_device_is_read_through_the_node` | a device that never said what it speaks is never asked over iroh |
 | `apps::tests::a_mirror_resumes_a_partial_file_*` | a part-copied file resumed where it stopped: over iroh, and from the node for a version-3 device |
+| `apps::tests::a_mirror_takes_a_changed_file_of_the_same_size` | the same size with other content is taken again; the same content with another time is not |
+| `apps::tests::a_file_that_cannot_be_mirrored_does_not_stop_the_ones_after_it` | one file gone at its computer: the others are mirrored, one counted as failed |
 | `drive-native` `tests/transfer.rs` | a node and a device in one process: browsed ranges (and 416), a location's range streamed, the whole file kept on the node and then served from there; a root outside refused |
 
 ## Next

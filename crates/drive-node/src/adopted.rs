@@ -280,23 +280,36 @@ pub async fn file(
     match e {
         Some(e) if !e.dir && !e.hash.is_empty() => {
             span.record("tree.outcome", "blob");
-            let kept = blob(&c, e.hash.clone(), query.clone(), headers.clone()).await;
-            if kept.status() != StatusCode::NOT_FOUND {
+            // One a crash cut short here is not the file: the tree says how
+            // long it is, and whoever has it whole sends it again.
+            let short = matches!(c.blobs.size(&e.hash).await, Ok(Some(n)) if n < e.size);
+            let kept = if short {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                blob(&c, e.hash.clone(), query.clone(), headers.clone()).await
+            };
+            if !short && kept.status() != StatusCode::NOT_FOUND {
                 return kept;
             }
             // Not in this node's blobs: the node holds the tree, not every
             // file's bytes (the rest stay on the devices that have them).
-            if let Some(answer) = from_working_copy(&c, &space_id, &path, &query, &headers).await {
-                span.record("tree.outcome", "working_copy");
-                return answer;
-            }
-            // Not in a working copy: whichever device the registry says
-            // keeps it (a setlist, a session, a chart).
+            let copy = from_working_copy(&c, &space_id, &path, &e.hash, &query, &headers).await;
+            let failed = match copy {
+                Some(Ok(answer)) => {
+                    span.record("tree.outcome", "working_copy");
+                    return answer;
+                }
+                Some(Err(failed)) => Some(failed),
+                None => None,
+            };
+            // Not in a working copy, or not this version of it: whichever
+            // device the registry says keeps it (a setlist, a session, a
+            // chart).
             if from_keepers(&c, &e.hash, e.size).await {
                 span.record("tree.outcome", "keeper");
                 return blob(&c, e.hash, query, headers).await;
             }
-            kept
+            failed.unwrap_or(kept)
         }
         _ => {
             span.record("tree.outcome", "missing");
@@ -346,15 +359,18 @@ fn askable(locations: &[drive_files::space::Location], location: &str) -> Vec<St
 }
 
 /// A tree file the node holds no bytes of, brought from the device whose
-/// working copy it is (or a mirror of that), over iroh as any fetch is.
-/// `None`: it is in no working copy, or no copy could be asked.
+/// working copy it is (or a mirror of that), over iroh as any fetch is:
+/// only the version the tree names (`hash`), as a copy may be behind it.
+/// `None`: it is in no working copy. `Err`: no copy gave it, and why the
+/// first one did not.
 async fn from_working_copy(
     c: &Catalog,
     space_id: &str,
     path: &str,
+    hash: &str,
     query: &HashMap<String, String>,
     headers: &axum::http::HeaderMap,
-) -> Option<Response> {
+) -> Option<Result<Response, Response>> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let folders = c
         .rooms
@@ -380,18 +396,26 @@ async fn from_working_copy(
     let (location, there) = working_place(&copies, &folders, path)?;
     let name = query.get("name").cloned().unwrap_or_default();
     let inline = query.contains_key("inline");
-    let mut last = None;
+    let mut failed = None;
     for location in askable(&locations, &location) {
         match crate::catalog::fetch_one(
-            c, space_id, &location, &there, &name, inline, headers, KEEP_UP_TO,
+            c,
+            space_id,
+            &location,
+            &there,
+            Some(hash),
+            &name,
+            inline,
+            headers,
+            KEEP_UP_TO,
         )
         .await
         {
-            Ok(r) => return Some(r),
-            Err(e) => last = Some((e, location)),
+            Ok(r) => return Some(Ok(r)),
+            Err(e) => failed = failed.or(Some((e, location))),
         }
     }
-    last.map(|(e, location)| crate::catalog::fetch_failed(e, &location))
+    failed.map(|(e, location)| Err(crate::catalog::fetch_failed(e, &location)))
 }
 
 /// Bring a small tree file from the devices that keep it into this node's

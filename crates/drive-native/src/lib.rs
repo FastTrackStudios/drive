@@ -21,7 +21,7 @@ use drive_proto::{DocId, DocInfo, Peer, ToClient, ToNode};
 use futures_util::{SinkExt, StreamExt};
 pub use loro;
 use loro::{ExportMode, LoroDoc, Subscription, VersionVector};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 mod connection;
@@ -69,6 +69,9 @@ pub enum Event {
 
 struct OpenDoc {
     doc: LoroDoc,
+    /// Its copy on disk as it was when it was read into `doc`, and the
+    /// version it had.
+    copy: (copies::Stamp, VersionVector),
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     _sub: Subscription,
     synced: watch::Sender<bool>,
@@ -89,6 +92,8 @@ struct Inner {
     online: watch::Sender<bool>,
     events: broadcast::Sender<Event>,
     save: Notify,
+    /// [`Drive::save_now`]'s asks, to the saver task.
+    save_now: mpsc::UnboundedSender<Saved>,
     /// Set by [`Drive::register_agent`]; sent again on every reconnect.
     agent: Mutex<Option<(String, String)>>,
     /// The issuer's token for the handshake (a device signed in as its
@@ -168,11 +173,72 @@ pub fn copy_path(docs: &std::path::Path, id: &str) -> PathBuf {
     }
 }
 
-/// One save of a copy: the whole document, or what changed since the last.
-enum Save {
-    Snapshot(Vec<u8>),
-    Append(Vec<u8>),
+/// What a save wrote.
+struct Written {
+    /// The version the copy on disk now has.
+    vv: VersionVector,
+    /// The copy had changes of another process, now in the document too:
+    /// the document's version before them.
+    learned: Option<VersionVector>,
 }
+
+/// Save `doc` with `writer`: what changed since `vv`, appended to its log
+/// ([`copies`]), or a fresh snapshot (the first save in this process, once
+/// the log has grown, and when another process wrote the copy). A document
+/// that did not change is never written again (drive#218: every one was
+/// snapshotted whole after any change).
+fn save_copy(
+    doc: &LoroDoc,
+    vv: &VersionVector,
+    mut writer: copies::Writer,
+) -> (Result<Written, String>, copies::Writer) {
+    let now = doc.oplog_vv();
+    let export = |mode| doc.export(mode).map_err(|e| e.to_string());
+    let appended = !writer.wants_snapshot()
+        && export(ExportMode::updates(vv)).is_ok_and(|update| writer.append(&update).is_ok());
+    if appended {
+        let written = Written {
+            vv: now,
+            learned: None,
+        };
+        return (Ok(written), writer);
+    }
+    let snapshot = match export(ExportMode::Snapshot) {
+        Ok(s) => s,
+        Err(e) => return (Err(e), writer),
+    };
+    if let Err(e) = writer.snapshot(&snapshot) {
+        return (Err(e.to_string()), writer);
+    }
+    let ahead = writer.ahead().cloned();
+    let written = match ahead.filter(|_| copies::import(doc, writer.path())) {
+        Some(vv) => {
+            writer.caught_up();
+            Written {
+                vv,
+                learned: Some(now),
+            }
+        }
+        None => Written {
+            vv: now,
+            learned: None,
+        },
+    };
+    (Ok(written), writer)
+}
+
+/// Told once every changed copy is on the disk, or why one is not.
+type Saved = oneshot::Sender<Result<(), String>>;
+
+/// What the saver knows of each copy: what it last saved, and its writer.
+type Copies = HashMap<DocId, (VersionVector, copies::Writer)>;
+
+/// How long after a change its copy is saved (the changes made meanwhile
+/// go in the same save).
+const SAVE_AFTER: Duration = Duration::from_millis(400);
+
+/// How long after a save that failed (a full disk) it is tried again.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
 
 impl Drive {
     /// Connect (and keep reconnecting) to the node at `url`
@@ -191,6 +257,7 @@ impl Drive {
         let dir = dir.into();
         let _ = tokio::fs::create_dir_all(dir.join("docs")).await;
         let (events, _) = broadcast::channel(1024);
+        let (save_now, asked) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             name: name.to_string(),
             dir,
@@ -199,6 +266,7 @@ impl Drive {
             online: watch::channel(false).0,
             events,
             save: Notify::new(),
+            save_now,
             agent: Mutex::new(None),
             token: watch::channel(token).0,
             refused: watch::channel(false).0,
@@ -206,7 +274,7 @@ impl Drive {
         });
         let tasks = Drive(inner.clone(), None);
         tokio::spawn(tasks.clone().run(url.to_string()));
-        tokio::spawn(tasks.saver());
+        tokio::spawn(tasks.saver(asked));
         let life = Arc::new(Life(Arc::downgrade(&inner)));
         Drive(inner, Some(life))
     }
@@ -259,10 +327,14 @@ impl Drive {
         if let Some(d) = self.0.docs.lock().expect("docs").get(id) {
             return d.doc.clone();
         }
-        let path = copy_path(&self.0.dir.join("docs"), id);
-        let bytes = tokio::task::spawn_blocking(move || copies::read(&path))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let folder = self.0.dir.join("docs");
+        let (own, path) = (folder.join(file_name(id)), copy_path(&folder, id));
+        let (copy, pieces) = tokio::task::spawn_blocking(move || {
+            let stamp = copies::Stamp::of(&own);
+            (stamp, copies::read(&path))
+        })
+        .await
+        .unwrap_or_else(|e| (Default::default(), Err(std::io::Error::other(e))));
         let mut docs = self.0.docs.lock().expect("docs");
         // Another open of the same id may have finished while this one
         // read the copy: both get its document, not one each (drive#63).
@@ -271,9 +343,23 @@ impl Drive {
         }
         let doc = LoroDoc::new();
         drive_spine::history::prepare(&doc, &self.0.name);
-        if let Ok(pieces) = bytes {
-            copies::import_pieces(&doc, &pieces);
-        }
+        // A copy that is there and could not be read (too many open files, a
+        // failing disk) is not written over later: with no stamp, the first
+        // save is merged with it.
+        let copy = match pieces {
+            // One read under its earlier name is still to be written under
+            // its own.
+            Ok(pieces) if copies::import_pieces(&doc, &pieces) && copy.is_there() => {
+                (copy, doc.oplog_vv())
+            }
+            Ok(_) => Default::default(),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(doc.id = %id, error = %e, "a document's copy could not be read");
+                }
+                Default::default()
+            }
+        };
         let outbox = Arc::new(Mutex::new(Vec::new()));
         let ob = outbox.clone();
         let sub = doc.subscribe_local_update(Box::new(move |b| {
@@ -287,6 +373,7 @@ impl Drive {
             id.to_string(),
             OpenDoc {
                 doc: doc.clone(),
+                copy,
                 outbox,
                 _sub: sub,
                 synced: watch::channel(false).0,
@@ -362,7 +449,8 @@ impl Drive {
         tokio::time::timeout(within, asking).await.unwrap_or(false)
     }
 
-    /// Commit a document's edits, send them, and save its copy soon.
+    /// Commit a document's edits, send them, and save its copy soon. With
+    /// none, nothing happens.
     pub fn commit(&self, id: &str) {
         let pending = {
             let docs = self.0.docs.lock().expect("docs");
@@ -373,12 +461,34 @@ impl Drive {
                 .map(|mut o| std::mem::take(&mut *o))
                 .unwrap_or_default()
         };
+        let mut changed = false;
         for bytes in pending.into_iter().filter(|b| !b.is_empty()) {
+            changed = true;
             self.send(ToNode::Update {
                 doc: id.to_string(),
                 bytes,
             });
         }
+        // Nothing was edited: nobody is told of a change (a working copy's
+        // pass, told of its own commit, ran again every few seconds).
+        if changed {
+            let _ = self.0.events.send(Event::Changed(id.to_string()));
+            self.0.save.notify_one();
+        }
+    }
+
+    /// Edits brought into a document that were not made in it (merged on a
+    /// fork, as a file saved on disk is): sent and saved as [`Drive::commit`]
+    /// does with its own. `before`: the document's version without them.
+    pub fn commit_imported(&self, id: &str, before: &VersionVector) {
+        self.commit(id);
+        let Some((doc, _)) = self.open_doc(id) else {
+            return;
+        };
+        if doc.oplog_vv() == *before {
+            return;
+        }
+        self.tell_node(id, before);
         let _ = self.0.events.send(Event::Changed(id.to_string()));
         self.0.save.notify_one();
     }
@@ -442,62 +552,124 @@ impl Drive {
         }
     }
 
+    /// Every open document as it is now, on this disk before this returns:
+    /// what was committed before the call survives a crash after it. For a
+    /// caller about to record elsewhere that a change was made (a working
+    /// copy's last-sync view): recorded without this, a power cut could
+    /// keep the record and lose the change. `Err`: not saved (a full disk).
+    pub async fn save_now(&self) -> Result<(), String> {
+        let (saved, done) = oneshot::channel();
+        self.0
+            .save_now
+            .send(saved)
+            .map_err(|_| "this connection is closing".to_string())?;
+        done.await
+            .map_err(|_| "this connection is closing".to_string())?
+    }
+
+    /// Whether the node has answered this document's join on the current
+    /// connection: this copy has everything the node had then.
+    pub fn is_synced(&self, id: &str) -> bool {
+        self.0
+            .docs
+            .lock()
+            .expect("docs")
+            .get(id)
+            .is_some_and(|d| *d.synced.borrow())
+    }
+
     /// Save each open document's copy that changed, a moment after
-    /// changes: what changed since its last save, appended to its log
-    /// ([`copies`]), or now and then a fresh snapshot (the first save in
-    /// this process, and once the log has grown). A document that did not
-    /// change is not written (drive#218: every one was snapshotted whole
-    /// after any change).
-    async fn saver(self) {
-        // This task's own: what each copy last saved, and its writer.
-        let mut saved: HashMap<DocId, (VersionVector, copies::Writer)> = HashMap::new();
+    /// changes (at once for [`Drive::save_now`]), and once more when the
+    /// last handle goes. A save that failed is tried again.
+    async fn saver(self, mut asked: mpsc::UnboundedReceiver<Saved>) {
+        let mut copies = Copies::new();
+        let mut again = false;
         loop {
+            let mut waiting: Vec<Saved> = Vec::new();
+            let mut last = false;
             tokio::select! {
-                _ = self.0.save.notified() => {}
-                _ = self.stopped() => return,
+                _ = self.0.save.notified() => tokio::select! {
+                    _ = tokio::time::sleep(SAVE_AFTER) => {}
+                    Some(w) = asked.recv() => waiting.push(w),
+                    _ = self.stopped() => last = true,
+                },
+                Some(w) = asked.recv() => waiting.push(w),
+                _ = tokio::time::sleep(SAVE_AGAIN), if again => {}
+                _ = self.stopped() => last = true,
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let saves: Vec<(DocId, VersionVector, Save)> = {
-                let docs = self.0.docs.lock().expect("docs");
-                docs.iter()
-                    .filter_map(|(id, d)| {
-                        let now = d.doc.oplog_vv();
-                        let save = match saved.get(id) {
-                            Some((vv, _)) if *vv == now => return None,
-                            Some((vv, w)) if !w.wants_snapshot() => {
-                                Save::Append(d.doc.export(ExportMode::updates(vv)).ok()?)
-                            }
-                            _ => Save::Snapshot(d.doc.export(ExportMode::Snapshot).ok()?),
-                        };
-                        Some((id.clone(), now, save))
-                    })
-                    .collect()
+            while let Ok(w) = asked.try_recv() {
+                waiting.push(w);
+            }
+            let saved = self.save_changed(&mut copies).await;
+            again = saved.is_err();
+            for w in waiting {
+                let _ = w.send(saved.clone());
+            }
+            if last {
+                return;
+            }
+        }
+    }
+
+    /// Save every copy that changed since it was last saved. The first that
+    /// could not be written is the error; the others still are written.
+    async fn save_changed(&self, copies: &mut Copies) -> Result<(), String> {
+        let ids: Vec<DocId> = self.0.docs.lock().expect("docs").keys().cloned().collect();
+        let mut failed = Ok(());
+        for id in ids {
+            let Some((doc, (stamp, read))) = self.open_doc(&id) else {
+                continue;
             };
-            for (id, vv, save) in saves {
-                let (_, mut w) = saved.remove(&id).unwrap_or_else(|| {
-                    let path = self.0.dir.join("docs").join(file_name(&id));
-                    (VersionVector::default(), copies::Writer::new(path))
-                });
-                let written = tokio::task::spawn_blocking(move || {
-                    let r = match &save {
-                        Save::Snapshot(b) => w.snapshot(b),
-                        Save::Append(b) => w.append(b),
-                    };
-                    (w, r)
-                })
-                .await;
-                match written {
-                    Ok((w, Ok(()))) => {
-                        saved.insert(id, (vv, w));
-                    }
-                    // Not saved: its next save (on its next change) is a
-                    // snapshot (no `saved` entry), so nothing is left out.
-                    Ok((_, Err(e))) => {
-                        tracing::warn!(doc.id = %id, error = %e, "a document's copy was not saved");
-                    }
-                    Err(_) => {}
-                }
+            let (vv, writer) = copies.remove(&id).unwrap_or_else(|| {
+                let path = self.0.dir.join("docs").join(file_name(&id));
+                (read, copies::Writer::after(path, stamp))
+            });
+            if vv == doc.oplog_vv() {
+                copies.insert(id, (vv, writer));
+                continue;
             }
+            match tokio::task::spawn_blocking(move || save_copy(&doc, &vv, writer)).await {
+                Ok((Ok(saved), writer)) => {
+                    if let Some(before) = &saved.learned {
+                        self.tell_node(&id, before);
+                        let _ = self.0.events.send(Event::Changed(id.clone()));
+                    }
+                    copies.insert(id, (saved.vv, writer));
+                }
+                Ok((Err(e), writer)) => {
+                    // Its next save is a snapshot (what a writer that failed
+                    // wants), so nothing is left out.
+                    tracing::warn!(doc.id = %id, error = %e, "a document's copy was not saved");
+                    if failed.is_ok() {
+                        failed = Err(format!("{id} was not saved: {e}"));
+                    }
+                    copies.insert(id, (VersionVector::default(), writer));
+                }
+                Err(e) => failed = failed.and(Err(format!("{id} was not saved: {e}"))),
+            }
+        }
+        failed
+    }
+
+    fn open_doc(&self, id: &str) -> Option<(LoroDoc, (copies::Stamp, VersionVector))> {
+        let docs = self.0.docs.lock().expect("docs");
+        docs.get(id).map(|d| (d.doc.clone(), d.copy.clone()))
+    }
+
+    /// Changes another process here made (it may have been offline), which
+    /// this document did not have at `before`: sent on, as if made in this
+    /// one. The node takes what it has already as nothing new.
+    fn tell_node(&self, id: &str, before: &VersionVector) {
+        let Some((doc, _)) = self.open_doc(id) else {
+            return;
+        };
+        if let Ok(bytes) = doc.export(ExportMode::updates(before))
+            && !bytes.is_empty()
+        {
+            self.send(ToNode::Update {
+                doc: id.to_string(),
+                bytes,
+            });
         }
     }
 
@@ -955,6 +1127,78 @@ mod tests {
         let back = again.open(space).await;
         assert_eq!(back.get_map("held").len(), 5);
         assert_eq!(back.oplog_vv(), doc.oplog_vv());
+    }
+
+    /// [`Drive::save_now`] has the change on the disk when it returns, says
+    /// so when it could not, and a failed save is made good later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_now_is_on_the_disk_when_it_returns_or_says_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::connect("ws://127.0.0.1:1/sync", "t", dir.path()).await;
+        let doc = drive.open("me/x").await;
+        let on_disk = || {
+            let back = LoroDoc::new();
+            copies::import(&back, &dir.path().join("docs").join(file_name("me/x")));
+            back.oplog_vv()
+        };
+        for i in 0..3i64 {
+            doc.get_map("m").insert("k", i).unwrap();
+            drive.commit("me/x");
+            drive.save_now().await.unwrap();
+            assert_eq!(on_disk(), doc.oplog_vv(), "save {i}");
+        }
+        // The folder cannot be written (as a full disk).
+        let (docs, away) = (dir.path().join("docs"), dir.path().join("away"));
+        std::fs::rename(&docs, &away).unwrap();
+        std::fs::write(&docs, b"in the way").unwrap();
+        doc.get_map("m").insert("k", 9i64).unwrap();
+        drive.commit("me/x");
+        assert!(drive.save_now().await.is_err(), "it was not saved");
+        std::fs::remove_file(&docs).unwrap();
+        std::fs::rename(&away, &docs).unwrap();
+        drive.save_now().await.unwrap();
+        assert_eq!(on_disk(), doc.oplog_vv());
+    }
+
+    /// The agent and a command share a folder of copies and neither
+    /// reaches the node: what each changed is in the other's document, and
+    /// in the copy at the next start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_processes_offline_on_one_folder_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || async {
+            let d = Drive::connect("ws://127.0.0.1:1/sync", "t", dir.path()).await;
+            let doc = d.open("me/x").await;
+            (d, doc)
+        };
+        let set = |(d, doc): &(Drive, LoroDoc), k: &str| {
+            doc.get_map("m").insert(k, 1).unwrap();
+            d.commit("me/x");
+        };
+        let agent = open().await;
+        set(&agent, "agent before");
+        agent.0.save_now().await.unwrap();
+        let command = open().await;
+        set(&agent, "agent meanwhile");
+        agent.0.save_now().await.unwrap();
+        set(&command, "command");
+        command.0.save_now().await.unwrap();
+        drop(command);
+        set(&agent, "agent after");
+        agent.0.save_now().await.unwrap();
+        assert!(agent.1.get_map("m").get("command").is_some());
+        set(&agent, "agent last");
+        agent.0.save_now().await.unwrap();
+        let again = open().await;
+        for k in [
+            "agent before",
+            "agent meanwhile",
+            "command",
+            "agent after",
+            "agent last",
+        ] {
+            assert!(again.1.get_map("m").get(k).is_some(), "{k} is gone");
+        }
     }
 
     #[tokio::test]

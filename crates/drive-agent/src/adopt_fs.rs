@@ -851,6 +851,26 @@ impl<F: Filesystem + TreeSide> Filesystem for AdoptFs<F> {
         }
     }
 
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        if !Self::mine(ino) {
+            return self.inner.fsyncdir(req, ino, fh, datasync, reply);
+        }
+        let synced = self
+            .here_dir(ino)
+            .and_then(|d| crate::pending::sync_folder(&d).map_err(errno));
+        match synced {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
     fn release(
         &self,
         req: &Request,
