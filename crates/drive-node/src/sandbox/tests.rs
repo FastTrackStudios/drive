@@ -1758,6 +1758,9 @@ async fn a_guests_names_and_prefixes_are_small() {
         ToNode::ListSubscribe {
             prefix: big.clone(),
         },
+        ToNode::Titles {
+            prefix: big.clone(),
+        },
         ToNode::Presence {
             doc: files_id(),
             json: big.clone(),
@@ -2218,6 +2221,49 @@ fn the_limits_keep_a_bounded_table_and_count_a_network_once() {
         net_of("::ffff:198.51.100.9".parse().unwrap()),
         "198.51.100.9".parse::<std::net::IpAddr>().unwrap()
     );
+}
+
+/// A guest hears what the sandbox's documents are called, and never what
+/// the real org calls one of its own, also when it is lent to the sandbox's
+/// name (drive#277).
+#[tokio::test]
+async fn a_guest_hears_what_only_the_sandboxs_documents_are_called() {
+    use drive_spine::schema::set_title;
+    let w = world().await;
+    let (real, own) = (format!("{REAL}/meals:plan"), format!("{FORK}/meals:plan"));
+    w.rooms
+        .edit(&drive_files::space_doc(REAL), "test", |d| {
+            let p = drive_files::projects::add_project(d, "Shared", "Event").unwrap();
+            drive_files::projects::link_doc(d, &p, "meals:plan", true).unwrap();
+            drive_files::projects::share_with_org(d, &p, FORK, true).unwrap();
+        })
+        .await;
+    w.rooms
+        .edit(&real, "test", |d| set_title(d, "A private dinner"))
+        .await;
+    w.rooms.flush_now().await;
+    let mut g = Guest::connect(&w, GUEST_IP, None).await;
+    g.welcomed().await;
+    g.join(&own).await;
+    g.send(ToNode::ListSubscribe {
+        prefix: String::new(),
+    });
+    g.send(ToNode::Titles {
+        prefix: String::new(),
+    });
+    g.edit(&own, |d| set_title(d, "A public dinner"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w.rooms
+        .edit(&real, "test", |d| set_title(d, "Still private"))
+        .await;
+    w.rooms.flush_now().await;
+    let mut told = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), g.recv.recv()).await {
+        if let ToClient::Titles { titles, .. } = m {
+            told.extend(titles);
+        }
+    }
+    assert_eq!(told, [(own, "A public dinner".to_string())]);
 }
 
 /// M2: what the real org lends to the sandbox's name is not the sandbox's to list or open.

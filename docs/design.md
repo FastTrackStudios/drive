@@ -281,6 +281,16 @@ title, subtitle, date, icon, status, colour, and where a tap goes (a deep
 link, or its hosted web build). The overview renders them with no app
 code.
 
+So far a card has a name, an icon and a place to go. An app gives its
+kinds to `DriveProvider` (`kinds`, `drive_spine::kinds::Kind`), which puts
+them in the spine: the id prefix of its documents, their icon, the page
+that opens one on the node (`open`: `/meals/dinner/{id}`) and the link that
+opens it in the installed app (`open_native`: `meals://open/{org}/{id}`).
+It names a document with `drive_spine::schema::set_title`, and every list
+of documents says that name (without one, a name made from the id). The
+Drive app on a computer opens the installed app first and the page when no
+app here takes the link; in a browser the page comes first.
+
 **Recurring events.** An Event may repeat (an RRULE subset:
 `FREQ=WEEKLY;BYDAY=SU`, every other Tuesday, the first Sunday of the
 month, until a date or for a count) with dates left out;

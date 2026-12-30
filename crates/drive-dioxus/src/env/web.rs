@@ -89,6 +89,15 @@ pub fn go(url: &str) {
     }
 }
 
+/// Ask the browser to open a link in the app it belongs to
+/// (`super::app_link`; `false`, and nothing done, for any other). The page
+/// stays; whether an app took the link is not something a page is told.
+pub fn open_app(url: &str) -> bool {
+    super::app_link(url)
+        .zip(location())
+        .is_some_and(|(url, l)| l.set_href(url).is_ok())
+}
+
 /// `url` in a tab of its own.
 pub fn open_beside(url: &str) {
     if let Some(w) = web_sys::window() {

@@ -19,8 +19,8 @@ use drive_dioxus::{use_doc, use_drive};
 use drive_files::{adopt, files_doc, space_doc, tree};
 
 use crate::browser::{
-    Item, KindIcon, Nav, Place, Sort, Src, copies_label, date, folder_place, human, icon,
-    sidecar_url, use_nav,
+    Item, KindIcon, Nav, Place, Sort, Src, app_links, copies_label, date, folder_place, human,
+    icon, sidecar_url, use_nav,
 };
 use crate::carry::Carry;
 use crate::common::{Nothing, Waiting};
@@ -780,6 +780,7 @@ fn ItemCell(
     };
     let (down, press, tab, twice, menu) = (i.clone(), i.clone(), i.clone(), i.clone(), i.clone());
     let more = i.clone();
+    let links = app_links(&i, &space);
     let size = match holds {
         Some(n) => inside(n),
         None if i.dir => String::new(),
@@ -837,6 +838,8 @@ fn ItemCell(
                 let m = e.modifiers();
                 if !(choosing || m.shift() || m.meta() || m.ctrl() || select::is_second(nav, &e)) {
                     look::open(nav, twice.clone());
+                    // An app's document opens in its app.
+                    crate::open::open(&links);
                 }
             },
             oncontextmenu: move |e: MouseEvent| {

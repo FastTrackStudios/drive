@@ -31,6 +31,7 @@ mod move_to;
 mod nav;
 mod newest;
 mod notes;
+mod open;
 mod orgs;
 mod page;
 mod phone;

@@ -9,7 +9,7 @@ use app_shell::ui::{FormFactor, Icon, IconView, MenuItem, SheetSpec, Shell, icon
 use dioxus::prelude::*;
 use drive_dioxus::comments::{CommentsPanel, ago};
 use drive_dioxus::tags::{TagsPanel, Thing};
-use drive_dioxus::{Doc, use_doc, use_docs};
+use drive_dioxus::{Doc, DocInfo, doc_name, use_doc, use_docs};
 use drive_files::projects::{self as proj, Part};
 use drive_files::{space_doc, tree};
 use drive_spine::comments::Target as Commented;
@@ -120,9 +120,9 @@ fn ProjectPage(from: Sources, project: proj::Project) -> Element {
         .docs
         .iter()
         .map(|d| {
-            let info = docs().into_iter().find(|x| &x.id == d);
-            let (size, peers) = info.map_or((0, 0), |i| (i.bytes, i.peers));
-            doc_item(d, size, peers, &kinds)
+            // Listed with the org before it when that is another one's.
+            let listed = |x: &DocInfo| x.id == *d || x.id == format!("{space}/{d}");
+            doc_item(d, docs().into_iter().find(listed), &kinds)
         })
         .collect();
     let others: Vec<String> = orgs.into_iter().filter(|o| *o != space).collect();
@@ -295,17 +295,18 @@ fn put_back(reg: &Doc, taken: &proj::Taken) {
     });
 }
 
-/// An app's document, as an item of a list.
-fn doc_item(id: &str, size: u64, peers: u32, kinds: &Kinds) -> Item {
+/// An app's document, as an item of a list: with its size, its people and
+/// its title when the node lists it.
+pub fn doc_item(id: &str, listed: Option<DocInfo>, kinds: &Kinds) -> Item {
     let kind = kinds.of_doc(id).clone();
-    let name = match id.strip_prefix(&kind.doc_prefix) {
-        Some(name) if !kind.doc_prefix.is_empty() => name.replace('-', " "),
-        _ => id.to_string(),
-    };
+    let info = listed.unwrap_or_else(|| DocInfo {
+        id: id.to_string(),
+        ..DocInfo::default()
+    });
     Item {
-        name,
+        name: doc_name(Some(&kind), &info),
         dir: false,
-        size,
+        size: info.bytes,
         mtime: 0,
         at: app_label(&kind.app),
         online: true,
@@ -314,7 +315,7 @@ fn doc_item(id: &str, size: u64, peers: u32, kinds: &Kinds) -> Item {
         available: None,
         src: Src::Doc {
             id: id.to_string(),
-            peers,
+            peers: info.peers,
         },
         kind,
     }

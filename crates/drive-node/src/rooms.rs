@@ -862,7 +862,9 @@ impl Rooms {
                 }
             }
             // A connection's live listings are its session's.
-            ToNode::ListSubscribe { .. } | ToNode::ListUnsubscribe { .. } => {}
+            ToNode::ListSubscribe { .. }
+            | ToNode::ListUnsubscribe { .. }
+            | ToNode::Titles { .. } => {}
         }
         None
     }
@@ -883,6 +885,7 @@ impl Rooms {
                             peers: self.sync.peers_in(&id).await as u32,
                             id,
                             bytes,
+                            ..drive_proto::DocInfo::default()
                         });
                     }
                 }
@@ -943,8 +946,20 @@ impl Rooms {
         kept
     }
 
+    /// What the documents under `prefix` someone may see are called, as far
+    /// as it is known now ([`drive_sync::Rooms::titles`]): of those the
+    /// listing shows them, and no other.
+    async fn titles(&self, who: &crate::auth::Principal, prefix: &str) -> ToClient {
+        let docs = self.listing(who, prefix).await;
+        ToClient::Titles {
+            prefix: prefix.to_string(),
+            titles: self.sync.titles(docs.into_iter().map(|d| d.id)),
+        }
+    }
+
     /// Start or stop a connection's live listing; a new one is answered
-    /// with the listing as it is now.
+    /// with the listing as it is now. Or say what the documents of one are
+    /// called, from now on.
     async fn subscription(
         &self,
         who: &crate::auth::Principal,
@@ -959,14 +974,17 @@ impl Rooms {
                 let _ = out.send(ToClient::Docs { prefix, docs });
             }
             ToNode::ListUnsubscribe { prefix } => listings.unsubscribe(&prefix),
+            ToNode::Titles { prefix } if listings.want_titles(&self.sync, &prefix) => {
+                let _ = out.send(self.titles(who, &prefix).await);
+            }
             _ => {}
         }
     }
 
     /// Pass on what a connection's live listings heard: a change to a
-    /// document it may see now (asked again for every change, so access
-    /// lost since is respected), or every listing again when it missed
-    /// some.
+    /// document it may see now, or what one is called now (asked again for
+    /// every change, so access lost since is respected), or every listing
+    /// again when it missed some.
     async fn tell(
         &self,
         who: &crate::auth::Principal,
@@ -984,6 +1002,13 @@ impl Rooms {
                     let _ = out.send(m);
                 }
             }
+            drive_sync::Heard::Titles(titles) => {
+                let titles = listings.wanted(titles);
+                let titles = self.visible(who, titles, |(id, _)| id).await;
+                for m in listings.say(&titles) {
+                    let _ = out.send(m);
+                }
+            }
             drive_sync::Heard::Missed => {
                 for prefix in listings.prefixes() {
                     let docs = self.listing(who, prefix).await;
@@ -991,6 +1016,9 @@ impl Rooms {
                         prefix: prefix.to_string(),
                         docs,
                     });
+                }
+                for prefix in listings.titled() {
+                    let _ = out.send(self.titles(who, prefix).await);
                 }
             }
         }
@@ -1557,7 +1585,7 @@ async fn session_for(
         }
         if matches!(
             msg,
-            ToNode::ListSubscribe { .. } | ToNode::ListUnsubscribe { .. }
+            ToNode::ListSubscribe { .. } | ToNode::ListUnsubscribe { .. } | ToNode::Titles { .. }
         ) {
             rooms.subscription(p, &out, &mut listings, msg).await;
             continue;

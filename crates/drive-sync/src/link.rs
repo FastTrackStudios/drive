@@ -121,6 +121,7 @@ pub async fn link(
                     }
                     ToClient::Docs { .. }
                     | ToClient::Listed { .. }
+                    | ToClient::Titles { .. }
                     | ToClient::Fetch { .. }
                     | ToClient::Sidecars { .. }
                     | ToClient::Browse { .. } => {}

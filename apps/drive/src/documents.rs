@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use drive_dioxus::env::decode_component;
-use drive_dioxus::{use_doc, use_docs, use_drive};
+use drive_dioxus::{DocInfo, use_doc, use_docs, use_drive};
 use drive_files::{files_doc, projects, space, space_doc, tree};
 use loro::LoroDoc;
 
@@ -51,6 +51,15 @@ impl Names {
             "comments" => self.commented(rest),
             "drive" => self.own(rest),
             _ => foreign(app, rest),
+        }
+    }
+
+    /// What a listed document is called: the title its app gave it, if any.
+    fn listed(&self, d: &DocInfo) -> Named {
+        let named = self.of(&d.id);
+        match d.title.as_str() {
+            "" => named,
+            title => Named::new(title, named.what),
         }
     }
 
@@ -200,7 +209,7 @@ pub fn Everything() -> Element {
                                     DocCard {
                                         key: "{d.id}",
                                         id: d.id.clone(),
-                                        named: names.of(&d.id),
+                                        named: names.listed(d),
                                         peers: d.peers,
                                         bytes: d.bytes,
                                     }
@@ -297,6 +306,14 @@ mod tests {
             Named::new("spring 2027", "Set")
         );
         assert_eq!(n.of("meals"), Named::new("Meals", ""));
+        // The title its app gave it goes before its id.
+        let mut set = DocInfo {
+            id: "studio:set:spring_2027".into(),
+            ..DocInfo::default()
+        };
+        assert_eq!(n.listed(&set), Named::new("spring 2027", "Set"));
+        set.title = "Spring tour".into();
+        assert_eq!(n.listed(&set), Named::new("Spring tour", "Set"));
     }
 
     #[test]

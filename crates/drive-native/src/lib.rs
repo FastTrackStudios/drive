@@ -984,7 +984,7 @@ impl Drive {
                 tracing::warn!(drive.error = %message, "the node refused something")
             }
             // Only for live listings, which this client does not ask for.
-            ToClient::Listed { .. } => {}
+            ToClient::Listed { .. } | ToClient::Titles { .. } => {}
         }
     }
 }

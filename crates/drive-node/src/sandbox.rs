@@ -1011,7 +1011,10 @@ impl Sandbox {
                 Err("not allowed")
             }
             Presence { doc, json } if long(doc) || json.len() > MAX_PRESENCE => Err("not allowed"),
-            List { prefix } | ListSubscribe { prefix } | ListUnsubscribe { prefix }
+            List { prefix }
+            | ListSubscribe { prefix }
+            | ListUnsubscribe { prefix }
+            | Titles { prefix }
                 if long(prefix) =>
             {
                 Err("not allowed")

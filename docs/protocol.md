@@ -37,6 +37,30 @@ answers only 2 and 3, so a version-4 client still saying 3 gets in. A
 node of version 4 answers any version from 2 on (`speaks`): a newer peer
 only ever appended.
 
+## What documents are called
+
+A listing (`ToClient::Docs`, `Listed`) says a document's id, size and who
+has it open, and by rule 1 it never says more. What its documents are
+called (`meta.title` of each, `drive_spine::schema::set_title`; drive#277)
+comes apart from it, without a new version, since both messages are
+harmless to skip:
+
+```text
+ToNode::Titles { prefix }            after ListSubscribe, for the same prefix
+ToClient::Titles { prefix, titles }  what the node knows now, then what it reads and each change
+```
+
+- **Who hears.** Only a connection that follows the listing, and only of
+  documents that listing shows it: a member of another org, a link's
+  holder or a sandbox's guest is told of no other title.
+- **What it costs.** The node keeps the titles it has read. It reads one as
+  it saves the document, and the others once each, in the background, the
+  first time somebody asks; the listing never waits. Drive's own documents
+  and comments have none and are not read.
+- **An old node** skips the question, and an old client never asks: the
+  title stays empty (`DocInfo::title`), and the document goes by its id
+  (`drive_dioxus::doc_name`).
+
 ## What an agent speaks (version 4)
 
 Right after `ToNode::Agent` an agent sends
@@ -97,5 +121,9 @@ Any order works:
 | `drive-proto` `tests::version_4_leaves_version_3_alone` | a version-3 node decodes a new agent's Hello (3, let in) and `Agent`, fails only `Speaks`; a version-3 agent decodes the old provides and fails only the fresh ones |
 | `drive-proto` `tests::what_may_be_asked_of_whom` | `Speaking::may_ask` for version 3, a full version 4, and one lacking a capability |
 | `drive-node` `rooms::session_tests::agents_of_both_versions_and_what_each_is_sent` | an agent without `Speaks` is version 3, is refused `ProvideLocationFresh` without it being sent, and is still asked `Roots`; one with `Speaks` is recorded and sent it |
+| `drive-proto` `tests::a_listing_is_the_same_bytes_with_or_without_titles`, `tests::titles_are_numbered_after_everything_else` | a listing with titles in it is the bytes it always was, and the new messages come after every other |
+| `drive-sync` `tests::titles_are_read_once_and_said_as_they_change` | each document is read once, and a new name is said to those who asked |
+| `drive-node` `rooms::listing_tests::titles_are_said_only_of_what_the_listing_shows`, `sandbox::tests::a_guest_hears_what_only_the_sandboxs_documents_are_called` | nobody hears the title of a document they are not listed |
+| `drive-client` `tests::titles_are_put_on_the_listing_whenever_they_come` | titles before, after or never: the listing is told either way |
 | `drive-app` `browser::tests::an_older_device_or_one_lacking_a_capability_wants_updating` | the app's hint: older than the space's others, or lacking a capability an action needs; never for a device not connected or alone |
 | `drive-native` `tests/transfer.rs` `a_file_changed_in_place_is_hashed_again` | end to end: a file rewritten in place with its time restored fails once, is re-hashed on the next ask (once), then streams as it is now |

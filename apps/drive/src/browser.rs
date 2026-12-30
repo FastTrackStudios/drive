@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[cfg(not(feature = "mobile"))]
 use app_shell::ui::{IconView, icons};
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, Status, use_doc, use_docs};
+use drive_dioxus::{Doc, Status, doc_name, use_doc, use_docs};
 use drive_files::space::SignIn;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
@@ -509,6 +509,14 @@ pub fn Content(space: String) -> Element {
 }
 
 // ── the views ───────────────────────────────────────────────────────────
+
+/// The links that open an app's document in its app (none for a file).
+pub fn app_links(i: &Item, space: &str) -> Vec<String> {
+    match &i.src {
+        Src::Doc { id, .. } => crate::open::links(&i.kind, space, id),
+        _ => Vec::new(),
+    }
+}
 
 /// Where a folder goes when opened (`None`: not a folder).
 pub fn folder_place(i: &Item) -> Option<Place> {
@@ -1130,14 +1138,8 @@ fn AppDocs(app: String) -> Element {
         .iter()
         .map(|d| {
             let kind = kinds.of_doc(&d.id).clone();
-            let name = if kind.doc_prefix.is_empty() {
-                d.id.split_once(':')
-                    .map_or(d.id.clone(), |(_, r)| r.replace(':', " · "))
-            } else {
-                d.id.trim_start_matches(&kind.doc_prefix).replace('-', " ")
-            };
             Item {
-                name,
+                name: doc_name(Some(&kind), d),
                 dir: false,
                 size: d.bytes,
                 mtime: 0,
@@ -1223,14 +1225,10 @@ pub fn Inspector(space: String) -> Element {
     let r = reg.loro();
     let up = online(&reg);
     let download = file_url(&item, &space);
-    let open_link = match &item.src {
-        Src::Doc { id, .. } => item
-            .kind
-            .link(id)
-            .and_then(safe_href)
-            .map(crate::host::linked),
-        _ => None,
-    };
+    let links = app_links(&item, &space);
+    // In a browser a page is a link, so it can open in a new tab.
+    let app_page = links.first().filter(|_| !crate::open::NATIVE).cloned();
+    let app_page = app_page.and_then(safe_href);
     let place = match &item.src {
         Src::Doc { .. } => app_label(&item.kind.app),
         _ => steps_to(&item.at),
@@ -1286,8 +1284,12 @@ pub fn Inspector(space: String) -> Element {
             h2 { class: "iname", "{item.name}" }
             span { class: "ikind", "{look::what(&item)}" }
             div { class: "iacts",
-                if let Some(href) = open_link {
+                if let Some(href) = app_page {
                     a { class: "primary", href: "{href}", "Open in {app_label(&item.kind.app)}" }
+                } else if !links.is_empty() {
+                    button { class: "primary", onclick: move |_| crate::open::open(&links),
+                        "Open in {app_label(&item.kind.app)}"
+                    }
                 }
                 if kind.is_some() && !looking {
                     button {

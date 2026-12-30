@@ -15,7 +15,7 @@ use drive_spine::tags::Target;
 use loro::{LoroDoc, TreeID};
 
 use crate::browser::{
-    Item, Nav, Place, Src, app_label, file_url, folder_place, safe_href, use_nav,
+    Item, Nav, Place, Src, app_label, app_links, file_url, folder_place, use_nav,
 };
 use crate::common::undoable;
 use crate::folder::{
@@ -188,14 +188,14 @@ impl Hands {
                 crate::look::open(nav, item.clone());
             })];
         }
-        let page = match &item.src {
-            Src::Doc { id, .. } => item.kind.link(id).and_then(safe_href),
-            _ => None,
-        };
-        let Some(href) = page else { return Vec::new() };
+        // An app's document opens in its app.
+        let links = app_links(item, &self.space);
+        if links.is_empty() {
+            return Vec::new();
+        }
         let label = format!("Open in {}", app_label(&item.kind.app));
         vec![row(label, icons::EXTERNAL, move || {
-            drive_dioxus::env::go(&absolute(&href));
+            crate::open::open(&links);
         })]
     }
 

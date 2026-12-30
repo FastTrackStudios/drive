@@ -8,13 +8,17 @@
 //! id prefix, `studio:song:`) and Meals its meal plan. A kind an app
 //! registers for an extension Drive already knows wins, so an app can
 //! claim the files it opens.
+//!
+//! A Dioxus app names its kinds in `DriveProvider { kinds }`
+//! (`drive_dioxus`), which registers them; anything else calls
+//! [`register`] once it has the spine as the node holds it.
 
 use std::sync::Arc;
 
 use loro::{LoroDoc, LoroMap, LoroValue, ValueOrContainer};
 
 /// A kind of file or document.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Kind {
     /// `audio`, `studio.song`.
     pub id: String,
@@ -33,6 +37,11 @@ pub struct Kind {
     /// Where it opens: a path on the node, `{id}` standing for the document
     /// id after the prefix (`/studio/song/{id}`).
     pub open: String,
+    /// Where it opens in the app installed on this computer: a link of the
+    /// app's own scheme, `{org}` standing for the document's org and `{id}`
+    /// for what [`Kind::open`] has there (`meals://open/{org}/{id}`). Empty:
+    /// the app has none.
+    pub open_native: String,
     /// Keep files of this kind on the node too, so they can be had (and
     /// shared) while the computer that has them is off: charts, documents,
     /// lighting shows. Big media stays where it is.
@@ -51,12 +60,8 @@ impl Kind {
             name: name.into(),
             parent: parent.into(),
             icon: icon.into(),
-            app: String::new(),
             extensions: exts.split_whitespace().map(str::to_string).collect(),
-            doc_prefix: String::new(),
-            open: String::new(),
-            available: false,
-            max_available: 0,
+            ..Kind::default()
         }
     }
 
@@ -76,9 +81,41 @@ impl Kind {
         if self.open.is_empty() {
             return None;
         }
-        let rest = doc_id.strip_prefix(&self.doc_prefix).unwrap_or(doc_id);
-        Some(self.open.replace("{id}", rest))
+        Some(self.open.replace("{id}", self.rest_of(doc_id)))
     }
+
+    /// The link that opens this document of `org` in the app installed
+    /// here, if the app has one; the org and the id percent-encoded, so
+    /// neither can change what the link says.
+    pub fn native_link(&self, org: &str, doc_id: &str) -> Option<String> {
+        if self.open_native.is_empty() {
+            return None;
+        }
+        let link = self
+            .open_native
+            .replace("{org}", &percent(org))
+            .replace("{id}", &percent(self.rest_of(doc_id)));
+        Some(link)
+    }
+
+    /// A document's id after the kind's prefix.
+    fn rest_of<'a>(&self, doc_id: &'a str) -> &'a str {
+        doc_id.strip_prefix(&self.doc_prefix).unwrap_or(doc_id)
+    }
+}
+
+/// `s` as one piece of a URL: every byte but letters, digits and `-._~`
+/// percent-encoded.
+fn percent(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The kinds Drive knows by itself.
@@ -194,7 +231,7 @@ fn s(m: &LoroMap, k: &str) -> String {
     }
 }
 
-fn fields(k: &Kind) -> [(&'static str, String); 10] {
+fn fields(k: &Kind) -> [(&'static str, String); 11] {
     [
         ("id", k.id.clone()),
         ("name", k.name.clone()),
@@ -204,6 +241,7 @@ fn fields(k: &Kind) -> [(&'static str, String); 10] {
         ("extensions", k.extensions.join(" ")),
         ("doc_prefix", k.doc_prefix.clone()),
         ("open", k.open.clone()),
+        ("open_native", k.open_native.clone()),
         (
             "available",
             if k.available {
@@ -251,6 +289,7 @@ pub fn registered(doc: &LoroDoc) -> Vec<Kind> {
                     .collect(),
                 doc_prefix: s(&m, "doc_prefix"),
                 open: s(&m, "open"),
+                open_native: s(&m, "open_native"),
                 available: s(&m, "available") == "yes",
                 max_available: s(&m, "max_available").parse().unwrap_or(0),
             });
@@ -368,11 +407,10 @@ mod tests {
             parent: "doc".into(),
             icon: "Audio".into(),
             app: "studio".into(),
-            extensions: vec![],
             doc_prefix: "studio:song:".into(),
             open: "/studio/song/{id}".into(),
-            available: false,
-            max_available: 0,
+            open_native: "studio://open/{org}/{id}".into(),
+            ..Kind::default()
         }
     }
 
@@ -414,6 +452,52 @@ mod tests {
     }
 
     #[test]
+    fn a_native_link_names_the_org_and_the_document_and_nothing_else() {
+        let link = |org: &str, id: &str| song().native_link(org, id).unwrap();
+        assert_eq!(
+            link("home", "studio:song:a-song"),
+            "studio://open/home/a-song"
+        );
+        // Whatever is in an id stays inside its own piece of the link.
+        assert_eq!(
+            link("home", "studio:song:a/../b?x=1#y {org} é"),
+            "studio://open/home/a%2F..%2Fb%3Fx%3D1%23y%20%7Borg%7D%20%C3%A9"
+        );
+        assert_eq!(
+            link("a{id}b", "studio:song:x"),
+            "studio://open/a%7Bid%7Db/x"
+        );
+        let none = Kind {
+            open_native: String::new(),
+            ..song()
+        };
+        assert_eq!(none.native_link("home", "studio:song:x"), None);
+    }
+
+    #[test]
+    fn a_kind_reads_back_as_registered_and_an_old_one_has_no_native_link() {
+        let doc = LoroDoc::new();
+        register(&doc, &song()).unwrap();
+        assert_eq!(registered(&doc), [song()]);
+
+        // As a build from before `open_native` registered it.
+        let old = LoroDoc::new();
+        let m = kinds_map(&old).ensure_mergeable_map("studio.song").unwrap();
+        for (key, value) in fields(&song()) {
+            if key != "open_native" {
+                m.insert(key, value).unwrap();
+            }
+        }
+        let read = registered(&old);
+        assert_eq!(read[0].open_native, "");
+        assert_eq!(read[0].native_link("home", "studio:song:x"), None);
+        assert_eq!(read[0].open, song().open);
+        // The newer build adds what is missing, and only once.
+        register(&old, &song()).unwrap();
+        assert_eq!(registered(&old), [song()]);
+    }
+
+    #[test]
     fn an_app_can_claim_an_extension() {
         let doc = LoroDoc::new();
         let chart = Kind {
@@ -423,10 +507,8 @@ mod tests {
             icon: "Book".into(),
             app: "studio".into(),
             extensions: vec!["kf".into()],
-            doc_prefix: String::new(),
-            open: String::new(),
             available: true,
-            max_available: 0,
+            ..Kind::default()
         };
         register(&doc, &chart).unwrap();
         assert_eq!(
