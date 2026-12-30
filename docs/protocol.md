@@ -29,7 +29,7 @@ client counts it). So:
 |---|---|
 | 2 | the base: Hello, join/update/presence/leave, `List`, agents (`Agent`, `Fetch`, `Sidecars`), browsing (`Browse`), iroh provides (`Provide`, `ProvideLocation`), all appended over time without a bump |
 | 3 | live listings: `ListSubscribe`, `ListUnsubscribe`, `Listed` (drive#159) |
-| 4 | `ToNode::Speaks { version, capabilities }`; `Browse::ProvideFresh`, `Browse::ProvideLocationFresh`; capability `device-statement` (drive#183, docs/auth.md "Devices": the iroh `drive/device/1` exchange; in the registry, the device holds a statement and is let in only with one) |
+| 4 | `ToNode::Speaks { version, capabilities }`; `Browse::ProvideFresh`, `Browse::ProvideLocationFresh` (capability `rehash`); `Browse::Keep` (capability `keep`: put a browsed folder in the Drive, [browse.md](browse.md)); capability `device-statement` (drive#183, docs/auth.md "Devices": the iroh `drive/device/1` exchange; in the registry, the device holds a statement and is let in only with one) |
 
 `drive_proto::VERSION` is what a build speaks (4). `Hello.version` is
 `drive_proto::HELLO` (3) whatever the build speaks: a node of version 3
@@ -66,7 +66,7 @@ ToClient::Titles { prefix, titles }  what the node knows now, then what it reads
 Right after `ToNode::Agent` an agent sends
 
 ```text
-ToNode::Speaks { version: 4, capabilities: ["browse", "provide", "rehash"] }
+ToNode::Speaks { version: 4, capabilities: ["browse", "provide", "rehash", "keep"] }
 ```
 
 (`drive_proto::CAPABILITIES`; `drive_proto::cap`), and its presence in the

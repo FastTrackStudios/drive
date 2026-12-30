@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dioxus::prelude::*;
-use drive_dioxus::{Doc, doc_name, use_doc, use_docs};
+use drive_dioxus::{Doc, Status, doc_name, use_doc, use_docs};
+use drive_files::space::SignIn;
 use drive_files::{adopt, files_doc, space, space_doc, tree};
 use drive_spine as spine;
 use drive_spine::kinds::{Kind, Kinds};
@@ -167,17 +168,20 @@ pub fn online(reg: &Doc) -> Vec<String> {
 
 /// What a connected agent says it speaks (its presence, protocol 4,
 /// docs/protocol.md): its version (3 when it says nothing) and its
-/// capabilities (`None`: unknown, an agent of version 3).
+/// capabilities (`None`: unknown, an agent of version 3); and which build
+/// of Drive it is (`None`: an earlier one, which does not say).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Speaks {
     pub version: u32,
     pub capabilities: Option<Vec<String>>,
+    pub build: Option<String>,
 }
 
 /// What one presence's data says it speaks; `None` when it is no device's
 /// agent (a browser, an app).
 pub fn speaks_of(data: &Value) -> Option<(String, Speaks)> {
     let device = data.get("device")?.as_str()?.to_string();
+    let build = data["build"].as_str().map(str::to_string);
     let speaks = match data.get("protocol").and_then(Value::as_u64) {
         Some(v) => Speaks {
             version: v as u32,
@@ -191,10 +195,12 @@ pub fn speaks_of(data: &Value) -> Option<(String, Speaks)> {
                     })
                     .unwrap_or_default(),
             ),
+            build,
         },
         None => Speaks {
             version: 3,
             capabilities: None,
+            build,
         },
     };
     Some((device, speaks))
@@ -234,6 +240,25 @@ pub fn needs_update(
             it.version
         )
     })
+}
+
+/// What is wrong with `device`'s sign-in now, if anything. Nothing is said
+/// while this app is not connected: who is here, and what the registry
+/// says of it, may be old.
+pub fn sign_in(reg: &Doc, status: Status, up: &[String], device: &str) -> Option<SignIn> {
+    if status != Status::Online || !reg.synced() {
+        return None;
+    }
+    let live = up.iter().any(|d| d == device);
+    space::sign_in(&reg.loro(), device, live, crate::host::now_ms() as i64)
+}
+
+/// What to say of a sign-in that ended or is about to.
+pub fn sign_in_words(s: SignIn) -> String {
+    match s {
+        SignIn::Ended(at) => format!("Signed out since {}: run drive sign-in on it", date(at)),
+        SignIn::Ending(at) => format!("Sign-in ends {} and is not renewed yet", date(at)),
+    }
 }
 
 pub fn tree_item(
@@ -551,6 +576,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
     let up = online(&reg);
     let cur = folder.as_deref().and_then(tree::parse_id);
     let base = cur.map(|c| tree::path_of(&f, c)).unwrap_or_default();
+    let on_disk = cur.and_then(|c| crate::working::of_entry(&f, &r, c));
     let items: Vec<Item> = tree::children(&f, cur)
         .iter()
         .map(|e| {
@@ -608,6 +634,13 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
     rsx! {
         div { class: "viewhead",
             div { class: "actions",
+                if let Some(d) = on_disk {
+                    span {
+                        class: if up.contains(&d.copy.device) { "badge on" } else { "badge" },
+                        title: "{d.real}",
+                        "Working copy on {d.device}"
+                    }
+                }
                 input {
                     class: "newfolder",
                     placeholder: "New folder",
@@ -632,6 +665,7 @@ fn DriveFolder(space: String, folder: Option<String>) -> Element {
                 }
             }
         }
+        crate::working::FolderState { files: files.clone(), reg: reg.clone(), folder: cur }
         if !status.is_empty() {
             p { class: "status", "{status}" }
         }
@@ -897,6 +931,7 @@ fn LocationFolder(space: String, loc: String, path: String) -> Element {
                 span { class: "count", "{l.files} files · {human(l.bytes.max(0) as u64)}" }
             }
         }
+        crate::working::PlaceState { space: space.clone(), location: loc.clone(), path: path.clone() }
         if path.trim_matches('/').is_empty() {
             LocationIgnores { reg: reg.clone(), loc: loc.clone() }
         }
@@ -1202,6 +1237,9 @@ pub fn Inspector(space: String) -> Element {
                     Row { k: "Modified", v: date(item.mtime) }
                 }
                 Row { k: "Where", v: where_ }
+                if let Src::Tree { id, .. } = &item.src {
+                    crate::working::OnDiskRow { space: space.clone(), id: id.clone() }
+                }
                 if let Some(h) = &item.available {
                     Row { k: "Reachable", v: "anywhere (kept on the node)".to_string() }
                     ShareLink { hash: h.clone(), name: item.name.clone() }
@@ -1227,6 +1265,7 @@ pub fn Inspector(space: String) -> Element {
                 },
                 _ => rsx! {},
             }
+            crate::folder_keep::FolderKeep { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::browse::InspectorActions { key: "{item.key()}", space: space.clone(), item: item.clone() }
             crate::tags::ItemTags { key: "{item.key()}", space: space.clone(), item: item.clone() }
             if !item.dir {
@@ -1900,7 +1939,7 @@ fn ShareLink(hash: String, name: String) -> Element {
 }
 
 #[component]
-fn Row(k: String, v: String) -> Element {
+pub fn Row(k: String, v: String) -> Element {
     rsx! {
         div { class: "irow",
             span { class: "ik", "{k}" }
@@ -2106,13 +2145,29 @@ fn review_player_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Speaks, needs_update, review_player_id, safe_href, speaks_of};
+    use super::{
+        SignIn, Speaks, needs_update, review_player_id, safe_href, sign_in_words, speaks_of,
+    };
+
+    #[test]
+    fn a_signed_out_computer_says_since_when_and_what_to_do() {
+        // Noon, so it is that day in most time zones.
+        let at = 1_798_891_200_000;
+        assert_eq!(
+            sign_in_words(SignIn::Ended(at)),
+            "Signed out since Jan 2, 2027: run drive sign-in on it"
+        );
+        assert_eq!(
+            sign_in_words(SignIn::Ending(at)),
+            "Sign-in ends Jan 2, 2027 and is not renewed yet"
+        );
+    }
 
     #[test]
     fn an_older_device_or_one_lacking_a_capability_wants_updating() {
         let all: std::collections::HashMap<String, Speaks> = [
             serde_json::json!({ "device": "nas", "agent": true }),
-            serde_json::json!({ "device": "mac", "protocol": 4, "capabilities": ["browse", "provide"] }),
+            serde_json::json!({ "device": "mac", "protocol": 4, "capabilities": ["browse", "provide"], "build": "26.12.1" }),
             serde_json::json!({ "device": "pc", "protocol": 4, "capabilities": ["provide"] }),
             serde_json::json!({ "focus": "x" }),
         ]
@@ -2120,6 +2175,8 @@ mod tests {
         .filter_map(speaks_of)
         .collect();
         assert_eq!(all.len(), 3, "a browser's presence is no device");
+        assert_eq!(all["mac"].build.as_deref(), Some("26.12.1"));
+        assert_eq!(all["pc"].build, None);
         assert_eq!(
             needs_update(&all, "nas", None).as_deref(),
             Some("it speaks protocol 3, other computers here 4")

@@ -9,12 +9,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use drive_files::space;
+use drive_files::index::IndexEntry;
+use drive_files::space::{self, Location};
 use drive_proto::Root;
+use drive_spine::kinds::Kinds;
 use drive_transfer::{Provider, Settings};
 
 use crate::agent::Agent;
 use crate::browse::Rules;
+use crate::linked::Linked;
 
 /// How this device's endpoint reaches others: the relays in `DRIVE_RELAY`
 /// (or the config's `relay`; neither: ours, then n0's), and
@@ -127,6 +130,29 @@ impl Agent {
         }
     }
 
+    /// Say in the registry when this device's sign-in ends, or ended: once
+    /// the node refuses it, the space's other computers still say why it
+    /// is away. Written only when it changed.
+    pub fn publish_session(&self, session: Option<space::Session>) {
+        let me = self.device_id();
+        if space::set_session(&self.space, &me, session).unwrap_or(false) {
+            self.commit_space();
+        }
+    }
+
+    /// Since when (ms) `device` is signed out, if it is. Not known, so not
+    /// said, while this device is not connected itself.
+    pub fn signed_out_since(&self, device: &str) -> Option<i64> {
+        if !self.drive.is_online() {
+            return None;
+        }
+        let live = crate::daemon::online_devices(self).contains(device);
+        match space::sign_in(&self.space, device, live, drive_files::now_ms())? {
+            space::SignIn::Ended(at) => Some(at),
+            space::SignIn::Ending(_) => None,
+        }
+    }
+
     /// Put this device's endpoint (and its address now) in the registry;
     /// written only when it changed.
     pub fn publish_endpoint(&self) {
@@ -220,62 +246,97 @@ pub struct Ahead {
     pub bytes: u64,
     /// Files that could not be (changed while read, unreadable).
     pub failed: usize,
+    /// Stopped at [`AHEAD_BYTES`]: there may be more to hash.
+    pub more: bool,
+}
+
+/// Audio or video big enough that hashing it on the first ask is felt.
+fn is_big_media(e: &IndexEntry) -> bool {
+    use drive_sidecars::Generator;
+    e.size >= AHEAD_MIN
+        && matches!(
+            drive_sidecars::generator_for(e.name()),
+            Some(Generator::Audio | Generator::Video)
+        )
 }
 
 impl Agent {
     /// Hash ahead, so the node's first ask for it doesn't wait on the
-    /// disk: this device's audio and video of at least [`AHEAD_MIN`] in its
-    /// locations on its own disks, at most `max_files` not hashed before
-    /// in a pass. Read only, confined as an asked-for file is.
+    /// disk: what share links show, whatever its kind and size, then this
+    /// device's audio and video of at least [`AHEAD_MIN`], at most
+    /// `max_files` of those not hashed before in a pass. Files in its
+    /// locations on its own disks; read only, confined as an asked-for
+    /// file is.
     #[tracing::instrument(name = "drive.transfer.hash_ahead", skip_all, fields(ahead.files = tracing::field::Empty, ahead.bytes = tracing::field::Empty, ahead.failed = tracing::field::Empty))]
     pub async fn hash_ahead(&self, max_files: usize) -> Ahead {
-        use drive_sidecars::Generator;
         let mut ahead = Ahead::default();
-        let Ok(p) = self.provider() else {
-            return ahead;
-        };
-        'pass: for loc in self.my_locations() {
-            if !loc.storage.is_empty() {
-                continue;
-            }
-            let rules = location_rules(&loc.path, &self.dir);
-            let mut pages = self.index_pages(&loc.id, "");
-            while let Some(page) = pages.next().await {
-                for e in page.iter().filter(|e| {
-                    !e.dir
-                        && e.size >= AHEAD_MIN
-                        && matches!(
-                            drive_sidecars::generator_for(e.name()),
-                            Some(Generator::Audio | Generator::Video)
-                        )
-                }) {
-                    if ahead.files + ahead.failed >= max_files || ahead.bytes >= AHEAD_BYTES {
-                        break 'pass;
-                    }
-                    let Ok(file) = rules.resolve(&loc.path, &e.path) else {
-                        continue;
-                    };
-                    if p.hashed(&file).await {
-                        continue;
-                    }
-                    match p.provide(&file).await {
-                        Ok(got) => {
-                            ahead.files += 1;
-                            ahead.bytes += got.size;
-                        }
-                        Err(why) => {
-                            tracing::debug!(error = %why, "a file was not hashed ahead");
-                            ahead.failed += 1;
-                        }
-                    }
-                }
-            }
+        let mut on_disk = self.my_locations();
+        on_disk.retain(|l| l.storage.is_empty());
+        let kinds = Kinds::load(&self.spine);
+        let linked = Linked::at(drive_files::now_ms(), &self.space, &kinds);
+        for loc in on_disk.iter().filter(|l| linked.shows_some_of(&l.id)) {
+            let shown = |e: &IndexEntry| linked.shows(&kinds, &loc.id, &e.path);
+            self.hash_those(loc, shown, usize::MAX, &mut ahead).await;
+        }
+        let mut left = max_files;
+        for loc in &on_disk {
+            left -= self.hash_those(loc, is_big_media, left, &mut ahead).await;
         }
         let span = tracing::Span::current();
         span.record("ahead.files", ahead.files);
         span.record("ahead.bytes", ahead.bytes);
         span.record("ahead.failed", ahead.failed);
         ahead
+    }
+
+    /// Hash the files of a location that `wanted` picks and that are not
+    /// hashed yet: at most `max_files` of them, and none once the pass has
+    /// read [`AHEAD_BYTES`]. Returns how many it tried.
+    async fn hash_those(
+        &self,
+        loc: &Location,
+        wanted: impl Fn(&IndexEntry) -> bool + Send + Sync,
+        max_files: usize,
+        ahead: &mut Ahead,
+    ) -> usize {
+        let Ok(p) = self.provider() else {
+            return 0;
+        };
+        let mut tried = 0;
+        let rules = location_rules(&loc.path, &self.dir);
+        let mut pages = self.index_pages(&loc.id, "");
+        while let Some(page) = pages.next().await {
+            for e in page.iter().filter(|e| !e.dir) {
+                if !wanted(e) {
+                    continue;
+                }
+                if tried >= max_files {
+                    return tried;
+                }
+                if ahead.bytes >= AHEAD_BYTES {
+                    ahead.more = true;
+                    return tried;
+                }
+                let Ok(file) = rules.resolve(&loc.path, &e.path) else {
+                    continue;
+                };
+                if p.hashed(&file).await {
+                    continue;
+                }
+                tried += 1;
+                match p.provide(&file).await {
+                    Ok(got) => {
+                        ahead.files += 1;
+                        ahead.bytes += got.size;
+                    }
+                    Err(why) => {
+                        tracing::debug!(error = %why, "a file was not hashed ahead");
+                        ahead.failed += 1;
+                    }
+                }
+            }
+        }
+        tried
     }
 
     /// Let go of served files that are gone or changed (their outboards

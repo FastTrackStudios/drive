@@ -172,7 +172,10 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                 .unwrap_or_else(|| "a location that is gone".into())
                         };
                         let lname = l.map_or(String::new(), |l| l.name.clone());
-                        let live = l.is_some_and(|l| space::location_online(&r, l, &up));
+                        let at = format!("{owner} · {lname} /{}", part.path);
+                        // In the Drive tree, or lent by another org: not on
+                        // one computer this one knows of.
+                        let live = l.map(|l| space::location_online(&r, l, &up));
                         let go = if part.in_tree() {
                             Place::Drive(
                                 drive_files::tree::resolve(&tree_doc.peek(), &part.path)
@@ -195,11 +198,14 @@ pub fn ProjectView(space: String, id: String) -> Element {
                                         None => nav.go(go.clone()),
                                     },
                                     img { src: icon("Folder"), alt: "" }
-                                    div { class: "pmain",
-                                        b { "{part.label}" }
-                                        span { class: "s1", "{owner} · {lname} /{part.path}" }
+                                    crate::working::PartState {
+                                        files: tree_doc.clone(),
+                                        reg: reg.clone(),
+                                        label: part.label.clone(),
+                                        part: (!foreign).then(|| part.clone()),
+                                        at,
+                                        live,
                                     }
-                                    span { class: if live { "dot on" } else { "dot" }, title: if live { "online" } else { "offline" } }
                                 }
                                 label { class: "pin", title: "Keep every file of this part on the node, reachable and shareable while its computer is off",
                                     input {
@@ -360,6 +366,7 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
     let origin = crate::host::origin();
     let mut allow_download = use_signal(|| true);
     let mut allow_comments = use_signal(|| true);
+    let terms = use_signal(crate::share_keep::Terms::default);
     let make = {
         let (reg, project) = (reg.clone(), project.clone());
         move |kinds: Vec<String>| {
@@ -371,7 +378,8 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
             let dl = allow_download();
             let cm = allow_comments();
             reg.edit(|d| {
-                let _ = proj::add_share_with(d, &token, &project, &kinds, &by, dl, cm);
+                let _ =
+                    crate::share_keep::make(d, &token, &project, &kinds, &by, (dl, cm), terms());
             });
         }
     };
@@ -394,9 +402,11 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
                 }
                 span { "Comments" }
             }
+            crate::share_keep::LinkTerms { terms }
             button { class: "primary ghost", onclick: move |_| all(Vec::new()), "Share all files" }
             button { class: "primary ghost", onclick: move |_| audio(vec!["audio".to_string()]), "Share the audio" }
         }
+        crate::share_keep::OnlyOnNotes { space: space.clone(), project }
         for l in links {
             {
                 let url = format!("{origin}/s/{}/{}", space, l.token);
@@ -408,12 +418,13 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
                     (false, false) => "view only",
                 };
                 let what = format!("{scope} · {perm}");
-                let (reg, token, u) = (reg.clone(), l.token.clone(), url.clone());
+                let (reg, keep, token, u) = (reg.clone(), reg.clone(), l.token.clone(), url.clone());
                 rsx! {
                     div { key: "{l.token}", class: "sharelink",
                         div { class: "pmain",
                             b { "{what}" }
                             a { class: "s1", href: "{url}", target: "_blank", "{url}" }
+                            crate::share_keep::KeepLink { reg: keep, link: l.clone() }
                         }
                         button {
                             class: "primary ghost",
@@ -435,9 +446,6 @@ fn ShareLinks(reg: Doc, space: String, project: String) -> Element {
                     }
                 }
             }
-        }
-        p { class: "hint",
-            "Files kept available come from the fast storage (R2) or this node; the rest come from the storage server or the computer that has them, when it is on. Nothing is uploaded ahead of time."
         }
     }
 }

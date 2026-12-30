@@ -152,6 +152,9 @@ impl Apps {
             partial_bytes: pb,
             apps: self.a.leases.apps(),
             pins,
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol: drive_proto::VERSION,
+            online: self.a.drive.is_online(),
         }
     }
 

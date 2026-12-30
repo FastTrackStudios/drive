@@ -557,6 +557,13 @@ impl Rooms {
         })
     }
 
+    /// What `peer` last said of itself in a document (its presence, JSON).
+    pub async fn presence_of(&self, id: &str, peer: Peer) -> Option<String> {
+        let rooms = self.rooms.lock().await;
+        let (_, json) = rooms.get(id)?.presence.get(&peer)?;
+        Some(json.clone())
+    }
+
     /// Which documents are stored or open whose id starts with `prefix`
     /// (`*/studio:` lists that prefix in every org), by id.
     pub async fn list(&self, prefix: &str) -> Vec<DocInfo> {

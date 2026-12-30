@@ -74,6 +74,7 @@ for the new device's key.
 | **Cloud only** | In the tree; its bytes are not on this device. Opening it downloads it. |
 | **Downloading** | Being fetched. |
 | **Local** | Its bytes are in this device's cache (may be evicted when space is short). |
+| **Here** | A plain file on this disk, in a folder this device has a working copy of ([working-copies.md](working-copies.md)). |
 | **Pinned** | Always kept here ("Make available offline"). |
 | **Uploading** | Changed here; its blob is going to storage. |
 | **Synced** | Its blob is in at least one storage the placement asks for. |
@@ -260,7 +261,10 @@ before any copy is used in place of another).
   location of its own (`Projects (mirror)`), so its files count as copies.
 - **Workstations** (`role workstation`, the default: Battleship, Voyager,
   airlock) keep what they are working on: the files under their **active
-  folders** (`drive active add Songs/Song A`) and their pins.
+  folders** (`drive active add Songs/Song A`, or the computer's box under
+  "Keep offline on" when the folder is picked in the app, which also says
+  how many of its files are there) and their pins, as long as a tenth of
+  the disk, or 20 GB of a big one, stays free.
   Anything else they opened goes three days after its last use, and only
   once a storage or storage server holds it: a workstation never drops the
   last copy.

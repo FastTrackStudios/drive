@@ -413,6 +413,60 @@ async fn an_agents_connection_says_which_device_it_was_when_it_ends() {
     assert!(!rooms.agent_online("a", "voyager").await);
 }
 
+/// An agent that went away leaves when it was last here in the registry, for
+/// its device only, and not while another connection of its is still open.
+#[tokio::test]
+async fn an_agent_that_goes_away_was_last_seen_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = rooms(dir.path(), refusing_issuer().await).await;
+    rooms.auth.remember("ta", person("agent", &["a"])).await;
+    let device = drive_files::space::Device {
+        id: "laptop".into(),
+        name: "Laptop".into(),
+        kind: "laptop".into(),
+        os: "linux".into(),
+        roles: Vec::new(),
+        approved_by: String::new(),
+        added: 1,
+    };
+    let registry = "a/drive:space";
+    rooms
+        .edit(registry, "t", |d| {
+            drive_files::space::add_device(d, &device).unwrap()
+        })
+        .await;
+    let agent_of = async |id: &str| {
+        let c = Client::connect(&rooms, "ta", Duration::from_secs(3600)).await;
+        c.send(ToNode::Agent {
+            space: "a".into(),
+            device: id.into(),
+        });
+        while !rooms.agent_online("a", id).await {
+            tokio::task::yield_now().await;
+        }
+        c
+    };
+    let hang_up = async |c: Client| {
+        drop(c.send);
+        c.done.await.unwrap();
+    };
+    let seen = async || rooms.read(registry, drive_files::space::last_seen).await;
+
+    let before = drive_files::now_ms();
+    let (first, other) = (agent_of("laptop").await, agent_of("not there").await);
+    // It connects again before the old connection is found dead. (Messages
+    // are taken in order: once it joined, the node knows it is the agent.)
+    let mut second = agent_of("laptop").await;
+    second.join("a/notes").await;
+    hang_up(first).await;
+    hang_up(other).await;
+    assert!(seen().await.is_empty());
+    hang_up(second).await;
+    let seen = seen().await;
+    assert!(seen["laptop"] >= before);
+    assert_eq!(seen.len(), 1, "no device was made");
+}
+
 #[tokio::test]
 async fn a_refused_sign_in_ends_the_connection_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
@@ -979,7 +1033,22 @@ async fn agents_of_both_versions_and_what_each_is_sent() {
         asked.await.unwrap(),
         Err(super::FetchError::Refused(_))
     ));
-    let status = rooms.agent_status("a").await;
+    // Its build is in its presence; the old one does not say.
+    let registry = drive_files::space_doc("a");
+    new.join(&registry).await;
+    new.send(ToNode::Presence {
+        doc: registry,
+        json: r#"{"hue":175,"data":{"device":"new-pc","build":"26.12.1"}}"#.into(),
+    });
+    let status = loop {
+        let status = rooms.agent_status("a").await;
+        if status[0]["build"].is_string() {
+            break status;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(status[0]["build"], "26.12.1");
+    assert!(status[1]["build"].is_null());
     assert_eq!(status.len(), 2);
     assert_eq!(status[0]["device"], "new-pc");
     assert_eq!(status[0]["protocol"], drive_proto::VERSION);

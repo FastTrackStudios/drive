@@ -20,6 +20,8 @@
 //! drive [--dir DIR] storage add webdav NAME ENDPOINT [USER PASSWORD]
 //! drive [--dir DIR] put LOCAL_FILE_OR_FOLDER [FOLDER]
 //! drive [--dir DIR] ls [FOLDER] | status PATH | pin PATH | unpin PATH
+//! drive [--dir DIR] status                        # the node, this device's agent and working
+//!                                   # copies: whether every change reached the node
 //! drive [--dir DIR] mount MOUNTPOINT [--no-devices] [--computers PATH]
 //!                                   # the space as a folder, every device under
 //!                                   # MOUNTPOINT/Devices (its locations and disks;
@@ -65,6 +67,8 @@
 //! drive [--dir DIR] own LOGICAL/PATH | own --all  # an adopted folder becomes the
 //!                                   # Drive's own; its folder here, its working copy
 //! drive [--dir DIR] working                       # every working copy
+//! drive [--dir DIR] working --allow-deletes PATH  # many files gone at once, held back in the
+//!                                   # one at drive:PATH: they may go to the trash
 //!
 //! Tags and fields (docs/tags.md; THING: a file here, drive:PATH, LOCATION:PATH,
 //! project:NAME, doc:ID):
@@ -162,11 +166,14 @@ mod indexes;
 #[cfg(feature = "mount")]
 mod inodes;
 mod kache;
+mod keep;
+mod linked;
 mod locate;
 mod location_ignore;
 mod location_rm;
 mod mcp;
 mod mesh;
+mod node_status;
 #[cfg(feature = "mount")]
 mod one;
 mod placement;
@@ -312,6 +319,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 pins: Vec::new(),
                 token: None,
                 token_expires: None,
+                token_since: None,
                 signed_in_as: None,
                 allow_evict: false,
                 relay: None,
@@ -350,6 +358,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                     pins: Vec::new(),
                     token: None,
                     token_expires: None,
+                    token_since: None,
                     signed_in_as: None,
                     allow_evict: false,
                     relay: None,
@@ -417,6 +426,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 let token = bundle["token"].as_str().ok_or("the issuer sent no session")?.to_string();
                 cfg.token = Some(token);
                 cfg.token_expires = bundle["session"]["expires_at"].as_str().map(str::to_string);
+                cfg.token_since = bundle["session"]["created_at"].as_str().map(str::to_string);
                 cfg.signed_in_as = bundle["user"]["email"].as_str().or(bundle["user"]["name"].as_str()).map(str::to_string);
                 cfg.issuer = Some(issuer.trim_end_matches('/').to_string());
                 cfg.save_session(dir)?;
@@ -432,6 +442,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let mut cfg = Config::load(dir)?;
             cfg.token = None;
             cfg.token_expires = None;
+            cfg.token_since = None;
             cfg.signed_in_as = None;
             cfg.save_session(dir)?;
             // Its device statement too: it stops presenting it (peers that
@@ -480,6 +491,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 pins: Vec::new(),
                 token: prior.as_ref().and_then(|c| c.token.clone()),
                 token_expires: prior.as_ref().and_then(|c| c.token_expires.clone()),
+                token_since: prior.as_ref().and_then(|c| c.token_since.clone()),
                 signed_in_as: prior.as_ref().and_then(|c| c.signed_in_as.clone()),
                 allow_evict: false,
                 relay: prior.as_ref().and_then(|c| c.relay.clone()),
@@ -580,8 +592,12 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             let me = a.device_id();
             for d in space::devices(&a.space) {
                 let you = if d.id == me { "  ← this device" } else { "" };
+                let signed_out = a
+                    .signed_out_since(&d.id)
+                    .map(|at| format!("  signed out since {}", drive_files::conflicts::date(at)))
+                    .unwrap_or_default();
                 out(format!(
-                    "{:<20} {:<9} {:<8} {}{you}",
+                    "{:<20} {:<9} {:<8} {}{you}{signed_out}",
                     d.name, d.kind, d.os, d.id
                 ));
             }
@@ -769,7 +785,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
                 ));
             }
         }
-        "status" if args.len() < 2 => app_status(dir)?,
+        "status" if args.len() < 2 => app_status(dir).await?,
         "open" | "warm" | "pins" | "apps" => app_command(dir, args)?,
         "status" => {
             let a = start(dir).await?;
@@ -1255,7 +1271,7 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             }
             let mut failed = 0;
             for at in targets {
-                match a.own(&at).await {
+                match own_saying_how_far(&a, &at).await {
                     Ok((w, r)) => {
                         let folder = a.working_folder(&w).map(|p| p.display().to_string()).unwrap_or_default();
                         out(format!(
@@ -1279,6 +1295,25 @@ async fn run(dir: &Path, args: &[String]) -> Result<(), String> {
             if failed > 0 {
                 return Err(format!("{failed} not owned"));
             }
+        }
+        "working" if args.len() > 1 => {
+            let [flag, path] = &args[1..] else {
+                return Err("usage: drive working [--allow-deletes PATH]".into());
+            };
+            if flag != "--allow-deletes" {
+                return Err(format!("unknown: working {flag}"));
+            }
+            let a = start(dir).await?;
+            a.registry(joining::WAIT).await.map_err(|e| e.to_string())?;
+            let by = a.cfg.lock().expect("cfg").device_name.clone();
+            let n = working::allow_deletes(&a.space, &a.files, path, &by)?;
+            a.commit_space();
+            joining::node_holds(&a, joining::READBACK)
+                .await
+                .map_err(|e| format!("not confirmed: {e}"))?;
+            out(format!(
+                "{n} files may go to the trash on the next pass, if they are no more by then."
+            ));
         }
         "working" => {
             let a = start(dir).await?;
@@ -2119,16 +2154,24 @@ async fn kache_command(dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `drive status` with no file: the app cache and what apps hold.
-fn app_status(dir: &Path) -> Result<(), String> {
-    working::status::print(dir);
-    if let Ok(cfg) = Config::load(dir)
-        && session::ended(&cfg, (apps::now_ms() / 1000) as i64)
-    {
-        out("Session ended: run `drive sign-in` on this device.");
+/// `drive status` with no file: the node and the agent, the working copies,
+/// the app cache and what apps hold.
+async fn app_status(dir: &Path) -> Result<(), String> {
+    let agent =
+        apps::client(dir, "drive status").and_then(|c| c.status().map_err(|e| e.to_string()));
+    if let Ok(cfg) = Config::load(dir) {
+        let node = node_status::ask(&cfg).await;
+        out(node_status::node_line(&node));
+        out(node_status::agent_line(agent.as_ref().ok()));
+        // (An agent that does not say whether it is connected may well be.)
+        let is_cut_off = |st: &drive_local::Status| !st.version.is_empty() && !st.online;
+        let cut_off = node.is_err() || agent.as_ref().is_ok_and(is_cut_off);
+        working::status::print(dir, &cfg, cut_off);
+        if let Some(line) = session::line(&cfg, (apps::now_ms() / 1000) as i64) {
+            out(line);
+        }
     }
-    let c = apps::client(dir, "drive status")?;
-    let st = c.status().map_err(|e| e.to_string())?;
+    let st = agent?;
     out(format!(
         "app cache: {} files, {} of {} ({})",
         st.cache_files,
@@ -2455,6 +2498,34 @@ async fn settle(a: &Agent) -> Result<(), String> {
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     }
     saved.map_err(|e| format!("not saved on this computer: {e}"))
+}
+
+/// `drive own` of the folder adopted at `at`, with a line now and then of
+/// what is still to go: a big folder takes hours to send.
+async fn own_saying_how_far(
+    a: &Agent,
+    at: &str,
+) -> Result<(drive_files::working::WorkingCopy, working::Reconciled), String> {
+    let path = drive_files::adopt::logical_path(at)?;
+    let owning = a.own(at);
+    tokio::pin!(owning);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is at once.
+    tick.tick().await;
+    let mut said = None;
+    loop {
+        tokio::select! {
+            done = &mut owning => return done,
+            _ = tick.tick() => {
+                let left = a.left_to_send(&path).await;
+                if let Some((files, bytes)) = left.filter(|_| left != said) {
+                    out(format!("{path}: sending {files} files ({})", human(bytes)));
+                }
+                said = left;
+            }
+        }
+    }
 }
 
 fn human(n: u64) -> String {
