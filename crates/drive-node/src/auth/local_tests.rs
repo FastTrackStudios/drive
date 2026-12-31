@@ -213,10 +213,10 @@ async fn a_signed_token_is_taken_with_its_orgs_without_asking_the_issuer() {
     // Exactly the decisions the issuer's answer gives: member of its orgs.
     let p = auth.principal(Some(&token), false).await.unwrap();
     assert!(p.member_of("church") && p.member_of("band") && !p.member_of("other"));
-    // No email scope: who is the account.
+    // No email scope: leave who empty.
     let t = k.sign(&with(i.claims(), "email", Value::Null));
     let p = auth.principal(Some(&t), false).await.unwrap();
-    assert_eq!(p.who, "u-1");
+    assert!(p.who.is_empty());
     // In no org: signed in, but member of nothing (not the issuer's call).
     let t = k.sign(&with(i.claims(), "orgs", json!([])));
     let p = auth.principal(Some(&t), false).await.unwrap();
@@ -455,7 +455,7 @@ fn claims_are_held_to_the_issuer_and_its_audience() {
     let p = vouched(&c, "https://auth.example", 500).unwrap().unwrap();
     assert_eq!(
         (p.who.as_str(), p.orgs),
-        ("Ada", vec!["a".to_string(), "b".to_string()])
+        ("", vec!["a".to_string(), "b".to_string()])
     );
     assert!(vouched(&c, "https://auth.example", 1061).is_err());
     assert!(vouched(&c, "https://auth.example", 1060).is_ok());

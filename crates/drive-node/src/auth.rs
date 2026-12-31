@@ -6,7 +6,7 @@
 //! hands the node its access token: in the sync handshake, and as a
 //! `Bearer` on HTTP. The node asks the issuer which orgs that token's
 //! person is in (`POST /auth/organization/list`, allowed to first-party
-//! clients) and who they are (`/oauth2/userinfo`), and keeps the answer a
+//! clients) and who they are (`/oauth2/userinfo` or `/auth/whoami`), and keeps the answer a
 //! minute. A person may read and write the documents of their orgs, and of
 //! projects other orgs shared with one of them.
 //!
@@ -48,7 +48,7 @@ const RETRY: Duration = Duration::from_millis(250);
 /// Who a request or a connection is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Principal {
-    /// Their email (or name); `this computer` for a trusted local one.
+    /// Their issuer-confirmed email, if available; `this computer` for a trusted local one.
     pub who: String,
     /// The orgs they are in (slugs).
     pub orgs: Vec<String>,
@@ -138,6 +138,7 @@ impl Auth {
             keys: issuer.clone().map(|i| Arc::new(local::Keys::new(i, file))),
             issuer,
             http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("an HTTP client"),
@@ -392,25 +393,31 @@ impl Auth {
             .unwrap_or_default();
         slugs.sort();
         slugs.dedup();
-        // Who: best effort (a token without the email scope still works).
-        let who = match self
+        // Device sessions use the account endpoint. Never use that endpoint
+        // to fill in an email intentionally absent from an OAuth response.
+        let response = self
             .http
             .get(format!("{issuer}/oauth2/userinfo"))
             .bearer_auth(token)
             .send()
-            .await
-        {
+            .await;
+        let response = match response {
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                self.http
+                    .post(format!("{issuer}/auth/whoami"))
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({"token": ""}))
+                    .send()
+                    .await
+            }
+            other => other,
+        };
+        let who = match response {
             Ok(r) if r.status().is_success() => r
                 .json::<serde_json::Value>()
                 .await
                 .ok()
-                .and_then(|v| {
-                    v["email"]
-                        .as_str()
-                        .or(v["name"].as_str())
-                        .or(v["sub"].as_str())
-                        .map(str::to_string)
-                })
+                .map(|v| account_email(&v))
                 .unwrap_or_default(),
             _ => String::new(),
         };
@@ -420,6 +427,27 @@ impl Auth {
             all: false,
         })
     }
+}
+
+// Some issuer responses omit verification metadata. Respect any explicit
+// verification flag and never substitute a display name or subject.
+fn account_email(value: &serde_json::Value) -> String {
+    if value.get("email_verified").is_some_and(|flag| flag != true) {
+        return String::new();
+    }
+    value["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| {
+            s.split_once('@').is_some_and(|(user, domain)| {
+                !user.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')
+                    && !s.contains(char::is_whitespace)
+            })
+        })
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// When `token` stops being good, if it says: the `exp` of a JWT's
@@ -790,5 +818,80 @@ pub(crate) mod tests {
         let auth = Auth::new(Some(url));
         assert_eq!(auth.recheck(Some("good"), false).await, Recheck::Unknown);
         assert!(auth.down.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn account_email_follows_the_accepted_session() {
+        let app = Router::new()
+            .route(
+                "/auth/organization/list",
+                post(|h: HeaderMap| async move {
+                    match bearer(&h).as_deref() {
+                        Some("second") => Ok(Json(json!([{"organization":{"slug":"another"}}]))),
+                        Some("oauth" | "device" | "anonymous" | "no-scope" | "unverified") => {
+                            Ok(Json(json!([{"organization":{"slug":"studio"}}])))
+                        }
+                        _ => Err(StatusCode::UNAUTHORIZED),
+                    }
+                }),
+            )
+            .route(
+                "/oauth2/userinfo",
+                get(|h: HeaderMap| async move {
+                    match bearer(&h).as_deref() {
+                        Some("oauth") => Ok(Json(json!({"email":"OAuth@example.org"}))),
+                        Some("no-scope") => Ok(Json(json!({"name":"Artist","sub":"abc"}))),
+                        _ => Err(StatusCode::UNAUTHORIZED),
+                    }
+                }),
+            )
+            .route(
+                "/auth/whoami",
+                post(|h: HeaderMap, Json(body): Json<Value>| async move {
+                    if body != json!({"token":""}) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    match bearer(&h).as_deref() {
+                        Some("anonymous") => Err(StatusCode::UNAUTHORIZED),
+                        Some("unverified") => Ok(Json(
+                            json!({"email":"other@example.org","email_verified":false}),
+                        )),
+                        Some("second") => Ok(Json(json!({"email":"Second@example.org"}))),
+                        Some("device") => Ok(Json(json!({"email":"Device@example.org"}))),
+                        _ => Ok(Json(json!({"email":"unexpected@example.org"}))),
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = Auth::new(Some(format!("http://{}", listener.local_addr().unwrap())));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (token, email) in [
+            ("oauth", "OAuth@example.org"),
+            ("device", "Device@example.org"),
+            ("anonymous", ""),
+            ("no-scope", ""),
+            ("unverified", ""),
+        ] {
+            let p = auth.principal(Some(token), false).await.unwrap();
+            assert_eq!(p.orgs, ["studio"]);
+            assert_eq!(p.who, email);
+        }
+        let second = auth.principal(Some("second"), false).await.unwrap();
+        assert_eq!(second.orgs, ["another"]);
+        assert_eq!(second.who, "Second@example.org");
+        for token in ["expired", "foreign"] {
+            assert!(auth.principal(Some(token), false).await.is_none());
+        }
     }
 }
