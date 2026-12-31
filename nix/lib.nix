@@ -374,6 +374,14 @@ rec {
           drive-desktop = cfg.desktopPackage;
         };
 
+  macStart = log: [
+    "/bin/sh"
+    "-c"
+    (builtins.readFile ./mac-start.sh)
+    "drive-start"
+    log
+  ];
+
   # drive-exec PACKAGE BIN ARGS...: the version drive-update installed, else
   # the pinned package. The services start through it, so a switch of
   # `current` takes effect at their next start.

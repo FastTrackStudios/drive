@@ -312,7 +312,8 @@ battleshipDrive = {
     ))
     (expect "off: no updater" (!((svc off) ? drive-update) && off.systemd.user.timers == { }))
     (expect "mac (home-manager): drive serve" (
-      lib.drop 3 macHm.launchd.agents.drive.config.ProgramArguments == [
+      lib.take 2 macHm.launchd.agents.drive.config.ProgramArguments == [ "/bin/sh" "-c" ]
+      && lib.drop 8 macHm.launchd.agents.drive.config.ProgramArguments == [
         "serve"
         "--no-server"
       ]
@@ -328,7 +329,8 @@ battleshipDrive = {
     (expect "mac: the daemon as rat, with today's label" (
       mac.launchd.daemons.drive-agent.serviceConfig.UserName == "rat"
       && mac.launchd.daemons.drive-agent.serviceConfig.Label == "app.fasttrackstudio.drive"
-      && lib.drop 3 mac.launchd.daemons.drive-agent.serviceConfig.ProgramArguments == [
+      && lib.take 2 mac.launchd.daemons.drive-agent.serviceConfig.ProgramArguments == [ "/bin/sh" "-c" ]
+      && lib.drop 8 mac.launchd.daemons.drive-agent.serviceConfig.ProgramArguments == [
         "serve"
         "--no-server"
       ]

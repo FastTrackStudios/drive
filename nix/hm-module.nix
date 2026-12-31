@@ -289,7 +289,7 @@ in
               enable = true;
               config = {
                 Label = label.mount;
-                ProgramArguments = [
+                ProgramArguments = drive.macStart "${logs}/drive-agent.log" ++ [
                   "${exec}"
                   "drive"
                   "drive"
@@ -309,8 +309,6 @@ in
                 // lib.optionalAttrs (one && cfg.server.enable) cfg.server.environment
                 // drive.relayEnv cfg
                 // cfg.mount.environment;
-                StandardOutPath = "${logs}/drive-agent.log";
-                StandardErrorPath = "${logs}/drive-agent.log";
               }
               // lib.optionalAttrs (one && cfg.server.enable && cfg.server.workingDirectory != null) {
                 WorkingDirectory = cfg.server.workingDirectory;
