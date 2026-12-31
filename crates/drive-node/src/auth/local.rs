@@ -408,7 +408,7 @@ fn vouched(c: &serde_json::Value, issuer: &str, now: u64) -> Result<Option<Princ
             return Err("not valid yet".into());
         }
     }
-    let sub = c["sub"]
+    c["sub"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("no sub")?;
@@ -422,12 +422,7 @@ fn vouched(c: &serde_json::Value, issuer: &str, now: u64) -> Result<Option<Princ
         .collect();
     orgs.sort();
     orgs.dedup();
-    // Who, as userinfo said it before: the email, else the name, else sub.
-    let who = c["email"]
-        .as_str()
-        .or(c["name"].as_str())
-        .unwrap_or(sub)
-        .to_string();
+    let who = super::account_email(c);
     Ok(Some(Principal {
         who,
         orgs,

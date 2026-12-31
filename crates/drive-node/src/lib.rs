@@ -195,7 +195,7 @@ async fn orgs(
     };
     axum::Json(
         // `meets`: a share link's holder may come into the link's songs (`/sync`).
-        serde_json::json!({ "signed_in": true, "who": who.who, "auth": sign_in, "default": default, "orgs": orgs, "meets": true }),
+        serde_json::json!({ "signed_in": true, "who": if who.all { "" } else { &who.who }, "auth": sign_in, "default": default, "orgs": orgs, "meets": true }),
     )
 }
 
