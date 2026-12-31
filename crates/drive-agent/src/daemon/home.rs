@@ -52,6 +52,9 @@ pub async fn serve(a: Arc<Agent>) {
     let backfilling = Busy::default();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     let mut last_full: Option<tokio::time::Instant> = None;
+    let snapshot = drive_native::copy_path(&a.dir.join("state/docs"), &a.space_id);
+    let mut limits = crate::telemetry::ProviderLimits::default();
+    limits.check(&snapshot);
     let mut last_said = tokio::time::Instant::now();
     let mut last_backfill = tokio::time::Instant::now() - Duration::from_secs(540);
     loop {
@@ -155,6 +158,7 @@ pub async fn serve(a: Arc<Agent>) {
                 }
                 if now - last_said > Duration::from_secs(30) {
                     last_said = now;
+                    limits.check(&snapshot);
                     a.announce();
                     a.publish_endpoint();
                 }
